@@ -18,6 +18,11 @@ function service(): WorkflowService {
 const STEP_PREVIEW_CHARS = 300;
 const STEP_OUTPUT_CHARS = 2000;
 const MAX_STEP_ENTRIES = 100;
+/**
+ * list_workflows 的 summary 上限：document.summary 常被写成整篇设计说明
+ * （实测单条 31 KB），列表只需要一句定位，全文由 get_workflow 提供。
+ */
+const LIST_SUMMARY_CHARS = 200;
 
 function truncateText(value: string, limit: number): string {
     return value.length > limit ? `${value.slice(0, limit)}…[+${value.length - limit} chars]` : value;
@@ -85,7 +90,19 @@ export class WorkflowTools {
                 execute: async (_params, context) => {
                     const { root } = resolveScope(context);
                     const workflows = await service().list(root);
-                    return { workflows: workflows.slice(0, 50), truncated: workflows.length > 50 };
+                    return {
+                        workflows: workflows.slice(0, 50).map((item) => ({
+                            ...item,
+                            ...(item.summary && item.summary.length > LIST_SUMMARY_CHARS
+                                ? {
+                                    summary: `${item.summary.slice(0, LIST_SUMMARY_CHARS)}…`,
+                                    summaryTruncated: true,
+                                }
+                                : {}),
+                        })),
+                        truncated: workflows.length > 50,
+                        hint: '此处 summary 已截断；完整 YAML 与说明用 get_workflow。',
+                    };
                 },
             },
             {

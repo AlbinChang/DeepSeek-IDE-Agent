@@ -244,6 +244,29 @@ export interface SemanticDiagnostic {
     sample?: Record<string, unknown>[];
 }
 
+/** 一次写入最多展示多少条校验违规，超出只给数量。 */
+const UPSERT_VIOLATION_LIMIT = 20;
+
+/**
+ * 把写入前校验的违规合并成一条错误。
+ *
+ * 逐条抛错会让模型「改一条 → 重试 → 撞下一条」：实测 3 个节点 4 个属性域违规
+ * 被拆成 4 次 kg_upsert 往返（每次 ~15s）。这里一次给全，模型可以一轮改完。
+ */
+function formatUpsertViolations(violations: string[]): string {
+    const shown = violations.slice(0, UPSERT_VIOLATION_LIMIT);
+    const rest = violations.length - shown.length;
+    const lines = [
+        `写入前校验未通过（${violations.length} 项，本次未写入任何数据）：`,
+        ...shown.map((item) => `- ${item}`),
+    ];
+    if (rest > 0) lines.push(`- …另有 ${rest} 项同类问题未列出`);
+    lines.push(violations.some((item) => item.includes('strictProps=true'))
+        ? '修复后重试。'
+        : '修复后重试；批量写入可传 strictProps:true，让未声明属性在写入前直接报错。');
+    return lines.join('\n');
+}
+
 export class DuckDbWorkerCore {
     private instance?: DuckDBInstance;
     private connection?: DuckDBConnection;
@@ -766,13 +789,17 @@ export class DuckDbWorkerCore {
         const edgeDefs = edges.length ? await this.loadAttrDefs('edge') : [];
         const strict = payload.strictProps === true;
         const warnings: string[] = [];
+        const violations: string[] = [];
         nodes.forEach((node: any, index: number) => {
-            warnings.push(...this.validateItemProps('node', node.props, nodeDefs, `nodes[${index}]`, strict));
+            warnings.push(...this.validateItemProps('node', node.props, nodeDefs, `nodes[${index}]`, strict, violations));
         });
         edges.forEach((edge: any, index: number) => {
-            warnings.push(...this.validateItemProps('edge', edge.props, edgeDefs, `edges[${index}]`, strict));
+            warnings.push(...this.validateItemProps('edge', edge.props, edgeDefs, `edges[${index}]`, strict, violations));
         });
-        warnings.push(...await this.validateVocabulary(nodes, edges, payload.strictSchema === true));
+        warnings.push(...await this.validateVocabulary(nodes, edges, payload.strictSchema === true, violations));
+        if (violations.length) {
+            throw new DuckDbToolError(DUCKDB_ERROR_CODES.invalidRequest, formatUpsertViolations(violations));
+        }
         await this.assertUniqueness(nodes, edges, nodeDefs.concat(edgeDefs));
 
         const started = Date.now();
@@ -2531,11 +2558,13 @@ export class DuckDbWorkerCore {
     /**
      * 写入前校验词表约束：类型声明、关系 domain/range、属性 domain。
      * `strictSchema` 时未声明的节点/关系类型直接拒绝。
+     * 所有违规都写入 `violations`，由调用方一次性抛出（不在这里逐条 throw）。
      */
     private async validateVocabulary(
         nodes: Record<string, unknown>[],
         edges: Record<string, unknown>[],
         strictSchema: boolean,
+        violations: string[],
     ): Promise<string[]> {
         const rules = await this.loadSemanticRules();
         const warnings: string[] = [];
@@ -2549,12 +2578,10 @@ export class DuckDbWorkerCore {
             if (undeclared.length) {
                 const message = `节点类型未在词表声明：${undeclared.slice(0, 5).join(', ')}${undeclared.length > 5 ? ' …' : ''}`;
                 if (strictSchema) {
-                    throw new DuckDbToolError(
-                        DUCKDB_ERROR_CODES.invalidRequest,
-                        `${message}。先 kg_vocab define kind:class 声明，或去掉 strictSchema。`,
-                    );
+                    violations.push(`${message}。先 kg_vocab define kind:class 声明，或去掉 strictSchema`);
+                } else {
+                    warnings.push(message);
                 }
-                warnings.push(message);
             }
         }
         if (propertyNames.size) {
@@ -2564,12 +2591,10 @@ export class DuckDbWorkerCore {
             if (undeclared.length) {
                 const message = `关系类型未在词表声明：${undeclared.slice(0, 5).join(', ')}${undeclared.length > 5 ? ' …' : ''}`;
                 if (strictSchema) {
-                    throw new DuckDbToolError(
-                        DUCKDB_ERROR_CODES.invalidRequest,
-                        `${message}。先 kg_vocab define kind:property 声明，或去掉 strictSchema。`,
-                    );
+                    violations.push(`${message}。先 kg_vocab define kind:property 声明，或去掉 strictSchema`);
+                } else {
+                    warnings.push(message);
                 }
-                warnings.push(message);
             }
         }
 
@@ -2593,15 +2618,13 @@ export class DuckDbWorkerCore {
                 const srcType = nodeTypeById.get(String(edge.src));
                 const dstType = nodeTypeById.get(String(edge.dst));
                 if (rule.domain && srcType && !rule.domain.has(srcType)) {
-                    throw new DuckDbToolError(
-                        DUCKDB_ERROR_CODES.invalidRequest,
-                        `edges[${index}] 违反 rdfs:domain：${edge.type} 的起点应为 ${Array.from(rule.domain).join(' / ')}，实际 ${edge.src} 是 ${srcType}。`,
+                    violations.push(
+                        `edges[${index}] 违反 rdfs:domain：${edge.type} 的起点应为 ${Array.from(rule.domain).join(' / ')}，实际 ${edge.src} 是 ${srcType}`,
                     );
                 }
                 if (rule.range && dstType && !rule.range.has(dstType)) {
-                    throw new DuckDbToolError(
-                        DUCKDB_ERROR_CODES.invalidRequest,
-                        `edges[${index}] 违反 rdfs:range：${edge.type} 的终点应为 ${Array.from(rule.range).join(' / ')}，实际 ${edge.dst} 是 ${dstType}。`,
+                    violations.push(
+                        `edges[${index}] 违反 rdfs:range：${edge.type} 的终点应为 ${Array.from(rule.range).join(' / ')}，实际 ${edge.dst} 是 ${dstType}`,
                     );
                 }
             }
@@ -2621,9 +2644,8 @@ export class DuckDbWorkerCore {
                     const value = propsList[index][def.key];
                     if (value === undefined || value === null) continue;
                     if (allowed.has(String(items[index].type))) continue;
-                    throw new DuckDbToolError(
-                        DUCKDB_ERROR_CODES.invalidRequest,
-                        `${def.scope === 'node' ? `nodes[${index}]` : `edges[${index}]`} 违反属性域：${def.key} 只允许 ${(def.domain as string[]).join(' / ')}，实际类型 ${items[index].type}。`,
+                    violations.push(
+                        `${def.scope === 'node' ? `nodes[${index}]` : `edges[${index}]`} 违反属性域：${def.key} 只允许 ${(def.domain as string[]).join(' / ')}，实际类型 ${items[index].type}`,
                     );
                 }
             }
@@ -3154,6 +3176,7 @@ export class DuckDbWorkerCore {
         defs: AttributeDefinition[],
         label: string,
         strict: boolean,
+        violations: string[],
     ): string[] {
         const props = propsJson ? JSON.parse(propsJson) as Record<string, unknown> : {};
         const defMap = new Map(defs.map((def) => [def.key, def]));
@@ -3161,36 +3184,29 @@ export class DuckDbWorkerCore {
             const has = Object.prototype.hasOwnProperty.call(props, def.key) && props[def.key] !== null;
             if (!has) {
                 if (def.required) {
-                    throw new DuckDbToolError(
-                        DUCKDB_ERROR_CODES.invalidRequest,
-                        `${label} 缺少必填属性 "${def.key}"（${def.value_type}）。先用 kg_list_attrs 查看规范。`,
-                    );
+                    violations.push(`${label} 缺少必填属性 "${def.key}"（${def.value_type}）`);
                 }
                 continue;
             }
             const value = props[def.key];
             if (!this.attrValueMatchesType(value, def.value_type)) {
-                throw new DuckDbToolError(
-                    DUCKDB_ERROR_CODES.invalidRequest,
-                    `${label}.${def.key} 类型应为 ${def.value_type}，实际为 ${JSON.stringify(value)}。`,
+                violations.push(
+                    `${label}.${def.key} 类型应为 ${def.value_type}，实际为 ${JSON.stringify(value)}`,
                 );
+                continue;
             }
             if (def.enum_values && !def.enum_values.includes(String(value))) {
-                throw new DuckDbToolError(
-                    DUCKDB_ERROR_CODES.invalidRequest,
-                    `${label}.${def.key} 必须是枚举值之一：${def.enum_values.join(', ')}；实际为 ${JSON.stringify(value)}。`,
+                violations.push(
+                    `${label}.${def.key} 必须是枚举值之一：${def.enum_values.join(', ')}；实际为 ${JSON.stringify(value)}`,
                 );
             }
         }
 
         const unknownKeys = Object.keys(props).filter((key) => !defMap.has(key));
         if (unknownKeys.length && strict) {
-            throw new DuckDbToolError(
-                DUCKDB_ERROR_CODES.invalidRequest,
-                `${label} 含未声明属性（strictProps=true）：${unknownKeys.join(', ')}。请先用 kg_define_attr 声明。`,
-            );
+            violations.push(`${label} 含未声明属性（strictProps=true）：${unknownKeys.join(', ')}。请先用 kg_define_attr 声明`);
         }
-        if (unknownKeys.length) {
+        if (unknownKeys.length && !strict) {
             const preview = unknownKeys.slice(0, 5).join(', ');
             return [`${label} 含未声明属性：${preview}${unknownKeys.length > 5 ? ' …' : ''}`];
         }

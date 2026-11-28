@@ -60,6 +60,21 @@ describe('calculate — 数学表达式模式', () => {
         const r = await calc('1 / 0 + nonsense');
         expect(r.status).toBe('error');
         expect(r.error).toContain('数学表达式求值失败');
+        expect(r.error).toContain('千分位');
+    });
+
+    it('千分位逗号在求值失败后自动去除', async () => {
+        const r = await calc('37,637-37,579');
+        expect(r.status).toBe('success');
+        expect(r.result).toBe(58);
+        expect(r.hint).toContain('37637-37579');
+    });
+
+    it('多参数函数里的逗号不受千分位处理影响', async () => {
+        const r = await calc('max(1,234)');
+        expect(r.status).toBe('success');
+        expect(r.result).toBe(234);
+        expect(r.hint).toBeUndefined();
     });
 });
 

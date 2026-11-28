@@ -102,6 +102,23 @@ describe('DuckDbWorkerCore attribute governance', () => {
         expect(Number(warned.changedNodes)).toBe(1);
     });
 
+    it('reports every pre-write violation in a single error', async () => {
+        await core.defineAttribute({ scope: 'node', key: 'note', type: 'string', domain: ['org'] });
+        const error = await core.upsert({
+            nodes: [
+                { id: 'v1', type: 'person', props: { risk: 1 } },
+                { id: 'v2', type: 'person', props: { risk: 'medium', note: 'n', extra2: 1 } },
+            ],
+            strictProps: true,
+        }).catch((e: Error) => e);
+        const message = String((error as Error).message);
+        expect(message).toContain('4 项');
+        expect(message).toContain('nodes[0].risk 类型应为 string');
+        expect(message).toContain('nodes[1].risk 必须是枚举值之一');
+        expect(message).toContain('nodes[1] 含未声明属性（strictProps=true）：extra2');
+        expect(message).toContain('nodes[1] 违反属性域：note 只允许 org');
+    });
+
     it('finds entities by property predicates and uses the index', async () => {
         const highRisk = await core.findItems({
             scope: 'nodes',

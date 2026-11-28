@@ -4,6 +4,7 @@ import * as path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { DuckDbProcessClient } from '@/duckdb/DuckDbProcessClient.js';
+import { DuckDbToolError, DUCKDB_ERROR_CODES } from '@/duckdb/duckdbProtocol.js';
 import { KnowledgeGraphService } from '@/services/KnowledgeGraphService.js';
 import { KnowledgeGraphTools } from '@/tools/KnowledgeGraphTools.js';
 
@@ -71,6 +72,28 @@ describe('knowledge graph tool surface', () => {
         const service = new KnowledgeGraphService(tempRoot);
         await expect(service.query({ sql: '   ' })).rejects.toMatchObject({ code: 'INVALID_REQUEST' });
         await expect(service.analyze({ algorithm: 'nope' })).rejects.toMatchObject({ code: 'INVALID_REQUEST' });
+    });
+
+    it('appends an actionable hint to reserved-word and ambiguous-column SQL errors', async () => {
+        const cases: [string, RegExp][] = [
+            ['Failed to extract statements: Parser Error: syntax error at or near "asof"', /保留字/],
+            ['Binder Error: Ambiguous reference to column name "type" (use: \'e."type"\' or \'n."type"\')', /表别名限定/],
+        ];
+        for (const [message, hint] of cases) {
+            const fakeClient = {
+                run: async () => { throw new DuckDbToolError(DUCKDB_ERROR_CODES.duckdbError, message); },
+            };
+            const spy = vi.spyOn(DuckDbProcessClient, 'getInstance')
+                .mockReturnValue(fakeClient as unknown as DuckDbProcessClient);
+            try {
+                const service = new KnowledgeGraphService(tempRoot);
+                await expect(service.query({ sql: 'SELECT 1' })).rejects.toThrow(hint);
+                // 原始报错必须保留，提示只做追加
+                await expect(service.query({ sql: 'SELECT 1' })).rejects.toThrow(message.slice(0, 40));
+            } finally {
+                spy.mockRestore();
+            }
+        }
     });
 
     it('renders property objects and undeclared-key warnings without raw JSON text', async () => {        const responses: Record<string, any> = {

@@ -69,6 +69,8 @@ kg_identity(key_hash PK, node_id, keys_json)：identity 组合键的 md5 索引
 
 - `json` 类型不可索引；`indexed:true` 仅支持 string/number/boolean/date。
 - 变更已有属性类型需 `confirm:true`；省略 `indexed/required/enum` 时保留原值。
+- `kg_upsert` 写入前一次性列出**全部**违规（必填/类型/枚举/属性域/rdfs 域值域/未声明属性），按清单一次改完再重试，不必逐条试错。
+- 未声明属性会被原样写入 `props`（不建索引）；确认保留时补 `kg_define_attr` 即可，**不需要删除重写**。
 - `kg_find` 的 `filter` 里写了未声明属性不会报错，结果会带 `undeclaredKeys` 并提示不走索引。
 - `kg_admin validate` 直接给结论：`✅ 合规` / `❌ N 项违规`（`severity:error` 必须为 0，`info` 仅参考）；默认只列非 0 项，`verbose:true` 看全表。
 

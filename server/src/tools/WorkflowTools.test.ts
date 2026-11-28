@@ -70,6 +70,21 @@ describe('WorkflowTools', () => {
         expect(validation.validation.ok).toBe(true);
     });
 
+    it('truncates long workflow summaries in list results', async () => {
+        await writeFile(
+            path.join(root, '.workflow', 'verbose.workflow.yaml'),
+            `document:\n  dsl: 1.0.0\n  name: verbose\n  version: 1.0.0\n  summary: ${'说明'.repeat(400)}\ndo:\n`
+            + '  - work:\n      call: agent\n      with:\n        prompt: hi\n',
+            'utf8',
+        );
+        const listResult: any = await tool('list_workflows').execute({}, context(root));
+        const verbose = listResult.workflows.find((item: any) => item.name === 'verbose');
+        expect(verbose.summaryTruncated).toBe(true);
+        expect(verbose.summary.length).toBeLessThan(220);
+        expect(listResult.workflows.find((item: any) => item.name === 'demo').summaryTruncated)
+            .toBeUndefined();
+    });
+
     it('runs a workflow through the engine port', async () => {
         const result: any = await tool('run_workflow').execute({
             name: 'demo',

@@ -22,6 +22,17 @@ const EXPORT_DIR = '.duckdb/exports';
 const DEFAULT_MAX_BYTES = KG_LIMITS.resultBytesDefault;
 const MAX_CELL_CHARS = 160;
 
+/**
+ * DuckDB 保留字：直接当列别名会 Parser Error。
+ * 实测 `props->>'as_of' asof` 报 `syntax error at or near "asof"`，
+ * 模型只改了大小写仍失败，白烧一轮。
+ */
+const DUCKDB_RESERVED_ALIAS_WORDS = new Set([
+    'asof', 'qualify', 'pivot', 'unpivot', 'positional', 'sample', 'lambda', 'macro',
+    'attach', 'detach', 'export', 'import', 'install', 'load', 'call', 'summarize',
+    'describe', 'pragma', 'copy', 'window', 'columns', 'recursive', 'semi', 'anti',
+]);
+
 export class KnowledgeGraphService {
     constructor(private readonly workspaceRoot: string) {}
 
@@ -127,28 +138,39 @@ export class KnowledgeGraphService {
         }
 
         if (params.outputPath !== undefined && params.outputPath !== null && String(params.outputPath).trim()) {
-            const exported = await this.run('export', {
-                sql,
-                outputPath: String(params.outputPath),
-                format: params.format || 'parquet',
-            }, context);
+            let exported: any;
+            try {
+                exported = await this.run('export', {
+                    sql,
+                    outputPath: String(params.outputPath),
+                    format: params.format || 'parquet',
+                }, context);
+            } catch (error) {
+                throw this.enrichSqlError(error);
+            }
             return [
-                `[kg_query export] ${(exported as any).format} → ${this.toWorkspaceRelative((exported as any).outputPath)}`,
-                `大小 ${formatBytes((exported as any).bytes)}，用时 ${(exported as any).elapsedMs}ms。`,
+                `[kg_query export] ${exported.format} → ${this.toWorkspaceRelative(exported.outputPath)}`,
+                `大小 ${formatBytes(exported.bytes)}，用时 ${exported.elapsedMs}ms。`,
                 '提示：导出文件位于工作区，可直接用 read_file 查看小文件样本。',
             ].join('\n');
         }
 
-        const result = await this.run('query', {
-            sql,
-            params: params.params,
-            maxRows: params.maxRows,
-        }, context) as any;
+        let result: any;
+        try {
+            result = await this.run('query', {
+                sql,
+                params: params.params,
+                maxRows: params.maxRows,
+            }, context);
+        } catch (error) {
+            throw this.enrichSqlError(error);
+        }
         const header = `[kg_query] ${result.rowCount} 行${result.truncated ? '（已达到 maxRows 上限，结果被截断）' : ''} · ${result.elapsedMs}ms`;
 
         let text = `${header}\n${this.formatTable(result.columns, result.rows)}`;
         if (result.truncated) {
-            text += `\n提示：结果超过 maxRows=${result.rowCount}，请加 WHERE/LIMIT 缩小范围，或传 outputPath 导出完整结果。`;
+            text += `\n提示：还有更多行未返回（maxRows=${result.rowCount}）；可提高 maxRows（≤${KG_LIMITS.queryRowsMax}）、`
+                + '加 WHERE/LIMIT 缩小范围，或传 outputPath 导出完整结果。';
         }
         if (!result.rowCount) {
             text += '\n提示：0 行通常是属性键名/取值不匹配（props->>\'键\' 区分大小写）或关系方向反了；先用 kg_list_attrs 或 kg_find 确认键名与取值，再调整 SQL。';
@@ -190,16 +212,26 @@ export class KnowledgeGraphService {
                 for (const warning of result.warnings || []) warnings.add(String(warning));
             }
         } catch (error) {
+            const reason = (error as Error).message;
             throw new Error(
-                `kg_upsert 已写入 ${writtenNodes} 个节点 / ${writtenEdges} 条边后失败：${(error as Error).message}`,
+                writtenNodes === 0 && writtenEdges === 0
+                    ? `kg_upsert 失败（未产生任何写入）：${reason}`
+                    : `kg_upsert 已写入 ${writtenNodes} 个节点 / ${writtenEdges} 条边后失败：${reason}`,
             );
         }
 
+        const warningList = Array.from(warnings);
+        const hasUndeclared = warningList.some((item) => item.includes('含未声明属性'));
         return [
             `[kg_upsert] 提交 ${nodes.length} 个节点 / ${edges.length} 条边`,
             `数据库变更：${writtenNodes} 行节点 / ${writtenEdges} 行边 · ${Date.now() - started}ms`,
             '语义：按主键 (节点 id) / (src,dst,type) UPSERT；未传的 props 保留原值。',
-            warnings.size ? `⚠ ${Array.from(warnings).slice(0, 5).join('；')}` : '',
+            warningList.length ? `⚠ ${warningList.slice(0, 5).join('；')}` : '',
+            // 实测这里会被误读成「写脏了要回滚」：模型随后 kg_delete 这 3 条边再重写，
+            // 白花 6 轮往返。明确告知「原值已保留、声明后即生效」。
+            hasUndeclared
+                ? '提示：未声明属性已按原值写入 props（不建索引）；确认保留时先 kg_define_attr 声明即可，无需删除重写。'
+                : '',
         ].filter(Boolean).join('\n');
     }
 
@@ -684,6 +716,42 @@ export class KnowledgeGraphService {
         return await this.client.run(this.root, op, payload, {
             signal: context?.abortSignal,
         });
+    }
+
+    /**
+     * 给 DuckDB 的原始 SQL 报错补一句可执行的修法；命中不到就原样抛出，不掩盖原始错误。
+     *
+     * 实测两类高频错误各白烧一轮：保留字别名（`asof`）与 JOIN 同名列（`type`）。
+     */
+    private enrichSqlError(error: unknown): Error {
+        const message = error instanceof Error ? error.message : String(error);
+        const hint = this.sqlErrorHint(message);
+        if (!hint) return error instanceof Error ? error : new Error(message);
+        const enriched = `${message}\n${hint}`;
+        return error instanceof DuckDbToolError
+            ? new DuckDbToolError(error.code, enriched, error.detail)
+            : new Error(enriched);
+    }
+
+    private sqlErrorHint(message: string): string {
+        const near = message.match(/syntax error at or near "([^"]+)"/);
+        if (near) {
+            const token = near[1];
+            return DUCKDB_RESERVED_ALIAS_WORDS.has(token.toLowerCase())
+                ? `提示：${token} 是 DuckDB 保留字，作列别名时要加双引号（AS "${token}"）或换个名字（如 AS k_${token}）。`
+                : '提示：先确认引号/括号成对、逗号没漏；列别名别直接用关键字，可写 AS "别名"。';
+        }
+        const ambiguous = message.match(/Ambiguous reference to column name "([^"]+)"/);
+        if (ambiguous) {
+            return `提示：JOIN 后 "${ambiguous[1]}" 在两侧都存在，请用表别名限定（如 e.${ambiguous[1]}）。`;
+        }
+        if (/Referenced column ".+" not found/.test(message)) {
+            return "提示：列名不存在；props 内的键要写成 props->>'键'，键名区分大小写，先用 kg_list_attrs 确认。";
+        }
+        if (/Table with name .+ does not exist/i.test(message)) {
+            return '提示：可用表只有 kg_nodes(id,type,name,props) 与 kg_edges(src,dst,type,weight,props)；结构用 kg_admin schema 查看。';
+        }
+        return '';
     }
 
     private formatTable(columns: string[], rows: Record<string, unknown>[]): string {

@@ -15,6 +15,27 @@ const JS_SYNTAX_PATTERN = /[{};]|=>|\/\/|\/\*/;
  */
 const JS_METHOD_PATTERN = /\.\s*(?:join|map|filter|reduce|forEach|slice|splice|push|pop|shift|unshift|sort|reverse|includes|indexOf|toString|toFixed|toPrecision|padStart|padEnd|replace|split|trim|keys|values|entries|flat|some|every|find)\s*\(|\.\s*length\b|\?\?|\?\./;
 
+/**
+ * 千分位写法：`37,637` / `1,234,567.89`（含全角逗号）。
+ *
+ * mathjs 把逗号当多参数分隔符，实测 `37,637-37,579` 报
+ * `Unexpected operator , (char 3)`，白烧一轮。这里只在**求值失败后**才去掉，
+ * 避免影响 `max(1,234)` 这类合法的多参数调用。
+ */
+const THOUSANDS_SEPARATOR_PATTERN = /(^|[^\d.,])(\d{1,3}(?:[,，]\d{3})+(?:\.\d+)?)(?![\d])/g;
+
+function stripThousandsSeparators(expression: string): { text: string; changed: boolean } {
+    let changed = false;
+    const text = expression.replace(THOUSANDS_SEPARATOR_PATTERN, (_match, prefix: string, number: string) => {
+        changed = true;
+        return prefix + number.replace(/[,，]/g, '');
+    });
+    return { text, changed };
+}
+
+const MATH_ERROR_HINT = '（排查：数字里的千分位逗号、中文标点全角括号、一次写多条语句；'
+    + '含逗号分组或需要多步计算时改用脚本模式，如 `return 37637 - 37579`）';
+
 function isSimpleMathExpression(code: string): boolean {
     const trimmed = code.trim();
     if (!trimmed) return true;
@@ -333,10 +354,35 @@ export const CalculatorTool: ToolDefinition = {
                     },
                 };
             } catch (e: any) {
+                const normalized = stripThousandsSeparators(expression);
+                if (normalized.changed) {
+                    try {
+                        const result = math.evaluate(normalized.text, variables);
+                        return {
+                            result,
+                            status: 'success',
+                            type: typeof result,
+                            mode: 'math-expression',
+                            hint: `已忽略千分位逗号后求值：${normalized.text}`,
+                            metadata: {
+                                formula: normalized.text,
+                                originalFormula: expression,
+                                normalized: true,
+                                vars: Object.keys(variables),
+                            },
+                        };
+                    } catch {
+                        // 去逗号仍失败 → 按原错误返回
+                    }
+                }
                 return {
-                    error: `数学表达式求值失败: ${e.message}`,
+                    error: `数学表达式求值失败: ${e.message}${MATH_ERROR_HINT}`,
                     status: 'error',
                     mode: 'math-expression',
+                    metadata: {
+                        formula: expression,
+                        vars: Object.keys(variables),
+                    },
                 };
             }
         }
