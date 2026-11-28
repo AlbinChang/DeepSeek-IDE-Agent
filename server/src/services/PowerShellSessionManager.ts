@@ -202,7 +202,10 @@ while ($true) {
         if ($ps.InvocationStateInfo.State -eq 'Failed') { $code = 1 }
         try {
             $lastExit = $rs.SessionStateProxy.GetVariable('LASTEXITCODE')
-            if ($null -ne $lastExit -and [int]$lastExit -ne 0) { $code = [int]$lastExit }
+            # 负值是上游管道被提前关闭（Select-Object -First / Out-String 提前断开）时
+            # 原生进程的退出码，命令本身已成功；按失败处理会让 "git status | Select-Object -First N"
+            # 这类只读检索报 code=-1 的假失败（真实日志 3 次）。
+            if ($null -ne $lastExit -and [int]$lastExit -gt 0) { $code = [int]$lastExit }
         } catch {}
     } catch {
         Write-AgentError $id ([string]$_.Exception.Message)

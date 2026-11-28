@@ -63,6 +63,26 @@ describe('SystemTools failure hints', () => {
     it('adds nothing for unrecognized failures', () => {
         expect(buildFailureHints('echo hi', '', 'boom')).toBe('');
     });
+
+    it('PowerShell 解析失败时报「落盘 + ${var}」而不是什么都不说', () => {
+        // 真实日志：python -B -c "…re.findall(r'<th[^>]*width:([0-9.]+)%', h)[:12])"
+        const hint = buildFailureHints(
+            'python -B -c "import re; print(re.findall(r\'<th([0-9.]+)\', h)[:12])"',
+            '',
+            "At line:6 char:53\n+ ... print('  widths6', re.findall(...)[:12 ...\n+ Missing type name after '['.\nThe string is missing the terminator: '.",
+        );
+        expect(hint).toContain('write_file');
+        expect(hint).toContain('${var}');
+    });
+
+    it('UTF-8 BOM 读取失败时建议 utf-8-sig', () => {
+        const hint = buildFailureHints(
+            'python -c "import json; json.load(open(\'a.json\', encoding=\'utf-8\'))"',
+            '',
+            'json.decoder.JSONDecodeError: Unexpected UTF-8 BOM (decode using utf-8-sig)',
+        );
+        expect(hint).toContain('utf-8-sig');
+    });
 });
 
 describe('SystemTools encoding hints', () => {
@@ -87,6 +107,14 @@ describe('SystemTools encoding hints', () => {
         const hint = buildEncodingHint('echo test', '\uFFFD\uFFFD\uFFFD', '');
         expect(hint).toContain('read_file');
         expect(hint).not.toContain('-Encoding Default');
+    });
+
+    it('不对 Select-String 提示 -Encoding（PS 5.1 无此参数，真实日志 102/107 次噪音）', () => {
+        expect(buildEncodingHint("Select-String -Path a.md -Pattern '中文'", '中文内容', '')).toBe('');
+    });
+
+    it('不把参数里的 type 当成文本读取命令', () => {
+        expect(buildEncodingHint('python tool.py --type 中文', '中文内容', '')).toBe('');
     });
 });
 
@@ -183,6 +211,23 @@ describe('SystemTools.executePowerShellCommand runtime options', () => {
         expect(result.status).toBe('error');
         expect(result.code).toBe(5);
     });
+
+    it.skipIf(process.platform !== 'win32')('does not report a pipeline cut by Select-Object -First as a failure', async () => {
+        // 真实故障（2026-11-28）：`git status --short | Select-Object -First N` 结束后
+        // $LASTEXITCODE 是 -1（原生进程被提前关闭），旧实现据此报 code=-1 假失败。
+        const user = 'systemtools-session-pipeline';
+        const manager = PowerShellSessionManager.getInstance();
+        try {
+            expect(await manager.prewarm(user)).toBe(true);
+            const result = await SystemTools.executePowerShellCommand(
+                'git status --short | Select-Object -First 5', process.cwd(), user, 30_000, null,
+            );
+            expect(result.status).toBe('success');
+            expect(Number(result.code)).toBe(0);
+        } finally {
+            manager.disposeUser(user);
+        }
+    }, 30_000);
 
     it('kills the command when the abort signal fires', async () => {
         const controller = new AbortController();

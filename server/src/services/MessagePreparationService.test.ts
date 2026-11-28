@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 
-import { MessagePreparationService, estimateMessagesJsonBytes } from "./MessagePreparationService.js";
+import { MessagePreparationService, estimateMessagesJsonBytes, markPreviousRoundReply, PREVIOUS_ROUND_REPLY_MARKER } from "./MessagePreparationService.js";
 
 const SYSTEM_PROMPT = "MAIN_SYSTEM_PROMPT";
 const PINNED_USER = "本轮用户原始指令";
@@ -235,6 +235,78 @@ describe("MessagePreparationService.buildMessages — 工具调用链完整性",
         const result = build(messages);
 
         expect(result.filter((m) => m.role === "assistant")).toHaveLength(0);
+    });
+});
+
+describe("MessagePreparationService — 上一轮回复的历史标注", () => {
+    it("给历史中最后一条最终回复加标注，且不修改原始历史对象", () => {
+        const previousReply = { role: "assistant", content: "上一轮已完成交付" };
+        const history = [
+            { role: "user", content: "上一轮指令" },
+            previousReply,
+        ];
+
+        const marked = markPreviousRoundReply(history);
+
+        expect(marked[1].content).toBe(`${PREVIOUS_ROUND_REPLY_MARKER}\n上一轮已完成交付`);
+        // 原始对象（会被持久化）不能被污染
+        expect(previousReply.content).toBe("上一轮已完成交付");
+        expect(history[1]).toBe(previousReply);
+        // 其余消息按引用复用，避免无谓拷贝
+        expect(marked[0]).toBe(history[0]);
+    });
+
+    it("跳过工具调用轮，只标注最终回复", () => {
+        const history = [
+            { role: "user", content: "上一轮指令" },
+            assistantToolCall([{ id: "call-1", name: "read_file" }], "先读文件"),
+            toolResult("call-1"),
+            { role: "assistant", content: "上一轮最终回复" },
+        ];
+
+        const marked = markPreviousRoundReply(history);
+
+        expect(marked[1]).toBe(history[1]);
+        expect(marked[1].content).toBe("先读文件");
+        expect(marked[3].content).toBe(`${PREVIOUS_ROUND_REPLY_MARKER}\n上一轮最终回复`);
+    });
+
+    it("已标注的历史回复不重复叠加", () => {
+        const alreadyMarked = `${PREVIOUS_ROUND_REPLY_MARKER}\n已有标注的最终回复`;
+        const history = [
+            { role: "user", content: "上一轮指令" },
+            { role: "assistant", content: alreadyMarked },
+        ];
+
+        const marked = markPreviousRoundReply(history);
+
+        expect(marked[1]).toBe(history[1]);
+        expect(marked[1].content).toBe(alreadyMarked);
+    });
+
+    it("没有可标注的最终回复时原样返回", () => {
+        const history = [
+            { role: "user", content: "上一轮指令" },
+            assistantToolCall([{ id: "call-1", name: "read_file" }]),
+        ];
+
+        expect(markPreviousRoundReply(history)).toBe(history);
+        expect(markPreviousRoundReply([])).toEqual([]);
+    });
+
+    it("组装后的请求中标注落在置顶 user 之后的上一轮回复上", () => {
+        const result = build(
+            markPreviousRoundReply([
+                { role: "user", content: "上一轮指令" },
+                { role: "assistant", content: "上一轮最终回复" },
+            ])
+        );
+
+        expect(result[0]).toEqual({ role: "system", content: SYSTEM_PROMPT });
+        expect(result[1]).toEqual({ role: "user", content: PINNED_USER });
+        expect(result[2]).toEqual({ role: "user", content: "上一轮指令" });
+        expect(result[3].role).toBe("assistant");
+        expect(result[3].content).toBe(`${PREVIOUS_ROUND_REPLY_MARKER}\n上一轮最终回复`);
     });
 });
 

@@ -1,0 +1,66 @@
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { ToolLogger } from '@/utils/ToolLogger.js';
+
+const tempDirs: string[] = [];
+
+function makeWorkspace(): string {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tool-logger-'));
+    tempDirs.push(dir);
+    return dir;
+}
+
+function readEntries(workspace: string): any[] {
+    return fs.readFileSync(path.join(workspace, '.tools', 'tools.log'), 'utf8')
+        .split('\n')
+        .filter(Boolean)
+        .map((line) => JSON.parse(line));
+}
+
+afterEach(() => {
+    for (const dir of tempDirs.splice(0)) {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+describe('ToolLogger', () => {
+    it('clamps oversized payloads so one 5MB write does not bloat the log', () => {
+        const workspace = makeWorkspace();
+        ToolLogger.log(workspace, {
+            userId: 'u',
+            toolName: 'write_file',
+            args: { path: 'a.txt', content: 'x'.repeat(200_000) },
+            result: { status: 'success' },
+            traceId: 't1',
+        });
+
+        const [entry] = readEntries(workspace);
+        expect(entry.args).toContain('日志省略');
+        expect(JSON.stringify(entry).length).toBeLessThan(140_000);
+        // 小字段原样保留，便于排查
+        expect(readEntries(workspace)[0].result).toEqual({ status: 'success' });
+    });
+
+    it('keeps at most 100 rotated log files', () => {
+        const workspace = makeWorkspace();
+        const logDir = path.join(workspace, '.tools');
+        fs.mkdirSync(logDir, { recursive: true });
+        for (let i = 0; i < 105; i += 1) {
+            const name = `tools.2026-01-01T00-00-${String(i).padStart(2, '0')}-000.log`;
+            fs.writeFileSync(path.join(logDir, name), 'x');
+            const mtime = new Date(2026, 0, 1, 0, 0, i);
+            fs.utimesSync(path.join(logDir, name), mtime, mtime);
+        }
+        fs.writeFileSync(path.join(logDir, 'tools.log'), 'y'.repeat(1024 * 1024));
+
+        ToolLogger.log(workspace, { userId: 'u', toolName: 'read_file', args: {}, traceId: 't2' });
+
+        const rotated = fs.readdirSync(logDir).filter((name) => /^tools\..+\.log$/.test(name));
+        expect(rotated.length).toBe(100);
+        // 保留最新的，删掉最旧的
+        expect(rotated).toContain('tools.2026-01-01T00-00-104-000.log');
+        expect(rotated).not.toContain('tools.2026-01-01T00-00-00-000.log');
+    });
+});

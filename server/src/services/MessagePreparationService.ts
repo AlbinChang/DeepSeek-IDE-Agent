@@ -34,6 +34,44 @@ export function estimateMessagesJsonBytes(messages: any[]): number {
     return total;
 }
 
+/**
+ * 「上一轮对话历史回复」标注。
+ *
+ * 多轮对话的请求顺序并不是按时间排的：最新用户指令被置顶（紧跟 system），上一轮的最终回复
+ * 则作为 assistant 消息排在它之后。模型很容易把这条 assistant 消息当成「已经在回答当前指令」，
+ * 因此必须在正文前显式声明它的真实时序。
+ */
+export const PREVIOUS_ROUND_REPLY_MARKER =
+    "【上一轮对话历史回复｜生成于当前用户指令之前，不是对本轮指令的回复】";
+
+/** 历史回复是否已经带过标注（避免重复叠加）。 */
+export function isPreviousRoundReplyMarked(content: unknown): boolean {
+    return typeof content === "string" && content.trimStart().startsWith("【上一轮对话历史回复");
+}
+
+/**
+ * 给「上一轮对话的最终回复」加上时序标注。
+ *
+ * 目标消息是历史中最后一条「有正文、无工具调用」的 assistant 消息（即上一轮的最终答复）。
+ * 返回新的数组与新消息对象，不修改入参：调用方可能还要把原始历史持久化，标注只用于本次请求。
+ */
+export function markPreviousRoundReply(messages: any[]): any[] {
+    if (!Array.isArray(messages) || messages.length === 0) return messages;
+    for (let index = messages.length - 1; index >= 0; index--) {
+        const message = messages[index];
+        if (message?.role !== "assistant") continue;
+        if (Array.isArray(message.tool_calls) && message.tool_calls.length > 0) continue;
+        const content = typeof message.content === "string" ? message.content : "";
+        if (!content.trim()) continue;
+        // 已经标注过（例如崩溃恢复重放的历史）→ 保持原样，不重复叠加
+        if (isPreviousRoundReplyMarked(content)) return messages;
+        const marked = [...messages];
+        marked[index] = { ...message, content: `${PREVIOUS_ROUND_REPLY_MARKER}\n${content}` };
+        return marked;
+    }
+    return messages;
+}
+
 export interface MessagePreparationOptions {
     systemPrompt: string;
     pinnedUserMessage: string;

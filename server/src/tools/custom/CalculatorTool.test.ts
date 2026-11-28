@@ -244,8 +244,10 @@ describe('calculate — 模式自动检测', () => {
     });
 
     it('包含大括号 → 脚本模式', async () => {
+        // 单行块里的 return 不在行首，旧实现会直接执行并抛 Illegal return statement
         const r = await calc('if (true) { return 1; }');
         expect(r.mode).toBe('js-script');
+        expect(r.status).toBe('success');
     });
 
     it('多行 → 脚本模式', async () => {
@@ -261,6 +263,57 @@ describe('calculate — 模式自动检测', () => {
     it('包含 const 关键字 → 脚本模式', async () => {
         const r = await calc('const x = 42; return x');
         expect(r.mode).toBe('js-script');
+    });
+
+    it('单行 JS 方法调用 → 脚本模式（mathjs 不支持 .join 等）', async () => {
+        const r = await calc("[317+2*15.5, 333+2*15.5].join(' , ')");
+        expect(r.mode).toBe('js-script');
+        expect(r.status).toBe('success');
+        expect(r.result).toBe('348 , 364');
+    });
+});
+
+// ═══════════════════════════════════════════════════════════
+// 返回值捕获（真实日志回归）
+// ═══════════════════════════════════════════════════════════
+describe('calculate — 返回值捕获', () => {
+    it('IIFE 内部的 return 不被当成顶层 return，值不丢', async () => {
+        const r = await calc('(() => {\n  const a = 1;\n  return { sum: a + 1 };\n})()');
+        expect(r.status).toBe('success');
+        expect(r.result).toEqual({ sum: 2 });
+    });
+
+    it('箭头函数表达式（而非调用）内含 return → 不误判为顶层', async () => {
+        const r = await calc('() => {\n  const lum = (hex) => 0.5;\n  return { v: lum("#64748B") };\n}');
+        expect(r.status).toBe('success');
+        // 箭头函数本身是尾表达式，返回值就是该函数
+        expect(r.type).toBe('function');
+    });
+
+    it('箭头函数表达式作为尾表达式 → completion value', async () => {
+        const r = await calc('(() => {\n  return 7 * 6;\n})()');
+        expect(r.status).toBe('success');
+        expect(r.result).toBe(42);
+    });
+
+    it('顶层 return 在单行且前面还有语句时不丢值', async () => {
+        const r = await calc('const a=[18,11,11]; console.log(a.reduce((x,y)=>x+y,0)); return { sum: a.reduce((x,y)=>x+y,0) };');
+        expect(r.status).toBe('success');
+        expect(r.result).toEqual({ sum: 40 });
+    });
+
+    it('只有 console.log 没有 return → success，日志作为结果', async () => {
+        const r = await calc("console.log('a', 1);\nconsole.log('b', 2);");
+        expect(r.status).toBe('success');
+        expect(r.result).toContain('a 1');
+        expect(r.result).toContain('b 2');
+        expect(r.logs!.length).toBe(2);
+    });
+
+    it('log() 别名可用', async () => {
+        const r = await calc("log('sum =', 1 + 2);");
+        expect(r.status).toBe('success');
+        expect(r.result).toBe('sum = 3');
     });
 });
 

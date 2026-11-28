@@ -34,7 +34,11 @@ interface FinalizedCommandOutput {
 export function buildEncodingHint(command: string, stdout: string, stderr: string): string {
     const combined = `${stdout}\n${stderr}`;
     const looksGarbled = /\uFFFD|锟斤拷|ï¿½/.test(combined);
-    const readsText = /\b(?:get-content|select-string|gc|type|cat)\b/i.test(command);
+    // 只认真正的文本读取命令，且必须出现在语句起始位置（行首/分号/管道/括号后），
+    // 避免 `python x.py --type foo` 这类参数误判。
+    // 刻意不含 select-string：PS 5.1 的 Select-String 没有 -Encoding 参数，
+    // 真实日志里 107 次提示中有 102 次来自 Select-String，纯属噪音。
+    const readsText = /(?:^|[;|&({\n])\s*(?:get-content|gc|type|cat)\b/i.test(command);
     // 只认真正的参数（前面是空白/引号），避免路径里的 "ds-encoding-test" 之类误判
     const missingEncoding = readsText && !/(?:^|[\s"'`])-Enc(?:oding)?\b/i.test(command);
     const hasNonAscii = /[^\x00-\x7F]/.test(combined);
@@ -86,12 +90,21 @@ export function terminatePosixCommandGroup(child: Pick<ChildProcess, 'pid' | 'ki
  */
 export function buildFailureHints(command: string, stdout: string, stderr: string): string {
     const hints: string[] = [];
-    const inlinePython = /\bpython(?:3|\.exe)?\s+-c\b/i.test(command);
+    const inlinePython = /\bpython(?:3|\.exe)?\s+(?:-\w+\s+)*-c\b/i.test(command);
     const syntaxLike = /SyntaxError|IndentationError|invalid syntax|unexpected token|Unexpected token|Missing '\(|Expressions are only allowed/i.test(stderr);
-    if (inlinePython && syntaxLike) {
+    // PowerShell 解析期错误：内联代码里的引号/方括号/$ 被 shell 吃掉。
+    // 真实日志里 `python -c "…re.findall(r'<th[^>]*width:([0-9.]+)%', h)[:12])"` 报的就是这一类，
+    // 旧逻辑一条提示都没给（只匹配 SyntaxError）。
+    const shellParseLike = /string is missing the terminator|Missing type name after|Variable reference is not valid|Missing closing '|意外的标记|缺少结束符/i.test(stderr);
+    if (shellParseLike) {
+        hints.push('PowerShell 解析失败：内联代码的引号/方括号/$ 被 shell 吃掉——把代码用 write_file 落盘成 .py/.ps1 再执行，变量用 ${var} 界定。');
+    } else if (inlinePython && syntaxLike) {
         hints.push('内联 python -c 在 PowerShell 下易被引号/花括号解析破坏：改用 write_file 落盘 .py 再执行。');
     } else if (syntaxLike) {
         hints.push('PowerShell 把 { } 当作脚本块：把 Python/JS 代码落盘成文件后执行，或改用单引号 here-string。');
+    }
+    if (/Unexpected UTF-8 BOM|utf-8-sig/i.test(stderr)) {
+        hints.push('文件带 UTF-8 BOM：Python 读取改用 encoding="utf-8-sig"。');
     }
     if (/Cannot find path|ItemNotFound|No such file|cannot access|does not exist/i.test(stderr)) {
         hints.push('路径不存在：先用 Test-Path 守卫或 -ErrorAction SilentlyContinue，避免整条命令以 exit 1 结束。');
@@ -888,11 +901,18 @@ export class SystemTools {
         const fullStdout = stdoutChunks.length ? decodeCommandOutput(Buffer.concat(stdoutChunks)) : '';
         const fullStderr = stderrChunks.length ? decodeCommandOutput(Buffer.concat(stderrChunks)) : '';
 
-        // stdout 采用滚动尾部窗口：构建结果/测试报告/错误堆栈总在末尾，保留尾部才有意义
+        // stdout 采用「头部 + 尾部」双窗口：构建/测试结论在尾部，
+        // 而 Select-String / Get-ChildItem 的匹配项在头部——只留尾部会让检索类命令
+        // 丢掉前半截结果，模型只能重跑（真实日志里 12 次）。
         let stdoutFinal = fullStdout;
         let isTruncated = false;
         if (stdoutFinal.length > LLM_MAX_OUTPUT * 2) {
-            stdoutFinal = stdoutFinal.slice(stdoutFinal.length - LLM_MAX_OUTPUT);
+            const headLength = Math.round(LLM_MAX_OUTPUT * 0.55);
+            const tailLength = LLM_MAX_OUTPUT - headLength;
+            const omitted = fullStdout.length - headLength - tailLength;
+            const head = fullStdout.slice(0, headLength);
+            const tail = fullStdout.slice(fullStdout.length - tailLength);
+            stdoutFinal = `${head}\n…[中间省略 ${omitted} 字符]…\n${tail}`;
             isTruncated = true;
         }
 
@@ -948,7 +968,7 @@ export class SystemTools {
             : '';
 
         return {
-            stdout: (output.isTruncated ? '[截断，仅保留尾部]\n' : '') + output.stdoutFinal + fileHint,
+            stdout: (output.isTruncated ? '[截断，保留头尾]\n' : '') + output.stdoutFinal + fileHint,
             stderr: resultStderr,
             status,
             code: exitCode,

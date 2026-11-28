@@ -9,14 +9,19 @@ const MAX_TIMEOUT_MS = 30000;
 // ─── 模式检测：判断是否为简单数学表达式 ─────────────────
 const JS_KEYWORD_PATTERN = /\b(?:const|let|var|function|return|if|for|while|switch|try|catch|class|import|export|async|await|yield|throw|new|delete|typeof|instanceof|void|this)\b/;
 const JS_SYNTAX_PATTERN = /[{};]|=>|\/\/|\/\*/;
+/**
+ * JS 专有方法/属性：mathjs 的表达式语法不支持（实测 `[1,2].join(' , ')` 报
+ * `No access to method "join"`，白烧一轮），出现这些片段必须交给 vm 脚本模式。
+ */
+const JS_METHOD_PATTERN = /\.\s*(?:join|map|filter|reduce|forEach|slice|splice|push|pop|shift|unshift|sort|reverse|includes|indexOf|toString|toFixed|toPrecision|padStart|padEnd|replace|split|trim|keys|values|entries|flat|some|every|find)\s*\(|\.\s*length\b|\?\?|\?\./;
 
 function isSimpleMathExpression(code: string): boolean {
     const trimmed = code.trim();
     if (!trimmed) return true;
     // 多行 → 脚本模式
     if (trimmed.includes('\n')) return false;
-    // 包含 JS 关键字或语法结构 → 脚本模式
-    return !JS_KEYWORD_PATTERN.test(trimmed) && !JS_SYNTAX_PATTERN.test(trimmed);
+    // 包含 JS 关键字、语法结构或 JS 方法调用 → 脚本模式
+    return !JS_KEYWORD_PATTERN.test(trimmed) && !JS_SYNTAX_PATTERN.test(trimmed) && !JS_METHOD_PATTERN.test(trimmed);
 }
 
 // ─── 函数声明检测与自动调用 ──────────────────────────────
@@ -76,21 +81,22 @@ function createSandbox(
     variables: Record<string, any>,
     logs: string[],
 ): Record<string, any> {
+    const pushLog = (prefix: string) => (...args: any[]) => {
+        logs.push(prefix + args.map(a => (typeof a === 'string' ? a : JSON.stringify(a))).join(' '));
+    };
     const sandbox: Record<string, any> = {
         // ── 用户变量（优先级最高，允许覆盖内置） ──
         ...variables,
 
+        // ── 日志别名：模型常写 log()/print()（实测报 log is not defined） ──
+        log: pushLog(''),
+        print: pushLog(''),
+
         // ── 安全的标准 API ──
         console: {
-            log: (...args: any[]) => {
-                logs.push(args.map(a => (typeof a === 'string' ? a : JSON.stringify(a))).join(' '));
-            },
-            warn: (...args: any[]) => {
-                logs.push('[warn] ' + args.map(a => (typeof a === 'string' ? a : JSON.stringify(a))).join(' '));
-            },
-            error: (...args: any[]) => {
-                logs.push('[error] ' + args.map(a => (typeof a === 'string' ? a : JSON.stringify(a))).join(' '));
-            },
+            log: pushLog(''),
+            warn: pushLog('[warn] '),
+            error: pushLog('[error] '),
         },
         JSON: { stringify: JSON.stringify.bind(JSON), parse: JSON.parse.bind(JSON) },
         Math,
@@ -143,13 +149,49 @@ function createSandbox(
 // ─── 脚本包装 ────────────────────────────────────────────
 
 /**
- * 检测脚本是否在顶层使用了 return 语句。
- * 只有被函数体包裹后才能使用 return，否则 vm 会抛 SyntaxError。
+ * 判断脚本是否存在**顶层** return（不在任何函数/块/括号内部）。
+ *
+ * 旧实现用 /(^|\n)\s*return\b/ 只看行首，会把嵌套 return 误判成顶层：
+ * `(() => { ... return {...} })()` 被再包一层 IIFE，返回值直接丢失（实测报 no_value）。
+ * 这里按括号深度 + 字符串/注释状态扫描，只有深度 0 的 return 才算顶层。
  */
-const TOP_LEVEL_RETURN_PATTERN = /(^|\n)\s*return\b/;
-
 function hasTopLevelReturn(script: string): boolean {
-    return TOP_LEVEL_RETURN_PATTERN.test(script);
+    let depth = 0;
+    let quote: string | null = null;
+    let i = 0;
+    while (i < script.length) {
+        const ch = script[i];
+        if (quote) {
+            if (ch === '\\') { i += 2; continue; }
+            if (ch === quote) quote = null;
+            i++;
+            continue;
+        }
+        if (ch === '"' || ch === "'" || ch === '`') { quote = ch; i++; continue; }
+        if (ch === '/' && script[i + 1] === '/') {
+            const nl = script.indexOf('\n', i);
+            if (nl < 0) break;
+            i = nl + 1;
+            continue;
+        }
+        if (ch === '/' && script[i + 1] === '*') {
+            const end = script.indexOf('*/', i + 2);
+            if (end < 0) break;
+            i = end + 2;
+            continue;
+        }
+        if (ch === '{' || ch === '(' || ch === '[') { depth++; i++; continue; }
+        if (ch === '}' || ch === ')' || ch === ']') { depth = Math.max(0, depth - 1); i++; continue; }
+        if (depth === 0 && /[A-Za-z_$]/.test(ch)) {
+            let j = i;
+            while (j < script.length && /[A-Za-z0-9_$]/.test(script[j])) j++;
+            if (script.slice(i, j) === 'return') return true;
+            i = j;
+            continue;
+        }
+        i++;
+    }
+    return false;
 }
 
 /**
@@ -186,10 +228,15 @@ function executeAndCapture(script: string, sandbox: Record<string, any>, timeout
         }
     } else {
         // 无顶层 return → 直接执行，让 vm 返回最后一条语句的 completion value
-        const result = vm.runInContext(trimmed, sandbox, { timeout, displayErrors: true });
-        // vm.runInContext 返回最后一条语句的值（completion value）
         // 但对于 const/let/function 声明语句，completion value 是 undefined
-        sandbox.__result__ = result;
+        try {
+            sandbox.__result__ = vm.runInContext(trimmed, sandbox, { timeout, displayErrors: true });
+        } catch (e: any) {
+            // 兜底：`{ return x; }` 这类单行块里的 return 未被扫描器判为顶层，
+            // 直接执行会抛 Illegal return statement，此时按脚本体重新包装执行。
+            if (!/Illegal return statement/.test(String(e?.message || ''))) throw e;
+            vm.runInContext(`__result__ = (() => { ${trimmed} })();`, sandbox, { timeout, displayErrors: true });
+        }
     }
 
     // ── 统一自动调用：如果结果仍为 undefined 且脚本定义了无参函数，自动调用 ──
@@ -312,7 +359,12 @@ export const CalculatorTool: ToolDefinition = {
             let hint: string | undefined;
 
             if (result === undefined) {
-                if (funcs.length > 0) {
+                if (logs.length > 0) {
+                    // 只 console.log 不 return 的脚本（日志里高频出现）：日志本身就是结果，
+                    // 报 no_value 会诱导模型改用 return，反而撞上 Illegal return statement。
+                    status = 'success';
+                    hint = '未显式 return，已把 console.log 输出作为结果返回。';
+                } else if (funcs.length > 0) {
                     // 函数声明场景：可能自动调用了无参函数，也可能有带参函数无法自动调用
                     const wasAutoCalled = funcs.some(f => f.paramCount === 0);
                     status = hasUncalledParamFuncs ? 'no_value' : (wasAutoCalled ? 'success' : 'no_value');
@@ -327,9 +379,9 @@ export const CalculatorTool: ToolDefinition = {
             }
 
             return {
-                result,
+                result: result === undefined && logs.length > 0 ? logs.join('\n') : result,
                 status,
-                type: typeof result,
+                type: result === undefined && logs.length > 0 ? 'string' : typeof result,
                 mode: 'js-script',
                 hint,
                 logs: logs.length > 0 ? logs : undefined,

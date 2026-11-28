@@ -9,7 +9,7 @@ import { AgentTurnEngine, type PrepareMessagesOptions } from "@/services/AgentTu
 import { EvaluationAgentService } from "@/services/EvaluationAgentService.js";
 import { requiresUserInputOrDecision } from "@/services/UserInputIntent.js";
 import type { ToolEvidence } from "@/services/CompletionClaimGuard.js";
-import { MessagePreparationService } from "@/services/MessagePreparationService.js";
+import { MessagePreparationService, markPreviousRoundReply } from "@/services/MessagePreparationService.js";
 import { FileIO } from "@/utils/FileIO.js";
 import { getBeijingLogTimePrefix } from "@/utils/TimeUtils.js";
 import { accumulateTokenUsage, type TokenUsage } from "@/utils/TokenUsage.js";
@@ -288,7 +288,9 @@ export class AgentChatComponent {
 
             let activeHistory = resumeRequest
                 ? [...resumeRequest.payload.messages]
-                : await prepareMessages(optimizedMessages);
+                : // 上一轮最终回复会排在置顶的新指令之后（与时序相反），先加上历史标注再组装请求；
+                // 标注只进请求，持久化仍用未标注的 optimizedMessages，避免污染会话历史。
+                await prepareMessages(markPreviousRoundReply(optimizedMessages));
             const toolsMetadata = agentService.getSharedToolsMetadata();
 
             const client = AIProviderFactory.getClient(resolvedProvider);
