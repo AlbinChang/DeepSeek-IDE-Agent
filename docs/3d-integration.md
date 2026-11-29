@@ -172,7 +172,7 @@ manifest 记录：`id name kind path description tags preview bytes hash meta cr
 | Worker 解析 | 主进程注入 `SCENE3D_REQUIRE_BASE`（应用根 `package.json`），utilityProcess 内的 `createRequire` 据此定位 `node_modules/playwright` |
 | 客户端 | `three` + `@types/three`（`0.187.0`），Vite 按需打包 |
 
-> 未安装 Chromium 的环境，3D 工具仍可用（校验/解析/清单），只有 `render_3d_preview` 会报错并给出 `playwright install chromium` 提示。
+> 离线环境未执行 `playwright install` 时，`render_3d_preview` 会自动回退系统 Chrome/Edge（Windows 10/11 默认带 Edge）；两者都缺失时才会报错。静态校验/解析/清单始终可用，不依赖浏览器。
 
 ## 6. 验证
 

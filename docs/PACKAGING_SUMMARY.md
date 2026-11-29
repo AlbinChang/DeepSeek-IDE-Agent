@@ -4,6 +4,10 @@
 > **打包时间**：2026-08-24  
 > **目标系统**：Windows 10 / Windows 11 (x64)  
 > **架构类型**：单进程纯 Electron 桌面应用（Main Process 集成 Agent 引擎、node-pty 终端与文件操作，Renderer 进程运行 React 19 + Monaco Editor UI）
+>
+> **2026-11 更新**：构建流水线已改为「清理 → 并行编译 workers/3D 运行时 → 主进程 → 渲染层 → electron-builder → 产物离线自检」，
+> `pnpm run electron:dist` 会在打包后自动执行 `verify:package` 校验 asar/resources 中的真实模块（DuckDB、ConPTY、Playwright MCP、浏览器 WebGL 等）。
+> 最新命令与离线说明以 [DEPLOYMENT.md](../DEPLOYMENT.md) 为准；本文其余内容为历史打包记录。
 
 ---
 

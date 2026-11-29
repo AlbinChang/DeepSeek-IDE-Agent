@@ -13,6 +13,7 @@ import { createRequire } from 'node:module';
 import * as path from 'node:path';
 import crypto from 'node:crypto';
 import { SERVER_ROOT } from '@/utils/PathUtils.js';
+import { detectSystemBrowserChannel } from '@/utils/SystemBrowser.js';
 
 export interface Scene3dRenderStats {
     objects: number;
@@ -79,6 +80,40 @@ const DEFAULT_TIMEOUT_MS = 60_000;
 
 /** 串行化渲染：避免并发拉起多个 Chromium 拖垮桌面环境 */
 let renderQueue: Promise<unknown> = Promise.resolve();
+
+/** 首次回退成功后缓存系统浏览器 channel，后续渲染不再重复尝试缺失的 Playwright Chromium */
+let fallbackBrowserChannel: string | null = null;
+
+function isMissingBrowserExecutable(error: unknown): boolean {
+    const message = String((error as Error)?.message || error);
+    return /Executable doesn't exist|Please run the following command to download new browsers|browserType\.launch:.*(ENOENT|not found)/i.test(message);
+}
+
+/**
+ * 拉起渲染用浏览器。
+ *
+ * 离线生产环境没有执行过 `playwright install`，Playwright 自带 Chromium 可能不存在；
+ * 此时回退到系统 Chrome/Edge（Windows 10/11 默认带 Edge），保证 render_3d_preview 可用。
+ */
+async function launchPreviewBrowser(playwright: any, args: string[]): Promise<any> {
+    const configuredChannel = String(process.env.SCENE3D_BROWSER_CHANNEL || '').trim();
+    if (configuredChannel) {
+        return playwright.chromium.launch({ headless: true, args, channel: configuredChannel });
+    }
+    if (fallbackBrowserChannel) {
+        return playwright.chromium.launch({ headless: true, args, channel: fallbackBrowserChannel });
+    }
+    try {
+        return await playwright.chromium.launch({ headless: true, args });
+    } catch (error) {
+        if (!isMissingBrowserExecutable(error)) throw error;
+        const fallback = detectSystemBrowserChannel();
+        if (!fallback) throw error;
+        console.warn(`[Scene3d] Playwright 自带 Chromium 不可用，回退系统浏览器 channel=${fallback}`);
+        fallbackBrowserChannel = fallback;
+        return playwright.chromium.launch({ headless: true, args, channel: fallback });
+    }
+}
 
 function runExclusive<T>(task: () => Promise<T>): Promise<T> {
     const next = renderQueue.then(task, task);
@@ -308,17 +343,14 @@ async function renderInternal(request: Scene3dRenderRequest): Promise<Scene3dRen
     let browser: any = null;
     const consoleErrors: string[] = [];
     try {
-        browser = await playwright.chromium.launch({
-            headless: true,
-            args: [
-                '--use-angle=swiftshader',
-                '--enable-unsafe-swiftshader',
-                '--hide-scrollbars',
-                '--mute-audio',
-                '--disable-dev-shm-usage',
-                '--force-color-profile=srgb',
-            ],
-        });
+        browser = await launchPreviewBrowser(playwright, [
+            '--use-angle=swiftshader',
+            '--enable-unsafe-swiftshader',
+            '--hide-scrollbars',
+            '--mute-audio',
+            '--disable-dev-shm-usage',
+            '--force-color-profile=srgb',
+        ]);
         const page = await browser.newPage({ viewport: { width, height }, deviceScaleFactor: 1 });
         page.on('pageerror', (error: any) => consoleErrors.push(String(error?.message || error)));
         page.on('console', (message: any) => {

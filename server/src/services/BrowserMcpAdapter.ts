@@ -17,6 +17,7 @@ import { existsSync } from 'node:fs';
 import * as path from 'node:path';
 import { createRequire } from 'node:module';
 import type { ToolDefinition } from '@/services/ToolManager.js';
+import { resolveBrowserChannel } from '@/utils/SystemBrowser.js';
 import { getBeijingLogTimePrefix } from '@/utils/TimeUtils.js';
 import { PlaywrightWorkerClient } from '@/services/PlaywrightWorkerClient.js';
 import { ChildProcessPlaywrightSpawner } from '@/services/childProcessPlaywrightSpawner.js';
@@ -315,10 +316,21 @@ export class BrowserMcpAdapter {
         await fs.mkdir(outputRoot, { recursive: true });
 
         // 2. 构建启动参数
+        // 离线部署时用户配置的 chrome 可能不存在（Playwright MCP 只认已安装浏览器），
+        // 缺失时回退 Edge，避免整个 browser_* 工具组在目标机器上不可用。
+        const requestedBrowser = String(process.env.BROWSER_MCP_BROWSER || 'chrome').trim();
+        const browserChannel = resolveBrowserChannel(requestedBrowser);
+        const requestedChannel = requestedBrowser.toLowerCase();
+        if ((requestedChannel === 'chrome' || requestedChannel === 'msedge') && browserChannel !== requestedChannel) {
+            console.warn(
+                `${getTS()} [BrowserMcpAdapter] 未检测到 ${requestedBrowser}，回退浏览器 channel=${browserChannel}`,
+            );
+        }
+
         const cliArgs: string[] = [
             cliPath,
             '--browser',
-            String(process.env.BROWSER_MCP_BROWSER || 'chrome'),
+            browserChannel,
             '--output-dir',
             outputRoot,
             '--timeout-navigation',

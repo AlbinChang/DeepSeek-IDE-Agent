@@ -21,16 +21,30 @@ $env:ELECTRON_BUILDER_BINARIES_MIRROR="https://npmmirror.com/mirrors/electron-bu
 # 3. 运行全量测试
 pnpm test
 
-# 4. 生成 Windows 生产桌面安装包（自动触发全量构建与打包）
+# 4. 生成 Windows 生产桌面安装包（清理 → 并行编译 → electron-builder → 产物自检）
 pnpm run electron:dist
 ```
 
 产物位于 [electron/release/](electron/release/)：
-- **安装包**：`DeepSeek IDE Agent Setup 1.0.0.exe`（约 92.8 MB，推荐）
+- **安装包**：`DeepSeek IDE Agent Setup 1.0.0.exe`（推荐）
 - **绿色便携版**：`win-unpacked/`（文件夹内含 `DeepSeek IDE Agent.exe`）
 
+### 构建流水线行为
+
+- `electron:build` 先删除 `electron/dist` 与 `client/dist`，再并行编译 preload、workflow/duckdb/playwright worker 与 3D 运行时，最后编译主进程和渲染层，避免历史残留文件被打进安装包。
+- `electron-builder` 结束后自动执行 `verify:package`：用打包后的 Electron 以 Node 模式加载 `app.asar` / `resources` 中的真实模块（主进程入口、渲染层相对路径、workers、配置与内置技能、DuckDB 查询、ConPTY、Playwright MCP、浏览器 WebGL），任何一项失败都会让打包命令失败。
+- 仅检查已有产物：
+
+```powershell
+pnpm --filter deepseek-ide-agent-electron run verify:package
+# 跳过浏览器启动检查
+pnpm --filter deepseek-ide-agent-electron run verify:package -- --skip-browser
+```
+
 > **3D 预览/预渲染说明**：`render_3d_preview` 复用 Playwright 的 Chromium（SwiftShader 软件渲染，无需显示器）。
-> 目标机器未安装浏览器时执行 `pnpm exec playwright install chromium`（或随安装包预置浏览器缓存）。
+> 安装包不携带浏览器二进制：优先使用 Playwright 自带 Chromium，缺失时自动回退系统 Chrome/Edge
+> （Windows 10/11 默认带 Edge），离线环境无需再执行 `playwright install chromium`。
+> 浏览器自动化 `browser_*` 工具同样会在配置的 Chrome 缺失时自动回退 Edge。
 > 静态校验、资产解析与 `.3d` 清单不依赖浏览器；打包时 `build` 会自动生成
 > `electron/dist/three/scene-runtime.js` 并随 `resources/three/` 一起发布。
 

@@ -8,9 +8,15 @@ directories:
   buildResources: resources
 
 files:
+  # 只打包编译产物；生产依赖 node_modules 由 electron-builder 按 package.json 自动收集。
+  # 注意：不能在这里写 ../server/... 之类应用目录之外的路径（electron-builder 会静默忽略），
+  # 配置/技能/.env 统一走 extraResources。
   - dist/**/*
-  - ../server/src/config/**/*
-  - ../.env
+  - package.json
+  # 运行时不需要类型声明、sourcemap 与文档，去掉可显著缩小 asar
+  - "!**/*.map"
+  - "!**/*.d.ts"
+  - "!**/*.md"
 
 extraResources:
   - from: ../server/src/config
@@ -44,7 +50,7 @@ nsis:
   createStartMenuShortcut: true
 
 asar: true
+# 原生模块必须解包：.node/.dll 不能从 asar 内直接加载
 asarUnpack:
   - node_modules/node-pty/**
-  - node_modules/@playwright/**
   - node_modules/@duckdb/**
