@@ -70,6 +70,52 @@ export function decodeCommandOutput(buffer: Buffer): string {
         .replace(/^Picked up (?:JAVA_TOOL_OPTIONS|_JAVA_OPTIONS|JDK_JAVA_OPTIONS):.*(?:\r?\n|$)/gm, '');
 }
 
+/** PowerShell 错误记录样板行：只保留 message，丢掉 At line/+ ~~~/CategoryInfo 这类管道噪音。 */
+const PS_ERROR_RECORD_START = /^At line:\d+ char:\d+\s*$/;
+const PS_ERROR_RECORD_BODY = /^\s*\+.*$/;
+const PS_ERROR_RECORD_TAIL = /^\s*\+?\s*FullyQualifiedErrorId\s*:/i;
+
+/**
+ * 剥离 PowerShell 渲染原生命令输出时附带的错误记录样板。
+ *
+ * 真实日志：成功的命令里也会插入
+ * `At line:1 char:1` / `+ node …` / `+ ~~~` / `+ CategoryInfo` / `+ FullyQualifiedErrorId`，
+ * 既浪费 token，又会让模型误判命令失败；PS 5.1 还在原生命令 stderr 之间插
+ * `System.Management.Automation.RemoteException` 标记行。
+ * 只删除这些样板，`prog : message` 形式的真实 stderr 文本保留。
+ */
+export function stripPowerShellErrorRecords(text: string): string {
+    if (!text) return text;
+    const hasRecords = text.includes('At line:');
+    // 即使没有完整错误记录，PS 5.1 也会在原生 stderr 之间插入 RemoteException 标记
+    const hasRemoteException = text.includes('System.Management.Automation.RemoteException');
+    if (!hasRecords && !hasRemoteException) return text;
+    const lines = text.split(/\r?\n/);
+    const kept: string[] = [];
+    for (let i = 0; i < lines.length; i++) {
+        if (!PS_ERROR_RECORD_START.test(lines[i])) {
+            kept.push(lines[i]);
+            continue;
+        }
+        // 跳过错误记录正文，直到 FullyQualifiedErrorId（含）为止。
+        // 前一行 `prog : message` 是原生命令真正的 stderr，必须保留。
+        let j = i + 1;
+        while (j < lines.length && !PS_ERROR_RECORD_TAIL.test(lines[j])) {
+            if (!PS_ERROR_RECORD_BODY.test(lines[j])) break;
+            j++;
+        }
+        if (j < lines.length && PS_ERROR_RECORD_TAIL.test(lines[j])) {
+            i = j;
+            if (lines[i + 1] !== undefined && lines[i + 1].trim() === '') i++;
+        }
+    }
+    return kept
+        .filter((line) => line.trim() !== 'System.Management.Automation.RemoteException')
+        .join('\n')
+        // 连续空行压缩成一行，避免剥离后留下大段空白
+        .replace(/\n{3,}/g, '\n\n');
+}
+
 export function terminatePosixCommandGroup(child: Pick<ChildProcess, 'pid' | 'kill'>, toolName: string): void {
     if (child.pid) {
         try {
@@ -90,24 +136,46 @@ export function terminatePosixCommandGroup(child: Pick<ChildProcess, 'pid' | 'ki
  */
 export function buildFailureHints(command: string, stdout: string, stderr: string): string {
     const hints: string[] = [];
-    const inlinePython = /\bpython(?:3|\.exe)?\s+(?:-\w+\s+)*-c\b/i.test(command);
+    const combined = `${stdout}\n${stderr}`;
+    // 内联解释器：允许中间夹 -B / --experimental-* 之类的开关
+    const inlineInterpreter = /\b(?:node|nodejs)(?:\s+--?[\w-]+)*\s+(?:-e|--eval)\b|\b(?:python(?:3|\.exe)?|py)(?:\s+-\w+)*\s+-c\b/i.test(command);
+    const inlinePython = /\b(?:python(?:3|\.exe)?|py)(?:\s+-\w+)*\s+-c\b/i.test(command);
     const syntaxLike = /SyntaxError|IndentationError|invalid syntax|unexpected token|Unexpected token|Missing '\(|Expressions are only allowed/i.test(stderr);
     // PowerShell 解析期错误：内联代码里的引号/方括号/$ 被 shell 吃掉。
     // 真实日志里 `python -c "…re.findall(r'<th[^>]*width:([0-9.]+)%', h)[:12])"` 报的就是这一类，
     // 旧逻辑一条提示都没给（只匹配 SyntaxError）。
     const shellParseLike = /string is missing the terminator|Missing type name after|Variable reference is not valid|Missing closing '|意外的标记|缺少结束符/i.test(stderr);
-    if (shellParseLike) {
+
+    // ① UTF-8 BOM：PS 5.1 的 Set-Content/Out-File -Encoding UTF8 必然写 BOM，
+    //    随后 node 报 `Unexpected token '\uFEFF'`、python 报 `Unexpected UTF-8 BOM`。
+    //    旧逻辑只认 python 文案，node 场景会错发「{ } 被当脚本块」，把 agent 带偏（2026-11-29 真实日志 5 次）。
+    if (combined.includes('\uFEFF') || /Unexpected UTF-8 BOM|utf-8-sig/i.test(combined)) {
+        hints.push(
+            '文件带 UTF-8 BOM（PS 5.1 的 Set-Content/Out-File -Encoding UTF8 会写入）：'
+            + '写 JSON 改用 write_file，或 [IO.File]::WriteAllText($p,$s,(New-Object System.Text.UTF8Encoding($false)))；'
+            + '读侧 Python 用 encoding="utf-8-sig"，Node 用 readFileSync(p,"utf8").replace(/^\\uFEFF/,"")。',
+        );
+    } else if (inlineInterpreter && /"/.test(command)
+        && /Expression expected|Unexpected token '\.'|missing \) after argument list|Invalid or unexpected token|Unexpected identifier/i.test(stderr)) {
+        // ② PS 5.1 传参给原生 exe 时不会转义内嵌双引号，CRT 解析把 " 全部吞掉：
+        //    `node -e 'const fs=require("fs")'` 里 node 实际收到 `require(fs)`（2026-11-29 真实日志 2 次）。
+        hints.push(
+            'PowerShell 5.1 会吃掉内联脚本里的双引号（node 实际收到 require(fs)）：'
+            + '把脚本用 write_file 落盘成 .py/.mjs 再执行，或把每个 " 写成 \\"（单引号串内）。',
+        );
+    } else if (shellParseLike) {
         hints.push('PowerShell 解析失败：内联代码的引号/方括号/$ 被 shell 吃掉——把代码用 write_file 落盘成 .py/.ps1 再执行，变量用 ${var} 界定。');
     } else if (inlinePython && syntaxLike) {
         hints.push('内联 python -c 在 PowerShell 下易被引号/花括号解析破坏：改用 write_file 落盘 .py 再执行。');
     } else if (syntaxLike) {
         hints.push('PowerShell 把 { } 当作脚本块：把 Python/JS 代码落盘成文件后执行，或改用单引号 here-string。');
     }
-    if (/Unexpected UTF-8 BOM|utf-8-sig/i.test(stderr)) {
-        hints.push('文件带 UTF-8 BOM：Python 读取改用 encoding="utf-8-sig"。');
-    }
-    if (/Cannot find path|ItemNotFound|No such file|cannot access|does not exist/i.test(stderr)) {
+    if (/Cannot find path|ItemNotFound|No such file|cannot access|does not exist/i.test(combined)) {
         hints.push('路径不存在：先用 Test-Path 守卫或 -ErrorAction SilentlyContinue，避免整条命令以 exit 1 结束。');
+    }
+    // 非 git 仓库时 git 命令必然失败：真实日志里同一会话重试 7 次
+    if (/not a git repository/i.test(combined)) {
+        hints.push('当前目录不是 git 仓库：跳过 status/commit，需要版本管理时先 git init；不要反复重试。');
     }
     // 只有真正的网络类错误才提示「不可达/限流」。
     // 不能只匹配 timed out：本地子进程超时（如 Chrome 弹窗卡住）也会命中，
@@ -117,9 +185,15 @@ export function buildFailureHints(command: string, stdout: string, stderr: strin
     if (networkLike) {
         hints.push('外部接口不可达或限流：加重试/退避并复用本地缓存，避免整批重跑。');
     } else if (subprocessTimeoutLike) {
+        // ③ 没有外部程序却超时 = PowerShell 自己在跑重活（逐字节 while、-shl 拼帧等）。
+        //    旧逻辑一律给 GUI 提示，真实日志 1 次完全指错方向（2026-11-29）。
+        const externalProcessLike = /\b(?:node|nodejs|python3?|py|ffmpeg|ffprobe|npm|npx|pnpm|yarn|java|mvn|gradle|dotnet|go|cargo|rustc|deno|bun|chrome|msedge|edge|playwright|docker|kubectl|curl|wget|git)\b/i.test(command);
         hints.push(
-            '子进程超时：GUI 程序（Chrome/Edge 等）弹窗时不会自己退出，会一直等到超时；'
-            + '改用 --headless 并把 --user-data-dir/--screenshot 写成绝对路径，失败时清理临时 profile。',
+            externalProcessLike
+                ? '子进程超时：GUI 程序（Chrome/Edge 等）弹窗时不会自己退出，会一直等到超时；'
+                    + '改用 --headless 并把 --user-data-dir/--screenshot 写成绝对路径，失败时清理临时 profile。'
+                : '命令在 PowerShell 自身耗时过久（没有外部进程）：把逐字节/逐行的重活落盘成 .mjs/.py 用 node/python 跑，'
+                    + '或缩小扫描范围（-First / 指定目录），必要时再提高 timeout。',
         );
     }
     if (!hints.length) return '';
@@ -127,6 +201,21 @@ export function buildFailureHints(command: string, stdout: string, stderr: strin
         hints.push('已产生部分输出：先检查 stdout 再决定是否整条重跑。');
     }
     return `\n[提示] ${hints.slice(0, 2).join(' ')}`;
+}
+
+/**
+ * 成功命令的编码预检：Windows PowerShell 5.1 的 `-Encoding UTF8` 一定写 BOM，
+ * 后续 node/python 读这个 JSON/脚本就会失败。与其等下一次调用报错，不如在写入成功时就提醒。
+ * 只在 win32 + powershell + 明确写了 `-Encoding UTF8` + 目标为脚本/JSON 时触发，避免噪音。
+ */
+export function buildPowerShellWriteHint(command: string, shell: 'powershell' | 'cmd'): string {
+    if (shell !== 'powershell' || process.platform !== 'win32') return '';
+    if (!/\b(?:set-content|out-file|add-content)\b/i.test(command)) return '';
+    if (!/(?:^|[\s"'`])-enc(?:oding)?\s+utf-?8\b/i.test(command)) return '';
+    // 纯文本/日志类文件有 BOM 也不影响下游，只针对会被 node/python 解析的目标
+    if (!/\.(?:json|jsonc|mjs|cjs|js|ts|py|ps1)\b/i.test(command)) return '';
+    return '\n[编码提示] PS 5.1 的 -Encoding UTF8 会写入 BOM，node/py 随后解析该文件会报 Unexpected token \'\uFEFF\'：'
+        + '改用 write_file（默认 UTF-8 无 BOM），或 [IO.File]::WriteAllText($p,$s,(New-Object System.Text.UTF8Encoding($false)))。';
 }
 
 // ============================================================================
@@ -921,6 +1010,11 @@ export class SystemTools {
             stderrFinal = stderrFinal.substring(0, LLM_MAX_OUTPUT) + '\n[stderr截断]';
         }
 
+        // PowerShell 渲染原生命令 stderr 时会插入 At line/+ ~~~/CategoryInfo 样板，
+        // 成功的命令里也会出现；只清理给模型看的部分，原始输出仍完整落到 .command/output.txt
+        stdoutFinal = stripPowerShellErrorRecords(stdoutFinal);
+        stderrFinal = stripPowerShellErrorRecords(stderrFinal);
+
         return { fullStdout, fullStderr, stdoutFinal, stderrFinal, isTruncated };
     }
 
@@ -950,7 +1044,7 @@ export class SystemTools {
         );
         const hint = status === 'error'
             ? buildFailureHints(command, output.stdoutFinal, output.stderrFinal + extraStderr)
-            : '';
+            : buildPowerShellWriteHint(command, shell);
         const resultStderr = output.stderrFinal + extraStderr + encodingHint + hint;
 
         let outputFilePath: string | null = null;

@@ -452,3 +452,28 @@ function goodFunc() { return 'ok'; }
         expect(r.logs!.some((l: string) => l.includes('badFunc() 失败'))).toBe(true);
     });
 });
+
+describe('calculate — 沙箱限制的报错引导', () => {
+    it('require 报错时指向 run_powershell_command / write_file', async () => {
+        // 真实日志：agent 连续两次在这里写 require('fs')，只收到 require is not defined
+        const r = await calc("const fs = require('fs'); return fs.readFileSync('a.txt', 'utf8');");
+        expect(r.status).toBe('error');
+        expect(r.error).toContain('require is not defined');
+        expect(r.error).toContain('run_powershell_command');
+        expect(r.error).toContain('write_file');
+    });
+
+    it('顶层 await / import 报错时给 .mjs 落盘路径', async () => {
+        const r = await calc("const m = await import('node:fs'); return 1;");
+        expect(r.status).toBe('error');
+        expect(r.error).toContain('.mjs');
+        expect(r.error).toContain('run_powershell_command');
+    });
+
+    it('普通运行时错误不附加沙箱说明', async () => {
+        const r = await calc('throw new Error("boom");');
+        expect(r.status).toBe('error');
+        expect(r.error).toContain('boom');
+        expect(r.error).not.toContain('沙箱');
+    });
+});

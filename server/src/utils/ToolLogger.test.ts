@@ -43,8 +43,23 @@ describe('ToolLogger', () => {
         expect(readEntries(workspace)[0].result).toEqual({ status: 'success' });
     });
 
-    it('keeps at most 100 rotated log files', () => {
+    it('records durationMs so slow tools can be measured later', () => {
+        // 旧日志没有耗时字段，只能靠时间戳差分（混入模型思考时间），无法定位慢工具
         const workspace = makeWorkspace();
+        ToolLogger.log(workspace, {
+            userId: 'u',
+            toolName: 'run_powershell_command',
+            args: { command: 'echo hi' },
+            result: { status: 'success', code: 0 },
+            traceId: 't-duration',
+            durationMs: 1234,
+        });
+
+        const [entry] = readEntries(workspace);
+        expect(entry.durationMs).toBe(1234);
+    });
+
+    it('keeps at most 100 rotated log files', () => {        const workspace = makeWorkspace();
         const logDir = path.join(workspace, '.tools');
         fs.mkdirSync(logDir, { recursive: true });
         for (let i = 0; i < 105; i += 1) {

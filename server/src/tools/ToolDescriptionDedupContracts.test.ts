@@ -58,6 +58,7 @@ describe('tool description deduplication contracts', () => {
             ['services/AgentService.ts', 'read_file_by_byte', 180],
             ['services/AgentService.ts', 'write_file', 200],
             ['services/AgentService.ts', 'list_files', 140],
+            ['services/AgentService.ts', 'search_in_files', 180],
             ['services/AgentService.ts', 'delete_path', 160],
             ['services/AgentService.ts', 'replace_in_file', 200],
             ['services/AgentService.ts', 'insert_in_file', 180],

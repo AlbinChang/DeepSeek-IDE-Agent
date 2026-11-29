@@ -78,6 +78,7 @@ const READ_ONLY_TOOL_NAMES = new Set<string>([
     'read_file_by_byte',
     'list_files',
     'search_files',
+    'search_in_files',
     'read_skill',
     'list_todos',
     'list_never_mistake_rules',

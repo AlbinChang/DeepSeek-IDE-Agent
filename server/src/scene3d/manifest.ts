@@ -137,6 +137,15 @@ export function isInsideScene3dDir(relPath: string): boolean {
     return normalized === SCENE3D_DIR || normalized.startsWith(`${SCENE3D_DIR}/`);
 }
 
+/**
+ * `.3d/.temp` 下的临时场景：可以渲染，但不进 manifest。
+ * 真实日志：试渲染 16 次临时场景全被登记进 .3d/manifest.json，随后 check_3d_asset 报 missing。
+ */
+export function isScene3dTempPath(relPath: string): boolean {
+    const normalized = normalizeAssetPath(relPath);
+    return normalized === SCENE3D_TEMP_DIR || normalized.startsWith(`${SCENE3D_TEMP_DIR}/`);
+}
+
 /** 幂等创建 .3d 目录骨架；返回本次新建的条目（用于报告） */
 export async function ensureScene3dScaffold(workspaceRoot: string): Promise<string[]> {
     const created: string[] = [];

@@ -124,6 +124,22 @@ describe('FileTools.readFile', () => {
         expect(result.content).toContain('2: changed');
     });
 
+    it('collapses an unchanged range even when another part of the file changed', async () => {
+        // 真实日志：正文被改了 50 次，但每次都重读整篇，其中大量区段根本没动
+        const workspaceRoot = await createWorkspace();
+        const filePath = path.join(workspaceRoot, 'partial-edit.txt');
+        await fs.writeFile(filePath, 'head-a\nhead-b\ntail', 'utf8');
+        await FileTools.readFile(workspaceRoot, 'partial-edit.txt', 1, 2);
+
+        await fs.writeFile(filePath, 'head-a\nhead-b\ntail-updated', 'utf8');
+        const result = await FileTools.readFile(workspaceRoot, 'partial-edit.txt', 1, 2);
+
+        expect(result.deduplicated).toBe(true);
+        expect(result.content).toContain('其他位置已更新');
+        expect(result.content).toContain('force:true');
+        expect(result.totalLines).toBe(3);
+    });
+
     it('exposes workspace skill directories in the system prompt directory tree', async () => {
         const workspaceRoot = await createWorkspace();
         const skillPaths = [
@@ -342,5 +358,69 @@ describe('replace_in_file nearest-match hint', () => {
     it('falls back to the read_file guidance when nothing matches', () => {
         const hint = buildNearestMatchHint('alpha\nbeta', 'zzzz_unknown_token_value');
         expect(hint).toContain('read_file');
+    });
+});
+
+describe('FileTools.searchInFiles', () => {
+    const tempDirs: string[] = [];
+
+    const createWorkspace = async () => {
+        const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'deepseek-ide-agent-search-'));
+        tempDirs.push(dir);
+        return dir;
+    };
+
+    afterEach(async () => {
+        await Promise.all(tempDirs.splice(0).map((dir) => fs.rm(dir, { recursive: true, force: true })));
+    });
+
+    it('finds literal matches with line numbers, skips dependencies and binaries', async () => {
+        const workspaceRoot = await createWorkspace();
+        await fs.mkdir(path.join(workspaceRoot, 'docs'), { recursive: true });
+        await fs.mkdir(path.join(workspaceRoot, 'node_modules', 'pkg'), { recursive: true });
+        await fs.writeFile(path.join(workspaceRoot, 'docs', 'guide.md'), 'intro\n冒泡排序 只做两件事\noutro', 'utf8');
+        await fs.writeFile(path.join(workspaceRoot, 'node_modules', 'pkg', 'index.js'), '冒泡排序', 'utf8');
+        await fs.writeFile(path.join(workspaceRoot, 'cover.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01]));
+
+        const result = await FileTools.searchInFiles(workspaceRoot, { query: '冒泡排序' });
+
+        expect(result.status).toBe('success');
+        expect(result.matchedFiles).toBe(1);
+        expect(result.matches).toHaveLength(1);
+        expect(result.matches[0]).toMatchObject({ path: 'docs/guide.md', line: 2, isMatch: true });
+    });
+
+    it('honors glob, regex and contextLines', async () => {
+        const workspaceRoot = await createWorkspace();
+        await fs.writeFile(path.join(workspaceRoot, 'a.ts'), 'const total = 42;\nconsole.log(total);', 'utf8');
+        await fs.writeFile(path.join(workspaceRoot, 'b.md'), 'total = 42', 'utf8');
+
+        const globbed = await FileTools.searchInFiles(workspaceRoot, { query: 'total', glob: '*.ts', contextLines: 1 });
+        expect(globbed.matchedFiles).toBe(1);
+        expect(globbed.matches.map((m: any) => `${m.line}${m.isMatch ? 'M' : 'C'}`)).toEqual(['1M', '2C']);
+
+        const regex = await FileTools.searchInFiles(workspaceRoot, { query: 'total\\s*=\\s*4\\d', regex: true });
+        expect(regex.matchedFiles).toBe(2);
+    });
+
+    it('rejects invalid regex and reports missing paths', async () => {
+        const workspaceRoot = await createWorkspace();
+        const bad = await FileTools.searchInFiles(workspaceRoot, { query: '([', regex: true });
+        expect(bad.status).toBe('error');
+        expect(bad.error).toBe('INVALID_REGEX');
+
+        const missing = await FileTools.searchInFiles(workspaceRoot, { query: 'x', path: 'nope' });
+        expect(missing.status).toBe('error');
+        expect(missing.error).toBe('PATH_NOT_FOUND');
+    });
+
+    it('searches GBK files without mojibake', async () => {
+        const workspaceRoot = await createWorkspace();
+        await fs.writeFile(path.join(workspaceRoot, 'gbk.md'), iconv.encode('第一行\n冒泡排序说明', 'gbk'));
+
+        const result = await FileTools.searchInFiles(workspaceRoot, { query: '冒泡排序' });
+
+        expect(result.matches).toHaveLength(1);
+        expect(result.matches[0].line).toBe(2);
     });
 });

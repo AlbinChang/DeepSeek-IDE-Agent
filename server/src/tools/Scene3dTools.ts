@@ -33,6 +33,7 @@ import {
     formatScene3dManifestEntry,
     hashFile,
     isInsideScene3dDir,
+    isScene3dTempPath,
     isNonAsciiName,
     listScene3dAssets,
     normalizeAssetPath,
@@ -300,8 +301,10 @@ export class Scene3dTools {
             : `${SCENE3D_RENDERS_DIR}/${assetIdFromPath(relPath) || 'preview'}.png`;
         await writeBinaryFile(this.workspaceRoot, output, rendered.png);
 
-        // 已登记的资产刷新 preview；未登记且位于 .3d 内则补登，保证清单与实际产物一致
-        if (isInsideScene3dDir(relPath)) {
+        // 已登记的资产刷新 preview；未登记且位于 .3d 内则补登，保证清单与实际产物一致。
+        // 但 .3d/.temp 下的试渲染场景不建档：否则 manifest 里会堆满临时条目，check_3d_asset 报 missing。
+        const archivable = isInsideScene3dDir(relPath) && !isScene3dTempPath(relPath);
+        if (archivable) {
             const inspected = await inspectScene3dAsset(this.workspaceRoot, relPath).catch(() => null);
             await upsertScene3dAsset(this.workspaceRoot, {
                 id: assetIdFromPath(relPath),
@@ -323,9 +326,11 @@ export class Scene3dTools {
             });
         }
 
-        const hint = isInsideScene3dDir(relPath)
+        const hint = archivable
             ? ''
-            : `\n提示：该文件不在 .3d 内，未写入 manifest；需要归档时调用 register_3d_asset path=${relPath}。`;
+            : isInsideScene3dDir(relPath)
+                ? `\n提示：${relPath} 在 .3d/.temp 下，属试渲染场景，未写入 manifest；交付用的正式场景请放到 .3d/scenes。`
+                : `\n提示：该文件不在 .3d 内，未写入 manifest；需要归档时调用 register_3d_asset path=${relPath}。`;
         return formatRenderResult(output, rendered, typeof params?.time === 'number' ? params.time : 0) + hint;
     }
 
@@ -434,7 +439,7 @@ export class Scene3dTools {
             }
         }
 
-        if (isInsideScene3dDir(relPath)) {
+        if (isInsideScene3dDir(relPath) && !isScene3dTempPath(relPath)) {
             const inspected = await inspectScene3dAsset(this.workspaceRoot, relPath).catch(() => null);
             await upsertScene3dAsset(this.workspaceRoot, {
                 id: assetIdFromPath(relPath),

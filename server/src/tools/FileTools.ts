@@ -9,16 +9,57 @@ import { config as globalConfig } from '@/config/index.js';
 import { WORKSPACE_SKILL_CONTAINER_DIRECTORIES, isWorkspaceSkillPath } from '@/utils/WorkspaceSkillPaths.js';
 import { assertAgentStatePathWritable } from '@/utils/AgentSystemPaths.js';
 import { sanitizeLoneSurrogates } from '@/utils/UnicodeUtils.js';
+import { SEARCH_SKIP_DIRS } from '@/utils/IgnorePaths.js';
 
 const EDIT_PREVIEW_MAX_CHARS = 480;
 const EDIT_PREVIEW_LINE_MAX_CHARS = 180;
+
+/** 内容搜索按扩展名直接跳过的二进制类型（zip/png/ffmpeg 产物等） */
+const BINARY_EXTENSIONS = new Set([
+    '.png', '.jpg', '.jpeg', '.gif', '.webp', '.ico', '.bmp', '.apng', '.pdf',
+    '.zip', '.gz', '.tar', '.7z', '.rar', '.jar', '.class', '.pyc',
+    '.exe', '.dll', '.so', '.dylib', '.bin', '.wasm', '.glb',
+    '.mp3', '.mp4', '.wav', '.webm', '.mov', '.avi', '.mkv',
+    '.woff', '.woff2', '.ttf', '.otf', '.eot',
+    '.sqlite', '.duckdb', '.db',
+]);
+
+/** glob → RegExp：支持 `*`、`**`、`?`；不含 `/` 时按文件名匹配。 */
+function globToRegExp(glob: string): RegExp | null {
+    const trimmed = glob.trim().replace(/\\/g, '/');
+    if (!trimmed) return null;
+    const hasSlash = trimmed.includes('/');
+    let source = '';
+    for (let i = 0; i < trimmed.length; i += 1) {
+        const ch = trimmed[i];
+        if (ch === '*') {
+            if (trimmed[i + 1] === '*') {
+                source += '.*';
+                i += 1;
+                if (trimmed[i + 1] === '/') i += 1;
+            } else {
+                source += '[^/]*';
+            }
+        } else if (ch === '?') {
+            source += '[^/]';
+        } else if ('\\^$.|+()[]{}'.includes(ch)) {
+            source += `\\${ch}`;
+        } else {
+            source += ch;
+        }
+    }
+    try {
+        return new RegExp(hasSlash ? `^${source}$` : `(?:^|/)${source}$`, 'i');
+    } catch {
+        return null;
+    }
+}
 
 /**
  * Office 容器格式（zip + XML）。read_file 只能读出乱码，write_file 写入纯文本会
  * 直接破坏包结构，因此统一重定向到 office_* 工具（OfficeCLI 内核）。
  */
 const OFFICE_CONTAINER_EXTENSIONS = new Set(['.docx', '.docm', '.xlsx', '.xlsm', '.pptx', '.pptm']);
-
 const isOfficeContainer = (filePath: string): boolean =>
     OFFICE_CONTAINER_EXTENSIONS.has(path.extname(filePath).toLowerCase());
 
@@ -66,13 +107,19 @@ function buildCompactEditPreview(lines: string[], startIdx: number, endIdx: numb
 export class FileTools {
     private static readonly LIST_FILES_MAX_DEPTH = 10;
     private static readonly LIST_FILES_MAX_ITEMS = 1200;
+    /** 内容搜索的防御性上限：单文件 2MB、最多扫描 5000 个文件 */
+    private static readonly SEARCH_MAX_FILE_BYTES = 2 * 1024 * 1024;
+    private static readonly SEARCH_MAX_SCAN_FILES = 5000;
     /** 相同参数重复读取的去重窗口（同会话内），避免同一份正文反复占用上下文 */
     private static readonly REPEAT_READ_TTL_MS = 30 * 60_000;
     private static readonly REPEAT_READ_MAX_ENTRIES = 256;
-    private static readonly recentReads = new Map<string, { hash: string; count: number; at: number }>();
+    private static readonly recentReads = new Map<string, { hash: string; rangeHash: string; count: number; at: number }>();
     private static readonly AGENT_SYSTEM_DIR_NAMES = new Set([
         '.ide-agent',
         '.llm',
+        // Agent 自身的 LLM 请求/响应落盘目录（真实日志里 list_files 反复列出，纯噪音）
+        '.llm_response',
+        '.llm-request',
         '.tools',
         '.memory',
         '.evaluate'
@@ -313,13 +360,13 @@ export class FileTools {
     }
 
     /** 记录/更新重复读取签名（超过上限时清理最旧条目）。 */
-    private static rememberRead(signature: string, hash: string, count: number, at: number): void {
+    private static rememberRead(signature: string, hash: string, rangeHash: string, count: number, at: number): void {
         if (FileTools.recentReads.size >= FileTools.REPEAT_READ_MAX_ENTRIES && !FileTools.recentReads.has(signature)) {
             const oldest = Array.from(FileTools.recentReads.entries())
                 .sort((a, b) => a[1].at - b[1].at)[0];
             if (oldest) FileTools.recentReads.delete(oldest[0]);
         }
-        FileTools.recentReads.set(signature, { hash, count, at });
+        FileTools.recentReads.set(signature, { hash, rangeHash, count, at });
     }
 
     /**
@@ -432,20 +479,26 @@ export class FileTools {
                 hasMore: (startIdx + selectedLines.length) < totalLines,
             };
             const signature = `${fullPath}\u0000${startLine}\u0000${lineCount ?? 'all'}`;
-            const digest = crypto.createHash('sha256').update(content).digest('hex').slice(0, 12);
+            // hash = 整篇内容（判断「文件整体是否变化」），rangeHash = 本次返回区间（去重判定）
+            const digest = crypto.createHash('sha256').update(rawContent).digest('hex').slice(0, 12);
+            const rangeDigest = crypto.createHash('sha256').update(content).digest('hex').slice(0, 12);
             const previous = FileTools.recentReads.get(signature);
             const now = Date.now();
-            if (!force && previous && previous.hash === digest && now - previous.at < FileTools.REPEAT_READ_TTL_MS) {
-                FileTools.rememberRead(signature, digest, previous.count + 1, now);
+            if (!force && previous && previous.rangeHash === rangeDigest && now - previous.at < FileTools.REPEAT_READ_TTL_MS) {
+                FileTools.rememberRead(signature, digest, rangeDigest, previous.count + 1, now);
+                const unchanged = previous.hash === digest;
                 return {
-                    content: `[重复读取已省略] 本会话第 ${previous.count + 1} 次以相同参数读取同一范围，内容未变化（sha256:${digest}，${range.startLine}-${range.endLine}/${range.totalLines} 行）。`
-                        + `\n需要正文时再调用一次并传 force:true，或换用不同的 startLine/lineCount 只取需要的片段。`,
+                    content: unchanged
+                        ? `[重复读取已省略] 本会话第 ${previous.count + 1} 次以相同参数读取同一范围，内容未变化（sha256:${rangeDigest}，${range.startLine}-${range.endLine}/${range.totalLines} 行）。`
+                            + `\n需要正文时再调用一次并传 force:true，或换用不同的 startLine/lineCount 只取需要的片段。`
+                        : `[重复读取已省略] ${range.startLine}-${range.endLine} 行未变，但文件其他位置已更新（当前共 ${range.totalLines} 行）。`
+                            + `\n只看这段不用重读；需要最新全文时传 startLine=1，或对改动段落单独读取（force:true 可强制返回正文）。`,
                     deduplicated: true,
                     encoding: fileEncoding,
                     ...range,
                 };
             }
-            FileTools.rememberRead(signature, digest, 1, now);
+            FileTools.rememberRead(signature, digest, rangeDigest, 1, now);
             return {
                 content,
                 encoding: fileEncoding,
@@ -1174,7 +1227,159 @@ export class FileTools {
         return { status: 'success' };
     }
 
-    static async searchFiles(workspaceRoot: string, query: string) { return []; }
+    /**
+     * 全工作区内容搜索（替代 Select-String / Get-Content 管道）。
+     *
+     * 真实日志里 32% 的 run_powershell_command 是 `Select-String`（87 次）+ `Get-Content`（59 次），
+     * 既吃编码探测又容易被 PS 的错误记录样板污染；这里直接做二进制跳过 + 编码探测 + 结果截断。
+     */
+    static async searchInFiles(workspaceRoot: string, options: {
+        query: string;
+        path?: string;
+        glob?: string;
+        regex?: boolean;
+        caseSensitive?: boolean;
+        maxResults?: number;
+        contextLines?: number;
+    }) {
+        const query = String(options?.query ?? '');
+        if (!query) {
+            return { status: 'error', error: 'EMPTY_QUERY', message: 'query 不能为空：传要搜索的文本（regex:true 时为正则）。' };
+        }
+
+        let fullPath: string;
+        try {
+            fullPath = PathUtils.resolveReadPath(options.path && options.path.trim() ? options.path : '.', workspaceRoot);
+        } catch {
+            return { status: 'error', error: 'PATH_SECURITY_VIOLATION', message: `路径 "${options.path}" 非法或无法解析。` };
+        }
+
+        let needStat: import('fs').Stats;
+        try {
+            needStat = await fs.stat(fullPath);
+        } catch (e: any) {
+            return { status: 'error', error: 'PATH_NOT_FOUND', message: `路径不存在："${options.path ?? '.'}"（${e.code ?? e.message}）。` };
+        }
+
+        let test: (line: string) => boolean;
+        if (options.regex) {
+            let re: RegExp;
+            try {
+                re = new RegExp(query, options.caseSensitive ? '' : 'i');
+            } catch (e: any) {
+                return { status: 'error', error: 'INVALID_REGEX', message: `正则无效：${e.message}。可改用 regex:false 做字面搜索。` };
+            }
+            test = (line) => re.test(line);
+        } else {
+            const needle = options.caseSensitive ? query : query.toLowerCase();
+            test = (line) => (options.caseSensitive ? line : line.toLowerCase()).includes(needle);
+        }
+
+        const globRe = options.glob && options.glob.trim() ? globToRegExp(options.glob) : null;
+        if (options.glob && options.glob.trim() && !globRe) {
+            return { status: 'error', error: 'INVALID_GLOB', message: `glob 无效："${options.glob}"，示例：*.md / **/*.ts。` };
+        }
+
+        const maxResults = Math.max(1, Math.min(options.maxResults ?? 100, 400));
+        const contextLines = Math.max(0, Math.min(options.contextLines ?? 0, 5));
+        const hits: { path: string; line: number; text: string; isMatch: boolean }[] = [];
+        let scannedFiles = 0;
+        let matchedFiles = 0;
+        let truncated = false;
+
+        const considerFile = async (filePath: string, relativePath: string): Promise<void> => {
+            if (truncated) return;
+            if (FileTools.isAgentSystemDirPath(relativePath)) return;
+            const ext = path.extname(filePath).toLowerCase();
+            if (BINARY_EXTENSIONS.has(ext)) return;
+            let stat: import('fs').Stats;
+            try {
+                stat = await fs.stat(filePath);
+            } catch {
+                return;
+            }
+            if (!stat.isFile() || stat.size > FileTools.SEARCH_MAX_FILE_BYTES) return;
+            scannedFiles += 1;
+            if (scannedFiles > FileTools.SEARCH_MAX_SCAN_FILES) {
+                truncated = true;
+                return;
+            }
+            let content: string;
+            try {
+                const raw = await fs.readFile(filePath);
+                if (raw.includes(0)) return; // 二进制哨兵：含 NUL 直接跳过
+                content = FileIO.decodeBuffer(raw).content;
+            } catch {
+                return;
+            }
+            const lines = content.split(/\r?\n/);
+            const matchedIndexes: number[] = [];
+            for (let i = 0; i < lines.length; i += 1) {
+                if (test(lines[i])) matchedIndexes.push(i);
+            }
+            if (!matchedIndexes.length) return;
+            matchedFiles += 1;
+            const printed = new Set<number>();
+            for (const index of matchedIndexes) {
+                const from = Math.max(0, index - contextLines);
+                const to = Math.min(lines.length - 1, index + contextLines);
+                for (let i = from; i <= to; i += 1) {
+                    if (printed.has(i)) continue;
+                    printed.add(i);
+                    hits.push({
+                        path: relativePath,
+                        line: i + 1,
+                        text: lines[i].length > 400 ? `${lines[i].slice(0, 400)}…` : lines[i],
+                        isMatch: i === index,
+                    });
+                    if (hits.length >= maxResults) {
+                        truncated = true;
+                        return;
+                    }
+                }
+            }
+        };
+
+        const walk = async (dirPath: string, depth: number): Promise<void> => {
+            if (truncated || depth > 12) return;
+            let entries: import('fs').Dirent[];
+            try {
+                entries = await fs.readdir(dirPath, { withFileTypes: true }) as import('fs').Dirent[];
+            } catch {
+                return;
+            }
+            entries.sort((left, right) => compareFileSystemEntries(left.name, left.isDirectory(), right.name, right.isDirectory()));
+            for (const entry of entries) {
+                if (truncated) return;
+                const entryPath = path.join(dirPath, entry.name);
+                const relativePath = PathUtils.getRelativePath(entryPath, workspaceRoot);
+                if (entry.isDirectory()) {
+                    if (SEARCH_SKIP_DIRS.has(entry.name) || FileTools.isAgentSystemDirPath(relativePath)) continue;
+                    await walk(entryPath, depth + 1);
+                    continue;
+                }
+                if (!entry.isFile()) continue;
+                if (globRe && !globRe.test(relativePath)) continue;
+                await considerFile(entryPath, relativePath);
+            }
+        };
+
+        if (needStat.isFile()) {
+            const relativePath = PathUtils.getRelativePath(fullPath, workspaceRoot);
+            if (!globRe || globRe.test(relativePath)) await considerFile(fullPath, relativePath);
+        } else {
+            await walk(fullPath, 0);
+        }
+
+        return {
+            status: 'success',
+            query,
+            matchedFiles,
+            scannedFiles,
+            truncated,
+            matches: hits,
+        };
+    }
 }
 
 /**

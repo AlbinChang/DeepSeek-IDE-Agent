@@ -68,7 +68,9 @@ export class ToolLogger {
         args: any, 
         result?: any, 
         error?: string,
-        traceId: string 
+        traceId: string,
+        /** 工具执行耗时（毫秒）；用于把「哪类调用慢/白跑」做成可统计指标 */
+        durationMs?: number
     }) {
         try {
             this.init(workspaceRoot);

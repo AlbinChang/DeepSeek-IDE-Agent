@@ -183,7 +183,7 @@ pnpm run electron:dev
 | 📄 文件操作 | 读取、写入（`write_file`）、精准替换（`replace_in_file`）、行号插入（`insert_in_file`）、删除工作区文件 |
 | 🖥️ 终端命令 | PowerShell / CMD 命令执行（阻塞式，返回完整输出）；PowerShell 复用长驻宿主进程（每命令独立 Runspace，`exit`/`.ps1` 自动回退一次性进程） |
 | 🧮 数值计算 | `calculate`：mathjs 精确求值（算术、百分比、统计、单位/进制换算）或 vm 沙箱 JS 脚本；结论与交付物中的数值必须先由它算出，禁止心算与估算 |
-| 🔍 代码搜索 | 工作区内的文件搜索与内容搜索 |
+| 🔍 代码搜索 | `search_in_files`：按内容搜索工作区文本（字面/正则、glob 过滤、上下文行），自动跳过 `node_modules` 等依赖目录与二进制文件、识别 GBK/UTF-8，直接返回 `路径:行号: 文本` |
 | 📋 文件列表 | 受控递归目录结构获取 |
 | 🔀 Git 版本控制 | 查看状态、历史、差异、分支 |
 | 🖼️ SVG 边界校验 | `check_svg`：解析 `transform`/`path`/图元/文本，静态检测元素是否越出 `viewBox`（含描边外扩、`<use>` 引用、嵌套视口），给出越界像素、行号与修正建议；不渲染、无原生依赖 |

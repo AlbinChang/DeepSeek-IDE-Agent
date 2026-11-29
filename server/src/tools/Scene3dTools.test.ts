@@ -181,6 +181,34 @@ describe('3D 工具集', () => {
         expect(png.subarray(0, 8).toString('hex')).toBe('89504e470d0a1a0a');
     }, 120_000);
 
+    it.skipIf(!RUN_RENDER)('render_3d_preview 不把 .3d/.temp 下的试渲染场景写进 manifest', async () => {
+        // 真实日志：16 次临时场景试渲染全被登记，随后 check_3d_asset 报 missing=1/3
+        await tools.createScene({
+            name: 'scratch-base',
+            render: false,
+            spec: {
+                background: '#0b0d12',
+                objects: [{ type: 'box', size: [1, 1, 1], position: [0, 0.5, 0], material: { color: '#4f9cff' } }],
+            },
+        });
+        const source = path.join(workspaceRoot, '.3d', 'scenes', 'scratch-base.scene3d.json');
+        await mkdir(path.join(workspaceRoot, '.3d', '.temp'), { recursive: true });
+        const tempScene = path.join(workspaceRoot, '.3d', '.temp', 'scratch.scene3d.json');
+        await writeFile(tempScene, await readFile(source));
+
+        const result = await tools.renderPreview({
+            path: '.3d/.temp/scratch.scene3d.json',
+            width: 240,
+            height: 160,
+            output: '.3d/.temp/scratch.png',
+        });
+
+        expect(result).toContain('未写入 manifest');
+        const manifest = await readScene3dManifest(workspaceRoot);
+        expect(manifest.assets.filter((asset) => asset.path.includes('.3d/.temp'))).toHaveLength(0);
+        expect(manifest.assets).toHaveLength(1);
+    }, 120_000);
+
     it('render_3d_animation 拒绝无时间轴的场景与模型文件', async () => {
         await tools.createScene({
             name: 'static-scene',

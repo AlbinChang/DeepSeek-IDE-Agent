@@ -289,8 +289,10 @@ export class ToolManager {
             ? DuckDbProcessClient.getInstance().acquireKeepAlive(workspaceRoot)
             : () => undefined;
 
+        const startedAt = Date.now();
         try {
             const result = await tool.execute(safeArgs, { userId, traceId, ...executionContext });
+            const durationMs = Date.now() - startedAt;
             
             if (workspaceRoot) {
                 ToolLogger.log(workspaceRoot, {
@@ -298,7 +300,8 @@ export class ToolManager {
                     toolName: resolvedToolName,
                     args: safeArgs,
                     result,
-                    traceId
+                    traceId,
+                    durationMs,
                 });
             }
             
@@ -310,7 +313,8 @@ export class ToolManager {
                     toolName: resolvedToolName,
                     args: safeArgs,
                     error: error.message,
-                    traceId
+                    traceId,
+                    durationMs: Date.now() - startedAt,
                 });
             }
             throw error;

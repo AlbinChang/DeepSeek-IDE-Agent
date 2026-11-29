@@ -429,6 +429,54 @@ export class AgentService extends EventEmitter {
             }
         });
 
+        console.log('[AgentService] Registering search_in_files...');
+        this.toolManager.registerTool({
+            name: 'search_in_files',
+            description: '按内容搜索工作区文本文件（找代码/文案优先用它，别用 Select-String/Get-Content 管道）：自动跳过二进制与依赖目录、识别 GBK/UTF-8，返回 路径:行号: 文本。',
+            parameters: {
+                type: 'object',
+                properties: {
+                    query: { type: 'string', description: '要搜索的文本；regex:true 时按正则解释' },
+                    path: { type: 'string', description: '搜索根目录，默认 "."' },
+                    glob: { type: 'string', description: '文件名过滤，如 *.md / **/*.ts' },
+                    regex: { type: 'boolean', description: '把 query 当正则（默认 false=字面匹配）' },
+                    caseSensitive: { type: 'boolean', description: '区分大小写（默认 false）' },
+                    maxResults: { type: 'number', description: '最多返回条数，默认 100，上限 400' },
+                    contextLines: { type: 'number', description: '每处匹配附带的上下文行数 0-5，默认 0' },
+                },
+                required: ['query']
+            },
+            execute: async (params, context) => {
+                const root = this.resolveWorkspaceRootFromContext(context);
+                if (!root) throw new Error('Workspace not initialized');
+                const result = await FileTools.searchInFiles(root, {
+                    query: params.query,
+                    path: params.path,
+                    glob: params.glob,
+                    regex: params.regex === true,
+                    caseSensitive: params.caseSensitive === true,
+                    maxResults: params.maxResults,
+                    contextLines: params.contextLines,
+                });
+                if (result.status === 'error') {
+                    throw new Error(result.message || result.error || 'search_in_files failed');
+                }
+                // 【Token 优化】扁平化为纯文本，与 read_file/list_files 一致
+                // eslint-disable-next-line @typescript-eslint/no-explicit-any -- 已通过 status 守卫
+                const ok = result as any;
+                const matches: { path: string; line: number; text: string; isMatch: boolean }[] = ok.matches ?? [];
+                const header = `[search_in_files] query=${ok.query} files=${ok.matchedFiles} matches=${matches.length}`
+                    + ` scanned=${ok.scannedFiles}${ok.truncated ? ' (已达结果/扫描上限，缩小 path/glob 或调大 maxResults)' : ''}`;
+                if (!matches.length) {
+                    return `${header}\n未找到匹配：默认不区分大小写（区分请传 caseSensitive:true）；跨行内容用 contextLines，正则用 regex:true；确认路径可用 list_files。`;
+                }
+                const body = matches
+                    .map((m) => `${m.path}${m.isMatch ? ':' : '-'}${m.line}${m.isMatch ? ':' : '-'} ${m.text}`)
+                    .join('\n');
+                return `${header}\n${body}`;
+            }
+        });
+
         console.log('[AgentService] Registering delete_path...');
         this.toolManager.registerTool({
             name: 'delete_path',
@@ -621,7 +669,7 @@ export class AgentService extends EventEmitter {
         console.log('[AgentService] Registering run_powershell_command...');
         this.toolManager.registerTool({
             name: 'run_powershell_command',
-            description: '在工作区根目录执行 PowerShell（无需 cd）；输出自动识别 UTF-8/GBK。读文本优先 read_file；PS 5.1 的 Get-Content 读中文需 -Encoding Default/UTF8。多行 python/JS 先落盘，内联 -c 会被 shell 破坏。',
+            description: '执行 PowerShell；编码自动识别、清理 PS 错误样板。读文本 read_file，找内容 search_in_files。PS 5.1：-Encoding UTF8 写 BOM（写 JSON 用 write_file）；内联 -c/-e 的引号/花括号会被吞，先落盘 .py/.mjs。',
             parameters: {
                 type: 'object',
                 properties: {
@@ -1219,7 +1267,8 @@ export class AgentService extends EventEmitter {
             `- run_powershell_command：${envInfo.powershellAvailable ? `✅ 可用（${envInfo.powershellVersion}）` : '❌ 不可用，禁止调用'}。跨平台；Windows 调 powershell.exe，Linux/macOS 调 pwsh。command 直接写原生命令体；PS 5.1 无 &&，多命令用分号。`,
             `- run_cmd_command：${envInfo.cmdAvailable ? `✅ 可用（${envInfo.cmdVersion}）` : '❌ 不可用，禁止调用'}。仅限 Windows，仅在用户明确要求或只能 cmd.exe 时使用。`,
             '- timeout 毫秒：简单命令 30000，构建/测试 120000~300000，装依赖 600000。完整输出写入 `.command/output.txt`，返回被截断时用 `read_file` 读全文。',
-            '- 查文件优先 `read_file` 分段，不重叠回读已读区间；编辑后只读变更附近。终端只输出摘要：`Get-Content -TotalCount/-Tail`、`Select-String ... | Select-Object -First N`、`git diff --stat`。',
+            '- 查文件优先 `read_file` 分段，不重叠回读已读区间；编辑后只读变更附近。查内容优先 `search_in_files`（比 Select-String 省：自动跳过依赖/二进制、识别编码、直接给行号）。仍用终端时只输出摘要：`Get-Content -TotalCount/-Tail`、`Select-String ... | Select-Object -First N`、`git diff --stat`。',
+            '- PS 5.1 陷阱：`Set-Content/Out-File -Encoding UTF8` 会写入 BOM（临时 JSON 一律用 `write_file`）；内联 `node -e`/`python -c` 里的双引号会被吞，跨行或含引号的代码先落盘成 `.mjs`/`.py` 再执行。',
         ].join('\n');
 
         const processSafetyGuard = ProcessSafetyGuard.getInstance();
@@ -1336,7 +1385,7 @@ export class AgentService extends EventEmitter {
             '1. 所有行为与工具调用必须服务【当前意图】，严防意图漂移；【当前意图】模糊或涉及连续操作时参考 assistant 消息补全上下文，但不要被旧任务带偏。',
             '2. `list_todos` 是纯只读真值（SSOT），无必填参数，传 `{}` 即取全量；新建任务用 `append_todo`，改状态用 `update_todo`。状态/ID 不确定、历史被裁剪或用户询问时先 `list_todos`；与【当前意图】冲突时以【当前意图】为准。仅顶层 Agent 可操作。',
             '3. **【终态门禁】最终答复前**：调 `list_todos` → 把 `not-started`/`in-progress` 项置为 `completed`/`failed` → 全部终态才可答复；仍有可推进任务时禁止强行终态。',
-            '4. **【完成声明凭证】每条「已完成/已加入/已修改/已提交」都必须有本轮真实工具调用支撑**；用户点名的目标（文件名、条目名、键名）必须先用 `read_file` 回读（或 `run_powershell_command` 中的 `Select-String` 检索）确认它确实存在且内容正确，才可宣称完成。没做或失败就写「未完成：<原因>」，禁止用完成措辞掩盖。系统会对最终答复做凭证核验，无凭证的声明会被退回重答并在答复末尾附加核验提示。',
+            '4. **【完成声明凭证】每条「已完成/已加入/已修改/已提交」都必须有本轮真实工具调用支撑**；用户点名的目标（文件名、条目名、键名）必须先用 `read_file` 回读（或用 `search_in_files` 检索）确认它确实存在且内容正确，才可宣称完成。没做或失败就写「未完成：<原因>」，禁止用完成措辞掩盖。系统会对最终答复做凭证核验，无凭证的声明会被退回重答并在答复末尾附加核验提示。',
             '5. **【记忆反思】终态确认后**：失败模式→`append_never_mistake_rule`；用户偏好或项目知识→`upsert_user_preference`（项目知识 type=`project`、source=`inferred`）；冲突→先取旧 ID 再用 `conflictIds` 淘汰。仅记录复用≥2次/曾因此走弯路/有指导价值/用户要求记住者。'
         ].join('\n');
 

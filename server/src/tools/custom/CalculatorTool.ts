@@ -91,6 +91,25 @@ function buildFuncNotCalledHint(funcs: FuncDeclInfo[]): string {
     return `脚本定义了函数 ${names}，但未调用任何函数因此无返回值。`;
 }
 
+/**
+ * 把「沙箱不支持的 Node 能力」翻译成可执行的下一步。
+ * 真实日志：agent 连续两次在 calculate 里写 require/await import，只拿到 `require is not defined`，
+ * 第三次才改走 run_powershell_command——报错本身没有教它怎么改。
+ */
+export function buildSandboxErrorHint(message: string): string {
+    if (/require is not defined|module is not defined|exports is not defined/i.test(message)) {
+        return '（沙箱刻意不暴露 require/module/fs/process：需要读写文件或跑 Node 脚本，请改用 run_powershell_command，'
+            + '或先用 write_file 落盘 .mjs 再执行；纯计算直接把数据写进脚本或用 variables 传参。）';
+    }
+    if (/await is only valid|Cannot use import statement|import is not defined|Unexpected token 'export'/i.test(message)) {
+        return '（沙箱只跑同步脚本，不支持 import / 顶层 await：需要 Node API 时把脚本用 write_file 落盘成 .mjs，再用 run_powershell_command 执行 node。）';
+    }
+    if (/process is not defined/i.test(message)) {
+        return '（沙箱无 process/env：需要环境变量或子进程能力请用 run_powershell_command。）';
+    }
+    return '';
+}
+
 // ─── 沙箱构造 ────────────────────────────────────────────
 
 /**
@@ -446,7 +465,7 @@ export const CalculatorTool: ToolDefinition = {
             return {
                 error: isTimeout
                     ? `脚本执行超时（${effectiveTimeout}ms），请优化脚本逻辑或增大 timeout 参数（最大 ${MAX_TIMEOUT_MS}ms）。`
-                    : `脚本执行失败: ${e.message}`,
+                    : `脚本执行失败: ${e.message}${buildSandboxErrorHint(String(e.message || ''))}`,
                 status: 'error',
                 mode: 'js-script',
                 logs: logs.length > 0 ? logs : undefined,

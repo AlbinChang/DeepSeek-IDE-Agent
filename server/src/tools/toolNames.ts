@@ -10,6 +10,7 @@ export const LEGACY_TOOL_ALIASES: Readonly<Record<string, string>> = Object.free
     file_replace: 'replace_in_file',
     file_replace_all: 'replace_all_in_file',
     file_insert: 'insert_in_file',
+    search_files: 'search_in_files',
     kg_attr_define: 'kg_define_attr',
     kg_attr_list: 'kg_list_attrs',
     kg_attr_delete: 'kg_delete_attr',

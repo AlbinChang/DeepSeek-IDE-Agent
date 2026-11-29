@@ -5,8 +5,10 @@ import {
     SystemTools,
     buildEncodingHint,
     buildFailureHints,
+    buildPowerShellWriteHint,
     decodeCommandOutput,
     findDestructiveCommand,
+    stripPowerShellErrorRecords,
     terminatePosixCommandGroup,
 } from '@/tools/SystemTools.js';
 import { ProcessSafetyGuard } from '@/services/ProcessSafetyGuard.js';
@@ -82,6 +84,105 @@ describe('SystemTools failure hints', () => {
             'json.decoder.JSONDecodeError: Unexpected UTF-8 BOM (decode using utf-8-sig)',
         );
         expect(hint).toContain('utf-8-sig');
+    });
+
+    it('node 读到 BOM 时给「写文件用 write_file / UTF8Encoding(false)」，不再甩给脚本块', () => {
+        // 真实日志（2026-11-29）：PS 5.1 `Set-Content -Encoding UTF8` 写 JSON → node 报 Unexpected token '\uFEFF'，
+        // 旧逻辑只认 python 文案，落进 `{ } 被当脚本块` 分支，agent 连改 4 次都没修好。
+        const hint = buildFailureHints(
+            "'{\"slug\":\"demo\"}' | Set-Content -Encoding UTF8 .temp/job.json; node make-gif.mjs --job .temp/job.json",
+            'EXIT=3',
+            "场景 JSON 解析失败：Unexpected token '\uFEFF', \"\uFEFF{\"animati\"... is not valid JSON",
+        );
+        expect(hint).toContain('BOM');
+        expect(hint).toContain('write_file');
+        expect(hint).toContain('UTF8Encoding($false)');
+        expect(hint).not.toContain('脚本块');
+    });
+
+    it('内联脚本双引号被 PS 5.1 吞掉时给 \\" 或落盘建议', () => {
+        // 真实日志：node -e 'const fs=require("fs")…' → node 实际收到 require(fs) → Expression expected
+        const hint = buildFailureHints(
+            'node -e \'const fs=require("fs");console.log("jobs written")\'',
+            '',
+            "[eval]:1\nconst fs=require(fs);const d=.temp/x/;\n                             ^\nExpression expected\nSyntaxError: Unexpected token '.'",
+        );
+        expect(hint).toContain('双引号');
+        expect(hint).toContain('.mjs');
+        expect(hint).toContain('\\"');
+    });
+
+    it('PowerShell 自己跑重活超时时不甩 GUI 提示', () => {
+        const hint = buildFailureHints(
+            '$b=[System.IO.File]::ReadAllBytes("a.png"); while($i -lt $b.Length){ $len=($b[$i] -shl 24); $i += 12 }',
+            'acTL num_frames=102',
+            '[Error] Command timed out after 60000ms',
+        );
+        expect(hint).toContain('PowerShell 自身');
+        expect(hint).not.toContain('GUI');
+    });
+
+    it('非 git 仓库时提示 git init 而不是继续重试', () => {
+        const hint = buildFailureHints(
+            'git status --short --branch',
+            '',
+            'git : fatal: not a git repository (or any of the parent directories): .git',
+        );
+        expect(hint).toContain('不是 git 仓库');
+        expect(hint).toContain('git init');
+    });
+});
+
+describe('PowerShell 错误记录清理', () => {
+    it('删掉 At line / + ~~~ / CategoryInfo 样板并保留真实输出', () => {
+        const raw = [
+            '{"out":"x.json","objects":27}',
+            'node : [gen] 冒泡排序 · 时长 12.16s · fps 20',
+            'At line:1 char:1',
+            '+ node .workflow/tools/gen-sort-scene.mjs --mode demo --values "1,2,3,4 ...',
+            '+ ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~',
+            '    + CategoryInfo          : NotSpecified: ([gen] 冒泡排序 · 时长... · 比较 11 · 交换 0:String) [], RemoteException',
+            '    + FullyQualifiedErrorId : NativeCommandError',
+            ' ',
+            '=== camera & text bands ===',
+        ].join('\r\n');
+        const cleaned = stripPowerShellErrorRecords(raw);
+        expect(cleaned).toContain('{"out":"x.json","objects":27}');
+        expect(cleaned).toContain('=== camera & text bands ===');
+        expect(cleaned).not.toContain('At line:1');
+        expect(cleaned).not.toContain('CategoryInfo');
+        expect(cleaned).not.toContain('FullyQualifiedErrorId');
+        expect(cleaned).not.toContain('~~~');
+        // `prog : message` 是原生命令真正的 stderr，必须保留
+        expect(cleaned).toContain('node : [gen]');
+    });
+
+    it('没有 At line 时原样返回，不动正常输出', () => {
+        const raw = 'plain\noutput';
+        expect(stripPowerShellErrorRecords(raw)).toBe(raw);
+    });
+});
+
+describe('PS 5.1 写文件的 BOM 预检', () => {
+    const originalPlatform = process.platform;
+    const setPlatform = (value: NodeJS.Platform) => {
+        Object.defineProperty(process, 'platform', { value, configurable: true });
+    };
+
+    afterAll(() => setPlatform(originalPlatform));
+
+    it('win32 + Set-Content -Encoding UTF8 写 json 时提前警告 BOM', () => {
+        setPlatform('win32');
+        expect(buildPowerShellWriteHint("'{}' | Set-Content -Encoding UTF8 .temp/job.json", 'powershell')).toContain('BOM');
+    });
+
+    it('非 win32、cmd、以及写纯文本日志时不打扰', () => {
+        setPlatform('linux');
+        expect(buildPowerShellWriteHint("'{}' | Set-Content -Encoding UTF8 .temp/job.json", 'powershell')).toBe('');
+        setPlatform('win32');
+        expect(buildPowerShellWriteHint("'{}' | Set-Content -Encoding UTF8 .temp/job.json", 'cmd')).toBe('');
+        expect(buildPowerShellWriteHint("'x' | Set-Content -Encoding UTF8 out.log", 'powershell')).toBe('');
+        expect(buildPowerShellWriteHint("'x' | Set-Content -Encoding Default out.json", 'powershell')).toBe('');
     });
 });
 
