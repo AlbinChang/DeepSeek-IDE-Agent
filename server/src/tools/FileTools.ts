@@ -13,6 +13,19 @@ import { sanitizeLoneSurrogates } from '@/utils/UnicodeUtils.js';
 const EDIT_PREVIEW_MAX_CHARS = 480;
 const EDIT_PREVIEW_LINE_MAX_CHARS = 180;
 
+/**
+ * Office 容器格式（zip + XML）。read_file 只能读出乱码，write_file 写入纯文本会
+ * 直接破坏包结构，因此统一重定向到 office_* 工具（OfficeCLI 内核）。
+ */
+const OFFICE_CONTAINER_EXTENSIONS = new Set(['.docx', '.docm', '.xlsx', '.xlsm', '.pptx', '.pptm']);
+
+const isOfficeContainer = (filePath: string): boolean =>
+    OFFICE_CONTAINER_EXTENSIONS.has(path.extname(filePath).toLowerCase());
+
+const officeDocumentHint = (target: string): string =>
+    `"${target}" 是 Office 容器文档。读取用 office_read（mode=outline/text/element/issues），`
+    + '新建/修改用 office_edit（create + operations / merge），校验用 office_validate。';
+
 const clipPreviewLine = (line: string): string => (
     line.length > EDIT_PREVIEW_LINE_MAX_CHARS
         ? `${line.slice(0, EDIT_PREVIEW_LINE_MAX_CHARS)}…`
@@ -332,6 +345,14 @@ export class FileTools {
         try {
             const readFileConfig = globalConfig.readFile;
 
+            if (isOfficeContainer(fullPath)) {
+                return {
+                    status: 'error',
+                    error: 'OFFICE_DOCUMENT',
+                    message: officeDocumentHint(unsafePath) + '（read_file 读 Office 二进制只会得到乱码）',
+                };
+            }
+
             // 整文件体积守卫：仅在用户未指定分段参数时生效
             // 当用户显式传入 startLine 或 lineCount 时，说明已在进行分段读取，
             // 跳过整体文件体积检查（后续仍有行数上限 + 内容大小上限作为安全兜底）
@@ -493,6 +514,14 @@ export class FileTools {
         }
 
         FileTools.assertSystemStateWritable(fullPath, workspaceRoot, 'write_file');
+
+        if (isOfficeContainer(fullPath)) {
+            return {
+                status: 'error',
+                error: 'OFFICE_DOCUMENT_WRITE_REJECTED',
+                message: officeDocumentHint(unsafePath) + '（write_file 写纯文本会生成损坏的 Office 文件）',
+            };
+        }
         // 孤立 UTF-16 代理码元无法编码成合法文本：先修复再落盘，
         // 避免文件与工具回显（contextSnapshot）不一致，或污染模型的后续请求。
         content = sanitizeLoneSurrogates(content);
@@ -631,7 +660,9 @@ export class FileTools {
                     status: 'error', 
                     path: unsafePath, 
                     error: 'BINARY_FILE_DETECTED',
-                    message: '拒绝执行：检测到目标文件可能是二进制文件，禁止精修操作。' 
+                    message: isOfficeContainer(fullPath)
+                        ? officeDocumentHint(unsafePath) + '（文本编辑工具会破坏 Office 容器）'
+                        : '拒绝执行：检测到目标文件可能是二进制文件，禁止精修操作。' 
                 };
             }
 
@@ -795,7 +826,9 @@ export class FileTools {
                     status: 'error',
                     path: unsafePath,
                     error: 'BINARY_FILE_DETECTED',
-                    message: '拒绝执行：检测到目标文件可能是二进制文件。'
+                    message: isOfficeContainer(fullPath)
+                        ? officeDocumentHint(unsafePath) + '（文本编辑工具会破坏 Office 容器）'
+                        : '拒绝执行：检测到目标文件可能是二进制文件。'
                 };
             }
 
@@ -997,7 +1030,9 @@ export class FileTools {
                     status: 'error',
                     path: fullPath,
                     error: 'BINARY_FILE_DETECTED',
-                    message: '拒绝执行：检测到目标文件可能是二进制文件。'
+                    message: isOfficeContainer(fullPath)
+                        ? officeDocumentHint(unsafePath) + '（文本编辑工具会破坏 Office 容器）'
+                        : '拒绝执行：检测到目标文件可能是二进制文件。'
                 };
             }
 

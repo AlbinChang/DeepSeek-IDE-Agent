@@ -11,13 +11,25 @@ export const SCENE3D_MAX_OBJECTS = 400;
 export const SCENE3D_MAX_LIGHTS = 16;
 export const SCENE3D_MAX_DEPTH = 8;
 export const SCENE3D_MAX_SPEC_BYTES = 256 * 1024;
+export const SCENE3D_MAX_BARS = 256;
+export const SCENE3D_MAX_GRAPH_NODES = 128;
+export const SCENE3D_MAX_TRACKS = 512;
+export const SCENE3D_MAX_DURATION = 600;
 
 export const SCENE3D_OBJECT_TYPES = [
     'box', 'sphere', 'cylinder', 'cone', 'torus', 'torusKnot',
-    'plane', 'ring', 'capsule', 'model', 'group',
+    'plane', 'ring', 'capsule', 'text', 'line', 'bars', 'graph', 'model', 'group',
 ] as const;
 
 export const SCENE3D_LIGHT_TYPES = ['ambient', 'directional', 'point', 'spot'] as const;
+
+/** 时间轴可动画的属性；`position.x` 这类分量写法由 parseTrackProperty 解析 */
+export const SCENE3D_TRACK_PROPERTIES = [
+    'position', 'rotation', 'scale', 'color', 'opacity', 'emissive', 'emissiveIntensity', 'text',
+] as const;
+
+export const SCENE3D_TRACK_AXES = ['x', 'y', 'z'] as const;
+export const SCENE3D_EASES = ['linear', 'in', 'out', 'inOut', 'step'] as const;
 
 export type Scene3dVec3 = [number, number, number];
 
@@ -35,13 +47,25 @@ export interface Scene3dValidation {
     warnings: Scene3dIssue[];
     summary: string;
     estimatedTriangles: number;
+    animation?: {
+        duration: number;
+        fps: number;
+        loop: boolean;
+        tracks: number;
+        presets: number;
+    } | null;
 }
 
 const OBJECT_KEYS = new Set([
     'type', 'name', 'position', 'rotation', 'scale', 'material', 'castShadow', 'receiveShadow',
     'size', 'radius', 'radiusTop', 'radiusBottom', 'height', 'width', 'innerRadius', 'outerRadius',
     'tube', 'length', 'arc', 'p', 'q', 'widthSegments', 'heightSegments', 'radialSegments',
-    'tubularSegments', 'thetaSegments', 'capSegments', 'openEnded', 'src', 'children',
+    'tubularSegments', 'thetaSegments', 'capSegments', 'openEnded', 'src', 'children', 'animate',
+    'text', 'align', 'background', 'billboard', 'padding',
+    'points', 'closed',
+    'values', 'barWidth', 'gap', 'maxHeight', 'axis', 'highlight', 'highlightColor', 'labels',
+    'labelSize', 'labelColor',
+    'nodes', 'edges', 'edgeColor', 'edgeWidth', 'nodeColor',
 ]);
 
 const MATERIAL_KEYS = new Set([
@@ -49,16 +73,28 @@ const MATERIAL_KEYS = new Set([
     'transparent', 'wireframe', 'flatShading', 'side', 'map',
 ]);
 
+/** text 允许直接写 color/opacity（标签自身的文字颜色与透明度），其它类型必须走 material */
+const TEXT_OBJECT_KEYS = new Set(['color', 'opacity']);
+
 const LIGHT_KEYS = new Set([
     'type', 'color', 'intensity', 'position', 'target', 'castShadow', 'distance', 'angle', 'penumbra',
 ]);
 
 const TOP_LEVEL_KEYS = new Set([
-    'schema', 'name', 'description', 'background', 'camera', 'render', 'lights', 'objects',
+    'schema', 'name', 'description', 'background', 'camera', 'render', 'lights', 'objects', 'animation',
 ]);
 
 const POSITIVE_FIELDS = ['radius', 'radiusTop', 'radiusBottom', 'height', 'width', 'innerRadius', 'outerRadius', 'tube', 'length'];
 const INTEGER_FIELDS = ['widthSegments', 'heightSegments', 'radialSegments', 'tubularSegments', 'thetaSegments', 'capSegments'];
+
+const COLOR_PATTERN = /^(#[0-9a-fA-F]{3,8}|[a-zA-Z]+)$/;
+
+export interface Scene3dTrackProperty {
+    /** 目标属性名 */
+    property: string;
+    /** 分量下标（position.x → 0），无分量时为 undefined */
+    axis?: 0 | 1 | 2;
+}
 
 function isRecord(value: unknown): value is Record<string, any> {
     return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -107,9 +143,13 @@ function checkVec3(errors: Scene3dIssue[], path: string, value: unknown, max = 1
 
 function checkColor(errors: Scene3dIssue[], path: string, value: unknown) {
     if (value === undefined) return;
-    if (typeof value !== 'string' || !/^(#[0-9a-fA-F]{3,8}|[a-zA-Z]+)$/.test(value.trim())) {
+    if (typeof value !== 'string' || !COLOR_PATTERN.test(value.trim())) {
         pushIssue(errors, 'error', path, '颜色应为 #rrggbb / #rgb 或标准色名', '如 "#4f9cff"');
     }
+}
+
+function isColorValue(value: unknown): value is string {
+    return typeof value === 'string' && COLOR_PATTERN.test(value.trim());
 }
 
 function checkString(errors: Scene3dIssue[], path: string, value: unknown, max = 1024) {
@@ -132,6 +172,24 @@ export function estimateObjectTriangles(object: Record<string, any>): number {
         case 'plane': return Math.max(2, Math.round(n(object.widthSegments, 1) * n(object.heightSegments, 1) * 2));
         case 'ring': return Math.round(n(object.thetaSegments, 48) * 2);
         case 'capsule': return Math.round(n(object.radialSegments, 20) * (n(object.capSegments, 8) * 2 + 1) * 2);
+        case 'text': return 2;
+        case 'line': {
+            const points = Array.isArray(object.points) ? object.points.length : 0;
+            const tube = n(object.width, 0);
+            return tube > 0 ? Math.max(16, points * 8) * 16 : 0;
+        }
+        case 'bars': {
+            const count = Array.isArray(object.values) ? object.values.length : 0;
+            const withLabels = object.labels === true ? count * 2 : 0;
+            return count * 12 + withLabels;
+        }
+        case 'graph': {
+            const nodes = Array.isArray(object.nodes) ? object.nodes.length : 0;
+            const edges = Array.isArray(object.edges) ? object.edges.length : 0;
+            const nodeTris = Math.round(n(object.widthSegments, 20) * n(object.heightSegments, 14) * 2);
+            const labelTris = object.labels === false ? 0 : nodes * 2;
+            return nodes * nodeTris + edges * 96 + labelTris;
+        }
         case 'group': return (Array.isArray(object.children) ? object.children : [])
             .reduce((sum: number, child: any) => sum + (isRecord(child) ? estimateObjectTriangles(child) : 0), 0);
         default: return 0;
@@ -159,6 +217,163 @@ function validateMaterial(errors: Scene3dIssue[], warnings: Scene3dIssue[], path
     if (material.map !== undefined) checkString(errors, `${path}.map`, material.map);
 }
 
+function validateTextObject(errors: Scene3dIssue[], path: string, object: Record<string, any>) {
+    checkString(errors, `${path}.text`, object.text, 500);
+    checkNumber(errors, `${path}.size`, object.size, { min: 0.01, max: 100, optional: true });
+    checkNumber(errors, `${path}.opacity`, object.opacity, { min: 0, max: 1, optional: true });
+    checkNumber(errors, `${path}.padding`, object.padding, { min: 0, max: 64, optional: true });
+    checkColor(errors, `${path}.color`, object.color);
+    checkColor(errors, `${path}.background`, object.background);
+    if (object.align !== undefined && !['left', 'center', 'right'].includes(object.align)) {
+        pushIssue(errors, 'error', `${path}.align`, '应为 left | center | right');
+    }
+    if (object.billboard !== undefined && typeof object.billboard !== 'boolean') {
+        pushIssue(errors, 'error', `${path}.billboard`, '应为布尔值');
+    }
+}
+
+function validateLineObject(errors: Scene3dIssue[], path: string, object: Record<string, any>) {
+    if (!Array.isArray(object.points) || object.points.length < 2) {
+        pushIssue(errors, 'error', `${path}.points`, 'line 需要至少 2 个 [x,y,z] 点', '如 "points": [[0,0,0],[1,1,0]]');
+        return;
+    }
+    if (object.points.length > 512) {
+        pushIssue(errors, 'error', `${path}.points`, '点数量不能超过 512');
+    }
+    object.points.forEach((point: unknown, index: number) => checkVec3(errors, `${path}.points[${index}]`, point));
+    checkNumber(errors, `${path}.width`, object.width, { min: 0, max: 10, optional: true });
+    if (object.closed !== undefined && typeof object.closed !== 'boolean') {
+        pushIssue(errors, 'error', `${path}.closed`, '应为布尔值');
+    }
+}
+
+function validateBarsObject(errors: Scene3dIssue[], path: string, object: Record<string, any>) {
+    const values = object.values;
+    if (!Array.isArray(values) || values.length === 0) {
+        pushIssue(errors, 'error', `${path}.values`, 'bars 需要非空数值数组', '如 "values": [5, 2, 9, 1]');
+        return;
+    }
+    if (values.length > SCENE3D_MAX_BARS) {
+        pushIssue(errors, 'error', `${path}.values`, `最多 ${SCENE3D_MAX_BARS} 根柱子`);
+        return;
+    }
+    values.forEach((value: unknown, index: number) => {
+        if (!isFiniteNumber(value)) pushIssue(errors, 'error', `${path}.values[${index}]`, `应为有限数值，实际为 ${JSON.stringify(value)}`);
+    });
+    checkNumber(errors, `${path}.barWidth`, object.barWidth, { min: 0.001, max: 100, optional: true });
+    checkNumber(errors, `${path}.gap`, object.gap, { min: 0, max: 100, optional: true });
+    checkNumber(errors, `${path}.maxHeight`, object.maxHeight, { min: 0.001, max: 1000, optional: true });
+    checkNumber(errors, `${path}.labelSize`, object.labelSize, { min: 0.01, max: 10, optional: true });
+    checkColor(errors, `${path}.highlightColor`, object.highlightColor);
+    checkColor(errors, `${path}.labelColor`, object.labelColor);
+    if (object.axis !== undefined && !['x', 'z'].includes(object.axis)) {
+        pushIssue(errors, 'error', `${path}.axis`, '应为 x | z');
+    }
+    if (object.highlight !== undefined) {
+        if (!Array.isArray(object.highlight)) {
+            pushIssue(errors, 'error', `${path}.highlight`, '应为下标数组，如 [0, 2]');
+        } else {
+            for (const index of object.highlight) {
+                if (!isFiniteNumber(index) || !Number.isInteger(index) || index < 0 || index >= values.length) {
+                    pushIssue(errors, 'error', `${path}.highlight`, `下标 ${JSON.stringify(index)} 超出 values 范围 0..${values.length - 1}`);
+                }
+            }
+        }
+    }
+}
+
+function validateGraphObject(errors: Scene3dIssue[], path: string, object: Record<string, any>) {
+    const nodes = object.nodes;
+    if (!Array.isArray(nodes) || nodes.length === 0) {
+        pushIssue(errors, 'error', `${path}.nodes`, 'graph 需要非空 nodes 数组');
+        return;
+    }
+    if (nodes.length > SCENE3D_MAX_GRAPH_NODES) {
+        pushIssue(errors, 'error', `${path}.nodes`, `最多 ${SCENE3D_MAX_GRAPH_NODES} 个节点`);
+        return;
+    }
+    const ids = new Set<string>();
+    nodes.forEach((node: unknown, index: number) => {
+        const nodePath = `${path}.nodes[${index}]`;
+        if (!isRecord(node)) {
+            pushIssue(errors, 'error', nodePath, '应为对象');
+            return;
+        }
+        checkVec3(errors, `${nodePath}.position`, node.position);
+        checkNumber(errors, `${nodePath}.radius`, node.radius, { min: 0.001, max: 100, optional: true });
+        checkColor(errors, `${nodePath}.color`, node.color);
+        if (node.label !== undefined && typeof node.label !== 'string') pushIssue(errors, 'error', `${nodePath}.label`, '应为字符串');
+        if (node.id !== undefined) {
+            if (typeof node.id !== 'string' || !node.id.trim()) {
+                pushIssue(errors, 'error', `${nodePath}.id`, '应为非空字符串');
+            } else if (ids.has(node.id)) {
+                pushIssue(errors, 'error', `${nodePath}.id`, `节点 id 重复：${node.id}`);
+            } else {
+                ids.add(node.id);
+            }
+        }
+    });
+    checkNumber(errors, `${path}.edgeWidth`, object.edgeWidth, { min: 0, max: 10, optional: true });
+    checkColor(errors, `${path}.edgeColor`, object.edgeColor);
+    checkColor(errors, `${path}.nodeColor`, object.nodeColor);
+    checkNumber(errors, `${path}.labelSize`, object.labelSize, { min: 0.01, max: 10, optional: true });
+    checkColor(errors, `${path}.labelColor`, object.labelColor);
+    if (object.edges === undefined) return;
+    if (!Array.isArray(object.edges)) {
+        pushIssue(errors, 'error', `${path}.edges`, '应为 [from, to] 数组的数组');
+        return;
+    }
+    object.edges.forEach((edge: unknown, index: number) => {
+        const edgePath = `${path}.edges[${index}]`;
+        if (!Array.isArray(edge) || edge.length !== 2) {
+            pushIssue(errors, 'error', edgePath, '应为 [from, to]（下标或节点 id）');
+            return;
+        }
+        const resolve = (endpoint: unknown): boolean => {
+            if (isFiniteNumber(endpoint) && Number.isInteger(endpoint)) return endpoint >= 0 && endpoint < nodes.length;
+            if (typeof endpoint === 'string') return ids.has(endpoint) || (Number.isInteger(Number(endpoint)) && Number(endpoint) >= 0 && Number(endpoint) < nodes.length);
+            return false;
+        };
+        if (!resolve(edge[0]) || !resolve(edge[1])) {
+            pushIssue(errors, 'error', edgePath, '边端点不存在（用节点下标或 nodes[].id）');
+        }
+    });
+}
+
+function validateMotion(errors: Scene3dIssue[], warnings: Scene3dIssue[], path: string, motion: unknown) {
+    if (motion === undefined) return;
+    if (!isRecord(motion)) {
+        pushIssue(errors, 'error', path, 'animate 应为对象');
+        return;
+    }
+    const known = new Set(['spin', 'bob', 'pulse']);
+    for (const key of Object.keys(motion)) {
+        if (!known.has(key)) pushIssue(warnings, 'warning', `${path}.${key}`, '未知动画预设（渲染时会被忽略）');
+    }
+    if (motion.spin !== undefined) {
+        if (isFiniteNumber(motion.spin)) {
+            if (Math.abs(motion.spin) > 3600) pushIssue(errors, 'error', `${path}.spin`, '转速绝对值不能超过 3600 度/秒');
+        } else if (isRecord(motion.spin)) {
+            if (!['x', 'y', 'z'].includes(motion.spin.axis ?? 'y')) {
+                pushIssue(errors, 'error', `${path}.spin.axis`, '应为 x | y | z');
+            }
+            checkNumber(errors, `${path}.spin.speed`, motion.spin.speed, { min: -3600, max: 3600 });
+        } else {
+            pushIssue(errors, 'error', `${path}.spin`, '应为数值（度/秒）或 { axis, speed }');
+        }
+    }
+    for (const key of ['bob', 'pulse'] as const) {
+        const preset = motion[key];
+        if (preset === undefined) continue;
+        if (!isRecord(preset)) {
+            pushIssue(errors, 'error', `${path}.${key}`, '应为 { amplitude, period }');
+            continue;
+        }
+        checkNumber(errors, `${path}.${key}.amplitude`, preset.amplitude, { min: 0, max: 100, optional: true });
+        checkNumber(errors, `${path}.${key}.period`, preset.period, { min: 0.05, max: 600, optional: true });
+    }
+}
+
 function validateObject(
     errors: Scene3dIssue[],
     warnings: Scene3dIssue[],
@@ -183,8 +398,10 @@ function validateObject(
         return 0;
     }
 
+    const extraKeys = type === 'text' ? TEXT_OBJECT_KEYS : null;
     for (const key of Object.keys(object)) {
-        if (!OBJECT_KEYS.has(key)) pushIssue(warnings, 'warning', `${path}.${key}`, '未知字段（渲染时会被忽略）');
+        if (OBJECT_KEYS.has(key) || extraKeys?.has(key)) continue;
+        pushIssue(warnings, 'warning', `${path}.${key}`, '未知字段（渲染时会被忽略）');
     }
 
     if (object.position !== undefined) checkVec3(errors, `${path}.position`, object.position);
@@ -217,6 +434,11 @@ function validateObject(
     if (type === 'box' && object.size !== undefined && !isFiniteNumber(object.size) && !isVec3(object.size)) {
         pushIssue(errors, 'error', `${path}.size`, '应为数值或 [x, y, z] 三元数组');
     }
+    if (type === 'text') validateTextObject(errors, path, object);
+    if (type === 'line') validateLineObject(errors, path, object);
+    if (type === 'bars') validateBarsObject(errors, path, object);
+    if (type === 'graph') validateGraphObject(errors, path, object);
+    validateMotion(errors, warnings, `${path}.animate`, object.animate);
     for (const field of POSITIVE_FIELDS) {
         if (object[field] !== undefined) checkNumber(errors, `${path}.${field}`, object[field], { min: 0 });
     }
@@ -258,6 +480,193 @@ export function collectScene3dRefs(spec: Record<string, any>): string[] {
     };
     for (const object of Array.isArray(spec?.objects) ? spec.objects : []) walk(object);
     return Array.from(refs);
+}
+
+/** 把 `position.x` 这类写法解析成属性 + 分量；非法写法返回 null */
+export function parseTrackProperty(property: unknown): Scene3dTrackProperty | null {
+    const raw = String(property ?? '').trim();
+    const [base, axis, ...rest] = raw.split('.');
+    if (rest.length > 0) return null;
+    if (!(SCENE3D_TRACK_PROPERTIES as readonly string[]).includes(base)) return null;
+    if (axis === undefined) return { property: base };
+    if (!(SCENE3D_TRACK_AXES as readonly string[]).includes(axis)) return null;
+    if (!['position', 'rotation', 'scale'].includes(base)) return null;
+    return { property: base, axis: SCENE3D_TRACK_AXES.indexOf(axis as 'x' | 'y' | 'z') as 0 | 1 | 2 };
+}
+
+/**
+ * 收集动画可以寻址的对象名：显式 name、bars/graph 生成的子对象名，以及 group 递归。
+ * 与运行时命名保持一致；校验器据此提示"target 未命中任何对象"。
+ */
+export function collectScene3dObjectNames(objects: unknown): Set<string> {
+    const names = new Set<string>();
+    const walk = (object: any) => {
+        if (!isRecord(object)) return;
+        const name = typeof object.name === 'string' && object.name.trim() ? object.name.trim() : '';
+        if (name) names.add(name);
+        if (object.type === 'bars' && Array.isArray(object.values)) {
+            const base = name || 'bars';
+            object.values.forEach((_: unknown, index: number) => names.add(`${base}[${index}]`));
+        }
+        if (object.type === 'graph' && Array.isArray(object.nodes)) {
+            object.nodes.forEach((node: any, index: number) => {
+                names.add(`node-${isRecord(node) && typeof node.id === 'string' && node.id.trim() ? node.id.trim() : index}`);
+            });
+            if (Array.isArray(object.edges)) {
+                object.edges.forEach((_: unknown, index: number) => names.add(`edge-${index}`));
+            }
+        }
+        if (Array.isArray(object.children)) object.children.forEach(walk);
+    };
+    for (const object of Array.isArray(objects) ? objects : []) walk(object);
+    return names;
+}
+
+function validateTrackValue(errors: Scene3dIssue[], path: string, property: Scene3dTrackProperty, value: unknown) {
+    if (property.property === 'color' || property.property === 'emissive') {
+        if (!isColorValue(value)) pushIssue(errors, 'error', path, '颜色关键帧应为 #rrggbb 或标准色名');
+        return;
+    }
+    if (property.property === 'text') {
+        if (typeof value !== 'string') pushIssue(errors, 'error', path, '文字关键帧应为字符串');
+        else if (value.length > 500) pushIssue(errors, 'error', path, '文字长度不能超过 500 字符');
+        return;
+    }
+    if (property.property === 'opacity') {
+        checkNumber(errors, path, value, { min: 0, max: 1 });
+        return;
+    }
+    if (property.property === 'emissiveIntensity') {
+        checkNumber(errors, path, value, { min: 0, max: 10 });
+        return;
+    }
+    if (property.axis !== undefined) {
+        checkNumber(errors, path, value, { min: -100_000, max: 100_000 });
+        return;
+    }
+    if (property.property === 'scale') {
+        if (isFiniteNumber(value)) {
+            if (value <= 0) pushIssue(errors, 'error', path, '缩放必须大于 0');
+        } else if (isVec3(value)) {
+            if (value.some((entry) => entry <= 0)) pushIssue(errors, 'error', path, '缩放分量必须大于 0');
+        } else {
+            pushIssue(errors, 'error', path, '应为数值或 [x, y, z] 三元数组');
+        }
+        return;
+    }
+    checkVec3(errors, path, value, 100_000);
+}
+
+function validateAnimation(
+    errors: Scene3dIssue[],
+    warnings: Scene3dIssue[],
+    animation: unknown,
+    objectNames: Set<string>,
+    objects: unknown,
+): Scene3dValidation['animation'] {
+    if (animation === undefined) return null;
+    if (!isRecord(animation)) {
+        pushIssue(errors, 'error', 'animation', '应为对象', '如 { "duration": 6, "tracks": [...] }');
+        return null;
+    }
+    const known = new Set(['duration', 'fps', 'loop', 'autoplay', 'tracks']);
+    for (const key of Object.keys(animation)) {
+        if (!known.has(key)) pushIssue(warnings, 'warning', `animation.${key}`, '未知字段（渲染时会被忽略）');
+    }
+    checkNumber(errors, 'animation.duration', animation.duration, { min: 0.05, max: SCENE3D_MAX_DURATION });
+    checkNumber(errors, 'animation.fps', animation.fps, { min: 1, max: 120, integer: true, optional: true });
+    for (const flag of ['loop', 'autoplay']) {
+        if (animation[flag] !== undefined && typeof animation[flag] !== 'boolean') {
+            pushIssue(errors, 'error', `animation.${flag}`, '应为布尔值');
+        }
+    }
+
+    const duration = isFiniteNumber(animation.duration) ? animation.duration : 0;
+    const tracks = animation.tracks;
+    let trackCount = 0;
+    if (tracks === undefined) {
+        pushIssue(warnings, 'warning', 'animation.tracks', '未声明 tracks；动画只会播放对象级 animate 预设');
+    } else if (!Array.isArray(tracks)) {
+        pushIssue(errors, 'error', 'animation.tracks', '应为数组');
+    } else {
+        if (tracks.length > SCENE3D_MAX_TRACKS) {
+            pushIssue(errors, 'error', 'animation.tracks', `最多 ${SCENE3D_MAX_TRACKS} 条轨道`);
+        }
+        tracks.slice(0, SCENE3D_MAX_TRACKS).forEach((track: unknown, index: number) => {
+            const trackPath = `animation.tracks[${index}]`;
+            if (!isRecord(track)) {
+                pushIssue(errors, 'error', trackPath, '应为对象');
+                return;
+            }
+            const target = typeof track.target === 'string' ? track.target.trim() : '';
+            if (!target) {
+                pushIssue(errors, 'error', `${trackPath}.target`, '需要对象 name（objects[].name 或 bars[i]/node-id）');
+            } else if (objectNames.size > 0 && !objectNames.has(target)) {
+                pushIssue(warnings, 'warning', `${trackPath}.target`, `未匹配到任何对象：${target}`, '给目标对象加 name，或核对生成名 bars[i] / node-<id>');
+            }
+            const property = parseTrackProperty(track.property);
+            if (!property) {
+                pushIssue(errors, 'error', `${trackPath}.property`, `应为 ${SCENE3D_TRACK_PROPERTIES.join(' | ')}（position/rotation/scale 可加 .x/.y/.z）`);
+            }
+            if (track.ease !== undefined && !(SCENE3D_EASES as readonly string[]).includes(String(track.ease))) {
+                pushIssue(errors, 'error', `${trackPath}.ease`, `应为 ${SCENE3D_EASES.join(' | ')}`);
+            }
+            if (track.mode !== undefined && !['absolute', 'offset'].includes(String(track.mode))) {
+                pushIssue(errors, 'error', `${trackPath}.mode`, '应为 absolute | offset');
+            }
+            const keys = track.keys;
+            if (!Array.isArray(keys) || keys.length === 0) {
+                pushIssue(errors, 'error', `${trackPath}.keys`, '需要非空 [time, value] 数组');
+                return;
+            }
+            if (keys.length > 2000) {
+                pushIssue(errors, 'error', `${trackPath}.keys`, '单条轨道最多 2000 个关键帧');
+                return;
+            }
+            let previous = -Infinity;
+            let last = 0;
+            keys.forEach((key: unknown, keyIndex: number) => {
+                const keyPath = `${trackPath}.keys[${keyIndex}]`;
+                if (!Array.isArray(key) || key.length !== 2) {
+                    pushIssue(errors, 'error', keyPath, '应为 [time, value]');
+                    return;
+                }
+                const [time, value] = key;
+                if (!isFiniteNumber(time) || time < 0) {
+                    pushIssue(errors, 'error', `${keyPath}[0]`, '时间应为 >= 0 的秒数');
+                } else {
+                    if (time < previous - 1e-9) pushIssue(errors, 'error', `${keyPath}[0]`, '时间必须递增');
+                    previous = time;
+                    last = time;
+                }
+                if (property) validateTrackValue(errors, `${keyPath}[1]`, property, value);
+            });
+            if (duration > 0 && last > duration + 1e-6) {
+                pushIssue(warnings, 'warning', trackPath, `最后关键帧 ${last}s 超出 duration ${duration}s，超出部分不会播放`, '增大 duration 或压缩时间轴');
+            }
+            trackCount += 1;
+        });
+    }
+
+    const presets = countMotionPresets(objects);
+    return {
+        duration: isFiniteNumber(animation.duration) ? animation.duration : 0,
+        fps: isFiniteNumber(animation.fps) ? animation.fps : 30,
+        loop: animation.loop === true,
+        tracks: trackCount,
+        presets,
+    };
+}
+
+function countMotionPresets(objects: unknown): number {
+    let count = 0;
+    const walk = (object: any) => {
+        if (!isRecord(object)) return;
+        if (isRecord(object.animate)) count += Object.keys(object.animate).length;
+        if (Array.isArray(object.children)) object.children.forEach(walk);
+    };
+    for (const object of Array.isArray(objects) ? objects : []) walk(object);
+    return count;
 }
 
 export function validateScene3dSpec(input: unknown): Scene3dValidation {
@@ -341,6 +750,9 @@ export function validateScene3dSpec(input: unknown): Scene3dValidation {
         estimatedTriangles += validateObject(errors, warnings, `objects[${index}]`, object, 1, stats);
     });
 
+    const objectNames = collectScene3dObjectNames(spec.objects);
+    const animation = validateAnimation(errors, warnings, spec.animation, objectNames, spec.objects);
+
     if (estimatedTriangles > 500_000) {
         pushIssue(warnings, 'warning', 'objects', `预估三角面 ${estimatedTriangles} 偏高，Web 端可能掉帧`, '降低分段数或改用模型');
     }
@@ -350,13 +762,17 @@ export function validateScene3dSpec(input: unknown): Scene3dValidation {
         pushIssue(errors, 'error', '(root)', `场景 JSON 超过 ${Math.round(SCENE3D_MAX_SPEC_BYTES / 1024)}KB 上限`);
     }
 
-    const summary = [
+    const summaryParts = [
         `objects=${stats.objects}`,
         `models=${stats.models}`,
         `groups=${stats.groups}`,
         `lights=${Array.isArray(spec.lights) ? spec.lights.length : 0}`,
         `estTris≈${estimatedTriangles}`,
-    ].join(' ');
+    ];
+    if (animation) {
+        summaryParts.push(`anim=${animation.duration}s@${animation.fps}fps tracks=${animation.tracks} modes=${animation.presets}`);
+    }
+    const summary = summaryParts.join(' ');
 
     return {
         ok: errors.length === 0,
@@ -365,6 +781,7 @@ export function validateScene3dSpec(input: unknown): Scene3dValidation {
         warnings,
         summary,
         estimatedTriangles,
+        animation,
     };
 }
 

@@ -18,6 +18,9 @@ import {
     type LLMRequestRecord,
 } from "@/services/LLMRequestJournal.js";
 import { LLMResponseLog } from "@/services/LLMResponseLog.js";
+import { OfficeCliService } from "@/services/OfficeCliService.js";
+import { mentionsOfficeTask } from "@/tools/OfficeTools.js";
+import { config as globalConfig } from "@/config/index.js";
 
 const getTS = () => getBeijingLogTimePrefix();
 
@@ -138,6 +141,14 @@ export class AgentChatComponent {
         } catch (browserErr) {
             console.warn(`${getTS()} [AgentChat] Failed to register Playwright MCP adapter:`, browserErr);
             // Playwright MCP 初始化失败不影响主流程
+        }
+
+        // 预热 OfficeCLI 二进制：命中 Office 任务时后台下载（约 33MB），
+        // 避免首次 office_* 调用把下载时间算进工具超时。
+        if (globalConfig.officeCli.enabled && globalConfig.officeCli.prewarm && mentionsOfficeTask(effectiveUserInstruct)) {
+            void OfficeCliService.getInstance().ensureInstalled()
+                .then((status) => console.log(`${getTS()} [AgentChat] officecli ready: v${status.version} (${status.source})`))
+                .catch((err) => console.warn(`${getTS()} [AgentChat] officecli prewarm skipped:`, err?.message ?? err));
         }
 
         // 打印完整工具清单，方便用户确认当前可用的工具集

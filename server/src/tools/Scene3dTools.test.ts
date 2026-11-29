@@ -180,4 +180,127 @@ describe('3D 工具集', () => {
         const png = await readFile(path.join(workspaceRoot, '.3d', 'renders', 'tri.png'));
         expect(png.subarray(0, 8).toString('hex')).toBe('89504e470d0a1a0a');
     }, 120_000);
+
+    it('render_3d_animation 拒绝无时间轴的场景与模型文件', async () => {
+        await tools.createScene({
+            name: 'static-scene',
+            render: false,
+            spec: { objects: [{ type: 'box', size: [1, 1, 1] }] },
+        });
+
+        await expect(tools.renderAnimation({ path: '.3d/scenes/static-scene.scene3d.json' }))
+            .rejects.toThrow(/animation/);
+        await expect(tools.renderAnimation({ path: '.3d/models/x.glb' }))
+            .rejects.toThrow(/scene3d\.json/);
+        await expect(tools.renderAnimation({}))
+            .rejects.toThrow(/path/);
+    });
+
+    it.skipIf(!RUN_RENDER)('render_3d_animation 导出 PNG 序列 + APNG，并回填 manifest', async () => {
+        await tools.createScene({
+            name: 'sort-demo',
+            render: false,
+            spec: {
+                background: '#0b0d12',
+                render: { grid: false, environment: 'none' },
+                lights: [{ type: 'ambient', intensity: 3 }],
+                objects: [
+                    { type: 'bars', name: 'arr', values: [3, 1, 2], labels: true },
+                    { type: 'text', name: 'caption', text: 'Step 1', position: [0, 4, 0], size: 0.5 },
+                ],
+                animation: {
+                    duration: 1.2,
+                    fps: 10,
+                    loop: true,
+                    tracks: [
+                        { target: 'arr[0]', property: 'position.x', keys: [[0, -1.5], [1.2, 1.5]], ease: 'inOut' },
+                        { target: 'caption', property: 'text', keys: [[0, 'Step 1'], [0.6, 'Step 2']], ease: 'step' },
+                    ],
+                },
+            },
+        });
+
+        const result = await tools.renderAnimation({
+            path: '.3d/scenes/sort-demo.scene3d.json',
+            width: 200,
+            height: 140,
+            fps: 5,
+        });
+
+        expect(result).toContain('frames');
+        expect(result).toContain('animation.apng');
+        expect(result).toContain('tracks=2');
+        const frame = await readFile(path.join(workspaceRoot, '.3d', 'renders', 'sort-demo', 'frame-0000.png'));
+        expect(frame.subarray(0, 8).toString('hex')).toBe('89504e470d0a1a0a');
+        const apng = await readFile(path.join(workspaceRoot, '.3d', 'renders', 'sort-demo', 'animation.apng'));
+        expect(apng.subarray(0, 8).toString('hex')).toBe('89504e470d0a1a0a');
+        expect(apng.includes(Buffer.from('acTL'))).toBe(true);
+
+        // 装了 ffmpeg 才有 MP4/WebM；缺失时应给出可操作提示，而不是失败
+        if (result.includes('animation.mp4')) {
+            const video = await readFile(path.join(workspaceRoot, '.3d', 'renders', 'sort-demo', 'animation.mp4'));
+            expect(video.length).toBeGreaterThan(1000);
+            expect(video.subarray(4, 8).toString('ascii')).toBe('ftyp');
+        } else {
+            expect(result).toMatch(/ffmpeg/);
+        }
+
+        const manifest = await readScene3dManifest(workspaceRoot);
+        const entry = manifest.assets.find((asset) => asset.path === '.3d/scenes/sort-demo.scene3d.json');
+        expect(Number(entry?.meta?.lastAnimation?.frames ?? 0)).toBeGreaterThan(0);
+        expect(String(entry?.meta?.lastAnimation?.apng ?? '')).toContain('animation.apng');
+    }, 180_000);
+
+    it.skipIf(!RUN_RENDER)('render_3d_animation 支持仅有 animate 预设的场景（合成时间轴）', async () => {
+        await tools.createScene({
+            name: 'ambient-demo',
+            render: false,
+            spec: {
+                background: '#0b0d12',
+                render: { grid: false, environment: 'none' },
+                lights: [{ type: 'ambient', intensity: 3 }],
+                objects: [{ type: 'torus', name: 'ring', radius: 1, tube: 0.2, animate: { spin: 120 } }],
+            },
+        });
+
+        const result = await tools.renderAnimation({
+            path: '.3d/scenes/ambient-demo.scene3d.json',
+            width: 160,
+            height: 120,
+            fps: 5,
+            to: 0.8,
+            video: false,
+        });
+
+        expect(result).toContain('animation');
+        expect(result).toContain('apng');
+    }, 180_000);
+
+    it.skipIf(!RUN_RENDER)('render_3d_preview 的 time 参数定格动画帧', async () => {
+        await tools.createScene({
+            name: 'time-demo',
+            render: false,
+            spec: {
+                background: '#000000',
+                render: { grid: false, environment: 'none', shadows: false },
+                lights: [{ type: 'ambient', intensity: 3 }],
+                camera: { position: [0, 2, 7], target: [0, 1, 0], fov: 45 },
+                objects: [{ type: 'box', name: 'mover', size: [1, 1, 1], position: [0, 1, 0] }],
+                animation: {
+                    duration: 2,
+                    tracks: [{ target: 'mover', property: 'position.x', keys: [[0, -2], [2, 2]] }],
+                },
+            },
+        });
+
+        const atStart = await tools.renderPreview({ path: '.3d/scenes/time-demo.scene3d.json', width: 200, height: 150, time: 0, output: '.3d/renders/time-0.png' });
+        const atEnd = await tools.renderPreview({ path: '.3d/scenes/time-demo.scene3d.json', width: 200, height: 150, time: 2, output: '.3d/renders/time-2.png' });
+
+        expect(atStart).toContain('anim=2s');
+        expect(atStart).toContain('t=0.00s');
+        expect(atEnd).toContain('t=2.00s');
+        const first = await readFile(path.join(workspaceRoot, '.3d', 'renders', 'time-0.png'));
+        const second = await readFile(path.join(workspaceRoot, '.3d', 'renders', 'time-2.png'));
+        expect(first.equals(second)).toBe(false);
+    }, 180_000);
 });

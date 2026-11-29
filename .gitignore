@@ -83,6 +83,9 @@ release/
 # 忽略 .ide-agent
 .ide-agent/
 
+# 忽略 OfficeCLI 二进制缓存（首次使用时按需下载）
+.officecli/
+
 # 忽略 DuckDB 知识图谱数据目录（数据库文件只能通过 kg_* 工具访问）
 .duckdb/
 

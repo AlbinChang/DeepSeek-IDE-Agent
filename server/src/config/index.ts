@@ -46,6 +46,18 @@ function defaultWorkflowMaxWorkers(): number {
     return Math.max(1, Math.min(4, cpuCount - 1));
 }
 
+/**
+ * OfficeCLI 二进制下载源（按顺序回退）。
+ * d.officecli.ai 为官方 CDN（国内可直连），中间两个为 GitHub 加速代理，
+ * 最后才是 GitHub 原始地址。可用 OFFICECLI_MIRRORS 覆盖。
+ */
+const DEFAULT_OFFICECLI_MIRRORS = [
+    'https://d.officecli.ai',
+    'https://ghproxy.net/https://github.com/iOfficeAI/OfficeCLI',
+    'https://gh-proxy.com/https://github.com/iOfficeAI/OfficeCLI',
+    'https://github.com/iOfficeAI/OfficeCLI',
+].join(',');
+
 function loadServerConf(): ServerConf {
     const confPath = path.join(SERVER_ROOT, 'server_conf.json');
     try {
@@ -166,6 +178,37 @@ export const config = {
     // Git 基础配置
     git: {
         historyLimit: parsePositiveInt(process.env.AGENT_GIT_HISTORY_LIMIT, 50, 1),
+    },
+
+    // Office 文档处理（docx / xlsx / pptx，OfficeCLI 内核）
+    officeCli: {
+        // 总开关；关闭后 office_* 工具不注册，提示词也不注入 Office 能力
+        enabled: parseBoolean(process.env.OFFICECLI_ENABLED, true),
+        // 缺失时是否允许自动下载二进制（约 33MB）
+        autoInstall: parseBoolean(process.env.OFFICECLI_AUTO_INSTALL, true),
+        // 目标版本（同时决定下载 tag 与缓存目录）
+        version: (process.env.OFFICECLI_VERSION || '1.0.163').trim(),
+        // 手动指定的二进制路径（优先级最高，适合内网离线部署）
+        binaryPath: (process.env.OFFICECLI_PATH || '').trim(),
+        // 二进制缓存根目录；默认 <PROJECT_ROOT>/.officecli
+        home: (process.env.OFFICECLI_HOME || '').trim(),
+        // 下载镜像，逗号分隔，按顺序回退
+        mirrors: (process.env.OFFICECLI_MIRRORS || DEFAULT_OFFICECLI_MIRRORS)
+            .split(',')
+            .map((item) => item.trim())
+            .filter(Boolean),
+        // npm 兜底安装使用的 registry（国内默认 npmmirror）
+        npmRegistry: (process.env.OFFICECLI_NPM_REGISTRY || 'https://registry.npmmirror.com').trim(),
+        // 普通命令超时
+        timeoutMs: parsePositiveInt(process.env.OFFICECLI_TIMEOUT_MS, 60_000, 1000),
+        // 渲染（screenshot / html / pdf）超时
+        renderTimeoutMs: parsePositiveInt(process.env.OFFICECLI_RENDER_TIMEOUT_MS, 180_000, 1000),
+        // 二进制下载 / npm 安装超时
+        installTimeoutMs: parsePositiveInt(process.env.OFFICECLI_INSTALL_TIMEOUT_MS, 300_000, 5000),
+        // 单次工具返回给模型的最大字符数
+        maxOutputChars: parsePositiveInt(process.env.OFFICECLI_MAX_OUTPUT_CHARS, 40_000, 1000),
+        // 指令命中 Office 关键词时后台预热安装，避免首次调用阻塞
+        prewarm: parseBoolean(process.env.OFFICECLI_PREWARM, true),
     },
 
     // 工程级规范配置（按顺序探测，命中首个存在主文件的目录）

@@ -13,6 +13,7 @@ const EXPECTED_SKILLS = [
     'jar-analysis',
     'knowledge-graph',
     'md-to-pdf',
+    'office-docs',
     'ppt-design',
     'svg-diagram',
     'temp-hygiene',
@@ -74,6 +75,15 @@ describe('BuiltinSkillService', () => {
         const tempTask = await BuiltinSkillService.getInstance()
             .matchSkills('这个工作区的 .temp 临时目录太乱了，帮我整理一下');
         expect(tempTask.map((skill) => skill.name)).toContain('temp-hygiene');
+
+        // Office 文件格式明确时才装配 office-docs；只说「幻灯片」仍走 HTML 幻灯片技能
+        const officeTask = await BuiltinSkillService.getInstance()
+            .matchSkills('把这份 q4-report.docx 改成公司模板样式');
+        expect(officeTask[0]?.name).toBe('office-docs');
+
+        const excelTask = await BuiltinSkillService.getInstance()
+            .matchSkills('做一个 Excel 台账并算好合计公式');
+        expect(excelTask.map((skill) => skill.name)).toContain('office-docs');
     });
 
     it('auto-loads matched skill bodies and stays empty for unrelated instructions', async () => {

@@ -6,6 +6,7 @@
  */
 
 import { promises as fs } from 'node:fs';
+import { execFile } from 'node:child_process';
 import * as path from 'node:path';
 import { PathUtils } from '@/utils/PathUtils.js';
 import {
@@ -39,7 +40,8 @@ import {
     upsertScene3dAsset,
     type Scene3dAssetKind,
 } from '@/scene3d/manifest.js';
-import { renderScene3dPreview, type Scene3dRenderResult } from '@/scene3d/previewRenderer.js';
+import { renderScene3dAnimation, renderScene3dPreview, type Scene3dRenderResult } from '@/scene3d/previewRenderer.js';
+import { encodeApng } from '@/scene3d/apng.js';
 import {
     checkScene3dContent,
     checkScene3dDirectory,
@@ -50,6 +52,17 @@ import {
 
 const MODEL_EXTENSIONS = new Set(['.glb', '.gltf', '.obj', '.stl']);
 const TEXTURE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.ktx2']);
+/** APNG 每个文件最多保留的帧数：超出按步长抽帧，避免图片体积失控 */
+const MAX_APNG_FRAMES = 120;
+
+function hasScene3dMotion(objects: unknown): boolean {
+    const walk = (list: any[]): boolean => list.some((object) => {
+        if (!object || typeof object !== 'object') return false;
+        if (object.animate && typeof object.animate === 'object' && Object.keys(object.animate).length > 0) return true;
+        return Array.isArray(object.children) && walk(object.children);
+    });
+    return Array.isArray(objects) && walk(objects);
+}
 
 function formatBounds(bounds: Scene3dRenderResult['stats']['bounds'] | undefined): string {
     if (!bounds) return 'bounds=?';
@@ -57,14 +70,18 @@ function formatBounds(bounds: Scene3dRenderResult['stats']['bounds'] | undefined
     return `bounds=${round(bounds.size[0])}×${round(bounds.size[1])}×${round(bounds.size[2])} center=[${bounds.center.map(round).join(',')}]`;
 }
 
-function formatRenderResult(outputPath: string, result: Scene3dRenderResult): string {
+function formatRenderResult(outputPath: string, result: Scene3dRenderResult, time?: number): string {
     const coverage = result.pixelStats ? `${(result.pixelStats.coverage * 100).toFixed(1)}%` : 'n/a';
     const meanLuma = result.pixelStats ? result.pixelStats.meanLuma.toFixed(3) : 'n/a';
+    const animation = result.stats.animation;
     return [
         `[3d] ${outputPath} (${formatBytes(result.png.length)}, ${result.width}×${result.height})`,
         `tris=${result.stats.triangles} meshes=${result.stats.meshes} calls=${result.stats.drawCalls} objects=${result.stats.objects}`,
         formatBounds(result.stats.bounds),
         `coverage=${coverage} meanLuma=${meanLuma} duration=${result.durationMs}ms`,
+        animation
+            ? `anim=${animation.duration}s@${animation.fps}fps tracks=${animation.tracks} presets=${animation.presets} t=${(time ?? 0).toFixed(2)}s`
+            : '',
         result.pixelStats && result.pixelStats.coverage < 0.005
             ? '⚠ 画面几乎为空（主体可能过小、在相机后方或材质全黑），请调整 camera/position/scale 后重渲染'
             : '',
@@ -123,6 +140,56 @@ function modelSpec(modelPath: string): Record<string, any> {
         render: { grid: true, environment: 'studio' },
         objects: [{ type: 'model', src: normalizeAssetPath(modelPath), castShadow: true, receiveShadow: true }],
     };
+}
+
+/**
+ * PNG 序列 → 视频（可选能力）。装了 ffmpeg 才能用；缺失时保留 APNG/PNG，工具不会失败。
+ */
+function encodeVideoFrames(
+    workspaceRoot: string,
+    framesDir: string,
+    outputPath: string,
+    fps: number,
+    container: 'mp4' | 'webm',
+): Promise<{ ok: true; bytes: number } | { ok: false; error: string; missing: boolean }> {
+    return new Promise((resolve) => {
+        let absoluteOutput = '';
+        let absoluteFrames = '';
+        try {
+            absoluteOutput = PathUtils.resolveWritePath(outputPath, workspaceRoot);
+            absoluteFrames = PathUtils.resolveReadPath(framesDir, workspaceRoot);
+        } catch (error: any) {
+            resolve({ ok: false, error: String(error?.message || error), missing: false });
+            return;
+        }
+        const encoder = container === 'mp4'
+            ? ['-vf', 'pad=ceil(iw/2)*2:ceil(ih/2)*2', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-movflags', '+faststart']
+            : ['-c:v', 'libvpx-vp9', '-b:v', '0', '-crf', '32', '-pix_fmt', 'yuv420p'];
+        const args = [
+            '-y',
+            '-loglevel', 'error',
+            '-framerate', String(fps),
+            '-start_number', '0',
+            '-i', path.join(absoluteFrames, 'frame-%04d.png'),
+            ...encoder,
+            absoluteOutput,
+        ];
+        execFile('ffmpeg', args, { timeout: 180_000, windowsHide: true }, async (error, _stdout, stderr) => {
+            if (error) {
+                const detail = String(stderr || '').trim().split(/\r?\n/).pop() || error.message;
+                resolve({ ok: false, error: detail, missing: (error as any)?.code === 'ENOENT' });
+                return;
+            }
+            try {
+                const stat = await fs.stat(absoluteOutput);
+                resolve({ ok: true, bytes: stat.size });
+            } catch (statError: any) {
+                resolve({ ok: false, error: String(statError?.message || statError), missing: false });
+            }
+        }).on('error', (error: any) => {
+            resolve({ ok: false, error: String(error?.message || error), missing: error?.code === 'ENOENT' });
+        });
+    });
 }
 
 export class Scene3dTools {
@@ -259,7 +326,156 @@ export class Scene3dTools {
         const hint = isInsideScene3dDir(relPath)
             ? ''
             : `\n提示：该文件不在 .3d 内，未写入 manifest；需要归档时调用 register_3d_asset path=${relPath}。`;
-        return formatRenderResult(output, rendered) + hint;
+        return formatRenderResult(output, rendered, typeof params?.time === 'number' ? params.time : 0) + hint;
+    }
+
+    /** 场景时间轴 → 逐帧 PNG + APNG（可选 ffmpeg 合成 MP4/WebM） */
+    async renderAnimation(params: any) {
+        const relPath = String(params?.path ?? '').trim();
+        if (!relPath) throw new Error('render_3d_animation 需要 path 参数（.scene3d.json）');
+        const fileFormat = detectScene3dFormat(relPath);
+        if (fileFormat !== 'scene3d') {
+            throw new Error('render_3d_animation 只支持 .scene3d.json：动画定义在场景的 animation 时间轴里');
+        }
+        const { validation } = await loadSceneSpec(this.workspaceRoot, relPath);
+        if (!validation.ok) throw new Error(`场景规范校验失败：\n${formatScene3dIssues(validation)}`);
+        const spec = validation.spec!;
+        let animation = spec.animation;
+        if (!animation || typeof animation.duration !== 'number') {
+            if (!hasScene3dMotion(spec.objects)) {
+                throw new Error('场景没有动画：加 "animation": { "duration": N, "tracks": [...] } 或对象级 "animate": { "spin": 90 }');
+            }
+            // 只有 animate 预设时合成一条时间轴，导出时长由 to 控制（默认 6s）
+            const duration = Math.max(1, Math.min(60, Number.isFinite(params?.to) ? Number(params.to) : 6));
+            spec.animation = { duration, fps: 30, loop: true };
+            animation = spec.animation;
+        }
+
+        const baseDir = path.posix.dirname(normalizeAssetPath(relPath));
+        const slug = assetIdFromPath(relPath) || 'animation';
+        const outputDir = normalizeAssetPath(String(params?.output ?? `${SCENE3D_RENDERS_DIR}/${slug}`).replace(/\/+$/, ''));
+        const requestedFormat = ['auto', 'mp4', 'webm', 'apng'].includes(String(params?.format))
+            ? String(params?.format) as 'auto' | 'mp4' | 'webm' | 'apng'
+            : 'auto';
+        const writeFrames = params?.frames !== false;
+        const wantApng = params?.apng !== false;
+        const wantVideo = requestedFormat !== 'apng' && params?.video !== false;
+        if (!writeFrames) {
+            throw new Error('render_3d_animation 需要 frames=true：APNG 与 MP4/WebM 都由 PNG 序列生成');
+        }
+
+        // 帧数超预算时按固定步长抽帧：APNG 只需能看清节奏，不必逐帧全存
+        const fps = Math.max(1, Math.min(60, Math.round(params?.fps ?? animation.fps ?? 30)));
+        const duration = Math.max(0, Number(animation.duration));
+        const from = Math.max(0, Math.min(duration, Number.isFinite(params?.from) ? Number(params.from) : 0));
+        const to = Math.max(from, Math.min(duration, Number.isFinite(params?.to) ? Number(params.to) : duration));
+        const estimatedFrames = Math.max(1, Math.round((to - from) * fps));
+        const apngStride = Math.max(1, Math.ceil(estimatedFrames / MAX_APNG_FRAMES));
+
+        let frameBytes = 0;
+        const apngFrames: Buffer[] = [];
+        const result = await renderScene3dAnimation({
+            workspaceRoot: this.workspaceRoot,
+            spec,
+            baseDir,
+            width: params?.width,
+            height: params?.height,
+            fps,
+            from,
+            to,
+            frames: writeFrames,
+            onFrame: writeFrames
+                ? async ({ index, png }) => {
+                    frameBytes += png.length;
+                    if (wantApng && index % apngStride === 0 && apngFrames.length < MAX_APNG_FRAMES) {
+                        apngFrames.push(png);
+                    }
+                    await writeBinaryFile(this.workspaceRoot, `${outputDir}/frame-${String(index).padStart(4, '0')}.png`, png);
+                }
+                : undefined,
+        });
+
+        let apngPath = '';
+        let apngBytes = 0;
+        let apngWarning = '';
+        if (wantApng && apngFrames.length > 0) {
+            try {
+                const apng = encodeApng(apngFrames, { delayMs: Math.round((apngStride * 1000) / result.fps), loops: animation.loop === true ? 0 : 1 });
+                apngPath = `${outputDir}/animation.apng`;
+                await writeBinaryFile(this.workspaceRoot, apngPath, apng);
+                apngBytes = apng.length;
+            } catch (error: any) {
+                apngWarning = `APNG 封装失败：${error?.message || error}`;
+            }
+        }
+
+        let videoPath = '';
+        let videoBytes = 0;
+        const videoWarnings: string[] = [];
+        if (wantVideo && writeFrames) {
+            const candidates: Array<'mp4' | 'webm'> = requestedFormat === 'webm' ? ['webm'] : requestedFormat === 'mp4' ? ['mp4'] : ['mp4', 'webm'];
+            for (const container of candidates) {
+                const encoded = await encodeVideoFrames(
+                    this.workspaceRoot,
+                    outputDir,
+                    `${outputDir}/animation.${container}`,
+                    result.fps,
+                    container,
+                );
+                if (encoded.ok) {
+                    videoPath = `${outputDir}/animation.${container}`;
+                    videoBytes = encoded.bytes;
+                    break;
+                }
+                videoWarnings.push(encoded.missing
+                    ? '未找到 ffmpeg，已跳过 MP4/WebM（APNG 与 PNG 序列可直接使用）'
+                    : `${container.toUpperCase()} 编码失败：${encoded.error}`);
+                if (encoded.missing) break;
+            }
+        }
+
+        if (isInsideScene3dDir(relPath)) {
+            const inspected = await inspectScene3dAsset(this.workspaceRoot, relPath).catch(() => null);
+            await upsertScene3dAsset(this.workspaceRoot, {
+                id: assetIdFromPath(relPath),
+                name: inspected?.path ? path.posix.basename(inspected.path) : path.posix.basename(relPath),
+                kind: 'scene',
+                path: relPath,
+                preview: result.frameCount > 0 ? `${outputDir}/frame-0000.png` : undefined,
+                bytes: inspected?.bytes,
+                meta: {
+                    ...(inspected?.meta ?? {}),
+                    lastAnimation: {
+                        fps: result.fps,
+                        from: result.from,
+                        to: result.to,
+                        frames: result.frameCount,
+                        apng: apngPath || null,
+                        video: videoPath || null,
+                        coverage: result.coverage?.mean ?? null,
+                        durationMs: result.durationMs,
+                    },
+                },
+            });
+        }
+
+        const coverage = result.coverage
+            ? `coverage min=${(result.coverage.min * 100).toFixed(1)}% mean=${(result.coverage.mean * 100).toFixed(1)}% max=${(result.coverage.max * 100).toFixed(1)}%`
+            : 'coverage=n/a';
+        const lines = [
+            `[3d] animation ${result.from}s → ${result.to}s @ ${result.fps}fps = ${result.frameCount} frames`,
+            writeFrames ? `frames: ${outputDir}/frame-0000.png … (${formatBytes(frameBytes)})` : '',
+            apngPath ? `apng: ${apngPath} (${formatBytes(apngBytes)}, ${apngFrames.length} 帧)` : '',
+            videoPath ? `video: ${videoPath} (${formatBytes(videoBytes)})` : '',
+            `${coverage} tracks=${result.animation?.tracks ?? 0} presets=${result.animation?.presets ?? 0} duration=${result.durationMs}ms`,
+        ].filter(Boolean);
+        for (const warning of [...result.warnings, ...(apngWarning ? [apngWarning] : []), ...videoWarnings].slice(0, 4)) {
+            lines.push(`⚠ ${warning}`);
+        }
+        if (result.coverage && result.coverage.max < 0.005) {
+            lines.push('⚠ 所有采样帧几乎为空：检查相机/位置/材质，动画可能整体在视野外');
+        }
+        return lines.join('\n');
     }
 
     /** 资产结构解析（模型/场景） */
@@ -424,6 +640,7 @@ export class Scene3dTools {
             baseDir,
             width: params?.width,
             height: params?.height,
+            time: typeof params?.time === 'number' && Number.isFinite(params.time) ? params.time : undefined,
         });
     }
 
@@ -431,14 +648,14 @@ export class Scene3dTools {
         return [
             {
                 name: 'create_3d_scene',
-                description: '创建/覆盖 .3d/scenes 下的 scene3d/v1 场景 JSON（文本可 diff），自动建档，默认渲染预览。做 3D 场景首选；完整 schema 见 read_skill("3d-asset")。',
+                description: '创建/覆盖 .3d/scenes 下的 scene3d/v1 场景 JSON（文本可 diff），自动建档，默认渲染预览。做 3D 场景与算法可视化动画的首选；完整 schema 见 read_skill("3d-asset")。',
                 parameters: {
                     type: 'object',
                     properties: {
                         name: { type: 'string', description: '场景名，生成 kebab 文件名与资产 id；建议英文/pinyin' },
                         spec: {
                             type: 'object',
-                            description: 'scene3d/v1 规范：{ schema, background?, camera?, render?, lights?, objects:[{type,...}] }；objects 至少 1 个，type ∈ box|sphere|cylinder|cone|torus|torusKnot|plane|ring|capsule|model|group。rotation 用角度制。',
+                            description: 'scene3d/v1 规范：{ schema, background?, camera?, render?, lights?, objects:[...], animation? }。objects 至少 1 个，type ∈ box|sphere|cylinder|cone|torus|torusKnot|plane|ring|capsule|text|line|bars|graph|model|group。rotation 用角度制。算法可视化用 bars(values)/graph(nodes,edges)/text 减少对象数量；animation={duration,fps,loop,tracks:[{target,property,keys,ease}]} 或对象级 animate={spin,bob,pulse}。',
                         },
                         description: { type: 'string', description: '一句话描述，写入 manifest' },
                         tags: { type: 'array', items: { type: 'string' }, description: '检索标签，最多 10 个' },
@@ -451,7 +668,7 @@ export class Scene3dTools {
             },
             {
                 name: 'render_3d_preview',
-                description: '把 .3d 场景或 glb/gltf/obj/stl 模型渲染成 PNG（无头浏览器 + three.js），返回三角面、包围盒、像素覆盖率与耗时，用于自检构图。',
+                description: '把 .3d 场景或 glb/gltf/obj/stl 模型渲染成 PNG（无头浏览器 + three.js），返回三角面、包围盒、像素覆盖率与耗时，用于自检构图。场景带 animation 时可用 time 定格任意时刻。',
                 parameters: {
                     type: 'object',
                     properties: {
@@ -460,6 +677,28 @@ export class Scene3dTools {
                         height: { type: 'number', description: '高度，默认 720，范围 64-4096' },
                         output: { type: 'string', description: 'PNG 输出路径，默认 .3d/renders/<slug>.png' },
                         background: { type: 'string', description: '覆盖背景色，如 #0b0d12' },
+                        time: { type: 'number', description: '定格时间点（秒），用于检查动画某一帧；默认 0' },
+                    },
+                    required: ['path'],
+                },
+            },
+            {
+                name: 'render_3d_animation',
+                description: '把场景的动画导出为动画：逐帧 PNG（确定性，每帧由 setTime 计算）+ APNG（零依赖、浏览器可直接播放），装了 ffmpeg 还会合成 MP4/WebM。有 animation 时间轴或用对象级 animate 预设均可；返回帧数、覆盖率区间与体积，用于交付算法演示、流程讲解等动画。',
+                parameters: {
+                    type: 'object',
+                    properties: {
+                        path: { type: 'string', description: '工作区相对路径（.scene3d.json，需含 animation 或对象 animate 预设）' },
+                        width: { type: 'number', description: '宽度，默认 960，范围 64-4096' },
+                        height: { type: 'number', description: '高度，默认 540，范围 64-4096' },
+                        fps: { type: 'number', description: '帧率，默认取场景 animation.fps（30），上限 60' },
+                        from: { type: 'number', description: '起始秒，默认 0' },
+                        to: { type: 'number', description: '结束秒，默认 animation.duration（最长 60s）' },
+                        frames: { type: 'boolean', description: '是否导出 PNG 序列，默认 true' },
+                        apng: { type: 'boolean', description: '是否封装 APNG，默认 true（零依赖，可无限循环播放）' },
+                        video: { type: 'boolean', description: '是否尝试 MP4/WebM，默认 true（需要本机 ffmpeg，缺失时跳过）' },
+                        format: { type: 'string', enum: ['auto', 'mp4', 'webm', 'apng'], description: '视频容器偏好，默认 auto（先 mp4 再 webm）' },
+                        output: { type: 'string', description: '输出目录，默认 .3d/renders/<slug>/' },
                     },
                     required: ['path'],
                 },

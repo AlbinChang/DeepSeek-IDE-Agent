@@ -1,19 +1,24 @@
 ---
 name: ppt-design
-description: PPT/幻灯片（HTML+SVG）的规划、绘制、逐页检查与修复规范。涉及 PPT、slides、演示文稿时使用。
+description: HTML+SVG 网页幻灯片的规划、绘制、逐页检查与修复规范；交付 .pptx 文件请改用 office-docs（office_* 工具）。
 triggers:
   - ppt
-  - pptx
   - slides
   - slide
   - 幻灯片
   - 演示文稿
+  - html 幻灯片
+  - svg 幻灯片
+  - 网页幻灯片
   - 汇报材料
   - 宣讲
   - 简报
 ---
 
 # PPT / 幻灯片设计规范
+
+> **载体选择**：本技能只产出 HTML+SVG 网页幻灯片。用户要 `.pptx`（可在 PowerPoint 打开/二次编辑）时，
+> 改为 `read_skill("office-docs")` 并用 `office_*` 工具生成；不要用本技能的 HTML 交付冒充 pptx。
 
 ## 1. 交付形态
 

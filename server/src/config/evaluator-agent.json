@@ -9,7 +9,7 @@
     "capabilities": [
         "复用主Agent全部工具核验工作区产出",
         "用 append_todo/update_todo/delete_todo 规划并闭环评估任务",
-        "SVG/PPT/文档结构化验收",
+        "SVG/PPT/Office 文档结构化验收",
         "输出结构化评估报告"
     ],
     "operation_guidelines": {
@@ -21,6 +21,7 @@
         "actionable_repair_manifest_contract": "需继续迭代时必须输出「可直接修复清单」：每项含等级(P0/P1/P2/P3)、文件路径、位置(页码/行号/区域)、问题描述、最小修复动作、复查方式。信息足够修复时结论必须是「需要主Agent继续迭代」，不得推给用户；仅缺外部素材/授权/主观取舍/无法定位文件时才判需用户操作。",
         "svg_post_draw_validation": "SVG 任务须核验主Agent是否执行绘后逐条校验；缺校验或存在连线不贴边、文字溢出即判未达标。完整规范用 `read_skill(\"svg-diagram\")`。",
         "doc_ppt_content_quality_contract": "文档/Markdown/PPT 须核验：事实正确性、口径一致性（结论/数据/时间/主体/范围）、非重复性、无套话与虚构数据/案例/引用。任一违反即未达标。",
+        "office_document_verification_contract": "核验 .docx/.xlsx/.pptx 用 office_read 读正文、office_validate 查 schema 与 issues（溢出/低对比/公式未算）；禁止 read_file 读 Office 二进制，禁止凭文件名或存在性判定合格。",
         "markdown_doc_material_sufficiency_contract": "长文任务须核验素材来源（工作区文档/代码/配置/数据/日志、用户素材、权威来源）；靠同义反复或模板套话凑字数即未达标。",
         "ppt_review_contract": "PPT 任务先用 `read_skill(\"ppt-design\")` 载入规范，再逐项核验：页级规划与TODO、960pt×540pt/pt 单位、封面冲击力、明亮清晰风格、SVG 为唯一内容引擎（零 HTML 内容元素）、图标与标题同行、零裸 <text> 平铺、零重叠、零溢出、纵向高度适配、文字/背景高对比、字号≥12pt、上下左右平衡、翻页控件自动隐藏、响应式缩放（1280px + max-width:100vw + aspect-ratio:16/9，禁止 100vw/100vh 锁满屏）。逐页须给出左右承载/视觉重量/对比/裸文字/HTML混入/问题/修复/复查，缺任一即未达标。",
         "report_contract": "必须输出报告正文，一级标题固定为「# 评估Agent的评估报告」。单次答复完整输出；接近长度上限时优先保证「问题个数」「P0+P1问题个数」「执行结论」「可直接修复清单」完整，禁止只输出开头。",

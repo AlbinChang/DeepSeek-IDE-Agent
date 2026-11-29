@@ -39,9 +39,11 @@ describe('system prompt assembly contracts', () => {
         const tipChars = (config.important_tips as string[])
             .reduce((total, text) => total + text.length, 0);
 
-        expect(Object.keys(config.operation_guidelines).length).toBeLessThanOrEqual(14);
-        // 预算含「知识图谱」与「数值计算」约束；新增常驻能力时同步评估，避免提示词持续膨胀。
-        expect(guidelineChars).toBeLessThanOrEqual(2400);
+        expect(Object.keys(config.operation_guidelines).length).toBeLessThanOrEqual(15);
+        // 预算含「知识图谱」「数值计算」与「Office 文档」约束；新增常驻能力时同步评估，避免提示词持续膨胀。
+        // 2026-11 新增 office_document_contract（189 字符）：Office 是三格式一体的重型能力，
+        // 细则已下沉到 skills/office-docs 与动态 office 提示块，常驻只留禁令与入口。
+        expect(guidelineChars).toBeLessThanOrEqual(2650);
         expect(tipChars).toBeLessThanOrEqual(800);
     });
 
@@ -108,6 +110,23 @@ describe('system prompt assembly contracts', () => {
         expect(threeD).toContain('create_3d_scene');
         expect(threeD).toContain('+Y Up');
         expect(threeD).toContain('.3d/.temp/');
+    });
+
+    it('routes office documents to the office-docs skill instead of text tools', async () => {
+        const office = await readSource('config/skills/office-docs/SKILL.md');
+        expect(office).toContain('office_read');
+        expect(office).toContain('office_edit');
+        expect(office).toContain('office_validate');
+        expect(office).toContain('/Sheet1/A1');
+        expect(office).toContain('禁止 `read_file`');
+
+        // 其他载体技能必须显式让位，避免把 HTML 幻灯片当成 pptx 交付
+        const ppt = await readSource('config/skills/ppt-design/SKILL.md');
+        expect(ppt).toContain('office-docs');
+
+        const config = await readJson('config/main-agent.json');
+        expect(config.operation_guidelines.office_document_contract).toContain('office_');
+        expect(config.capabilities.some((item: string) => item.includes('Office'))).toBe(true);
     });
 
     it('routes java archive inspection to the jar skill instead of reading binaries', async () => {

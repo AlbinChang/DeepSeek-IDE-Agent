@@ -12,6 +12,7 @@ import { MainAgentReplyTools } from '@/tools/MainAgentReplyTools.js';
 import { KnowledgeGraphTools } from '@/tools/KnowledgeGraphTools.js';
 import { FileTools } from '@/tools/FileTools.js';
 import { Scene3dTools } from '@/tools/Scene3dTools.js';
+import { OfficeTools, buildOfficeSystemPrompt } from '@/tools/OfficeTools.js';
 import { BrowserMcpAdapter } from '@/services/BrowserMcpAdapter.js';
 import { ProcessSafetyGuard } from '@/services/ProcessSafetyGuard.js';
 import { PowerShellSessionManager } from '@/services/PowerShellSessionManager.js';
@@ -719,6 +720,7 @@ export class AgentService extends EventEmitter {
                     switch (toolName) {
                         case 'create_3d_scene': return await tools.createScene(params);
                         case 'render_3d_preview': return await tools.renderPreview(params);
+                        case 'render_3d_animation': return await tools.renderAnimation(params);
                         case 'inspect_3d_asset': return await tools.inspectAsset(params);
                         case 'check_3d_asset': return await tools.checkAsset(params);
                         case 'list_3d_assets': return await tools.listAssets(params);
@@ -729,8 +731,24 @@ export class AgentService extends EventEmitter {
             });
         }
 
-        console.log('[AgentService] Registering WorkflowTools (declarative .workflow)...');
-        if (globalConfig.workflow.enabled) {
+        console.log('[AgentService] Registering OfficeTools (docx/xlsx/pptx via officecli)...');
+        if (globalConfig.officeCli.enabled) {
+            for (const def of OfficeTools.getDefinitions()) {
+                const toolName = def.name;
+                this.toolManager.registerTool({
+                    ...def,
+                    execute: async (params, context) => {
+                        const root = this.resolveWorkspaceRootFromContext(context);
+                        if (!root) throw new Error('Workspace not initialized');
+                        return new OfficeTools(root).execute(toolName, params, context?.abortSignal);
+                    },
+                });
+            }
+        } else {
+            console.log('[AgentService] officecli disabled (OFFICECLI_ENABLED=false); skipping OfficeTools registration.');
+        }
+
+        console.log('[AgentService] Registering WorkflowTools (declarative .workflow)...');        if (globalConfig.workflow.enabled) {
             for (const definition of WorkflowTools.getDefinitions({
                 knownTools: () => this.toolManager.getAllTools().map((tool) => tool.name),
             })) {
@@ -1193,6 +1211,9 @@ export class AgentService extends EventEmitter {
             '- 结束删本轮 src/logs/cache、失败分支和重复副本，留 out + manifest；整理存量先 `read_skill("temp-hygiene")`，默认 dry-run，确认后再删。'
         ].join('\n');
 
+        // Office 文档能力（docx/xlsx/pptx）：状态随二进制就绪情况变化，放在动态区
+        const officeDocumentPrompt = buildOfficeSystemPrompt();
+
         const terminalShellPrompt = [
             '### 终端工具选择',
             `- run_powershell_command：${envInfo.powershellAvailable ? `✅ 可用（${envInfo.powershellVersion}）` : '❌ 不可用，禁止调用'}。跨平台；Windows 调 powershell.exe，Linux/macOS 调 pwsh。command 直接写原生命令体；PS 5.1 无 &&，多命令用分号。`,
@@ -1408,6 +1429,9 @@ export class AgentService extends EventEmitter {
 
             // 4.56 临时文件治理策略（默认 .temp）
             tempFilePolicyPrompt,
+
+            // 4.57 Office 文档处理（docx/xlsx/pptx，OfficeCLI 内核）
+            officeDocumentPrompt,
 
             // 4.6 浏览器与网页抓取策略（Playwright MCP 直连）
             browserAutomationPrompt,

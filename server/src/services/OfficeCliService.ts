@@ -1,0 +1,671 @@
+/**
+ * OfficeCliService — OfficeCLI 二进制运行时（.docx / .xlsx / .pptx）
+ *
+ * 设计要点：
+ * 1. **不随包分发二进制**：首次使用时按平台下载（约 33MB），缓存到 `<PROJECT_ROOT>/.officecli/<version>/`。
+ *    国内网络下 GitHub 直连常不可用，因此镜像顺序为：d.officecli.ai → ghproxy → gh-proxy → GitHub。
+ * 2. **node 生态兜底**：镜像全部失败时改用 `npm i @officecli/officecli`（默认 registry.npmmirror.com）。
+ * 3. **无驻留进程**：所有调用注入 `OFFICECLI_NO_AUTO_RESIDENT=1`，避免后台常驻进程长期占用文件句柄，
+ *    导致用户自己的 Word/Excel 打开报「文件被占用」。批量修改走 `batch`（单次 open/save 周期）。
+ * 4. **确定性输出**：统一 `--json`，并归一化 `{success,data,error}` 信封为 `OfficeCliRunResult`。
+ * 5. **串行化**：同一文档的并发调用会排队（officecli 对同一文件持有写锁，并发只会得到 file_locked）。
+ */
+
+import { spawn, type ChildProcess } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { createWriteStream, existsSync, readdirSync } from 'node:fs';
+import { promises as fs } from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import { config } from '@/config/index.js';
+import { PROJECT_ROOT } from '@/utils/PathUtils.js';
+
+export type OfficeCliSource = 'env' | 'cache' | 'npm-global' | 'path';
+
+export interface OfficeCliStatus {
+    available: boolean;
+    /** 期望/缓存的版本号（二进制缺失时是配置里的目标版本） */
+    version: string;
+    binaryPath: string | null;
+    source: OfficeCliSource | null;
+}
+
+export interface OfficeCliError {
+    code: string;
+    message: string;
+    suggestion?: string;
+}
+
+export interface OfficeCliRunResult {
+    ok: boolean;
+    exitCode: number | null;
+    data?: unknown;
+    text?: string;
+    warnings?: string[];
+    error?: OfficeCliError;
+    stderr?: string;
+    truncated?: boolean;
+    durationMs: number;
+}
+
+export interface OfficeCliRunOptions {
+    cwd: string;
+    /** 是否按 JSON 解析 stdout（默认 true） */
+    json?: boolean;
+    /** 超时毫秒；缺省用 config.officeCli.timeoutMs */
+    timeoutMs?: number;
+    signal?: AbortSignal;
+    /** 用于串行化的文档键（通常是绝对路径）；缺省不排队 */
+    lockKey?: string;
+    /** file_locked 重试次数（默认 2 次额外重试） */
+    lockRetries?: number;
+}
+
+const MAX_CAPTURE_BYTES = 1024 * 1024;
+const STDOUT_TRUNCATED_NOTICE = '\n...[输出超过 1MB 已截断]';
+
+/** 平台对应的 release 资产名（与官方 install-binary.js 保持一致）。 */
+export function officeCliAssetName(platform: string = process.platform, arch: string = process.arch): string {
+    if (platform === 'darwin') {
+        if (arch === 'arm64') return 'officecli-mac-arm64';
+        if (arch === 'x64') return 'officecli-mac-x64';
+    } else if (platform === 'linux') {
+        // 官方区分 glibc/musl；Node 侧无法可靠探测时按 glibc 处理，失败会继续尝试 npm 兜底。
+        if (arch === 'x64') return 'officecli-linux-x64';
+        if (arch === 'arm64') return 'officecli-linux-arm64';
+    } else if (platform === 'win32') {
+        if (arch === 'x64') return 'officecli-win-x64.exe';
+        if (arch === 'arm64') return 'officecli-win-arm64.exe';
+    }
+    throw new Error(`OfficeCLI 不支持当前平台：${platform} ${arch}`);
+}
+
+/** 归一化版本号并生成不可变 tag（预发布后缀统一去掉）。 */
+export function officeCliTag(version: string): string {
+    return `v${String(version).split('+')[0].split('-')[0]}`;
+}
+
+/**
+ * 按镜像优先级生成候选下载地址。
+ * `mirrors` 里既可以是站点根（d.officecli.ai），也可以是带 GitHub 前缀的代理
+ * （ghproxy.net/https://github.com/iOfficeAI/OfficeCLI），统一拼 `/releases/download/<tag>/<asset>`。
+ */
+export function buildOfficeCliAssetUrls(version: string, asset: string, mirrors: string[]): string[] {
+    const tag = officeCliTag(version);
+    const seen = new Set<string>();
+    const urls: string[] = [];
+    for (const raw of mirrors) {
+        const base = String(raw ?? '').trim().replace(/\/+$/, '');
+        if (!base) continue;
+        const url = `${base}/releases/download/${tag}/${asset}`;
+        if (seen.has(url)) continue;
+        seen.add(url);
+        urls.push(url);
+    }
+    return urls;
+}
+
+/** 把 `--json` 信封 `{success,data,error,warnings}` 归一化为统一结果（不依赖退出码）。 */
+export function normalizeOfficeCliEnvelope(
+    payload: unknown,
+    exitCode: number | null,
+): Pick<OfficeCliRunResult, 'ok' | 'data' | 'warnings' | 'error' | 'text'> {
+    if (!payload || typeof payload !== 'object') {
+        const text = typeof payload === 'string' ? payload : undefined;
+        return {
+            ok: exitCode === 0,
+            text,
+            error: exitCode === 0 ? undefined : { code: 'officecli_exit', message: text || `officecli 退出码 ${exitCode}` },
+        };
+    }
+
+    const envelope = payload as Record<string, any>;
+    const rawWarnings = Array.isArray(envelope.warnings) ? envelope.warnings : [];
+    const warnings = rawWarnings
+        .map((item: any) => (typeof item === 'string' ? item : String(item?.message ?? item?.code ?? '')).trim())
+        .filter(Boolean);
+
+    if (envelope.success === false) {
+        const raw = envelope.error ?? {};
+        const results = Array.isArray((envelope.data as any)?.results) ? (envelope.data as any).results : [];
+        const firstFailure = results.find((item: any) => item && item.success === false);
+        return {
+            ok: false,
+            data: 'data' in envelope ? envelope.data : undefined,
+            warnings: warnings.length > 0 ? warnings : undefined,
+            error: {
+                code: String(raw.code ?? firstFailure?.code ?? 'officecli_error'),
+                message: String(raw.error ?? raw.message ?? firstFailure?.error ?? 'officecli 执行失败'),
+                suggestion: raw.suggestion ? String(raw.suggestion) : undefined,
+            },
+        };
+    }
+
+    if ('success' in envelope) {
+        const data = 'data' in envelope ? envelope.data : undefined;
+        return {
+            ok: true,
+            data: data !== undefined ? data : (envelope.message ?? envelope.path),
+            warnings: warnings.length > 0 ? warnings : undefined,
+        };
+    }
+
+    // 无信封的纯 JSON（例如 query 直接返回数组）
+    return { ok: exitCode === 0, data: payload, warnings: warnings.length > 0 ? warnings : undefined };
+}
+
+function delay(ms: number): Promise<void> {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** 清理 stderr 中的无害噪音（locale 提示、.NET 首启动横幅）。 */
+function sanitizeStderr(raw: string): string {
+    return raw
+        .split(/\r?\n/)
+        .filter((line) => {
+            const trimmed = line.trim();
+            if (!trimmed) return false;
+            if (/^Note: locale '.+' inferred from OS user culture/i.test(trimmed)) return false;
+            return true;
+        })
+        .join('\n')
+        .trim();
+}
+
+export class OfficeCliService {
+    private static instance: OfficeCliService | null = null;
+
+    private resolved: OfficeCliStatus | null = null;
+    private installPromise: Promise<OfficeCliStatus> | null = null;
+    private versionPromise: Promise<string | null> | null = null;
+    private npmRootPromise: Promise<string | null> | null = null;
+    private readonly locks = new Map<string, Promise<void>>();
+
+    public static getInstance(): OfficeCliService {
+        if (!this.instance) {
+            this.instance = new OfficeCliService();
+        }
+        return this.instance;
+    }
+
+    /** 缓存根目录：`<PROJECT_ROOT>/.officecli`（dev = 仓库根，打包 = userData）。 */
+    public get homeDir(): string {
+        const configured = config.officeCli.home?.trim();
+        if (configured) return path.resolve(configured);
+        return path.join(PROJECT_ROOT, '.officecli');
+    }
+
+    public get binaryFileName(): string {
+        return process.platform === 'win32' ? 'officecli.exe' : 'officecli';
+    }
+
+    private cacheBinaryPath(version = config.officeCli.version): string {
+        return path.join(this.homeDir, version, this.binaryFileName);
+    }
+
+    /**
+     * 同步探测（不启动进程），用于系统提示词展示状态。
+     * 只覆盖 env 覆盖路径与本地缓存；npm 全局/PATH 的探测是异步的。
+     */
+    public peekStatus(): OfficeCliStatus {
+        const envPath = config.officeCli.binaryPath?.trim();
+        if (envPath && existsSync(envPath)) {
+            return { available: true, version: config.officeCli.version, binaryPath: envPath, source: 'env' };
+        }
+
+        const cached = this.cacheBinaryPath();
+        if (existsSync(cached)) {
+            return { available: true, version: config.officeCli.version, binaryPath: cached, source: 'cache' };
+        }
+
+        // 兼容升级：缓存里任意一个可用版本都能直接用，避免因版本号变更重复下载 33MB
+        try {
+            for (const entry of readdirSync(this.homeDir)) {
+                const candidate = path.join(this.homeDir, entry, this.binaryFileName);
+                if (existsSync(candidate)) {
+                    return { available: true, version: entry, binaryPath: candidate, source: 'cache' };
+                }
+            }
+        } catch { /* 目录不存在 */ }
+
+        if (this.resolved?.available) return this.resolved;
+        return { available: false, version: config.officeCli.version, binaryPath: null, source: null };
+    }
+
+    /** 解析可用二进制（含 npm 全局与 PATH 扫描），结果缓存。 */
+    public async resolveBinary(): Promise<OfficeCliStatus> {
+        if (this.resolved?.available) return this.resolved;
+
+        const peeked = this.peekStatus();
+        if (peeked.available) {
+            this.resolved = peeked;
+            return peeked;
+        }
+
+        const npmGlobal = await this.findNpmGlobalBinary();
+        if (npmGlobal) {
+            this.resolved = { available: true, version: config.officeCli.version, binaryPath: npmGlobal, source: 'npm-global' };
+            return this.resolved;
+        }
+
+        const onPath = this.findOnPath();
+        if (onPath) {
+            this.resolved = { available: true, version: config.officeCli.version, binaryPath: onPath, source: 'path' };
+            return this.resolved;
+        }
+
+        return { available: false, version: config.officeCli.version, binaryPath: null, source: null };
+    }
+
+    /** 确保可用：缺失且允许自动安装时下载；并发调用共享同一个安装任务。 */
+    public async ensureInstalled(onProgress?: (message: string) => void): Promise<OfficeCliStatus> {
+        const existing = await this.resolveBinary();
+        if (existing.available) return existing;
+        if (!config.officeCli.autoInstall) {
+            throw new Error(
+                'OfficeCLI 未安装，且 OFFICECLI_AUTO_INSTALL=false。'
+                + '请手动安装（npm i -g @officecli/officecli 或下载二进制）并用 OFFICECLI_PATH 指向它。'
+            );
+        }
+        if (!this.installPromise) {
+            this.installPromise = this.installBinary(onProgress)
+                .catch((error) => {
+                    this.installPromise = null;
+                    throw error;
+                });
+        }
+        return this.installPromise;
+    }
+
+    /** 运行一条 officecli 命令；`args` 不含可执行文件路径。 */
+    public async run(args: string[], options: OfficeCliRunOptions): Promise<OfficeCliRunResult> {
+        const execute = async () => {
+            const status = await this.ensureInstalled();
+            if (!status.binaryPath) {
+                throw new Error('OfficeCLI 二进制不可用');
+            }
+            const retries = Math.max(0, options.lockRetries ?? 2);
+            let last: OfficeCliRunResult | null = null;
+            for (let attempt = 0; attempt <= retries; attempt += 1) {
+                last = await this.spawnOnce(status.binaryPath, args, options);
+                if (last.error?.code !== 'file_locked' || attempt === retries) return last;
+                await delay(300 * (attempt + 1));
+            }
+            return last!;
+        };
+
+        if (!options.lockKey) return execute();
+        return this.withFileLock(options.lockKey, execute);
+    }
+
+    /** 读取二进制版本号（首次调用后缓存；失败返回 null 不影响调用）。 */
+    public async getVersion(): Promise<string | null> {
+        if (!this.versionPromise) {
+            this.versionPromise = (async () => {
+                try {
+                    const result = await this.run(['--version'], {
+                        cwd: this.homeDir,
+                        json: false,
+                        timeoutMs: 15_000,
+                    });
+                    const text = (result.text ?? '').trim().split(/\r?\n/).pop() ?? '';
+                    return /^\d+\.\d+/.test(text) ? text : null;
+                } catch {
+                    return null;
+                }
+            })();
+        }
+        return this.versionPromise;
+    }
+
+    /** 清空解析/安装缓存（测试或用户手动放置二进制后调用）。 */
+    public resetCache(): void {
+        this.resolved = null;
+        this.installPromise = null;
+        this.versionPromise = null;
+    }
+
+    // ---------------------------------------------------------------- internal
+
+    private async withFileLock<T>(key: string, task: () => Promise<T>): Promise<T> {
+        const previous = this.locks.get(key) ?? Promise.resolve();
+        let release!: () => void;
+        const gate = new Promise<void>((resolve) => { release = resolve; });
+        const chained = previous.then(() => gate);
+        this.locks.set(key, chained);
+
+        await previous.catch(() => undefined);
+        try {
+            return await task();
+        } finally {
+            release();
+            if (this.locks.get(key) === chained) {
+                this.locks.delete(key);
+            }
+        }
+    }
+
+    private spawnOnce(binaryPath: string, args: string[], options: OfficeCliRunOptions): Promise<OfficeCliRunResult> {
+        const startedAt = Date.now();
+        const timeoutMs = options.timeoutMs ?? config.officeCli.timeoutMs;
+        const expectJson = options.json !== false;
+
+        return new Promise((resolve) => {
+            const child = spawn(binaryPath, args, {
+                cwd: options.cwd,
+                windowsHide: true,
+                stdio: ['ignore', 'pipe', 'pipe'],
+                env: {
+                    ...process.env,
+                    OFFICECLI_NO_AUTO_RESIDENT: '1',
+                    OFFICECLI_RESIDENT_FLUSH: 'each',
+                    DOTNET_CLI_TELEMETRY_OPTOUT: '1',
+                    DOTNET_NOLOGO: '1',
+                },
+            });
+
+            const outChunks: Buffer[] = [];
+            const errChunks: Buffer[] = [];
+            let outBytes = 0;
+            let truncated = false;
+            let settled = false;
+
+            const finish = (exitCode: number | null, spawnError?: Error) => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                options.signal?.removeEventListener('abort', onAbort);
+
+                const stdout = Buffer.concat(outChunks).toString('utf8').replace(/^\uFEFF/, '');
+                const stderr = sanitizeStderr(Buffer.concat(errChunks).toString('utf8'));
+
+                if (spawnError) {
+                    resolve({
+                        ok: false,
+                        exitCode,
+                        error: { code: 'spawn_failed', message: spawnError.message },
+                        stderr: stderr || undefined,
+                        durationMs: Date.now() - startedAt,
+                    });
+                    return;
+                }
+
+                let payload: unknown = undefined;
+                if (expectJson) {
+                    const trimmed = stdout.trim();
+                    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+                        try {
+                            payload = JSON.parse(trimmed);
+                        } catch { payload = undefined; }
+                    }
+                }
+
+                const normalized = payload !== undefined
+                    ? normalizeOfficeCliEnvelope(payload, exitCode)
+                    : { ok: exitCode === 0, text: stdout.trim() || undefined };
+
+                const error: OfficeCliError | undefined = normalized.error ?? (
+                    exitCode !== 0 && exitCode !== 2
+                        ? {
+                            code: stderr ? 'officecli_stderr' : 'officecli_exit',
+                            message: stderr || `officecli 退出码 ${exitCode}`,
+                        }
+                        : undefined
+                );
+
+                resolve({
+                    ok: normalized.ok,
+                    exitCode,
+                    data: normalized.data,
+                    text: (normalized as any).text,
+                    warnings: normalized.warnings,
+                    error,
+                    stderr: stderr || undefined,
+                    truncated: truncated || undefined,
+                    durationMs: Date.now() - startedAt,
+                });
+            };
+
+            const timer = setTimeout(() => {
+                try { child.kill(); } catch { /* ignore */ }
+                if (!settled) {
+                    settled = true;
+                    options.signal?.removeEventListener('abort', onAbort);
+                    resolve({
+                        ok: false,
+                        exitCode: null,
+                        error: { code: 'timeout', message: `officecli 执行超时（${timeoutMs}ms）` },
+                        stderr: sanitizeStderr(Buffer.concat(errChunks).toString('utf8')) || undefined,
+                        durationMs: Date.now() - startedAt,
+                    });
+                }
+            }, timeoutMs);
+
+            const onAbort = () => {
+                try { child.kill(); } catch { /* ignore */ }
+                finish(null, new Error('cancelled'));
+            };
+            options.signal?.addEventListener('abort', onAbort, { once: true });
+
+            child.stdout?.on('data', (chunk: Buffer) => {
+                if (outBytes >= MAX_CAPTURE_BYTES) { truncated = true; return; }
+                outBytes += chunk.length;
+                outChunks.push(chunk);
+            });
+            child.stderr?.on('data', (chunk: Buffer) => {
+                if (errChunks.length > 256) return;
+                errChunks.push(chunk);
+            });
+
+            child.on('error', (error) => finish(null, error));
+            child.on('close', (code) => finish(code));
+        });
+    }
+
+    private findOnPath(): string | null {
+        const pathValue = process.env.PATH || process.env.Path || '';
+        for (const dir of pathValue.split(path.delimiter)) {
+            const trimmed = dir.trim().replace(/^"|"$/g, '');
+            if (!trimmed) continue;
+            const candidate = path.join(trimmed, this.binaryFileName);
+            if (existsSync(candidate)) return candidate;
+        }
+        return null;
+    }
+
+    private async findNpmGlobalBinary(): Promise<string | null> {
+        const candidates: string[] = [];
+        const appData = process.env.APPDATA;
+        if (appData) candidates.push(path.join(appData, 'npm', 'node_modules'));
+        candidates.push(path.join(os.homedir(), '.npm-global', 'lib', 'node_modules'));
+        candidates.push('/usr/local/lib/node_modules');
+        candidates.push('/usr/lib/node_modules');
+
+        for (const root of candidates) {
+            const binary = path.join(root, '@officecli', 'officecli', 'vendor', this.binaryFileName);
+            if (existsSync(binary)) return binary;
+        }
+
+        // 本应用 npm 兜底安装目录（<home>/npm）：上次进程安装成功、本次进程需能直接复用
+        const localNpm = path.join(this.homeDir, 'npm', 'node_modules', '@officecli', 'officecli', 'vendor', this.binaryFileName);
+        if (existsSync(localNpm)) return localNpm;
+
+        const npmRoot = await this.queryNpmRoot();
+        if (npmRoot) {
+            const binary = path.join(npmRoot, '@officecli', 'officecli', 'vendor', this.binaryFileName);
+            if (existsSync(binary)) return binary;
+        }
+        return null;
+    }
+
+    private queryNpmRoot(): Promise<string | null> {
+        // npm root -g 需要起一个 node 进程（约 1s），结果在整个进程生命周期内缓存
+        if (!this.npmRootPromise) {
+            this.npmRootPromise = new Promise((resolve) => {
+                const child = this.spawnNpm(['root', '-g']);
+                const chunks: Buffer[] = [];
+                const timer = setTimeout(() => {
+                    try { child.kill(); } catch { /* ignore */ }
+                    resolve(null);
+                }, 8000);
+                child.stdout?.on('data', (chunk: Buffer) => chunks.push(chunk));
+                child.on('error', () => { clearTimeout(timer); resolve(null); });
+                child.on('close', () => {
+                    clearTimeout(timer);
+                    const root = Buffer.concat(chunks).toString('utf8').trim();
+                    resolve(root || null);
+                });
+            });
+        }
+        return this.npmRootPromise;
+    }
+
+    /**
+     * npm 在 Windows 上是 `npm.cmd`，Node 20+ 禁止直接 spawn .cmd（EINVAL），
+     * 统一经 cmd.exe 调用；带空格的参数（如 --prefix）显式加引号。
+     */
+    private spawnNpm(args: string[]): ChildProcess {
+        const stdio: Array<'ignore' | 'pipe'> = ['ignore', 'pipe', 'pipe'];
+        if (process.platform !== 'win32') {
+            return spawn('npm', args, { windowsHide: true, stdio });
+        }
+        const comspec = process.env.ComSpec || 'cmd.exe';
+        const command = ['npm', ...args]
+            .map((arg) => (/[\s"&|<>^]/.test(arg) ? `"${arg.replace(/"/g, '""')}"` : arg))
+            .join(' ');
+        return spawn(comspec, ['/d', '/s', '/c', command], { windowsHide: true, stdio });
+    }
+
+    private async installBinary(onProgress?: (message: string) => void): Promise<OfficeCliStatus> {
+        const version = config.officeCli.version;
+        const targetDir = path.join(this.homeDir, version);
+        const target = path.join(targetDir, this.binaryFileName);
+        await fs.mkdir(targetDir, { recursive: true });
+
+        const asset = officeCliAssetName();
+        const urls = buildOfficeCliAssetUrls(version, asset, config.officeCli.mirrors);
+        const errors: string[] = [];
+
+        for (const url of urls) {
+            try {
+                onProgress?.(`正在下载 OfficeCLI ${version}：${new URL(url).host}`);
+                await this.downloadFile(url, target);
+                const expected = await this.fetchChecksum(url, asset);
+                if (expected) {
+                    const actual = createHash('sha256').update(await fs.readFile(target)).digest('hex');
+                    if (actual.toLowerCase() !== expected.toLowerCase()) {
+                        await fs.rm(target, { force: true });
+                        throw new Error(`SHA256 校验失败（期望 ${expected}，实际 ${actual}）`);
+                    }
+                }
+                if (process.platform !== 'win32') {
+                    await fs.chmod(target, 0o755);
+                }
+                this.resolved = { available: true, version, binaryPath: target, source: 'cache' };
+                onProgress?.(`OfficeCLI ${version} 安装完成`);
+                return this.resolved;
+            } catch (error: any) {
+                errors.push(`${new URL(url).host}: ${error?.message ?? error}`);
+                await fs.rm(`${target}.download`, { force: true }).catch(() => undefined);
+            }
+        }
+
+        const npmBinary = await this.installViaNpm(version, onProgress).catch((error: any) => {
+            errors.push(`npm: ${error?.message ?? error}`);
+            return null;
+        });
+        if (npmBinary) {
+            this.resolved = { available: true, version, binaryPath: npmBinary, source: 'npm-global' };
+            return this.resolved;
+        }
+
+        throw new Error(
+            `OfficeCLI 二进制下载失败（${asset} @ ${officeCliTag(version)}）。`
+            + `可设置 OFFICECLI_MIRRORS 指定镜像，或用 OFFICECLI_PATH 指向已下载的二进制。`
+            + `\n尝试记录：${errors.join('；')}`
+        );
+    }
+
+    /** npm 兜底：装到 `<home>/npm` 前缀目录，避免污染用户全局 node_modules。 */
+    private async installViaNpm(version: string, onProgress?: (message: string) => void): Promise<string | null> {
+        const prefix = path.join(this.homeDir, 'npm');
+        await fs.mkdir(prefix, { recursive: true });
+        onProgress?.(`镜像直连失败，改用 npm 安装 @officecli/officecli@${version}`);
+        const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm';
+        const args = [
+            'install',
+            `--prefix=${prefix}`,
+            `--registry=${config.officeCli.npmRegistry}`,
+            '--no-fund',
+            '--no-audit',
+            `@officecli/officecli@${version}`,
+        ];
+        await new Promise<void>((resolve, reject) => {
+            const child = this.spawnNpm(args);
+            const chunks: Buffer[] = [];
+            const timer = setTimeout(() => {
+                try { child.kill(); } catch { /* ignore */ }
+                reject(new Error(`npm install 超时（${config.officeCli.installTimeoutMs}ms）`));
+            }, config.officeCli.installTimeoutMs);
+            child.stdout?.on('data', (chunk: Buffer) => chunks.push(chunk));
+            child.stderr?.on('data', (chunk: Buffer) => chunks.push(chunk));
+            child.on('error', (error) => { clearTimeout(timer); reject(error); });
+            child.on('close', (code) => {
+                clearTimeout(timer);
+                if (code === 0) resolve();
+                else reject(new Error(Buffer.concat(chunks).toString('utf8').trim().split(/\r?\n/).slice(-3).join(' ')));
+            });
+        });
+
+        const candidate = path.join(prefix, 'node_modules', '@officecli', 'officecli', 'vendor', this.binaryFileName);
+        return existsSync(candidate) ? candidate : null;
+    }
+
+    private async downloadFile(url: string, dest: string): Promise<void> {
+        const response = await fetch(url, {
+            redirect: 'follow',
+            headers: { 'User-Agent': 'deepseek-ide-agent' },
+            signal: AbortSignal.timeout(config.officeCli.installTimeoutMs),
+        });
+        if (!response.ok || !response.body) {
+            throw new Error(`HTTP ${response.status}`);
+        }
+        const tmp = `${dest}.download`;
+        await pipeline(Readable.fromWeb(response.body as any), createWriteStream(tmp));
+        const size = (await fs.stat(tmp)).size;
+        if (size < 1024 * 1024) {
+            await fs.rm(tmp, { force: true });
+            throw new Error(`下载内容异常（${size} 字节）`);
+        }
+        await fs.rename(tmp, dest);
+    }
+
+    private async fetchChecksum(assetUrl: string, asset: string): Promise<string | null> {
+        const sumsUrl = assetUrl.replace(/\/[^/]+$/, '/SHA256SUMS');
+        try {
+            const response = await fetch(sumsUrl, {
+                redirect: 'follow',
+                signal: AbortSignal.timeout(30_000),
+            });
+            if (!response.ok) return null;
+            const body = await response.text();
+            for (const line of body.split('\n')) {
+                const parts = line.trim().split(/\s+/);
+                if (parts.length >= 2 && parts[1].replace(/^\*/, '') === asset) {
+                    return parts[0];
+                }
+            }
+        } catch { /* 校验和不可得时跳过 */ }
+        return null;
+    }
+}
+
+/** 格式化运行结果为模型友好的短文本（错误优先，含建议）。 */
+export function formatOfficeCliFailure(result: OfficeCliRunResult): string {
+    const error = result.error;
+    if (!error) return `officecli 执行失败（退出码 ${result.exitCode ?? 'null'}）`;
+    const suggestion = error.suggestion ? `｜建议：${error.suggestion}` : '';
+    return `[${error.code}] ${error.message}${suggestion}`;
+}

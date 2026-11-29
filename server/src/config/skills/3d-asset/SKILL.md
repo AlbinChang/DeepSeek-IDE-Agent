@@ -1,6 +1,6 @@
 ---
 name: 3d-asset
-description: 3D 场景与资产全流程：scene3d 场景 JSON、glb/gltf 模型、Three.js 预览与无头渲染、.3d 资产治理、Blender 导出规范。
+description: 3D 场景、算法可视化动画与资产全流程：scene3d 场景 JSON、bars/graph/text 数据基元、keyframe 时间轴、glb/gltf 模型、Three.js 预览与无头渲染、逐帧动画导出（PNG/APNG/MP4）、.3d 资产治理、Blender 导出规范。
 triggers:
   - 3d
   - three.js
@@ -8,6 +8,7 @@ triggers:
   - blender
   - glb
   - gltf
+  - scene3d
   - 三维
   - 3d场景
   - 三维场景
@@ -18,6 +19,14 @@ triggers:
   - 产品展示
   - 数字孪生
   - 3d资产
+  - 3d动画
+  - 动画
+  - 时间轴
+  - 算法可视化
+  - 可视化动画
+  - 排序动画
+  - 数据结构可视化
+  - apng
 ---
 
 # 3D 场景与资产规范
@@ -27,11 +36,12 @@ triggers:
 | 需求 | 方案 | 理由 |
 | --- | --- | --- |
 | 网页 3D 展示、产品旋转、交互 H5、营销页 | `scene3d/v1` 场景 + 本 IDE 预览 / Three.js | 声明式 JSON 可 diff、秒级迭代、零构建 |
+| **算法/数据结构可视化动画**（排序、图遍历、树、DP 表） | `bars`/`graph`/`text` 基元 + `animation` 时间轴 + `render_3d_animation` | 数据驱动、帧可复现、一次导出 APNG/MP4 |
 | 需要真实建模、雕刻、绑定、动画、物理仿真、影视级渲染 | Blender 产出 `.glb` → `.3d/models/` | Three.js 不适合做资产生产管线 |
 | 扁平图表、流程图、图标 | SVG（`read_skill("svg-diagram")`） | 2D 需求不要上 3D |
 | 只差一张静态主图 | `render_3d_preview` 出 PNG | 不必引入完整 3D 前端 |
 
-3D 只在"空间感/材质/视角"能带来信息增量时使用；纯数据展示优先 2D。
+3D 只在"空间感/材质/视角"能带来信息增量时使用；纯数据展示优先 2D。**但"过程演示"（排序、搜索、遍历）用 3D 时间轴比 2D 录屏更省事**：场景是 JSON，帧是确定的。
 
 ## 2. `.3d` 目录是唯一资产家
 
@@ -77,12 +87,76 @@ triggers:
 }
 ```
 
-- 对象类型：`box`(size) `sphere`(radius,widthSegments,heightSegments) `cylinder`(radiusTop,radiusBottom,height,radialSegments,openEnded) `cone`(radius,height,radialSegments) `torus`(radius,tube,radialSegments,tubularSegments,arc) `torusKnot`(radius,tube,tubularSegments,radialSegments,p,q) `plane`(width,height,widthSegments,heightSegments) `ring`(innerRadius,outerRadius,thetaSegments) `capsule`(radius,length,capSegments,radialSegments) `model`(src) `group`(children)。
-- 通用字段：`name position rotation scale material castShadow receiveShadow`。
+- 对象类型：`box`(size) `sphere`(radius,widthSegments,heightSegments) `cylinder`(radiusTop,radiusBottom,height,radialSegments,openEnded) `cone`(radius,height,radialSegments) `torus`(radius,tube,radialSegments,tubularSegments,arc) `torusKnot`(radius,tube,tubularSegments,radialSegments,p,q) `plane`(width,height,widthSegments,heightSegments) `ring`(innerRadius,outerRadius,thetaSegments) `capsule`(radius,length,capSegments,radialSegments) `text` `line` `bars` `graph` `model`(src) `group`(children)。
+- 通用字段：`name position rotation scale material castShadow receiveShadow animate`。
 - 材质：`color metalness roughness emissive emissiveIntensity opacity transparent wireframe flatShading side(front|back|double) map`。
 - 灯光：`ambient directional point spot`，`color intensity position target castShadow distance angle penumbra`；全场景最多 16 盏。
 - 相机：不给 `position` 时自动取景；`autoFrame: true` 强制自动取景。
 - 引用模型/贴图用**相对场景文件**的路径：`../models/x.glb`、`../textures/floor.png`。
+
+### 3.1 数据型基元（算法可视化主力）
+
+用数据基元而不是手工摆几十个方块，JSON 更短、命名更稳定、动画更容易写。
+
+| 类型 | 关键字段 | 生成的对象名（动画 target 用） |
+| --- | --- | --- |
+| `bars` | `values`(必填, ≤256) `barWidth` `gap` `maxHeight` `axis:x\|z` `highlight:[下标]` `highlightColor` `labels` `labelSize` `labelColor` | `<name>[i]`（name 缺省 `bars`） |
+| `graph` | `nodes:[{id,label,position,radius,color}]` `edges:[[from,to]]`(下标或 id) `edgeColor` `edgeWidth` `nodeColor` `labels` `labelSize` | `node-<id>`（无 id 用 `node-<下标>`）、`edge-<下标>` |
+| `text` | `text`(支持 `\n`) `size`(世界高度) `color` `background` `align` `billboard`(默认 true) `padding` `opacity` | `<name>` |
+| `line` | `points:[[x,y,z],…]`(≥2) `width`(>0 变管道) `closed` | `<name>` |
+
+```json
+{ "type": "bars", "name": "arr", "values": [5, 2, 9, 1, 6],
+  "barWidth": 0.7, "gap": 0.25, "maxHeight": 3, "labels": true,
+  "material": { "color": "#3b82f6", "roughness": 0.4, "metalness": 0.1 } }
+
+{ "type": "graph", "name": "tree", "nodes": [
+    { "id": "root", "label": "8", "position": [0, 2.4, 0] },
+    { "id": "l", "label": "3", "position": [-1.2, 1, 0] },
+    { "id": "r", "label": "10", "position": [1.2, 1, 0] }],
+  "edges": [["root", "l"], ["root", "r"]] }
+
+{ "type": "text", "name": "caption", "text": "Step 3/8 · 交换 arr[1] ↔ arr[4]",
+  "size": 0.34, "position": [0, 4.2, 0], "color": "#e5e7eb" }
+```
+
+- `bars` 的柱高按 `maxHeight / max(|values|)` 归一化，负值向下生长；`labels:true` 会在柱顶生成数值标签（标签是独立文字对象，参与计数但不参与动画寻址）。
+- `graph` 的节点默认带标签；`edgeWidth: 0` 用细线，`>0` 用管道。
+- `text` 默认 billboard（始终面向相机），适合标题、步数、数值注解；文字越长越宽，不要把 `size` 写得比主体还大。
+
+### 3.2 时间轴动画
+
+```json
+"animation": {
+  "duration": 6, "fps": 30, "loop": true,
+  "tracks": [
+    { "target": "arr[0]", "property": "position.x", "keys": [[0, -1.5], [1, 1.5]], "ease": "inOut" },
+    { "target": "arr[0]", "property": "color", "keys": [[0, "#3b82f6"], [1, "#f59e0b"], [1.6, "#3b82f6"]], "ease": "step" },
+    { "target": "caption", "property": "text", "keys": [[0, "Step 1"], [2, "Step 2"]], "ease": "step" }
+  ]
+}
+```
+
+- `property`：`position` `rotation` `scale` `color` `opacity` `emissive` `emissiveIntensity` `text`；前三个可写分量 `position.x` / `rotation.y` / `scale.z`。
+- `keys`：`[秒, 值]`，时间必须递增；值的类型由 property 决定（Vec3 / 数值 / 颜色字符串 / 字符串）。
+- `ease`：`linear`(默认) `in` `out` `inOut` `step`。**算法步骤切换用 `step`**（保持上一状态直到下一个关键帧），过渡用 `inOut`。
+- `mode`：`absolute`(默认，覆盖基准值) 或 `offset`(在基准值上叠加，适合"整体位移/缩放"而不想算绝对坐标)。
+- **轨道在第一个关键帧之前保持基准值**：`keys[0][0]` 就是这条轨道的开始时间，晚开始的位移不会把对象提前"拽"过去。
+- 时长/帧率上限：`duration` ≤600s；导出时单次最长 60s、最多 900 帧。
+
+**交换两根柱子（排序动画的核心动作，推荐 offset）**
+
+```json
+{ "target": "arr[0]", "property": "position.x", "keys": [[1.2, 0], [1.8, 0.84]], "mode": "offset", "ease": "inOut" },
+{ "target": "arr[1]", "property": "position.x", "keys": [[1.2, 0], [1.8, -0.84]], "mode": "offset", "ease": "inOut" },
+{ "target": "arr[0]", "property": "position.y", "keys": [[1.2, 0], [1.6, 1.2], [2.0, 0]], "ease": "inOut" }
+```
+
+偏移量 = `barWidth + gap`；让其中一根沿 Y 抬起，两根柱子就不会在视觉上穿模。若用 `absolute`，必须写柱子最终的绝对 x（`start + i*(barWidth+gap)`）。
+
+对象级简化动效（不需要关键帧）：`"animate": { "spin": 90, "bob": { "amplitude": 0.15, "period": 2 }, "pulse": { "amplitude": 0.05, "period": 1.5 } }`，`spin` 为度/秒（可写 `{ "axis": "x", "speed": 90 }`）。只有 animate 预设时交互预览会自动播放，`render_3d_animation` 会合成默认 6s 时间轴（用 `to` 覆盖）。
+
+**确定性**：同一 `t` 永远渲染出同一帧（运行时按 `setTime(t)` 计算所有轨道），所以 IDE 里看到的和导出的逐帧 PNG 完全一致。
 
 ## 4. 工具调用顺序
 
@@ -93,6 +167,16 @@ triggers:
 3. 看返回值：`coverage` 低于 0.5% 说明主体过小/在相机后/材质全黑；高于 70% 说明视角过近
 4. 改 `camera` / `position` / `scale` / `lights` → `create_3d_scene` 覆盖同一文件（不要建 v2）
 5. 交付前 `check_3d_asset path=.3d` 全目录体检 + `list_3d_assets` 确认 manifest 一致
+
+**做算法动画（排序/遍历/搜索/DP）**
+
+1. 想清楚"一屏能看到什么"：`bars` 展示数组，`graph` 展示树/图，`text` 展示步骤说明；对象一律给 `name`
+2. `create_3d_scene` 先写**静态基线 + 少量关键帧**，看 `coverage` 和构图
+3. `render_3d_preview path=… time=0` / `time=<中间时刻>`：分别定格首帧和中段，确认两帧画面确实不同（动画生效）
+4. 逐步补 `tracks`：状态切换用 `ease:"step"`，位移用 `inOut`；步骤文案走 `text` 轨道的字符串关键帧
+5. `render_3d_animation path=… width=960 height=540`：导出 PNG 序列 + APNG（有 ffmpeg 还会出 MP4）
+6. 读返回的 `coverage min/mean/max`：`max < 0.5%` 说明整段都空；`min` 突然变 0 说明中途主体跑出视野
+7. 改完覆盖同一场景文件，重新导出到同一目录（同名覆盖）
 
 **导入 Blender 模型**
 
@@ -114,6 +198,15 @@ triggers:
 4. 相机用 3/4 视角（如 `[3, 2, 5]` 看向 `[0, 0.8, 0]`），不要正对/俯视导致形体难辨。
 5. 地台用 `render.grid: true`；**不要放 14×14 的大平面当地面**——自动取景会按最大包围盒缩放，主体被压成一小块。
 6. 有阴影才有空间感：主光 `castShadow: true` + 承影面 `receiveShadow: true`（默认开启）。
+
+### 5.1 算法可视化的画面要求
+
+1. 数据基元优先：一屏 8–24 根柱子 / 6–20 个节点，超过就拆步骤或缩数据，不要硬塞。
+2. 状态用颜色区分且只在需要时上色：默认 `#3b82f6`，比较/交换用 `#f59e0b`，完成用 `#22c55e`；每帧同时高亮 ≤3 个元素。
+3. 步骤说明放顶部 `text`（`position.y` 高于主体包围盒），字号 `size 0.3–0.45`，一屏不超过 2 行。
+4. 相机固定，不要随时间移动——算法动画里观众需要稳定参照；需要转场时用 `animate.spin` 只转一个装饰物。
+5. 动画节奏：单步 0.3–0.8s，整体 4–15s；`loop: true` 便于循环展示。
+6. 每加一条轨道就问自己"观众能看出状态变了吗"：颜色/位置/文字至少有一个在变。
 
 ## 6. 性能预算（Web）
 
@@ -150,6 +243,8 @@ triggers:
 3. 交付时给出：场景文件路径、预览图路径、模型来源与许可、三角面/尺寸数据。
 4. 清理：删除 `.3d/.temp/` 中间稿；`renders/` 只保留最终版；`list_3d_assets` 不应有 `missing`。
 5. 需要网页直接嵌入时，产物是 `.glb` + 场景 JSON；Three.js 侧只负责加载与交互，不再"用代码复原"材质。
+6. 交互动画交付：`.3d/renders/<slug>/animation.apng`（浏览器直接播放、可循环）+ PNG 序列；装了 ffmpeg 时同目录还有 `animation.mp4`。
+7. 交付时应说明：时长、帧率、帧数、`coverage` 区间，以及"哪些帧在演示哪一步"。
 
 ## 10. 高频错误
 
@@ -163,6 +258,12 @@ triggers:
 | 导出开 Draco | 预览报解码器缺失 | 关闭压缩扩展 |
 | 建 `v2/final` 场景 | manifest 出现重复资产 | 覆盖同一文件 |
 | 交付前不跑 `check_3d_asset` | 索引越界/空引用/重复 id 带病交付 | 交付前 `check_3d_asset path=.3d` 全量体检 |
+| 动画 `target` 没写对象 `name` | 轨道静默失效，导出是静态图 | 对象加 `name`；bars 用 `arr[i]`、graph 用 `node-<id>` |
+| 用 `linear` 做步骤切换 | 颜色/文字渐变糊在一起 | 步骤切换统一 `ease: "step"` |
+| 关键帧时间超过 `duration` | 尾部被裁掉 | `duration ≥ 最后关键帧时间`，检查返回值告警 |
+| 一个 `bars` 塞 200 个值 | 柱宽过细、标签重叠、跑不动 | 拆步骤/分页，≤24 根一屏 |
+| 主体在动画中途跑出画面 | `coverage min` 掉到 0 | 用 `mode: "offset"` 小位移，或把相机拉远 |
+| 用 `animate.spin` 转整个数据主体 | 数值看不清 | 只给装饰物加动效 |
 
 ## 11. 编译检查覆盖范围
 

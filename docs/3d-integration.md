@@ -1,29 +1,32 @@
 # 3D 场景与资产集成
 
-> 状态：v1（2026-11）· 作用域：Electron 桌面端 + Agent 工具链
+> 状态：v1.1（2026-11，新增算法可视化时间轴与动画导出）· 作用域：Electron 桌面端 + Agent 工具链
 > 代码入口：[scene-runtime.ts](../client/src/three/scene-runtime.ts) · [Scene3dTools.ts](../server/src/tools/Scene3dTools.ts) · [Model3DPreview.tsx](../client/src/components/Model3DPreview.tsx)
 
 ## 1. 目标与边界
 
-给 IDE 增加一条"可自检"的 3D 生产线：AI 写声明式场景 → 无头渲染出图 → 读像素/几何统计 → 迭代，直到交付。
+给 IDE 增加一条"可自检"的 3D 生产线：AI 写声明式场景 → 无头渲染出图/出帧 → 读像素/几何统计 → 迭代，直到交付。
 
-| 能力 | v1 提供 | 不提供 |
+| 能力 | v1.1 提供 | 不提供 |
 | --- | --- | --- |
-| 场景建模 | `scene3d/v1` JSON：基础几何体、分组、模型引用、PBR 材质、灯光、相机 | 布尔建模、雕刻、绑定、IK |
+| 场景建模 | `scene3d/v1` JSON：基础几何体、数据基元（`bars`/`graph`/`text`/`line`）、分组、模型引用、PBR 材质、灯光、相机 | 布尔建模、雕刻、绑定、IK |
+| 动画 | 时间轴关键帧（位置/旋转/缩放/颜色/透明度/自发光/文字）+ 对象级程序化动效（spin/bob/pulse），`setTime(t)` 确定性求值 | 骨骼动画编辑、粒子系统、物理仿真 |
 | 资产导入 | `.glb/.gltf/.obj/.stl` 解析、三角面/包围盒/动画统计、规范化归档 | Draco/Meshopt/BasisU 解码 |
-| 预览 | IDE 内可交互 3D 视口 + Playwright 无头 PNG | 视频/序列帧导出 |
+| 预览 | IDE 内可交互 3D 视口（含时间轴播放/拖动）+ Playwright 无头 PNG | 实时协作、AR/VR |
+| 导出 | PNG 单帧、逐帧 PNG 序列、APNG、可选 MP4/WebM（本机 ffmpeg） | 音频、字幕、多机位合成 |
 | 资产治理 | `.3d/` 目录约定、`manifest.json`、哈希去重、缺失检测 | 资产版本控制系统（依赖 Git） |
-| AI 自检 | 三角面、draw call、包围盒、像素覆盖率、平均亮度 | 语义理解画面内容（需多模态模型） |
+| AI 自检 | 三角面、draw call、包围盒、像素覆盖率、平均亮度、动画覆盖率区间 | 语义理解画面内容（需多模态模型） |
 
 **分工铁律**：资产的物理属性（建模/雕刻/UV/烘焙/绑定）归 Blender 等 DCC；显示、交互与场景编排归 Three.js。不要用代码"复原"设计稿材质。
 
 ## 2. 设计原则
 
 1. **文本优先**：AI 的主产物是 `.scene3d.json` + `.glb`，不是截图。JSON 可 git diff、可局部改、可校验。
-2. **一份运行时，两个消费者**：客户端交互预览与服务端无头截图共用 `client/src/three/scene-runtime.ts`，避免"预览和截图不一样"。
-3. **零构建迭代**：场景规范不引入运行时依赖；`create_3d_scene` 校验后直接落盘，客户端打开即看。
-4. **最小依赖**：3D 只引入 `three`（客户端 + 构建产物）；GLB/OBJ/STL 解析与包围盒计算为纯 Node 实现（~300 行），不引入 glTF 转换器。
-5. **可观测**：每次渲染返回几何与像素统计，让纯文本模型也能判断"画面是不是空的"。
+2. **一份运行时，两个消费者**：客户端交互预览与服务端无头截图/逐帧导出共用 `client/src/three/scene-runtime.ts`，避免"预览和截图不一样"。
+3. **确定性时间轴**：动画不是"边播边录"，而是 `setTime(t)` 求值——同一 `t` 必然同一帧，预览、单帧、逐帧导出三者一致。
+4. **零构建迭代**：场景规范不引入运行时依赖；`create_3d_scene` 校验后直接落盘，客户端打开即看。
+5. **最小依赖**：3D 只引入 `three`；APNG 由内置编码器封装（复用 PNG 的 IDAT，不重新压缩），MP4/WebM 仅在检测到 ffmpeg 时启用。
+6. **可观测**：每次渲染返回几何与像素统计，动画还返回覆盖率区间，让纯文本模型也能判断"画面是不是空的"。
 
 ## 3. 架构
 
@@ -34,6 +37,7 @@
 │                                   ▼                                                 │
 │                        client/src/three/scene-runtime.ts  ◄── 唯一渲染实现          │
 │                        three.js + OrbitControls + GLTF/OBJ/STL Loader               │
+│                        Data primitives (bars/graph/text/line) + Timeline (setTime)  │
 └───────────────────────────────────▲─────────────────────────────────────────────────┘
                                     │ 同一份 TS 源码，两种打包
         ┌───────────────────────────┴────────────────────────────┐
@@ -43,11 +47,12 @@
         │                                    extraResources → resources/three/
         │                                                         │
 ┌───────┴──────────────── Server (Electron Main / Worker) ─────────┴──────────────────┐
-│ Scene3dTools (6 个原子工具)                                                         │
-│   ├─ spec.ts            校验/归一化/引用收集/三角面估算                              │
+│ Scene3dTools (7 个原子工具)                                                         │
+│   ├─ spec.ts            校验/归一化/引用收集/三角面估算/时间轴校验                  │
 │   ├─ assetInspector.ts  GLB 容器解析、glTF 节点 TRS 世界包围盒、OBJ/STL 统计         │
 │   ├─ assetChecker.ts    静态编译检查（缓冲/索引/节点环/动画/蒙皮/贴图/manifest）     │
 │   ├─ manifest.ts        .3d 骨架、manifest 读写、哈希、缺失检测                      │
+│   ├─ apng.ts            PNG 序列 → APNG（复用 IDAT，零依赖）                        │
 │   └─ previewRenderer.ts Playwright Chromium + 临时 HTTP 服务（随机端口 + token）     │
 └─────────────────────────────────────────────────────────────────────────────────────┘
                                     │
@@ -75,7 +80,8 @@
 ```
 
 - 单位米、Y 轴向上、`rotation` 为**角度制**。
-- 对象类型：`box` `sphere` `cylinder` `cone` `torus` `torusKnot` `plane` `ring` `capsule` `model` `group`。
+- 对象类型：`box` `sphere` `cylinder` `cone` `torus` `torusKnot` `plane` `ring` `capsule` `text` `line` `bars` `graph` `model` `group`。
+- 数据基元（算法可视化主力，详见 3.1.1）：`bars`（数组柱状）、`graph`（节点-连线）、`text`（billboard 文字）、`line`（折线/管道）。
 - 材质按 PBR：`color metalness roughness emissive emissiveIntensity opacity transparent wireframe flatShading side map`。
 - 未给 `camera.position` 时按包围盒自动取景；`autoFrame: true` 强制。
 - 相对引用以**场景文件所在目录**为基准（`../models/x.glb`）。
@@ -83,13 +89,47 @@
 
 校验器给出 `objects[2].radius` 这类精确路径与修复建议，模型可一次改对。
 
+### 3.1.1 数据基元
+
+| 类型 | 关键字段 | 生成的对象名（动画 target 用） |
+| --- | --- | --- |
+| `bars` | `values`（≤256）`barWidth` `gap` `maxHeight` `axis: x\|z` `highlight` `highlightColor` `labels` `labelSize` `labelColor` | `<name>[i]` |
+| `graph` | `nodes:[{id,label,position,radius,color}]` `edges:[[from,to]]` `edgeColor` `edgeWidth` `nodeColor` `labels` `labelSize` | `node-<id>` / `node-<index>`、`edge-<index>` |
+| `text` | `text`（支持 `\n`）`size`（世界高度）`color` `background` `align` `billboard` `padding` | `<name>` |
+| `line` | `points`（≥2）`width`（>0 渲染为管道）`closed` | `<name>` |
+
+`bars` 柱高按 `maxHeight / max(|values|)` 归一化，负值向下；`labels:true` 在柱顶生成数值标签。`graph` 节点默认带标签，`edgeWidth:0` 用细线。`text` 默认 billboard 面向相机，每个标签一张 canvas 贴图（>64 个标签会告警）。
+
+### 3.1.2 时间轴（animation）
+
+```json
+"animation": {
+  "duration": 6, "fps": 30, "loop": true,
+  "tracks": [
+    { "target": "arr[0]", "property": "position.x", "keys": [[0, -1.5], [1, 1.5]], "ease": "inOut" },
+    { "target": "arr[0]", "property": "color", "keys": [[0, "#3b82f6"], [1, "#f59e0b"], [1.6, "#3b82f6"]], "ease": "step" },
+    { "target": "caption", "property": "text", "keys": [[0, "Step 1"], [2, "Step 2"]], "ease": "step" }
+  ]
+}
+```
+
+- `property` ∈ `position rotation scale color opacity emissive emissiveIntensity text`；前三个支持 `.x/.y/.z`。
+- `keys` 为 `[秒, 值]`，时间递增；值的类型由 property 决定（Vec3 / number / 颜色字符串 / 字符串）。
+- `ease` ∈ `linear in out inOut step`：**步骤切换用 `step`**（保持上一状态到下一个关键帧），过渡用 `inOut`。
+- `mode` ∈ `absolute`（覆盖基准值，默认）/ `offset`（在基准值上叠加）。
+- 对象级动效（无需关键帧）：`animate: { spin: 90 | {axis,speed}, bob: {amplitude,period}, pulse: {amplitude,period} }`，在所有轨道之后叠加。
+- 上限：`duration` ≤600s、单场景 ≤512 条轨道、单轨道 ≤2000 关键帧。
+
+时间轴由运行时 `evaluate(t)` 求值：先恢复基准变换/材质，再按顺序应用轨道，最后叠加程序化动效。因此 `setTime(t)` 是纯函数式的——预览、单帧、逐帧导出完全一致。
+
 ### 3.2 渲染运行时
 
-`createPreview(canvas, spec, options)` 返回句柄：`resize / renderOnce / resetView / setWireframe / setGrid / setAutoRotate / snapshot / stats / pixelStats / dispose`。
+`createPreview(canvas, spec, options)` 返回句柄：
+`resize / renderOnce / resetView / setWireframe / setGrid / setAutoRotate / snapshot / stats / pixelStats / setTime / play / pause / isPlaying / time / duration / setLoop / animation / dispose`。
 
 - 渲染设置：sRGB 输出、ACES Filmic、PCFSoft 阴影、`preserveDrawingBuffer`。
 - 默认三点光 + `RoomEnvironment` 环境反射（`render.environment: "none"` 关闭）。
-- 无头模式 `renderPreview()`：加载完成后只渲染一帧，读回帧缓冲计算覆盖率与亮度。
+- 无头模式 `renderPreview()`：加载完成后按 `options.time` 求值并渲染一帧，读回帧缓冲计算覆盖率与亮度。
 - 通过 `options.resolveUrl` 解耦资源加载：客户端走 IPC → blob URL；无头端走临时 HTTP。
 
 ### 3.3 客户端查看器
@@ -98,6 +138,7 @@
 - `Model3DPreview` 懒加载（three 只在打开 3D 文件时进入包）。
 - `.gltf` 外链 `.bin`/贴图在客户端先内联为 blob URL，避免 blob 基址解析失败。
 - 工具栏：网格、线框、自动旋转、重置视角、导出 PNG；左下角显示三角面/网格数/draw call/包围盒。
+- 场景带 `animation` 时右下角出现时间轴：播放/暂停、拖动定位任意时刻、循环开关；导出 PNG 取当前时刻。
 - 监听 `ui:file:changed`：Agent 覆写二进制模型后自动重载。
 
 ### 3.4 无头预渲染
@@ -108,8 +149,9 @@
    - `/s/<token>/<path>` 工作区文件（禁止目录穿越）
 2. Playwright Chromium（SwiftShader WebGL）打开页面，等待 `window.__scene3d.ready`。
 3. `page.screenshot()` → PNG；读取页面回报的 `stats` / `pixelStats`。
-4. 关闭浏览器与服务；渲染任务串行化，避免并发拉起多个 Chromium。
-5. 工作区文件只在该次渲染的生命周期内可读（随机端口 + token + 进程内服务）；页面通过 Playwright 路由拦截，只允许访问本次服务与 `data:`/`blob:` 资源，防止模型内嵌 URL 发起外部请求。
+4. 动画：页面暴露 `setTime(t)` / `capture()` / `pixelStatsAt(t)`，Node 侧逐帧调用 `setTime+toDataURL` 取 PNG，再在本地封 APNG；覆盖率按 9 个采样点返回 `min/mean/max`。
+5. 关闭浏览器与服务；渲染任务串行化，避免并发拉起多个 Chromium。
+6. 工作区文件只在该次渲染的生命周期内可读（随机端口 + token + 进程内服务）；页面通过 Playwright 路由拦截，只允许访问本次服务与 `data:`/`blob:` 资源，防止模型内嵌 URL 发起外部请求。
 
 ### 3.5 Agent 工具
 
@@ -117,7 +159,8 @@
 | --- | --- | --- |
 | `create_3d_scene` | 校验并写入 `.3d/scenes/<slug>.scene3d.json`，建档，默认渲染 | `name` `spec` `render` `width` `height` `tags` |
 | `check_3d_asset` | 静态编译检查（不渲染）：规范/引用/缓冲/索引/节点环/动画/蒙皮/贴图/manifest；支持目录体检与写入前 content 预检 | `path` `content` `format` `deep` `maxIssues` |
-| `render_3d_preview` | 场景/模型 → PNG，返回几何与像素统计 | `path` `width` `height` `output` `background` |
+| `render_3d_preview` | 场景/模型 → PNG，返回几何与像素统计；`time` 可定格动画任意时刻 | `path` `width` `height` `output` `background` `time` |
+| `render_3d_animation` | 场景时间轴 → 逐帧 PNG + APNG（可选 MP4/WebM），返回覆盖率区间 | `path` `width` `height` `fps` `from` `to` `frames` `apng` `video` `format` `output` |
 | `inspect_3d_asset` | glb/gltf 节点、三角面、材质、动画、世界包围盒；obj/stl 统计；scene3d 校验 | `path` |
 | `list_3d_assets` | manifest 查询，标记 missing | `kind` `tag` `query` `limit` |
 | `register_3d_asset` | 复制进 `.3d` 规范目录、哈希、去重（`-vNN`）、登记 | `path` `name` `copy` `tags` |
@@ -129,6 +172,8 @@
 `check_3d_asset` 是渲染前的静态闸门，秒级返回 `code + 位置 + 修复建议`：
 
 - **scene3d**：字段规范、引用存在性/越界、贴图头信息、零灯光、相机重合/在包围盒内、模型三角面与尺度、总三角面预算。
+- **数据基元**：`bars` 值类型/数量/高亮下标越界、`graph` 节点 id 重复/边端点不存在、`text` 文本与尺寸、`line` 点数与点格式。
+- **时间轴**：`duration/fps` 范围、轨道属性白名单、关键帧时间递增、取值类型（Vec3/数值/颜色/字符串）、`target` 命中检查（未命中给告警）、关键帧超出 `duration`、空动画、导出帧预算（`duration×fps>900`）、文字标签预算（>64）。
 - **glTF / GLB**：容器长度与 chunk 对齐、buffer 声明/实际长度、bufferView/accessor 越界、索引越界、退化三角形、POSITION min/max 与实际顶点一致、法线单位化、节点环/多父节点、材质/纹理/采样器引用、动画 output 数量与时间递增、蒙皮 IBM 数量、压缩扩展告警。
 - **OBJ**：面索引越界/0 索引、NaN 顶点、退化面、法线单位化、`mtllib` 存在性。
 - **STL**：二进制长度、NaN/零面积面、法线绕序。
@@ -137,9 +182,19 @@
 
 `deep:false` 跳过数据级校验（索引范围/包围盒/法线/时间轴/哈希），仅做结构与引用检查。
 
-### 3.6 技能与提示词
+### 3.6 动画导出格式
 
-- `server/src/config/skills/3d-asset/SKILL.md`：路线选择、场景速查、工具顺序、视觉质量、性能预算、Blender 导出清单、高频错误。
+| 产物 | 是否默认 | 依赖 | 用途 |
+| --- | --- | --- | --- |
+| PNG 序列 `<slug>/frame-0000.png` | 是 | 无 | 二次剪辑、逐帧审查 |
+| `animation.apng` | 是（≤120 帧，超出按步长抽帧） | 无（内置编码器） | 浏览器/Electron 直接播放，可循环 |
+| `animation.mp4` / `animation.webm` | 尝试 | 本机 `ffmpeg`（libx264 / libvpx-vp9） | 课件、PPT、社交平台 |
+
+APNG 不重新编码：直接把每帧 PNG 的 IDAT 搬到 fdAT，因此体积≈帧大小之和，但对算法演示完全够用。ffmpeg 缺失时工具只给提示，不报错。
+
+### 3.7 技能与提示词
+
+- `server/src/config/skills/3d-asset/SKILL.md`：路线选择、场景速查、数据基元、时间轴、工具顺序、视觉质量、性能预算、Blender 导出清单、高频错误。
 - `main-agent.json`：在 `skill_usage_contract` 中补充"3D 产物只进 `.3d/`、先读 `3d-asset`"的约束（不新增常驻条目，保持提示词预算）；能力清单同步。
 
 ## 4. 资产治理（.3d）
@@ -187,18 +242,20 @@ pnpm --filter client exec tsc -b
 # 真实无头渲染（需要已构建运行时 + Chromium）
 pnpm --filter deepseek-ide-agent-electron run build:scene-runtime
 $env:RUN_3D_RENDER_TEST='1'
-pnpm --filter deepseek-ide-agent-server exec vitest run src/scene3d/previewRenderer.test.ts src/tools/Scene3dTools.test.ts -t render_3d_preview
+pnpm --filter deepseek-ide-agent-server exec vitest run src/scene3d/previewRenderer.test.ts src/tools/Scene3dTools.test.ts
 ```
 
-集成用例断言：PNG 魔数、文件体积、`tris`、`coverage > 1%`、GLB 经 GLTFLoader 渲染、贴图映射、全黑场景 `coverage < 0.5%`、manifest `preview` 回填。
-编译检查用例覆盖：accessor/bufferView 越界、索引越界、POSITION 包围盒漂移、节点环/多父节点、动画 output 数量、蒙皮 IBM 数量、OBJ 面索引、STL 长度/退化面、贴图头、manifest 缺失/哈希漂移/重复 id、目录批量体检。
+集成用例断言：PNG 魔数、文件体积、`tris`、`coverage > 1%`、GLB 经 GLTFLoader 渲染、贴图映射、全黑场景 `coverage < 0.5%`、manifest `preview` 回填；动画用例断言"t=0 与 t=1.8 像素不同"、8 帧序列、`coverage.min/mean/max`、APNG 体积与 `acTL` 结构、manifest `lastAnimation` 回填。
+编译检查用例覆盖：accessor/bufferView 越界、索引越界、POSITION 包围盒漂移、节点环/多父节点、动画 output 数量、蒙皮 IBM 数量、OBJ 面索引、STL 长度/退化面、贴图头、manifest 缺失/哈希漂移/重复 id、目录批量体检、时间轴空动画/帧预算、文字标签预算。
 
 ## 7. 性能与限制
 
 - 场景对象 ≤400、灯 ≤16；超过 50 万预估三角面给出警告。
+- 数据基元：`bars` ≤256 根、`graph` ≤128 节点、`line` ≤512 点；文字标签 >64 个告警（每个一张 canvas 贴图）。
+- 动画：`duration` ≤600s；导出单次 ≤60s、≤900 帧；APNG 每个文件最多 120 帧（超出按步长抽帧，节奏不变，体积可控）。
 - 模型导入建议：单文件 ≤20MB、三角面 ≤30 万（超出告警）；Web 首屏预算 10 万三角面。
 - GLB 容器解析只读 JSON chunk，不加载 BIN；大文件仍会整体读入内存（≤50MB 由 IPC/工具侧约束）。
-- 无头渲染串行执行；单次冷启动约 1–3s，场景渲染约 1–4s（SwiftShader）。
+- 无头渲染串行执行；单次冷启动约 1–3s，场景渲染约 1–4s（SwiftShader）；逐帧导出按 960×540 约 30–80ms/帧。
 - 不支持 Draco / Meshopt / BasisU；`inspect_3d_asset` 会明确提示。
 
 ## 8. 技术债与取舍
@@ -211,27 +268,30 @@ pnpm --filter deepseek-ide-agent-server exec vitest run src/scene3d/previewRende
 | 无头渲染用 Playwright 而非服务端 GL | 复用现有 Chromium 依赖，离线可用，截图即真机效果 |
 | 场景 JSON 自定义 DSL | 比直接生成 three.js 代码更可控、可校验、可回归；渲染器负责解释 |
 | `.3d/.temp` 输出 HTML 内存化 | 不在工作区落临时文件，失败也不留垃圾 |
+| 动画用 `setTime` 逐帧导出而非实时录制 | canvas `MediaRecorder` 在该 Chromium/SwiftShader 组合下经常 0 帧；逐帧渲染确定且可复现 |
+| 视频交给 ffmpeg（可选） | 避免引入编码器依赖；缺 ffmpeg 时仍有 APNG + PNG 序列可用 |
 
 ## 9. 路线图（v2）
 
 - `.scene3d.json` → `.glb` 导出（场景烘焙）。
-- 模型动画时间轴与多 clip 选择。
+- 模型动画时间轴与多 clip 选择（与场景时间轴合并调度）。
 - 贴图/材质预览缓存与 Draco 解码器（按需）。
-- 多机位批渲染与序列帧 → MP4。
+- 多机位批渲染与转场。
 - 场景差异对比（manifest 记录 hash + 缩略图）。
 
 ## 10. 相关文件
 
 | 文件 | 职责 |
 | --- | --- |
-| `client/src/three/scene-runtime.ts` | 场景解释器 + three.js 渲染 |
-| `client/src/components/Model3DPreview.tsx` | IDE 交互查看器 |
+| `client/src/three/scene-runtime.ts` | 场景解释器 + three.js 渲染 + 数据基元 + 时间轴求值 |
+| `client/src/components/Model3DPreview.tsx` | IDE 交互查看器（含时间轴播放/拖动） |
 | `client/src/components/FileEditor.tsx` | `3d` 视图模式与切换 |
-| `server/src/scene3d/spec.ts` | 规范校验 |
+| `server/src/scene3d/spec.ts` | 规范校验（含时间轴/数据基元） |
 | `server/src/scene3d/assetInspector.ts` | GLB/glTF/OBJ/STL 解析 |
-| `server/src/scene3d/assetChecker.ts` | 静态编译检查（glTF 数据级/OBJ/STL/贴图/manifest） |
+| `server/src/scene3d/assetChecker.ts` | 静态编译检查（glTF 数据级/OBJ/STL/贴图/动画预算/manifest） |
 | `server/src/scene3d/manifest.ts` | `.3d` 骨架与资产索引 |
-| `server/src/scene3d/previewRenderer.ts` | Playwright 无头渲染 |
-| `server/src/tools/Scene3dTools.ts` | 5 个 Agent 工具 |
+| `server/src/scene3d/apng.ts` | PNG 序列 → APNG 封装 |
+| `server/src/scene3d/previewRenderer.ts` | Playwright 无头渲染（单帧 + 逐帧） |
+| `server/src/tools/Scene3dTools.ts` | 7 个 Agent 工具 |
 | `server/src/config/skills/3d-asset/SKILL.md` | 技能规范 |
 | `electron/scripts/build-scene-runtime.mjs` | 无头运行时构建 |

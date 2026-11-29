@@ -1570,6 +1570,46 @@ function primitiveBounds(object: any): Bounds3 | null {
             return make(number(object.width, 1) / 2, number(object.height, 1) / 2, 0);
         case 'ring':
             return make(number(object.outerRadius, 0.5), number(object.outerRadius, 0.5), 0);
+        case 'bars': {
+            const values = Array.isArray(object.values) ? object.values : [];
+            if (values.length === 0) return null;
+            const barWidth = number(object.barWidth, 0.6);
+            const gap = number(object.gap, 0.25);
+            const maxHeight = number(object.maxHeight, 3);
+            const span = ((values.length - 1) * (barWidth + gap) + barWidth) / 2;
+            return object.axis === 'z'
+                ? make(barWidth / 2, maxHeight, span)
+                : make(span, maxHeight, barWidth / 2);
+        }
+        case 'text':
+            return make(number(object.size, 0.35) * 4, number(object.size, 0.35) / 2, 0.05);
+        case 'line': {
+            const points = Array.isArray(object.points) ? object.points.filter(Array.isArray) : [];
+            if (points.length === 0) return null;
+            const bounds: Bounds3 = { min: [Infinity, Infinity, Infinity], max: [-Infinity, -Infinity, -Infinity] };
+            for (const point of points) {
+                if (point.length !== 3 || !point.every(Number.isFinite)) continue;
+                for (let axis = 0; axis < 3; axis += 1) {
+                    bounds.min[axis] = Math.min(bounds.min[axis], point[axis] * scaleValue[axis] + position[axis]);
+                    bounds.max[axis] = Math.max(bounds.max[axis], point[axis] * scaleValue[axis] + position[axis]);
+                }
+            }
+            return Number.isFinite(bounds.min[0]) ? bounds : null;
+        }
+        case 'graph': {
+            const nodes = Array.isArray(object.nodes) ? object.nodes : [];
+            const bounds: Bounds3 = { min: [Infinity, Infinity, Infinity], max: [-Infinity, -Infinity, -Infinity] };
+            for (const node of nodes) {
+                const nodePosition = Array.isArray(node?.position) ? node.position : null;
+                if (!nodePosition || nodePosition.length !== 3 || !nodePosition.every(Number.isFinite)) continue;
+                const radius = number(node.radius, 0.22);
+                for (let axis = 0; axis < 3; axis += 1) {
+                    bounds.min[axis] = Math.min(bounds.min[axis], nodePosition[axis] * scaleValue[axis] + position[axis] - radius);
+                    bounds.max[axis] = Math.max(bounds.max[axis], nodePosition[axis] * scaleValue[axis] + position[axis] + radius);
+                }
+            }
+            return Number.isFinite(bounds.min[0]) ? bounds : null;
+        }
         default:
             return null;
     }
@@ -1594,6 +1634,22 @@ function scenePrimitiveBounds(objects: any[]): Bounds3 | null {
     };
     walk(objects);
     return found ? target : null;
+}
+
+/** 文字标签数量：每个标签都会生成一张 canvas 贴图，是 3D 场景里最容易被忽视的开销 */
+function countScene3dLabels(objects: any[]): number {
+    let count = 0;
+    const walk = (list: any[]) => {
+        for (const object of list) {
+            if (!isRecord(object)) continue;
+            if (object.type === 'text') count += 1;
+            if (object.type === 'bars' && object.labels === true && Array.isArray(object.values)) count += object.values.length;
+            if (object.type === 'graph' && object.labels !== false && Array.isArray(object.nodes)) count += object.nodes.length;
+            if (Array.isArray(object.children)) walk(object.children);
+        }
+    };
+    walk(objects);
+    return count;
 }
 
 async function checkScene3dSpecContent(
@@ -1628,6 +1684,40 @@ async function checkScene3dSpecContent(
     const spec = validation.spec;
     stats.objects = validation.summary.match(/objects=(\d+)/)?.[1] ?? '?';
     stats.estTriangles = validation.estimatedTriangles;
+
+    const animation = validation.animation;
+    if (animation) {
+        stats.animDuration = `${animation.duration}s`;
+        stats.animTracks = animation.tracks;
+        stats.animPresets = animation.presets;
+        const frames = Math.round(animation.duration * animation.fps);
+        if (frames > 900) {
+            collector.warn(
+                'SCENE3D_ANIMATION_BUDGET',
+                'animation',
+                `按 ${animation.fps}fps 导出约 ${frames} 帧，超过 render_3d_animation 的 900 帧上限`,
+                '降低 fps 或缩短 duration',
+            );
+        }
+        if (animation.tracks === 0 && animation.presets === 0) {
+            collector.warn(
+                'SCENE3D_ANIMATION_EMPTY',
+                'animation',
+                '时间轴既没有 tracks 也没有对象级 animate 预设，导出结果是静态画面',
+                '补关键帧轨道，或删掉 animation 直接出静图',
+            );
+        }
+    }
+    const labelCount = countScene3dLabels(Array.isArray(spec.objects) ? spec.objects : []);
+    if (labelCount > 0) stats.labels = labelCount;
+    if (labelCount > 64) {
+        collector.warn(
+            'SCENE3D_LABEL_BUDGET',
+            'objects',
+            `约 ${labelCount} 个文字标签，每个都会占用一张 canvas 贴图`,
+            '减少 labels，或把数值标注合并到标题里',
+        );
+    }
 
     const baseDir = path.posix.dirname(normalizeAssetPath(relPath));
     let modelTriangles = 0;

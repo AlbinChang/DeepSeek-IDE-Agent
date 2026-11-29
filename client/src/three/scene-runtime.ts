@@ -4,7 +4,11 @@
  * 这是 3D 能力的唯一渲染实现，两个消费者共用：
  * - IDE 客户端：Model3DPreview 直接 import 本模块（Vite 打包）；
  * - 服务端预渲染：electron/scripts/build-scene-runtime.mjs 用 esbuild 打成 IIFE，
- *   由 Playwright 载入后截图 PNG，供 Agent 自检。
+ *   由 Playwright 载入后截图 PNG / 逐帧导出动画，供 Agent 自检。
+ *
+ * 除静态几何体外，运行时内置算法可视化所需的数据型基元（bars/graph/text/line）
+ * 与确定性的时间轴（keyframe tracks + 对象级 animate 预设），
+ * 任意时刻 t 都能复现同一帧，因此"预览所见 = 无头导出所得"。
  *
  * 约束：不依赖 React；所有外部资源都通过 options.resolveUrl 注入，
  * 让客户端走 IPC、无头端走临时 HTTP，渲染逻辑本身保持与宿主环境无关。
@@ -36,7 +40,7 @@ export interface Scene3dMaterial {
 }
 
 export interface Scene3dObject {
-    type: 'box' | 'sphere' | 'cylinder' | 'cone' | 'torus' | 'torusKnot' | 'plane' | 'ring' | 'capsule' | 'model' | 'group';
+    type: 'box' | 'sphere' | 'cylinder' | 'cone' | 'torus' | 'torusKnot' | 'plane' | 'ring' | 'capsule' | 'text' | 'line' | 'bars' | 'graph' | 'model' | 'group';
     name?: string;
     position?: Vec3;
     /** 角度制，避免模型在弧度上反复算错 */
@@ -67,6 +71,87 @@ export interface Scene3dObject {
     openEnded?: boolean;
     src?: string;
     children?: Scene3dObject[];
+    /** 对象级程序化动效（在时间轴轨道之后叠加） */
+    animate?: Scene3dMotion;
+
+    /** text：显示内容，支持 \n 换行 */
+    text?: string;
+    align?: 'left' | 'center' | 'right';
+    background?: string;
+    billboard?: boolean;
+    padding?: number;
+    color?: string;
+    opacity?: number;
+
+    /** line：折线点列；width>0 时渲染成管道 */
+    points?: Vec3[];
+    closed?: boolean;
+
+    /** bars：数据数组可视化 */
+    values?: number[];
+    barWidth?: number;
+    gap?: number;
+    maxHeight?: number;
+    axis?: 'x' | 'z';
+    highlight?: number[];
+    highlightColor?: string;
+    labels?: boolean;
+    labelSize?: number;
+    labelColor?: string;
+
+    /** graph：节点-连线图 */
+    nodes?: Scene3dGraphNode[];
+    edges?: Array<[number | string, number | string]>;
+    edgeColor?: string;
+    edgeWidth?: number;
+    nodeColor?: string;
+}
+
+export interface Scene3dGraphNode {
+    id?: string;
+    label?: string;
+    position: Vec3;
+    radius?: number;
+    color?: string;
+}
+
+/** 对象级程序化动效：不必写关键帧就能让场景"活着" */
+export interface Scene3dMotion {
+    /** 度/秒；数值 = 绕 Y 轴 */
+    spin?: number | { axis?: 'x' | 'y' | 'z'; speed: number };
+    bob?: { amplitude?: number; period?: number };
+    pulse?: { amplitude?: number; period?: number };
+}
+
+export type Scene3dTrackEase = 'linear' | 'in' | 'out' | 'inOut' | 'step';
+export type Scene3dTrackMode = 'absolute' | 'offset';
+export type Scene3dTrackValue = number | Vec3 | string;
+
+export interface Scene3dAnimationTrack {
+    /** 目标对象 name（含 bars[i] / node-<id> 这类生成名） */
+    target: string;
+    /** position | rotation | scale | color | opacity | emissive | emissiveIntensity | text（前三个支持 .x/.y/.z） */
+    property: string;
+    keys: Array<[number, Scene3dTrackValue]>;
+    ease?: Scene3dTrackEase;
+    /** absolute=覆盖基准值；offset=在基准值上叠加 */
+    mode?: Scene3dTrackMode;
+}
+
+export interface Scene3dAnimationSpec {
+    duration: number;
+    fps?: number;
+    loop?: boolean;
+    autoplay?: boolean;
+    tracks?: Scene3dAnimationTrack[];
+}
+
+export interface Scene3dAnimationInfo {
+    duration: number;
+    fps: number;
+    loop: boolean;
+    tracks: number;
+    presets: number;
 }
 
 export interface Scene3dLight {
@@ -105,6 +190,7 @@ export interface Scene3dSpec {
     };
     lights?: Scene3dLight[];
     objects: Scene3dObject[];
+    animation?: Scene3dAnimationSpec;
 }
 
 export interface Scene3dBounds {
@@ -125,6 +211,7 @@ export interface Scene3dStats {
     animations: number;
     bounds: Scene3dBounds;
     durationMs: number;
+    animation: Scene3dAnimationInfo | null;
 }
 
 export interface Scene3dPixelStats {
@@ -146,6 +233,8 @@ export interface Scene3dPreviewOptions {
     maxPixelRatio?: number;
     /** 供 Agent 自检的像素统计（需读回帧缓冲） */
     pixelStats?: boolean;
+    /** 初始时间点（秒）；无头渲染用它定位到指定帧 */
+    time?: number;
 }
 
 export interface Scene3dPreviewHandle {
@@ -158,6 +247,15 @@ export interface Scene3dPreviewHandle {
     snapshot(type?: string): string;
     stats(): Scene3dStats;
     pixelStats(): Scene3dPixelStats | null;
+    /** 跳到指定时间点并渲染（确定性；无动画时只重绘） */
+    setTime(seconds: number): void;
+    play(): void;
+    pause(): void;
+    isPlaying(): boolean;
+    time(): number;
+    duration(): number;
+    setLoop(enabled: boolean): void;
+    animation(): Scene3dAnimationInfo | null;
     dispose(): void;
 }
 
@@ -350,6 +448,600 @@ function boundsOf(root: THREE.Object3D): Scene3dBounds {
     };
 }
 
+// ═══════════════════════════════════════════════════════════════
+// 文字标签：canvas 纹理 + 世界尺寸平面（可选 billboard）
+// ═══════════════════════════════════════════════════════════════
+
+const LABEL_FONT_PX = 64;
+const LABEL_MAX_CANVAS = 2048;
+const LABEL_FONT_FAMILY = '"Segoe UI", "Microsoft YaHei", system-ui, -apple-system, sans-serif';
+
+export interface Scene3dLabelHandle {
+    mesh: THREE.Mesh;
+    text: string;
+    setText(next: string): void;
+    dispose(): void;
+}
+
+interface Scene3dLabelOptions {
+    text: string;
+    size: number;
+    color: string;
+    background?: string;
+    align?: 'left' | 'center' | 'right';
+    padding?: number;
+    opacity?: number;
+}
+
+function createLabel(options: Scene3dLabelOptions): Scene3dLabelHandle {
+    const canvas = document.createElement('canvas');
+    const context = canvas.getContext('2d');
+    const size = num(options.size, 0.35, 0.01);
+    const padding = Math.round(num(options.padding, 14, 0, 64));
+    const material = new THREE.MeshBasicMaterial({
+        transparent: true,
+        depthWrite: false,
+        side: THREE.DoubleSide,
+        toneMapped: false,
+        opacity: num(options.opacity, 1, 0, 1),
+    });
+    const mesh = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), material);
+    mesh.renderOrder = 10;
+    let texture: THREE.CanvasTexture | null = null;
+    let current = '';
+
+    const draw = (text: string) => {
+        const lines = String(text ?? '').split('\n').slice(0, 8);
+        if (context) {
+            context.font = `600 ${LABEL_FONT_PX}px ${LABEL_FONT_FAMILY}`;
+            let maxWidth = 16;
+            for (const line of lines) maxWidth = Math.max(maxWidth, context.measureText(line).width);
+            const lineHeight = LABEL_FONT_PX * 1.28;
+            canvas.width = Math.min(LABEL_MAX_CANVAS, Math.max(16, Math.ceil(maxWidth + padding * 2)));
+            canvas.height = Math.min(LABEL_MAX_CANVAS, Math.max(16, Math.ceil(lineHeight * lines.length + padding * 2)));
+            // 重新设置尺寸会重置 2D 上下文状态，必须重设字体与对齐
+            context.clearRect(0, 0, canvas.width, canvas.height);
+            if (options.background) {
+                const radius = Math.min(18, canvas.height * 0.25);
+                context.fillStyle = options.background;
+                context.beginPath();
+                context.moveTo(radius, 0);
+                context.lineTo(canvas.width - radius, 0);
+                context.quadraticCurveTo(canvas.width, 0, canvas.width, radius);
+                context.lineTo(canvas.width, canvas.height - radius);
+                context.quadraticCurveTo(canvas.width, canvas.height, canvas.width - radius, canvas.height);
+                context.lineTo(radius, canvas.height);
+                context.quadraticCurveTo(0, canvas.height, 0, canvas.height - radius);
+                context.lineTo(0, radius);
+                context.quadraticCurveTo(0, 0, radius, 0);
+                context.closePath();
+                context.fill();
+            }
+            context.font = `600 ${LABEL_FONT_PX}px ${LABEL_FONT_FAMILY}`;
+            context.textBaseline = 'middle';
+            context.textAlign = options.align ?? 'center';
+            context.fillStyle = options.color;
+            const x = options.align === 'left' ? padding : options.align === 'right' ? canvas.width - padding : canvas.width / 2;
+            lines.forEach((line, index) => context.fillText(line, x, padding + lineHeight * (index + 0.5)));
+        }
+        if (!texture) {
+            texture = new THREE.CanvasTexture(canvas);
+            texture.colorSpace = THREE.SRGBColorSpace;
+            texture.anisotropy = 4;
+            texture.minFilter = THREE.LinearFilter;
+            texture.magFilter = THREE.LinearFilter;
+            texture.generateMipmaps = false;
+            material.map = texture;
+            material.needsUpdate = true;
+        } else {
+            texture.needsUpdate = true;
+        }
+        mesh.geometry.dispose();
+        mesh.geometry = new THREE.PlaneGeometry(size * (canvas.width / Math.max(1, canvas.height)), size);
+        current = text;
+    };
+
+    draw(options.text);
+    return {
+        mesh,
+        get text() {
+            return current;
+        },
+        setText(next: string) {
+            if (next !== current) draw(next);
+        },
+        dispose() {
+            texture?.dispose();
+            material.dispose();
+            mesh.geometry.dispose();
+        },
+    };
+}
+
+// ═══════════════════════════════════════════════════════════════
+// 数据型基元：bars / graph / line / text
+// ═══════════════════════════════════════════════════════════════
+
+interface SceneBuildContext {
+    textureCache: Map<string, THREE.Texture>;
+    resolveUrl: (src: string) => string | Promise<string>;
+    /** 每帧对齐相机的文字标签 */
+    billboards: THREE.Mesh[];
+    /** 对象级程序化动效 */
+    motions: Array<{ object: THREE.Object3D; motion: Scene3dMotion }>;
+    /** 支持 text 属性轨道的标签 */
+    labels: Map<THREE.Object3D, Scene3dLabelHandle>;
+}
+
+function buildTextObject(object: Scene3dObject, context: SceneBuildContext): THREE.Object3D {
+    const label = createLabel({
+        text: String(object.text ?? ''),
+        size: num(object.size as number, 0.35, 0.01),
+        color: object.color ?? object.material?.color ?? '#e6edf3',
+        background: object.background,
+        align: object.align,
+        padding: object.padding,
+        opacity: object.opacity ?? object.material?.opacity,
+    });
+    const mesh = label.mesh;
+    applyTransform(mesh, object);
+    if (object.billboard !== false) context.billboards.push(mesh);
+    context.labels.set(mesh, label);
+    return mesh;
+}
+
+function buildLineObject(object: Scene3dObject): THREE.Object3D {
+    const points = (Array.isArray(object.points) ? object.points : [])
+        .filter(isVec3)
+        .map((point) => new THREE.Vector3(point[0], point[1], point[2]));
+    if (points.length < 2) return new THREE.Group();
+    const strokeColor = color(object.material?.color, '#8b949e');
+    const opacity = num(object.material?.opacity, 1, 0, 1);
+    const stroke = num(object.width, 0, 0, 10);
+    const closed = object.closed === true;
+    let line: THREE.Object3D;
+    if (stroke > 0) {
+        const curve = new THREE.CatmullRomCurve3(points, closed, 'catmullrom', 0);
+        const geometry = new THREE.TubeGeometry(curve, Math.max(8, points.length * 8), stroke / 2, 8, closed);
+        line = new THREE.Mesh(geometry, new THREE.MeshStandardMaterial({
+            color: strokeColor,
+            roughness: 0.55,
+            metalness: 0.08,
+            transparent: opacity < 1,
+            opacity,
+        }));
+    } else {
+        const list = closed ? [...points, points[0]] : points;
+        const geometry = new THREE.BufferGeometry().setFromPoints(list);
+        line = new THREE.Line(geometry, new THREE.LineBasicMaterial({ color: strokeColor, transparent: opacity < 1, opacity }));
+    }
+    applyTransform(line, object);
+    return line;
+}
+
+function formatBarValue(value: number): string {
+    if (Number.isInteger(value)) return String(value);
+    return String(Math.round(value * 100) / 100);
+}
+
+async function buildBarsObject(object: Scene3dObject, context: SceneBuildContext): Promise<THREE.Object3D> {
+    const group = new THREE.Group();
+    const name = object.name?.trim() || 'bars';
+    applyTransform(group, object);
+    const values = (Array.isArray(object.values) ? object.values : [])
+        .filter((value): value is number => typeof value === 'number' && Number.isFinite(value))
+        .slice(0, 256);
+    const barWidth = num(object.barWidth, 0.6, 0.001);
+    const gap = num(object.gap, 0.25, 0);
+    const maxHeight = num(object.maxHeight, 3, 0.001);
+    const axis = object.axis === 'z' ? 'z' : 'x';
+    const step = barWidth + gap;
+    const start = -((values.length - 1) * step) / 2;
+    const maxAbs = Math.max(1e-6, ...values.map((value) => Math.abs(value)));
+    const heightScale = maxHeight / maxAbs;
+    const highlight = new Set(Array.isArray(object.highlight) ? object.highlight : []);
+    const baseColor = object.material?.color ?? '#4f9cff';
+    const highlightColor = object.highlightColor ?? '#ff6b6b';
+    const baseSpec: Scene3dMaterial = { ...(object.material ?? {}), map: undefined };
+
+    for (let index = 0; index < values.length; index += 1) {
+        const value = values[index];
+        const height = Math.max(Math.abs(value) * heightScale, 0.02);
+        const material = await materialFrom(
+            { ...baseSpec, color: highlight.has(index) ? highlightColor : baseColor },
+            context.textureCache,
+            context.resolveUrl,
+        );
+        const mesh = new THREE.Mesh(new THREE.BoxGeometry(barWidth, height, barWidth), material);
+        mesh.name = `${name}[${index}]`;
+        const offset = start + index * step;
+        const centerY = value >= 0 ? height / 2 : -height / 2;
+        if (axis === 'x') mesh.position.set(offset, centerY, 0);
+        else mesh.position.set(0, centerY, offset);
+        mesh.castShadow = object.castShadow !== false;
+        mesh.receiveShadow = object.receiveShadow !== false;
+        if (object.labels === true) {
+            const labelSize = num(object.labelSize, Math.min(barWidth * 0.8, maxHeight * 0.2), 0.01);
+            const label = createLabel({
+                text: formatBarValue(value),
+                size: labelSize,
+                color: object.labelColor ?? '#e6edf3',
+                padding: 6,
+            });
+            label.mesh.position.y = value >= 0 ? height / 2 + labelSize * 0.85 : -height / 2 - labelSize * 0.85;
+            mesh.add(label.mesh);
+            context.billboards.push(label.mesh);
+            context.labels.set(label.mesh, label);
+        }
+        group.add(mesh);
+    }
+    return group;
+}
+
+function resolveGraphNodeIndex(endpoint: number | string, nodes: Scene3dGraphNode[], ids: string[]): number {
+    if (typeof endpoint === 'number' && Number.isInteger(endpoint)) {
+        return endpoint >= 0 && endpoint < nodes.length ? endpoint : -1;
+    }
+    const asNumber = Number(endpoint);
+    if (Number.isInteger(asNumber) && asNumber >= 0 && asNumber < nodes.length) return asNumber;
+    return ids.indexOf(String(endpoint));
+}
+
+function buildGraphObject(object: Scene3dObject, context: SceneBuildContext): THREE.Object3D {
+    const group = new THREE.Group();
+    applyTransform(group, object);
+    const nodes = (Array.isArray(object.nodes) ? object.nodes : []).slice(0, 128);
+    const ids = nodes.map((node) => (typeof node.id === 'string' && node.id.trim() ? node.id.trim() : ''));
+    const positions = nodes.map((node) => vec3(node.position, [0, 0, 0]));
+    const defaultNodeColor = object.nodeColor ?? object.material?.color ?? '#4f9cff';
+
+    nodes.forEach((node, index) => {
+        const radius = num(node.radius, 0.22, 0.001);
+        const material = new THREE.MeshStandardMaterial({
+            color: color(node.color ?? defaultNodeColor, '#4f9cff'),
+            roughness: 0.42,
+            metalness: 0.15,
+        });
+        const mesh = new THREE.Mesh(new THREE.SphereGeometry(radius, 20, 14), material);
+        mesh.name = `node-${ids[index] || index}`;
+        mesh.position.copy(positions[index]);
+        mesh.castShadow = object.castShadow !== false;
+        mesh.receiveShadow = object.receiveShadow !== false;
+        if (object.labels !== false) {
+            const labelSize = num(object.labelSize, Math.max(radius * 0.9, 0.12), 0.01);
+            const label = createLabel({
+                text: node.label ?? (ids[index] || String(index)),
+                size: labelSize,
+                color: object.labelColor ?? '#e6edf3',
+                padding: 6,
+            });
+            label.mesh.position.y = radius + labelSize * 0.8;
+            mesh.add(label.mesh);
+            context.billboards.push(label.mesh);
+            context.labels.set(label.mesh, label);
+        }
+        group.add(mesh);
+    });
+
+    const edgeWidth = num(object.edgeWidth, 0.03, 0, 10);
+    const edgeColor = color(object.edgeColor ?? object.material?.color ?? '#6b7686', '#6b7686');
+    const edgeMaterial = edgeWidth > 0
+        ? new THREE.MeshStandardMaterial({ color: edgeColor, roughness: 0.6, metalness: 0.05 })
+        : new THREE.LineBasicMaterial({ color: edgeColor });
+    const edges = Array.isArray(object.edges) ? object.edges : [];
+    edges.forEach((edge, index) => {
+        if (!Array.isArray(edge) || edge.length !== 2) return;
+        const from = resolveGraphNodeIndex(edge[0], nodes, ids);
+        const to = resolveGraphNodeIndex(edge[1], nodes, ids);
+        if (from < 0 || to < 0) return;
+        const a = positions[from];
+        const b = positions[to];
+        if (edgeWidth > 0) {
+            const mesh = new THREE.Mesh(new THREE.TubeGeometry(new THREE.LineCurve3(a, b), 1, edgeWidth / 2, 6, false), edgeMaterial);
+            mesh.name = `edge-${index}`;
+            group.add(mesh);
+        } else {
+            const line = new THREE.Line(new THREE.BufferGeometry().setFromPoints([a, b]), edgeMaterial);
+            line.name = `edge-${index}`;
+            group.add(line);
+        }
+    });
+    return group;
+}
+
+// ═══════════════════════════════════════════════════════════════
+// 时间轴：关键帧轨道 + 程序化动效
+// ═══════════════════════════════════════════════════════════════
+
+const TRACK_PROPERTIES = ['position', 'rotation', 'scale', 'color', 'opacity', 'emissive', 'emissiveIntensity', 'text'];
+const TRACK_AXES = ['x', 'y', 'z'];
+
+type Scene3dParsedValue = number | THREE.Vector3 | THREE.Color | string;
+
+interface Scene3dParsedKey {
+    time: number;
+    value: Scene3dParsedValue;
+}
+
+interface Scene3dParsedTrack {
+    target: string;
+    property: string;
+    axis?: 0 | 1 | 2;
+    ease: Scene3dTrackEase;
+    mode: Scene3dTrackMode;
+    keys: Scene3dParsedKey[];
+}
+
+function parseTrackValue(property: string, axis: 0 | 1 | 2 | undefined, raw: unknown): Scene3dParsedValue | undefined {
+    if (property === 'color' || property === 'emissive') {
+        if (typeof raw !== 'string') return undefined;
+        try {
+            return new THREE.Color(raw);
+        } catch {
+            return undefined;
+        }
+    }
+    if (property === 'text') return typeof raw === 'string' ? raw : undefined;
+    if (property === 'opacity' || property === 'emissiveIntensity' || axis !== undefined) {
+        return typeof raw === 'number' && Number.isFinite(raw) ? raw : undefined;
+    }
+    if (property === 'scale') {
+        if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) return raw;
+        if (isVec3(raw)) return new THREE.Vector3(raw[0], raw[1], raw[2]);
+        return undefined;
+    }
+    if (isVec3(raw)) return new THREE.Vector3(raw[0], raw[1], raw[2]);
+    return undefined;
+}
+
+function parseTrack(raw: Scene3dAnimationTrack): Scene3dParsedTrack | null {
+    if (!raw || typeof raw !== 'object') return null;
+    const target = typeof raw.target === 'string' ? raw.target.trim() : '';
+    if (!target) return null;
+    const [property, axisName, ...rest] = String(raw.property ?? '').trim().split('.');
+    if (rest.length > 0 || !TRACK_PROPERTIES.includes(property)) return null;
+    let axis: 0 | 1 | 2 | undefined;
+    if (axisName !== undefined) {
+        if (!['position', 'rotation', 'scale'].includes(property)) return null;
+        const index = TRACK_AXES.indexOf(axisName);
+        if (index < 0) return null;
+        axis = index as 0 | 1 | 2;
+    }
+    const keys = (Array.isArray(raw.keys) ? raw.keys : [])
+        .filter((key): key is [number, Scene3dTrackValue] => Array.isArray(key) && key.length === 2 && typeof key[0] === 'number' && Number.isFinite(key[0]))
+        .map(([time, value]) => ({ time, value: parseTrackValue(property, axis, value) }))
+        .filter((key): key is Scene3dParsedKey => key.value !== undefined)
+        .sort((a, b) => a.time - b.time);
+    if (keys.length === 0) return null;
+    const ease: Scene3dTrackEase = ['linear', 'in', 'out', 'inOut', 'step'].includes(String(raw.ease))
+        ? raw.ease as Scene3dTrackEase
+        : 'linear';
+    return {
+        target,
+        property,
+        axis,
+        ease,
+        mode: raw.mode === 'offset' ? 'offset' : 'absolute',
+        keys,
+    };
+}
+
+function easeProgress(ease: Scene3dTrackEase, u: number): number {
+    switch (ease) {
+        case 'in': return u * u;
+        case 'out': return 1 - (1 - u) * (1 - u);
+        case 'inOut': return u < 0.5 ? 2 * u * u : 1 - 2 * (1 - u) * (1 - u);
+        case 'step': return u >= 1 ? 1 : 0;
+        default: return u;
+    }
+}
+
+function interpolateValue(from: Scene3dParsedValue, to: Scene3dParsedValue, u: number): Scene3dParsedValue {
+    if (typeof from === 'number' && typeof to === 'number') return from + (to - from) * u;
+    if (from instanceof THREE.Color && to instanceof THREE.Color) return from.clone().lerp(to, u);
+    if (from instanceof THREE.Vector3 && to instanceof THREE.Vector3) return from.clone().lerp(to, u);
+    // 文字等离散值：切到下一个关键帧
+    return u >= 1 ? to : from;
+}
+
+function sampleTrack(track: Scene3dParsedTrack, time: number): Scene3dParsedValue | undefined {
+    const keys = track.keys;
+    // 轨道生效前保持基准值：晚开始的位移/换色不会把对象"拽"到第一个关键帧
+    if (time < keys[0].time - 1e-9) return undefined;
+    const last = keys[keys.length - 1];
+    if (time >= last.time) return last.value;
+    let index = 0;
+    while (index < keys.length - 2 && keys[index + 1].time <= time) index += 1;
+    const from = keys[index];
+    const to = keys[index + 1];
+    const span = to.time - from.time;
+    if (span <= 1e-9) return to.value;
+    const u = Math.min(1, Math.max(0, (time - from.time) / span));
+    return interpolateValue(from.value, to.value, easeProgress(track.ease, u));
+}
+
+interface Scene3dMaterialSnapshot {
+    material: THREE.Material;
+    color?: THREE.Color;
+    emissive?: THREE.Color;
+    emissiveIntensity?: number;
+    opacity: number;
+    transparent: boolean;
+}
+
+interface Scene3dTrackBinding {
+    object: THREE.Object3D;
+    position: THREE.Vector3;
+    rotation: THREE.Euler;
+    scale: THREE.Vector3;
+    materials: Scene3dMaterialSnapshot[];
+    label?: Scene3dLabelHandle;
+    tracks: Scene3dParsedTrack[];
+}
+
+function createTrackBinding(object: THREE.Object3D, labels: Map<THREE.Object3D, Scene3dLabelHandle>): Scene3dTrackBinding {
+    const materials: Scene3dMaterialSnapshot[] = [];
+    object.traverse((child) => {
+        const mesh = child as THREE.Mesh;
+        const list = Array.isArray(mesh.material) ? mesh.material : mesh.material ? [mesh.material] : [];
+        for (const material of list) {
+            if (!material) continue;
+            const standard = material as THREE.MeshStandardMaterial;
+            materials.push({
+                material,
+                color: standard.color ? standard.color.clone() : undefined,
+                emissive: standard.emissive ? standard.emissive.clone() : undefined,
+                emissiveIntensity: typeof standard.emissiveIntensity === 'number' ? standard.emissiveIntensity : undefined,
+                opacity: material.opacity,
+                transparent: material.transparent,
+            });
+        }
+    });
+    return {
+        object,
+        position: object.position.clone(),
+        rotation: object.rotation.clone(),
+        scale: object.scale.clone(),
+        materials,
+        label: labels.get(object),
+        tracks: [],
+    };
+}
+
+function applyBinding(binding: Scene3dTrackBinding, time: number): void {
+    binding.object.position.copy(binding.position);
+    binding.object.rotation.copy(binding.rotation);
+    binding.object.scale.copy(binding.scale);
+    for (const entry of binding.materials) {
+        const material = entry.material as THREE.MeshStandardMaterial;
+        if (entry.color && material.color) material.color.copy(entry.color);
+        if (entry.emissive && material.emissive) material.emissive.copy(entry.emissive);
+        if (entry.emissiveIntensity !== undefined) material.emissiveIntensity = entry.emissiveIntensity;
+        material.opacity = entry.opacity;
+        if (material.transparent !== entry.transparent) {
+            material.transparent = entry.transparent;
+            material.needsUpdate = true;
+        }
+    }
+    for (const track of binding.tracks) applyTrack(binding, track, time);
+}
+
+function applyTrack(binding: Scene3dTrackBinding, track: Scene3dParsedTrack, time: number): void {
+    const value = sampleTrack(track, time);
+    if (value === undefined) return;
+    const offset = track.mode === 'offset';
+    if (track.property === 'position' || track.property === 'rotation' || track.property === 'scale') {
+        const unit = track.property === 'rotation' ? DEG2RAD : 1;
+        if (track.axis !== undefined && typeof value === 'number') {
+            const key = TRACK_AXES[track.axis] as 'x' | 'y' | 'z';
+            if (track.property === 'position') binding.object.position[key] = (offset ? binding.position[key] : 0) + value;
+            else if (track.property === 'rotation') binding.object.rotation[key] = (offset ? binding.rotation[key] : 0) + value * unit;
+            else binding.object.scale[key] = (offset ? binding.scale[key] : 1) + value;
+            return;
+        }
+        if (track.property === 'scale') {
+            if (typeof value === 'number') {
+                binding.object.scale.setScalar(offset ? binding.scale.x + value : value);
+                return;
+            }
+            if (value instanceof THREE.Vector3) {
+                if (offset) binding.object.scale.copy(binding.scale).add(value);
+                else binding.object.scale.copy(value);
+            }
+            return;
+        }
+        if (!(value instanceof THREE.Vector3)) return;
+        if (track.property === 'position') {
+            if (offset) binding.object.position.copy(binding.position).add(value);
+            else binding.object.position.copy(value);
+        } else if (offset) {
+            binding.object.rotation.set(
+                binding.rotation.x + value.x * unit,
+                binding.rotation.y + value.y * unit,
+                binding.rotation.z + value.z * unit,
+            );
+        } else {
+            binding.object.rotation.set(value.x * unit, value.y * unit, value.z * unit);
+        }
+        return;
+    }
+    if (track.property === 'color' || track.property === 'emissive') {
+        if (!(value instanceof THREE.Color)) return;
+        for (const entry of binding.materials) {
+            const material = entry.material as THREE.MeshStandardMaterial;
+            if (track.property === 'color' && material.color) material.color.copy(value);
+            if (track.property === 'emissive' && material.emissive) material.emissive.copy(value);
+        }
+        return;
+    }
+    if (track.property === 'opacity' && typeof value === 'number') {
+        for (const entry of binding.materials) {
+            entry.material.opacity = value;
+            const transparent = value < 1 || entry.transparent;
+            if (entry.material.transparent !== transparent) {
+                entry.material.transparent = transparent;
+                entry.material.needsUpdate = true;
+            }
+        }
+        return;
+    }
+    if (track.property === 'emissiveIntensity' && typeof value === 'number') {
+        for (const entry of binding.materials) {
+            const material = entry.material as THREE.MeshStandardMaterial;
+            if (typeof material.emissiveIntensity === 'number') material.emissiveIntensity = value;
+        }
+        return;
+    }
+    if (track.property === 'text' && typeof value === 'string') {
+        binding.label?.setText(value);
+    }
+}
+
+interface Scene3dMotionBinding {
+    object: THREE.Object3D;
+    spin: { axis: 'x' | 'y' | 'z'; speed: number } | null;
+    bob: { amplitude: number; period: number } | null;
+    pulse: { amplitude: number; period: number } | null;
+}
+
+function createMotionBinding(object: THREE.Object3D, motion: Scene3dMotion): Scene3dMotionBinding | null {
+    if (!motion || typeof motion !== 'object') return null;
+    let spin: Scene3dMotionBinding['spin'] = null;
+    if (typeof motion.spin === 'number' && Number.isFinite(motion.spin)) {
+        spin = { axis: 'y', speed: motion.spin };
+    } else if (motion.spin && typeof motion.spin === 'object') {
+        const axis = motion.spin.axis;
+        spin = {
+            axis: axis === 'x' || axis === 'z' ? axis : 'y',
+            speed: num(motion.spin.speed, 0, -3600, 3600),
+        };
+    }
+    const bob = motion.bob
+        ? { amplitude: num(motion.bob.amplitude, 0.15, 0, 100), period: num(motion.bob.period, 2, 0.05, 600) }
+        : null;
+    const pulse = motion.pulse
+        ? { amplitude: num(motion.pulse.amplitude, 0.06, 0, 100), period: num(motion.pulse.period, 1.5, 0.05, 600) }
+        : null;
+    if (!spin && !bob && !pulse) return null;
+    return { object, spin, bob, pulse };
+}
+
+function applyMotion(binding: Scene3dMotionBinding, time: number): void {
+    if (binding.spin) {
+        const radians = (binding.spin.speed * time * Math.PI) / 180;
+        if (binding.spin.axis === 'x') binding.object.rotation.x += radians;
+        else if (binding.spin.axis === 'z') binding.object.rotation.z += radians;
+        else binding.object.rotation.y += radians;
+    }
+    if (binding.bob) {
+        binding.object.position.y += binding.bob.amplitude * Math.sin((time / binding.bob.period) * Math.PI * 2);
+    }
+    if (binding.pulse) {
+        const factor = 1 + binding.pulse.amplitude * Math.sin((time / binding.pulse.period) * Math.PI * 2);
+        binding.object.scale.multiplyScalar(factor);
+    }
+}
+
 export async function createPreview(
     canvas: HTMLCanvasElement,
     spec: Scene3dSpec,
@@ -399,6 +1091,16 @@ export async function createPreview(
     let environment: THREE.Texture | null = null;
     let disposed = false;
     const clock = new THREE.Clock();
+    const buildContext: SceneBuildContext = {
+        textureCache,
+        resolveUrl,
+        billboards: [],
+        motions: [],
+        labels: new Map(),
+    };
+    const registerMotion = (target: THREE.Object3D, object: Scene3dObject) => {
+        if (object.animate) buildContext.motions.push({ object: target, motion: object.animate });
+    };
 
     const buildObject = async (object: Scene3dObject, parent: THREE.Object3D): Promise<void> => {
         if (!object || typeof object !== 'object') return;
@@ -406,6 +1108,7 @@ export async function createPreview(
             const group = new THREE.Group();
             applyTransform(group, object);
             parent.add(group);
+            registerMotion(group, object);
             for (const child of object.children ?? []) await buildObject(child, group);
             return;
         }
@@ -457,18 +1160,96 @@ export async function createPreview(
             wrapper.add(modelRoot);
             markShadows(wrapper, object.castShadow !== false, object.receiveShadow !== false);
             parent.add(wrapper);
+            registerMotion(wrapper, object);
             return;
         }
 
-        const mesh = new THREE.Mesh(geometryFrom(object), await materialFrom(object.material, textureCache, resolveUrl));
-        applyTransform(mesh, object);
-        mesh.castShadow = object.castShadow !== false;
-        mesh.receiveShadow = object.receiveShadow !== false;
-        parent.add(mesh);
+        let built: THREE.Object3D;
+        if (object.type === 'text') {
+            built = buildTextObject(object, buildContext);
+        } else if (object.type === 'line') {
+            built = buildLineObject(object);
+        } else if (object.type === 'bars') {
+            built = await buildBarsObject(object, buildContext);
+        } else if (object.type === 'graph') {
+            built = buildGraphObject(object, buildContext);
+        } else {
+            built = new THREE.Mesh(geometryFrom(object), await materialFrom(object.material, textureCache, resolveUrl));
+            applyTransform(built, object);
+            built.castShadow = object.castShadow !== false;
+            built.receiveShadow = object.receiveShadow !== false;
+        }
+        parent.add(built);
+        registerMotion(built, object);
     };
 
     const objects = Array.isArray(spec?.objects) ? spec.objects.slice(0, MAX_OBJECTS) : [];
     for (const object of objects) await buildObject(object, root);
+
+    // ── 时间轴：轨道 → 目标对象绑定（按 name 解析，含 bars[i] / node-<id>）──
+    const animationSpec = spec?.animation;
+    const duration = animationSpec && typeof animationSpec.duration === 'number' && Number.isFinite(animationSpec.duration)
+        ? Math.max(0, animationSpec.duration)
+        : 0;
+    const animationFps = num(animationSpec?.fps, 30, 1, 120);
+    let loopEnabled = animationSpec?.loop === true;
+    const trackBindings = new Map<string, Scene3dTrackBinding>();
+    for (const rawTrack of Array.isArray(animationSpec?.tracks) ? animationSpec.tracks : []) {
+        const track = parseTrack(rawTrack);
+        if (!track) continue;
+        const target = root.getObjectByName(track.target);
+        if (!target) continue;
+        let binding = trackBindings.get(track.target);
+        if (!binding) {
+            binding = createTrackBinding(target, buildContext.labels);
+            trackBindings.set(track.target, binding);
+        }
+        binding.tracks.push(track);
+    }
+    const motionBindings = buildContext.motions
+        .map((entry) => createMotionBinding(entry.object, entry.motion))
+        .filter((binding): binding is Scene3dMotionBinding => binding !== null);
+    const animationInfo: Scene3dAnimationInfo | null = animationSpec
+        ? {
+            duration,
+            fps: animationFps,
+            loop: loopEnabled,
+            tracks: Array.from(trackBindings.values()).reduce((sum, binding) => sum + binding.tracks.length, 0),
+            presets: motionBindings.length,
+        }
+        : null;
+
+    let currentTime = 0;
+    let playing = false;
+
+    const evaluate = (time: number) => {
+        for (const binding of trackBindings.values()) applyBinding(binding, time);
+        for (const binding of motionBindings) applyMotion(binding, time);
+    };
+    const billboardQuaternion = new THREE.Quaternion();
+    const updateBillboards = () => {
+        if (buildContext.billboards.length === 0) return;
+        scene.updateMatrixWorld(true);
+        for (const mesh of buildContext.billboards) {
+            const parent = mesh.parent;
+            if (parent) {
+                parent.getWorldQuaternion(billboardQuaternion).invert();
+                mesh.quaternion.copy(billboardQuaternion.multiply(camera.quaternion));
+            } else {
+                mesh.quaternion.copy(camera.quaternion);
+            }
+        }
+    };
+
+    if (animationInfo || motionBindings.length > 0) {
+        const requested = Number.isFinite(options.time) ? Number(options.time) : 0;
+        currentTime = animationInfo && duration > 0
+            ? Math.max(0, Math.min(duration, requested))
+            : Math.max(0, requested);
+        evaluate(currentTime);
+        // 只有 animate 预设时视为"常驻动效"：交互预览自动播放，无头端等调用方 setTime
+        playing = interactive && (animationInfo ? duration > 0 && animationSpec?.autoplay !== false : true);
+    }
 
     const bounds = boundsOf(root);
     const center = new THREE.Vector3(bounds.center[0], bounds.center[1], bounds.center[2]);
@@ -613,6 +1394,7 @@ export async function createPreview(
 
     const renderFrame = () => {
         if (disposed) return;
+        updateBillboards();
         renderer.render(scene, camera);
     };
 
@@ -620,6 +1402,24 @@ export async function createPreview(
         renderer.setAnimationLoop(() => {
             const delta = clock.getDelta();
             for (const mixer of mixers) mixer.update(delta);
+            if (playing) {
+                if (duration > 0) {
+                    let next = currentTime + delta;
+                    if (next >= duration) {
+                        if (loopEnabled) next = next % duration;
+                        else {
+                            next = duration;
+                            playing = false;
+                        }
+                    }
+                    currentTime = next;
+                    evaluate(currentTime);
+                } else {
+                    // 只有 animate 预设：时间轴无限延伸
+                    currentTime += delta;
+                    evaluate(currentTime);
+                }
+            }
             controls?.update();
             renderFrame();
         });
@@ -650,6 +1450,7 @@ export async function createPreview(
             animations,
             bounds: boundsOf(root),
             durationMs: Date.now() - startedAt,
+            animation: animationInfo,
         };
     };
 
@@ -730,6 +1531,37 @@ export async function createPreview(
         snapshot(type = 'image/png') {
             renderFrame();
             return canvas.toDataURL(type);
+        },
+        setTime(seconds: number) {
+            const limit = animationInfo && duration > 0 ? duration : Number.MAX_SAFE_INTEGER;
+            currentTime = Math.max(0, Math.min(limit, Number.isFinite(seconds) ? seconds : 0));
+            evaluate(currentTime);
+            renderFrame();
+        },
+        play() {
+            if (duration > 0 && currentTime >= duration - 1e-6) currentTime = 0;
+            if (duration <= 0 && trackBindings.size === 0 && motionBindings.length === 0) return;
+            playing = true;
+            clock.getDelta();
+        },
+        pause() {
+            playing = false;
+        },
+        isPlaying() {
+            return playing;
+        },
+        time() {
+            return currentTime;
+        },
+        duration() {
+            return duration;
+        },
+        setLoop(enabled: boolean) {
+            loopEnabled = enabled === true;
+            if (animationInfo) animationInfo.loop = loopEnabled;
+        },
+        animation() {
+            return animationInfo;
         },
         stats: collectStats,
         pixelStats: collectPixelStats,

@@ -31,6 +31,15 @@ export interface Scene3dRenderStats {
         radius: number;
     };
     durationMs: number;
+    animation: Scene3dRenderAnimationInfo | null;
+}
+
+export interface Scene3dRenderAnimationInfo {
+    duration: number;
+    fps: number;
+    loop: boolean;
+    tracks: number;
+    presets: number;
 }
 
 export interface Scene3dRenderPixelStats {
@@ -59,6 +68,31 @@ export interface Scene3dRenderRequest {
     width?: number;
     height?: number;
     timeoutMs?: number;
+    /** 渲染时间点（秒）；无动画时忽略 */
+    time?: number;
+}
+
+export interface Scene3dAnimationRenderRequest extends Scene3dRenderRequest {
+    fps?: number;
+    from?: number;
+    to?: number;
+    /** 是否逐帧导出 PNG（默认 true） */
+    frames?: boolean;
+    /** 逐帧回调，便于调用方边渲染边写盘，避免大数组驻留内存 */
+    onFrame?: (frame: { index: number; time: number; png: Buffer }) => Promise<void> | void;
+}
+
+export interface Scene3dAnimationRenderResult {
+    width: number;
+    height: number;
+    fps: number;
+    from: number;
+    to: number;
+    frameCount: number;
+    coverage: { min: number; max: number; mean: number; samples: number } | null;
+    animation: Scene3dRenderAnimationInfo | null;
+    durationMs: number;
+    warnings: string[];
 }
 
 const MIME_BY_EXT: Record<string, string> = {
@@ -165,6 +199,7 @@ function buildPreviewHtml(request: {
     baseDir: string;
     width: number;
     height: number;
+    time: number;
 }): string {
     const safeSpec = JSON.stringify(request.spec).replace(/</g, '\\u003c');
     return `<!doctype html>
@@ -185,6 +220,7 @@ function buildPreviewHtml(request: {
   var spec = ${safeSpec};
   var baseDir = ${JSON.stringify(request.baseDir || '')};
   var token = ${JSON.stringify(request.token)};
+  var canvas = document.getElementById('scene');
   window.__scene3d = { ready: false };
 
   function joinPath(base, src) {
@@ -206,13 +242,27 @@ function buildPreviewHtml(request: {
   }
 
   Scene3dRuntime
-    .renderPreview(document.getElementById('scene'), spec, {
+    .createPreview(canvas, spec, {
       resolveUrl: resolveUrl,
+      interactive: false,
+      pixelStats: true,
       width: ${request.width},
       height: ${request.height},
+      time: ${request.time},
     })
-    .then(function (result) {
-      window.__scene3d = { ready: true, stats: result.stats, pixelStats: result.pixelStats };
+    .then(function (handle) {
+      var state = {
+        ready: true,
+        time: handle.time(),
+        duration: handle.duration(),
+        animation: handle.animation(),
+        stats: handle.stats(),
+        pixelStats: handle.pixelStats(),
+      };
+      state.setTime = function (time) { handle.setTime(time); return handle.time(); };
+      state.capture = function () { return canvas.toDataURL('image/png'); };
+      state.pixelStatsAt = function (time) { handle.setTime(time); return handle.pixelStats(); };
+      window.__scene3d = state;
     })
     .catch(function (error) {
       window.__scene3d = { ready: false, error: String((error && error.message) || error) };
@@ -305,10 +355,22 @@ async function closeServer(server: Server): Promise<void> {
     await new Promise<void>((resolve) => server.close(() => resolve()));
 }
 
-async function renderInternal(request: Scene3dRenderRequest): Promise<Scene3dRenderResult> {
-    const startedAt = Date.now();
-    const width = clampViewport(request.width, 1280);
-    const height = clampViewport(request.height, 720);
+interface PreviewSession {
+    page: any;
+    origin: string;
+    state: any;
+    close: () => Promise<void>;
+}
+
+async function openPreviewSession(request: {
+    workspaceRoot: string;
+    spec: Record<string, any>;
+    baseDir?: string;
+    width: number;
+    height: number;
+    time?: number;
+    timeoutMs?: number;
+}): Promise<PreviewSession> {
     const runtimePath = resolveScene3dRuntimePath();
     if (!runtimePath) {
         throw new Error(
@@ -329,8 +391,9 @@ async function renderInternal(request: Scene3dRenderRequest): Promise<Scene3dRen
         spec: request.spec,
         token,
         baseDir: (request.baseDir || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, ''),
-        width,
-        height,
+        width: request.width,
+        height: request.height,
+        time: Number.isFinite(request.time) ? Number(request.time) : 0,
     });
 
     const { server, origin } = await startStaticServer({
@@ -351,7 +414,7 @@ async function renderInternal(request: Scene3dRenderRequest): Promise<Scene3dRen
             '--disable-dev-shm-usage',
             '--force-color-profile=srgb',
         ]);
-        const page = await browser.newPage({ viewport: { width, height }, deviceScaleFactor: 1 });
+        const page = await browser.newPage({ viewport: { width: request.width, height: request.height }, deviceScaleFactor: 1 });
         page.on('pageerror', (error: any) => consoleErrors.push(String(error?.message || error)));
         page.on('console', (message: any) => {
             if (message.type() === 'error') consoleErrors.push(message.text());
@@ -378,21 +441,132 @@ async function renderInternal(request: Scene3dRenderRequest): Promise<Scene3dRen
             const detail = [state?.error, ...consoleErrors.slice(-4)].filter(Boolean).join(' | ');
             throw new Error(`3D 渲染失败：${detail || '未知错误'}`);
         }
-        const png = await page.screenshot({ type: 'png', animations: 'disabled' });
+        return {
+            page,
+            origin,
+            state,
+            close: async () => {
+                await browser?.close().catch(() => undefined);
+                await closeServer(server).catch(() => undefined);
+            },
+        };
+    } catch (error) {
+        if (browser) await browser.close().catch(() => undefined);
+        await closeServer(server).catch(() => undefined);
+        throw error;
+    }
+}
+
+async function renderInternal(request: Scene3dRenderRequest): Promise<Scene3dRenderResult> {
+    const startedAt = Date.now();
+    const width = clampViewport(request.width, 1280);
+    const height = clampViewport(request.height, 720);
+    const session = await openPreviewSession({ ...request, width, height });
+    try {
+        const png = await session.page.screenshot({ type: 'png', animations: 'disabled' });
         return {
             png: Buffer.from(png),
-            stats: state.stats,
-            pixelStats: state.pixelStats ?? null,
+            stats: session.state.stats,
+            pixelStats: session.state.pixelStats ?? null,
             width,
             height,
             durationMs: Date.now() - startedAt,
         };
     } finally {
-        if (browser) await browser.close().catch(() => undefined);
-        await closeServer(server).catch(() => undefined);
+        await session.close();
+    }
+}
+
+const MAX_FRAMES = 900;
+const MAX_ANIMATION_SECONDS = 60;
+
+async function renderAnimationInternal(request: Scene3dAnimationRenderRequest): Promise<Scene3dAnimationRenderResult> {
+    const startedAt = Date.now();
+    const width = clampViewport(request.width, 960);
+    const height = clampViewport(request.height, 540);
+    const warnings: string[] = [];
+    const session = await openPreviewSession({ ...request, width, height });
+    try {
+        const animation: Scene3dRenderAnimationInfo | null = session.state.animation ?? null;
+        const fps = Math.max(1, Math.min(60, Math.round(request.fps ?? animation?.fps ?? 30)));
+        const duration = animation?.duration ?? 0;
+        const from = Math.max(0, Math.min(duration || MAX_ANIMATION_SECONDS, Number.isFinite(request.from) ? Number(request.from) : 0));
+        let to = Math.min(
+            duration || MAX_ANIMATION_SECONDS,
+            Number.isFinite(request.to) ? Number(request.to) : (duration || Math.min(MAX_ANIMATION_SECONDS, 6)),
+        );
+        if (!(to > from)) to = Math.min(from + 1, duration || from + 1);
+        if (to - from > MAX_ANIMATION_SECONDS) {
+            warnings.push(`时长 ${(to - from).toFixed(1)}s 超过 ${MAX_ANIMATION_SECONDS}s 上限，已裁剪`);
+            to = from + MAX_ANIMATION_SECONDS;
+        }
+        let frameCount = Math.max(1, Math.round((to - from) * fps));
+        if (frameCount > MAX_FRAMES) {
+            warnings.push(`帧数 ${frameCount} 超过 ${MAX_FRAMES} 上限，已按 ${MAX_FRAMES} 帧导出（有效帧率 ${(MAX_FRAMES / (to - from)).toFixed(1)}fps）`);
+            frameCount = MAX_FRAMES;
+        }
+        if (!animation) {
+            warnings.push('场景没有 animation 时间轴，导出的是同一静态画面的重复帧');
+        }
+
+        let coverage: Scene3dAnimationRenderResult['coverage'] = null;
+        const samples = Math.min(9, frameCount);
+        if (samples > 0) {
+            const values: number[] = [];
+            for (let index = 0; index < samples; index += 1) {
+                const time = frameCount > 1 ? from + ((to - from) * index) / (samples - 1) : from;
+                const stats = await session.page.evaluate(
+                    `(function(){var s=window.__scene3d.pixelStatsAt(${Number(time)});return s?s.coverage:null;})()`,
+                );
+                if (typeof stats === 'number') values.push(stats);
+            }
+            if (values.length > 0) {
+                coverage = {
+                    min: Math.min(...values),
+                    max: Math.max(...values),
+                    mean: values.reduce((sum, value) => sum + value, 0) / values.length,
+                    samples: values.length,
+                };
+            }
+        }
+
+        if (request.frames !== false) {
+            const step = frameCount > 1 ? (to - from) / (frameCount - 1) : 0;
+            for (let index = 0; index < frameCount; index += 1) {
+                const time = from + step * index;
+                const dataUrl = await session.page.evaluate(
+                    `(function(){window.__scene3d.setTime(${Number(time)});return window.__scene3d.capture();})()`,
+                );
+                const base64 = String(dataUrl || '').slice(String(dataUrl || '').indexOf(',') + 1);
+                if (!base64) throw new Error(`第 ${index} 帧截图失败`);
+                await request.onFrame?.({ index, time, png: Buffer.from(base64, 'base64') });
+            }
+        }
+
+        // 导出结束后回到初始时间点，便于随后截图保持一致
+        await session.page.evaluate(`window.__scene3d.setTime(${Number(from)})`).catch(() => undefined);
+
+        return {
+            width,
+            height,
+            fps,
+            from,
+            to,
+            frameCount: request.frames === false ? 0 : frameCount,
+            coverage,
+            animation,
+            durationMs: Date.now() - startedAt,
+            warnings,
+        };
+    } finally {
+        await session.close();
     }
 }
 
 export function renderScene3dPreview(request: Scene3dRenderRequest): Promise<Scene3dRenderResult> {
     return runExclusive(() => renderInternal(request));
+}
+
+export function renderScene3dAnimation(request: Scene3dAnimationRenderRequest): Promise<Scene3dAnimationRenderResult> {
+    return runExclusive(() => renderAnimationInternal(request));
 }

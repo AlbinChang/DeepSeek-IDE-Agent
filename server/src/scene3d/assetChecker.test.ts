@@ -150,6 +150,68 @@ describe('3D 资产编译检查', () => {
         expect(codes(report)).toContain('SCENE3D_CAMERA_INSIDE');
     });
 
+    it('动画时间轴：空动画告警，超帧预算告警，正常动画通过', async () => {
+        await writeFile(
+            path.join(workspaceRoot, '.3d', 'scenes', 'anim-empty.scene3d.json'),
+            JSON.stringify({
+                schema: 'scene3d/v1',
+                lights: [{ type: 'ambient', intensity: 1 }],
+                objects: [{ type: 'bars', name: 'arr', values: [1, 2, 3] }],
+                animation: { duration: 2 },
+            }),
+        );
+        const empty = await checkScene3dFile(workspaceRoot, '.3d/scenes/anim-empty.scene3d.json');
+        expect(codes(empty)).toContain('SCENE3D_ANIMATION_EMPTY');
+
+        await writeFile(
+            path.join(workspaceRoot, '.3d', 'scenes', 'anim-heavy.scene3d.json'),
+            JSON.stringify({
+                schema: 'scene3d/v1',
+                lights: [{ type: 'ambient', intensity: 1 }],
+                objects: [{ type: 'bars', name: 'arr', values: [1, 2, 3] }],
+                animation: {
+                    duration: 40,
+                    fps: 60,
+                    tracks: [{ target: 'arr[0]', property: 'position.x', keys: [[0, 0], [1, 2]] }],
+                },
+            }),
+        );
+        const heavy = await checkScene3dFile(workspaceRoot, '.3d/scenes/anim-heavy.scene3d.json');
+        expect(codes(heavy)).toContain('SCENE3D_ANIMATION_BUDGET');
+
+        await writeFile(
+            path.join(workspaceRoot, '.3d', 'scenes', 'anim-ok.scene3d.json'),
+            JSON.stringify({
+                schema: 'scene3d/v1',
+                lights: [{ type: 'ambient', intensity: 1 }],
+                objects: [{ type: 'bars', name: 'arr', values: [1, 2, 3] }],
+                animation: {
+                    duration: 2,
+                    fps: 30,
+                    tracks: [{ target: 'arr[0]', property: 'position.x', keys: [[0, 0], [1, 2]] }],
+                },
+            }),
+        );
+        const ok = await checkScene3dFile(workspaceRoot, '.3d/scenes/anim-ok.scene3d.json');
+        expect(ok.status).toBe('OK');
+        expect(ok.stats?.animTracks).toBe(1);
+    });
+
+    it('文字标签超预算告警', async () => {
+        await writeFile(
+            path.join(workspaceRoot, '.3d', 'scenes', 'labels.scene3d.json'),
+            JSON.stringify({
+                schema: 'scene3d/v1',
+                lights: [{ type: 'ambient', intensity: 1 }],
+                objects: [{ type: 'bars', name: 'arr', values: Array.from({ length: 80 }, (_, index) => index + 1), labels: true }],
+            }),
+        );
+        const report = await checkScene3dFile(workspaceRoot, '.3d/scenes/labels.scene3d.json');
+
+        expect(codes(report)).toContain('SCENE3D_LABEL_BUDGET');
+        expect(report.stats?.labels).toBe(80);
+    });
+
     it('非法贴图引用判错，合法贴图通过', async () => {
         await writeFile(
             path.join(workspaceRoot, '.3d', 'scenes', 'texture.scene3d.json'),

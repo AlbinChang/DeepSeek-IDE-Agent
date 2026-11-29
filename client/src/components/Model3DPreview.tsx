@@ -1,10 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, Box, Download, Grid3x3, Loader2, Pause, Play, RotateCcw } from 'lucide-react';
+import { AlertTriangle, Box, Download, Grid3x3, Loader2, Pause, Play, Repeat, RotateCcw } from 'lucide-react';
 import { electronBridge } from '@/services/electron-bridge';
 import { isSameFilePath } from '@/utils/path';
 import {
     createPreview,
     SCENE3D_SCHEMA,
+    type Scene3dAnimationInfo,
     type Scene3dPreviewHandle,
     type Scene3dSpec,
     type Scene3dStats,
@@ -96,6 +97,10 @@ export const Model3DPreview: React.FC<Model3DPreviewProps> = ({ filePath, conten
     const [gridVisible, setGridVisible] = useState(true);
     const [autoRotate, setAutoRotate] = useState(false);
     const [reloadToken, setReloadToken] = useState(0);
+    const [timeline, setTimeline] = useState<Scene3dAnimationInfo | null>(null);
+    const [playing, setPlaying] = useState(false);
+    const [loop, setLoop] = useState(false);
+    const [currentTime, setCurrentTime] = useState(0);
 
     const effectiveRoot = workspaceRoot || new URLSearchParams(window.location.search).get('root') || '';
 
@@ -208,6 +213,9 @@ export const Model3DPreview: React.FC<Model3DPreviewProps> = ({ filePath, conten
             setWireframe(false);
             setGridVisible(true);
             setAutoRotate(false);
+            setTimeline(null);
+            setPlaying(false);
+            setCurrentTime(0);
             try {
                 const { spec, resolveUrl } = await buildSpec();
                 if (cancelled || !canvasRef.current) return;
@@ -222,6 +230,11 @@ export const Model3DPreview: React.FC<Model3DPreviewProps> = ({ filePath, conten
                 handle = created;
                 handleRef.current = created;
                 setStats(created.stats());
+                const info = created.animation();
+                setTimeline(info);
+                setLoop(info?.loop === true);
+                setPlaying(created.isPlaying());
+                setCurrentTime(created.time());
                 setLoading(false);
             } catch (err) {
                 if (cancelled) return;
@@ -248,6 +261,18 @@ export const Model3DPreview: React.FC<Model3DPreviewProps> = ({ filePath, conten
         observer.observe(element);
         return () => observer.disconnect();
     }, []);
+
+    // 播放时同步进度条；100ms 足够显示，不会和渲染帧抢时间
+    useEffect(() => {
+        if (!timeline) return;
+        const id = window.setInterval(() => {
+            const handle = handleRef.current;
+            if (!handle) return;
+            setCurrentTime(handle.time());
+            setPlaying(handle.isPlaying());
+        }, 100);
+        return () => window.clearInterval(id);
+    }, [timeline]);
 
     const handleReset = useCallback(() => handleRef.current?.resetView(), []);
     const handleToggleWireframe = useCallback(() => {
@@ -277,6 +302,26 @@ export const Model3DPreview: React.FC<Model3DPreviewProps> = ({ filePath, conten
         anchor.download = `${stem}-preview.png`;
         anchor.click();
     }, [filePath]);
+    const handleTogglePlay = useCallback(() => {
+        const handle = handleRef.current;
+        if (!handle) return;
+        if (handle.isPlaying()) handle.pause();
+        else handle.play();
+        setPlaying(handle.isPlaying());
+        setCurrentTime(handle.time());
+    }, []);
+    const handleSeek = useCallback((event: React.ChangeEvent<HTMLInputElement>) => {
+        const value = Number(event.target.value);
+        if (!Number.isFinite(value)) return;
+        setCurrentTime(value);
+        handleRef.current?.setTime(value);
+    }, []);
+    const handleToggleLoop = useCallback(() => {
+        setLoop((value) => {
+            handleRef.current?.setLoop(!value);
+            return !value;
+        });
+    }, []);
 
     const toolbarButton = 'flex items-center gap-1 px-1.5 py-1 rounded text-[8px] font-mono font-bold tracking-wider border transition-colors';
     const toolbarIdle = 'bg-black/60 text-white/60 border-white/10 hover:text-white hover:border-white/30';
@@ -331,10 +376,50 @@ export const Model3DPreview: React.FC<Model3DPreviewProps> = ({ filePath, conten
                         <div>
                             {kind?.toUpperCase()} · {formatNumber(stats.triangles)} tris · {stats.meshes} meshes · {stats.drawCalls} calls
                             {stats.animations > 0 ? ` · ${stats.animations} anim` : ''}
+                            {stats.animation ? ` · ${stats.animation.duration.toFixed(1)}s timeline` : ''}
                         </div>
                         <div>
                             bounds {formatSize(stats.bounds.size)} · center {formatSize(stats.bounds.center)}
                         </div>
+                    </div>
+                )}
+
+                {timeline && !showLoading && !error && (
+                    <div
+                        className="absolute bottom-2 right-2 flex items-center gap-1.5 rounded border border-white/10 bg-black/70 px-2 py-1"
+                        data-testid="scene3d-timeline"
+                    >
+                        <button
+                            type="button"
+                            onClick={handleTogglePlay}
+                            className={`${toolbarButton} ${toolbarIdle}`}
+                            title="播放/暂停时间轴"
+                        >
+                            {playing ? <Pause size={9} /> : <Play size={9} />}
+                            {playing ? 'PAUSE' : 'PLAY'}
+                        </button>
+                        <input
+                            type="range"
+                            min={0}
+                            max={timeline.duration}
+                            step={0.01}
+                            value={Math.min(currentTime, timeline.duration)}
+                            onChange={handleSeek}
+                            className="h-1 w-28 cursor-pointer accent-sky-400"
+                            title="拖动查看任意时刻"
+                        />
+                        <span className="font-mono text-[8px] tabular-nums text-white/50">
+                            {currentTime.toFixed(2)}s / {timeline.duration.toFixed(2)}s
+                        </span>
+                        <button
+                            type="button"
+                            onClick={handleToggleLoop}
+                            className={`${toolbarButton} ${loop ? toolbarActive : toolbarIdle}`}
+                            title="循环播放"
+                        >
+                            <Repeat size={9} />
+                            LOOP
+                        </button>
                     </div>
                 )}
 

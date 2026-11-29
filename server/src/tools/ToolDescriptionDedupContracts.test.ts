@@ -76,6 +76,11 @@ describe('tool description deduplication contracts', () => {
             ['tools/UserPreferenceTools.ts', 'delete_user_preference', 120],
             ['tools/custom/CalculatorTool.ts', 'calculate', 400],
             ['tools/custom/SvgCheckTool.ts', 'check_svg', 200],
+            ['tools/OfficeTools.ts', 'office_read', 200],
+            ['tools/OfficeTools.ts', 'office_edit', 220],
+            ['tools/OfficeTools.ts', 'office_render', 200],
+            ['tools/OfficeTools.ts', 'office_validate', 180],
+            ['tools/OfficeTools.ts', 'office_help', 180],
         ] as const;
 
         for (const [relativePath, toolName, maxLength] of tools) {

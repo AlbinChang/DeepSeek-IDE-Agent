@@ -12,6 +12,9 @@ triggers:
 
 # Markdown → PDF 规范
 
+> **载体选择**：源文件是 `.md` / `.html` 时用本技能。源文件已是 `.docx` / `.pptx` 时，
+> 优先 `office_render(mode:"pdf")`（需 OfficeCLI exporter 插件）；插件缺失再回到本技能的路由。
+
 ## 1. 技术选型
 
 必须使用 Node.js 技术栈（CSS 渲染更完整、中文更稳定）。

@@ -2,7 +2,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { renderScene3dPreview } from './previewRenderer.js';
+import { renderScene3dAnimation, renderScene3dPreview } from './previewRenderer.js';
 
 const RUN_RENDER = process.env.RUN_3D_RENDER_TEST === '1';
 
@@ -137,4 +137,87 @@ describe('3D 无头渲染', () => {
         expect(result.pixelStats).not.toBeNull();
         expect(result.pixelStats!.coverage).toBeLessThan(0.005);
     }, 120_000);
+
+    it.skipIf(!RUN_RENDER)('只有 animate 预设时也能按时间定格（无需 animation 块）', async () => {
+        const spec = {
+            schema: 'scene3d/v1',
+            background: '#000000',
+            render: { grid: false, environment: 'none', shadows: false },
+            lights: [{ type: 'ambient', intensity: 3 }],
+            camera: { position: [0, 1.5, 6], target: [0, 0.5, 0], fov: 45 },
+            objects: [{
+                type: 'box',
+                name: 'spinner',
+                size: [1.4, 0.4, 0.4],
+                position: [0, 0.5, 0],
+                material: { color: '#4f9cff', metalness: 0, roughness: 1 },
+                animate: { spin: 180 },
+            }],
+        };
+
+        const atZero = await renderScene3dPreview({ workspaceRoot, spec, width: 200, height: 150, time: 0 });
+        const atHalf = await renderScene3dPreview({ workspaceRoot, spec, width: 200, height: 150, time: 0.25 });
+
+        expect(atZero.stats.animation).toBeNull();
+        expect(atZero.png.equals(atHalf.png)).toBe(false);
+    }, 180_000);
+
+    it.skipIf(!RUN_RENDER)('时间轴：不同时刻画面不同，并可导出帧序列与 WebM', async () => {
+        const spec = {
+            schema: 'scene3d/v1',
+            background: '#000000',
+            render: { grid: false, environment: 'none', shadows: false },
+            camera: { position: [0, 1.6, 7], target: [0, 1, 0], fov: 45 },
+            lights: [{ type: 'ambient', intensity: 3 }],
+            objects: [
+                {
+                    type: 'bars',
+                    name: 'arr',
+                    values: [1, 2, 3],
+                    maxHeight: 2,
+                    labels: true,
+                    material: { color: '#4f9cff', metalness: 0, roughness: 1 },
+                },
+                { type: 'text', name: 'caption', text: 'Step 1', size: 0.5, position: [0, 3, 0], color: '#ffffff' },
+            ],
+            animation: {
+                duration: 2,
+                fps: 10,
+                tracks: [
+                    { target: 'arr[0]', property: 'position.x', keys: [[0, -2], [2, 2]], ease: 'linear' },
+                    { target: 'caption', property: 'text', keys: [[0, 'Step 1'], [1, 'Step 2']], ease: 'step' },
+                ],
+            },
+        };
+
+        const first = await renderScene3dPreview({ workspaceRoot, spec, width: 240, height: 160, time: 0 });
+        const second = await renderScene3dPreview({ workspaceRoot, spec, width: 240, height: 160, time: 1.8 });
+
+        expect(first.stats.animation?.duration).toBe(2);
+        expect(first.stats.animation?.tracks).toBe(2);
+        // 柱子在 x 轴上移动，两个时间点的像素必须不同
+        expect(first.png.equals(second.png)).toBe(false);
+
+        const frames: Buffer[] = [];
+        const result = await renderScene3dAnimation({
+            workspaceRoot,
+            spec,
+            width: 160,
+            height: 120,
+            fps: 5,
+            from: 0,
+            to: 1.6,
+            frames: true,
+            onFrame: ({ png }) => {
+                frames.push(png);
+            },
+        });
+
+        expect(result.frameCount).toBe(8);
+        expect(frames).toHaveLength(8);
+        expect(frames[0].subarray(0, 8).toString('hex')).toBe('89504e470d0a1a0a');
+        expect(frames[0].equals(frames[7])).toBe(false);
+        expect(result.coverage?.mean ?? 0).toBeGreaterThan(0.01);
+        expect(result.animation?.tracks).toBe(2);
+    }, 240_000);
 });

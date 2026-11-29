@@ -17,6 +17,9 @@ export const READONLY_AGENT_TOOLS = [
     'inspect_3d_asset',
     'check_3d_asset',
     'list_3d_assets',
+    'office_read',
+    'office_validate',
+    'office_help',
 ];
 
 export const READONLY_EVALUATOR_TOOLS = [
@@ -29,6 +32,9 @@ export const READONLY_EVALUATOR_TOOLS = [
     'inspect_3d_asset',
     'check_3d_asset',
     'list_3d_assets',
+    'office_read',
+    'office_validate',
+    'office_help',
 ];
 
 /** 禁止在 workflow 内部递归/管理的工具 */
@@ -54,6 +60,8 @@ export const EVALUATOR_FORBIDDEN_WRITE_TOOLS = [
     'replace_all_in_file',
     'run_powershell_command',
     'run_cmd_command',
+    'office_edit',
+    'office_render',
 ];
 
 /** 历史（宾+动）工具名统一转成规范（动+宾）名，保证老工作流仍能执行。 */
