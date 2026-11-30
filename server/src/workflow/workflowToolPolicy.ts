@@ -21,6 +21,12 @@ export const READONLY_AGENT_TOOLS = [
     'office_read',
     'office_validate',
     'office_help',
+    'pg_list_connections',
+    'pg_open_session',
+    'pg_list_sessions',
+    'pg_close_session',
+    'pg_query',
+    'pg_inspect',
 ];
 
 export const READONLY_EVALUATOR_TOOLS = [
@@ -37,6 +43,12 @@ export const READONLY_EVALUATOR_TOOLS = [
     'office_read',
     'office_validate',
     'office_help',
+    'pg_list_connections',
+    'pg_open_session',
+    'pg_list_sessions',
+    'pg_close_session',
+    'pg_query',
+    'pg_inspect',
 ];
 
 /** 禁止在 workflow 内部递归/管理的工具 */

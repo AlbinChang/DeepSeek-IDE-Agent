@@ -1,6 +1,7 @@
 import { config as globalConfig } from '@/config/index.js';
 import { isDeepStrictEqual } from 'node:util';
 import { DuckDbProcessClient } from '@/duckdb/DuckDbProcessClient.js';
+import { PgProcessClient } from '@/pg/PgProcessClient.js';
 import {
     WorkflowApprovalPause,
     WorkflowBudgetExceededError,
@@ -112,9 +113,9 @@ export class WorkflowRunner {
     }
 
     public async run(): Promise<SequenceResult> {
-        // 整个 run 期间给 DuckDB Worker 保活：workflow 的 kg 步骤之间可能隔很久，
-        // 空闲回收会在中途停掉 Worker（下次 kg 调用只能冷启动，日志还像报错）。
-        const releaseKeepAlive = this.acquireKnowledgeGraphKeepAlive();
+        // 整个 run 期间给 DuckDB / PostgreSQL Worker 保活：workflow 的查询步骤之间可能隔很久，
+        // 空闲回收会在中途停掉 Worker（下次调用只能冷启动，日志还像报错）。
+        const releaseKeepAlive = this.acquireWorkerKeepAlive();
         try {
             return await this.executeSequence(
                 this.options.definition.steps,
@@ -138,14 +139,29 @@ export class WorkflowRunner {
     }
 
     /** 只有已存在 Worker 会话时才需要保活；取不到工作区就返回空操作。 */
-    private acquireKnowledgeGraphKeepAlive(): () => void {
+    private acquireWorkerKeepAlive(): () => void {
         const root = this.options.session?.snapshot?.root;
         if (!root) return () => undefined;
+        const releases: (() => void)[] = [];
         try {
-            return DuckDbProcessClient.getInstance().acquireKeepAlive(root);
+            releases.push(DuckDbProcessClient.getInstance().acquireKeepAlive(root));
         } catch {
-            return () => undefined;
+            // ignore
         }
+        try {
+            releases.push(PgProcessClient.getInstance().acquireKeepAlive(root));
+        } catch {
+            // ignore
+        }
+        return () => {
+            for (const release of releases) {
+                try {
+                    release();
+                } catch {
+                    // ignore
+                }
+            }
+        };
     }
 
     /** 供审批暂停时写入 checkpoint */

@@ -10,6 +10,7 @@ import { NeverMistakeTools } from '@/tools/NeverMistakeTools.js';
 import { UserPreferenceTools } from '@/tools/UserPreferenceTools.js';
 import { MainAgentReplyTools } from '@/tools/MainAgentReplyTools.js';
 import { KnowledgeGraphTools } from '@/tools/KnowledgeGraphTools.js';
+import { PgTools } from '@/pg/PgTools.js';
 import { FileTools } from '@/tools/FileTools.js';
 import { Scene3dTools } from '@/tools/Scene3dTools.js';
 import { OfficeTools, buildOfficeSystemPrompt } from '@/tools/OfficeTools.js';
@@ -223,6 +224,30 @@ export class AgentService extends EventEmitter {
                         case 'kg_lint': return await tools.lint(params, context);
                         case 'kg_merge': return await tools.merge(params, context);
                         default: throw new Error(`Unknown knowledge-graph tool: ${toolName}`);
+                    }
+                }
+            });
+        }
+
+        console.log('[AgentService] Registering PgTools (atomic)...');
+        // 注册 PostgreSQL 只读原子工具集 (pg_list_connections / pg_open_session / pg_list_sessions /
+        // pg_close_session / pg_query / pg_inspect)；全部经独立 Worker 进程执行，密码只存在于 Worker 内存。
+        for (const def of PgTools.getDefinitions()) {
+            const toolName = def.name;
+            this.toolManager.registerTool({
+                ...def,
+                execute: async (params, context) => {
+                    const root = this.resolveWorkspaceRootFromContext(context);
+                    if (!root) throw new Error('Workspace not initialized');
+                    const tools = new PgTools(root);
+                    switch (toolName) {
+                        case 'pg_list_connections': return await tools.listConnections(params, context);
+                        case 'pg_open_session': return await tools.openSession(params, context);
+                        case 'pg_list_sessions': return await tools.listSessions(params, context);
+                        case 'pg_close_session': return await tools.closeSession(params, context);
+                        case 'pg_query': return await tools.query(params, context);
+                        case 'pg_inspect': return await tools.inspect(params, context);
+                        default: throw new Error(`Unknown postgres tool: ${toolName}`);
                     }
                 }
             });

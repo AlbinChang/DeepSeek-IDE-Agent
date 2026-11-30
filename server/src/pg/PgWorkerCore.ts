@@ -1,0 +1,710 @@
+/**
+ * PostgreSQL Worker 核心：唯一持有 pg.Client 的地方（独立子进程内）。
+ *
+ * 只读保障（本文件是第 2、3 层防线）：
+ * - 连接建立后 `SET default_transaction_read_only = on`，会话默认拒绝写。
+ * - 每条用户查询包在 `BEGIN TRANSACTION READ ONLY` 中执行，并在结束后 ROLLBACK。
+ * - `statement_timeout` 由服务端强制，客户端超时只做兜底中断。
+ *
+ * 模型永远拿不到连接对象或密码，只能通过 pg_* 工具 → IPC → 本类。
+ */
+import { Client } from 'pg';
+import {
+    PG_ERROR_CODES,
+    PgToolError,
+} from './pgProtocol.js';
+import {
+    PG_LIMITS,
+    assertReadOnlySql,
+    assertSafeIdentifier,
+    buildBoundedSql,
+    clampInt,
+    normalizeQueryParams,
+    quoteIdentifier,
+} from './pgSqlGuard.js';
+import type { PgConnectionConfig } from './pgConfig.js';
+import { redactSecrets } from './pgConfig.js';
+
+export interface PgFieldLike {
+    name: string;
+}
+
+export interface PgResultLike {
+    rows: unknown[];
+    fields?: PgFieldLike[];
+    rowCount?: number | null;
+    command?: string;
+}
+
+export interface PgClientLike {
+    connect(): Promise<void>;
+    query(config: string | { text: string; values?: unknown[]; rowMode?: 'array' }): Promise<any>;
+    end(): Promise<void>;
+    on(event: string, listener: (...args: any[]) => void): any;
+    connection?: { stream?: { destroy(): void } };
+    processID?: number;
+}
+
+export type PgClientFactory = (config: Record<string, unknown>) => PgClientLike;
+
+export interface PgWorkerCoreOptions {
+    log?: (level: 'info' | 'warn' | 'error', message: string) => void;
+    /** 单测注入点；生产环境使用 node-postgres。 */
+    clientFactory?: PgClientFactory;
+}
+
+export interface PgSessionStatus {
+    connectionId?: string;
+    connected: boolean;
+    workerPid: number;
+    backendPid?: number;
+    connectedAt?: number;
+    lastUsedAt?: number;
+    queryCount: number;
+    errorCount: number;
+    serverVersion?: string;
+    schema?: string;
+    readOnly: true;
+}
+
+export interface PgTableSection {
+    title: string;
+    columns: string[];
+    rows: unknown[][];
+    truncated: boolean;
+}
+
+const DEFAULT_APPLICATION_NAME = 'deepseek-ide-agent';
+
+function defaultClientFactory(config: Record<string, unknown>): PgClientLike {
+    return new Client(config as any) as unknown as PgClientLike;
+}
+
+function firstCell(result: any): unknown {
+    const rows = Array.isArray(result?.rows) ? result.rows : [];
+    const row = rows[0];
+    if (row === undefined || row === null) return undefined;
+    if (Array.isArray(row)) return row[0];
+    if (typeof row === 'object') return Object.values(row as Record<string, unknown>)[0];
+    return row;
+}
+
+function toWireValue(value: unknown, budget = { truncated: 0 }): unknown {
+    if (value === null || value === undefined) return null;
+    if (typeof value === 'string') return capString(value, budget);
+    if (typeof value === 'number' || typeof value === 'boolean') return value;
+    if (typeof value === 'bigint') return value.toString();
+    if (value instanceof Date) return value.toISOString();
+    if (Buffer.isBuffer(value)) {
+        const hex = value.toString('hex');
+        return capString(`\\x${hex}`, budget);
+    }
+    if (Array.isArray(value)) {
+        return value.map((item) => toWireValue(item, budget));
+    }
+    if (typeof value === 'object') {
+        try {
+            return capString(JSON.stringify(value), budget);
+        } catch {
+            return String(value);
+        }
+    }
+    return String(value);
+}
+
+const CELL_CHAR_LIMIT = 4_000;
+
+function capString(value: string, budget: { truncated: number }): string {
+    if (value.length <= CELL_CHAR_LIMIT) return value;
+    budget.truncated += 1;
+    return `${value.slice(0, CELL_CHAR_LIMIT)}…`;
+}
+
+export class PgWorkerCore {
+    private client?: PgClientLike;
+    private connectPromise?: Promise<void>;
+    private connection?: PgConnectionConfig;
+    private connectedAt?: number;
+    private lastUsedAt?: number;
+    private queryCount = 0;
+    private errorCount = 0;
+    private backendPid?: number;
+    private serverVersion?: string;
+    private searchPath?: string;
+    private busy = false;
+
+    constructor(private readonly options: PgWorkerCoreOptions = {}) {}
+
+    public async handle(op: string, payload: Record<string, unknown>): Promise<unknown> {
+        switch (op) {
+            case 'ping':
+                return { pong: true, connected: Boolean(this.client), workerPid: process.pid };
+            case 'connect':
+                return await this.connect(payload);
+            case 'query':
+                return await this.query(payload);
+            case 'inspect':
+                return await this.inspect(payload);
+            case 'status':
+                return this.status();
+            case 'close':
+                await this.close();
+                return { closed: true };
+            default:
+                throw new PgToolError(PG_ERROR_CODES.invalidRequest, `未知操作：${op}`);
+        }
+    }
+
+    public status(): PgSessionStatus {
+        return {
+            connectionId: this.connection?.id,
+            connected: Boolean(this.client),
+            workerPid: process.pid,
+            backendPid: this.backendPid,
+            connectedAt: this.connectedAt,
+            lastUsedAt: this.lastUsedAt,
+            queryCount: this.queryCount,
+            errorCount: this.errorCount,
+            serverVersion: this.serverVersion,
+            schema: this.connection?.schema,
+            readOnly: true,
+        };
+    }
+
+    public async connect(payload: Record<string, unknown>): Promise<unknown> {
+        const connection = this.normalizeConnection(payload.connection);
+        const force = payload.force === true;
+
+        if (this.client && this.connection?.id === connection.id && !force) {
+            return this.status();
+        }
+
+        await this.close();
+        this.connection = connection;
+        await this.ensureClient();
+
+        return {
+            ...this.status(),
+            connection: {
+                id: connection.id,
+                host: connection.host,
+                port: connection.port,
+                database: connection.database,
+                schema: connection.schema,
+                user: connection.user,
+                hasPassword: Boolean(connection.password),
+            },
+        };
+    }
+
+    public async query(payload: Record<string, unknown>): Promise<unknown> {
+        const { sql, bounded } = assertReadOnlySql(payload.sql);
+        const params = normalizeQueryParams(payload.params);
+        const connection = this.requireConnection();
+
+        const maxRows = clampInt(
+            payload.maxRows,
+            1,
+            PG_LIMITS.queryRowsMax,
+            connection.maxRows ?? PG_LIMITS.queryRowsDefault,
+        );
+        const timeoutMs = clampInt(
+            payload.timeoutMs,
+            1_000,
+            PG_LIMITS.statementTimeoutMaxMs,
+            connection.statementTimeoutMs ?? PG_LIMITS.statementTimeoutDefaultMs,
+        );
+
+        const startedAt = Date.now();
+        const text = bounded ? buildBoundedSql(sql, maxRows) : sql;
+        const cellBudget = { truncated: 0 };
+
+        try {
+            const result = await this.runInReadOnlyTransaction(timeoutMs, async (client) => {
+                const raw = await client.query({ text, values: params, rowMode: 'array' });
+                const rows = Array.isArray(raw?.rows) ? raw.rows as unknown[][] : [];
+                return { raw, rows };
+            });
+
+            const fields: PgFieldLike[] = Array.isArray(result.raw?.fields) ? result.raw.fields : [];
+            const truncated = result.rows.length > maxRows;
+            const kept = truncated ? result.rows.slice(0, maxRows) : result.rows;
+            this.queryCount += 1;
+            this.lastUsedAt = Date.now();
+
+            return {
+                columns: fields.map((field) => field.name),
+                rows: kept.map((row) => row.map((cell) => toWireValue(cell, cellBudget))),
+                rowCount: kept.length,
+                truncated,
+                cellsTruncated: cellBudget.truncated,
+                elapsedMs: Date.now() - startedAt,
+                readOnly: true,
+            };
+        } catch (error) {
+            this.errorCount += 1;
+            this.lastUsedAt = Date.now();
+            throw this.toPgError(error);
+        }
+    }
+
+    public async inspect(payload: Record<string, unknown>): Promise<unknown> {
+        const action = String(payload.action ?? 'tables').trim().toLowerCase();
+        const connection = this.requireConnection();
+        const schema = payload.schema === undefined || payload.schema === null
+            ? connection.schema
+            : assertSafeIdentifier(payload.schema, 'schema', { code: PG_ERROR_CODES.invalidRequest });
+        const timeoutMs = clampInt(
+            payload.timeoutMs,
+            1_000,
+            PG_LIMITS.statementTimeoutMaxMs,
+            connection.statementTimeoutMs ?? PG_LIMITS.statementTimeoutDefaultMs,
+        );
+
+        const startedAt = Date.now();
+        const cellBudget = { truncated: 0 };
+
+        try {
+            if (action === 'schemas') {
+                const result = await this.select(timeoutMs, `
+                    SELECT n.nspname AS schema,
+                           pg_get_userbyid(n.nspowner) AS owner
+                    FROM pg_namespace n
+                    WHERE n.nspname NOT LIKE 'pg\\_%'
+                      AND n.nspname <> 'information_schema'
+                    ORDER BY 1
+                    LIMIT ${PG_LIMITS.inspectRowsMax + 1}
+                `);
+                return this.formatSelect(action, result, startedAt, cellBudget);
+            }
+
+            if (action === 'tables') {
+                const result = await this.select(timeoutMs, `
+                    SELECT n.nspname AS schema,
+                           c.relname AS name,
+                           CASE c.relkind
+                                WHEN 'r' THEN 'table'
+                                WHEN 'p' THEN 'partitioned table'
+                                WHEN 'v' THEN 'view'
+                                WHEN 'm' THEN 'materialized view'
+                                WHEN 'f' THEN 'foreign table'
+                                ELSE c.relkind::text
+                           END AS kind,
+                           GREATEST(c.reltuples, 0)::bigint AS estimated_rows,
+                           pg_total_relation_size(c.oid)::bigint AS total_bytes,
+                           obj_description(c.oid, 'pg_class') AS comment
+                    FROM pg_class c
+                    JOIN pg_namespace n ON n.oid = c.relnamespace
+                    WHERE c.relkind IN ('r','p','v','m','f')
+                      AND n.nspname NOT LIKE 'pg\\_%'
+                      AND n.nspname <> 'information_schema'
+                      AND ($1::text IS NULL OR n.nspname = $1)
+                    ORDER BY 1, 2
+                    LIMIT ${PG_LIMITS.inspectRowsMax + 1}
+                `, [schema]);
+                return this.formatSelect(action, result, startedAt, cellBudget);
+            }
+
+            if (action === 'indexes') {
+                const result = await this.select(timeoutMs, `
+                    SELECT schemaname AS schema,
+                           tablename AS "table",
+                           indexname AS name,
+                           indexdef AS definition
+                    FROM pg_indexes
+                    WHERE ($1::text IS NULL OR schemaname = $1)
+                    ORDER BY 1, 2, 3
+                    LIMIT ${PG_LIMITS.inspectRowsMax + 1}
+                `, [schema]);
+                return this.formatSelect(action, result, startedAt, cellBudget);
+            }
+
+            if (action === 'table') {
+                const table = typeof payload.table === 'string' ? payload.table.trim() : '';
+                if (!table) {
+                    throw new PgToolError(PG_ERROR_CODES.invalidRequest, 'pg_inspect action=table 需要 table 参数。');
+                }
+                return await this.describeTable(schema, table, timeoutMs, startedAt, cellBudget);
+            }
+
+            throw new PgToolError(
+                PG_ERROR_CODES.invalidRequest,
+                `action 只支持 schemas / tables / table / indexes，当前 ${JSON.stringify(action)}。`,
+            );
+        } catch (error) {
+            this.errorCount += 1;
+            throw this.toPgError(error);
+        }
+    }
+
+    public async close(): Promise<void> {
+        const client = this.client;
+        const connection = this.connection;
+        this.client = undefined;
+        this.connectPromise = undefined;
+        this.connection = undefined;
+        this.connectedAt = undefined;
+        this.backendPid = undefined;
+        this.serverVersion = undefined;
+        this.searchPath = undefined;
+
+        if (!client) return;
+        try {
+            await client.end();
+        } catch (error) {
+            this.options.log?.('warn', this.redact(`关闭连接失败：${(error as Error).message}`, connection));
+        }
+    }
+
+    /** 超时/取消兜底：先请 PG 取消后端查询，再在仍无响应时断开 socket。 */
+    public interrupt(): void {
+        const connection = this.connection;
+        const pid = this.backendPid;
+        if (!connection) return;
+
+        if (pid) {
+            void this.cancelBackend(connection, pid);
+        }
+
+        const client = this.client;
+        const timer = setTimeout(() => {
+            if (!this.busy || this.client !== client) return;
+            try {
+                client?.connection?.stream?.destroy();
+            } catch {
+                // ignore
+            }
+        }, 1_500);
+        timer.unref?.();
+    }
+
+    private async cancelBackend(connection: PgConnectionConfig, pid: number): Promise<void> {
+        let cancelClient: PgClientLike | undefined;
+        try {
+            cancelClient = this.createClient(connection);
+            cancelClient.on('error', () => undefined);
+            await cancelClient.connect();
+            await cancelClient.query({ text: 'SELECT pg_cancel_backend($1)', values: [pid] });
+        } catch {
+            // 取消是尽力而为；socket 兜底会处理
+        } finally {
+            await cancelClient?.end().catch(() => undefined);
+        }
+    }
+
+    private async describeTable(
+        schema: string,
+        table: string,
+        timeoutMs: number,
+        startedAt: number,
+        cellBudget: { truncated: number },
+    ): Promise<unknown> {
+        const exists = await this.select(timeoutMs, `
+            SELECT to_regclass(format('%I.%I', $1::text, $2::text))::text AS ref
+        `, [schema, table]);
+        const ref = firstCell(exists);
+        if (!ref) {
+            throw new PgToolError(
+                PG_ERROR_CODES.invalidRequest,
+                `未找到表 ${schema}.${table}。先用 pg_inspect { action: "tables" } 确认表名与 schema。`,
+            );
+        }
+
+        const columns = await this.select(timeoutMs, `
+            SELECT c.ordinal_position::int AS position,
+                   c.column_name AS name,
+                   c.data_type AS type,
+                   c.is_nullable AS nullable,
+                   c.column_default AS default_value,
+                   col_description(a.attrelid, a.attnum) AS comment
+            FROM information_schema.columns c
+            LEFT JOIN pg_attribute a
+                   ON a.attrelid = to_regclass(format('%I.%I', c.table_schema, c.table_name))
+                  AND a.attname = c.column_name
+                  AND a.attnum > 0
+            WHERE c.table_schema = $1 AND c.table_name = $2
+            ORDER BY c.ordinal_position
+        `, [schema, table]);
+
+        const constraints = await this.select(timeoutMs, `
+            SELECT con.conname AS name,
+                   CASE con.contype
+                        WHEN 'p' THEN 'primary key'
+                        WHEN 'u' THEN 'unique'
+                        WHEN 'f' THEN 'foreign key'
+                        WHEN 'c' THEN 'check'
+                        WHEN 'x' THEN 'exclusion'
+                        ELSE con.contype::text
+                   END AS kind,
+                   pg_get_constraintdef(con.oid) AS definition
+            FROM pg_constraint con
+            WHERE con.conrelid = to_regclass(format('%I.%I', $1::text, $2::text))
+            ORDER BY con.contype, con.conname
+        `, [schema, table]);
+
+        const indexes = await this.select(timeoutMs, `
+            SELECT indexname AS name, indexdef AS definition
+            FROM pg_indexes
+            WHERE schemaname = $1 AND tablename = $2
+            ORDER BY 1
+        `, [schema, table]);
+
+        const comment = await this.select(timeoutMs, `
+            SELECT obj_description(cl.oid, 'pg_class') AS comment
+            FROM pg_class cl
+            WHERE cl.oid = to_regclass(format('%I.%I', $1::text, $2::text))
+        `, [schema, table]);
+
+        const sections: PgTableSection[] = [
+            this.toSection('columns', columns, cellBudget),
+            this.toSection('constraints', constraints, cellBudget),
+            this.toSection('indexes', indexes, cellBudget),
+        ];
+
+        return {
+            action: 'table',
+            schema,
+            table,
+            comment: firstCell(comment) ?? null,
+            sections,
+            elapsedMs: Date.now() - startedAt,
+        };
+    }
+
+    private async select(timeoutMs: number, text: string, values: unknown[] = []): Promise<PgResultLike> {
+        return await this.runInReadOnlyTransaction(timeoutMs, async (client) => {
+            const result = await client.query({ text: text.trim(), values, rowMode: 'array' });
+            return {
+                rows: Array.isArray(result?.rows) ? result.rows : [],
+                fields: Array.isArray(result?.fields) ? result.fields : [],
+                rowCount: typeof result?.rowCount === 'number' ? result.rowCount : null,
+            } as PgResultLike;
+        });
+    }
+
+    private formatSelect(
+        action: string,
+        result: PgResultLike,
+        startedAt: number,
+        cellBudget: { truncated: number },
+    ): unknown {
+        const rows = result.rows as unknown[][];
+        const truncated = rows.length > PG_LIMITS.inspectRowsMax;
+        const kept = truncated ? rows.slice(0, PG_LIMITS.inspectRowsMax) : rows;
+        return {
+            action,
+            columns: (result.fields ?? []).map((field) => field.name),
+            rows: kept.map((row) => row.map((cell) => toWireValue(cell, cellBudget))),
+            rowCount: kept.length,
+            truncated,
+            cellsTruncated: cellBudget.truncated,
+            elapsedMs: Date.now() - startedAt,
+        };
+    }
+
+    private toSection(title: string, result: PgResultLike, cellBudget: { truncated: number }): PgTableSection {
+        return {
+            title,
+            columns: (result.fields ?? []).map((field) => field.name),
+            rows: (result.rows as unknown[][]).map((row) => row.map((cell) => toWireValue(cell, cellBudget))),
+            truncated: false,
+        };
+    }
+
+    private async runInReadOnlyTransaction<T>(
+        timeoutMs: number,
+        work: (client: PgClientLike) => Promise<T>,
+    ): Promise<T> {
+        const client = await this.ensureClient();
+        this.busy = true;
+        try {
+            await this.beginReadOnly(client, timeoutMs);
+            return await work(client);
+        } finally {
+            this.busy = false;
+            try {
+                await client.query('ROLLBACK');
+            } catch {
+                // 连接已断开时无法回滚；ensureClient 会在下次调用时重连
+            }
+        }
+    }
+
+    private async beginReadOnly(client: PgClientLike, timeoutMs: number): Promise<void> {
+        await client.query([
+            'BEGIN TRANSACTION READ ONLY',
+            `SET LOCAL statement_timeout = ${Math.trunc(timeoutMs)}`,
+            `SET LOCAL idle_in_transaction_session_timeout = ${Math.trunc(timeoutMs) + 5_000}`,
+        ].join('; '));
+
+        const check = await client.query({ text: 'SHOW transaction_read_only', rowMode: 'array' });
+        if (String(firstCell(check)).toLowerCase() !== 'on') {
+            throw new PgToolError(
+                PG_ERROR_CODES.readOnlyViolation,
+                '无法建立只读事务，已拒绝执行查询。',
+                { hint: '请确认连接用户没有通过角色设置强制可写事务，或联系 DBA 检查。' },
+            );
+        }
+    }
+
+    private requireConnection(): PgConnectionConfig {
+        if (!this.connection) {
+            throw new PgToolError(PG_ERROR_CODES.notConnected, '会话尚未连接，请先调用 pg_open_session。');
+        }
+        return this.connection;
+    }
+
+    private async ensureClient(): Promise<PgClientLike> {
+        if (this.client) return this.client;
+        if (!this.connection) {
+            throw new PgToolError(PG_ERROR_CODES.notConnected, '会话尚未连接，请先调用 pg_open_session。');
+        }
+        if (!this.connectPromise) {
+            this.connectPromise = this.openConnection(this.connection).finally(() => {
+                // 成功后也要清空：连接可能随后因 error/end 被丢弃，下次调用需要重新建立。
+                this.connectPromise = undefined;
+            });
+        }
+        await this.connectPromise;
+        if (!this.client) {
+            throw new PgToolError(PG_ERROR_CODES.connectFailed, '数据库连接未就绪。');
+        }
+        return this.client;
+    }
+
+    private async openConnection(connection: PgConnectionConfig): Promise<void> {
+        const client = this.createClient(connection);
+        client.on('error', (error: Error) => {
+            this.options.log?.('warn', this.redact(`连接错误：${error.message}`, connection));
+            if (this.client === client) this.client = undefined;
+        });
+        client.on('end', () => {
+            if (this.client === client) this.client = undefined;
+        });
+
+        try {
+            await client.connect();
+            // 第 2 层防线：会话级默认只读，任何遗漏的写语句都会被 PG 拒绝。
+            await client.query('SET default_transaction_read_only = on');
+            const check = await client.query({ text: 'SHOW default_transaction_read_only', rowMode: 'array' });
+            if (String(firstCell(check)).toLowerCase() !== 'on') {
+                throw new PgToolError(
+                    PG_ERROR_CODES.readOnlyViolation,
+                    '无法将会话设置为只读，已拒绝连接。',
+                );
+            }
+            if (connection.schema) {
+                await client.query(`SET search_path TO ${quoteIdentifier(connection.schema)}`);
+            }
+
+            const info = await client.query({
+                text: `SELECT current_database() AS database,
+                              current_user AS db_user,
+                              current_setting('server_version') AS version,
+                              current_setting('search_path') AS search_path,
+                              pg_backend_pid() AS backend_pid`,
+                rowMode: 'array',
+            });
+            const row = Array.isArray(info?.rows) ? info.rows[0] ?? [] : [];
+            this.serverVersion = row[2] ? String(row[2]) : undefined;
+            this.searchPath = row[3] ? String(row[3]) : undefined;
+            this.backendPid = row[4] !== undefined ? Number(row[4]) : undefined;
+        } catch (error) {
+            try {
+                await client.end();
+            } catch {
+                // ignore
+            }
+            throw this.toConnectError(error, connection);
+        }
+
+        this.client = client;
+        this.connectedAt = Date.now();
+        this.options.log?.(
+            'info',
+            `connected ${connection.id} ${connection.host}:${connection.port}/${connection.database}`
+            + ` backend_pid=${this.backendPid ?? '?'} server=${this.serverVersion ?? '?'}`,
+        );
+    }
+
+    private createClient(connection: PgConnectionConfig): PgClientLike {
+        const config: Record<string, unknown> = {
+            host: connection.host,
+            port: connection.port,
+            database: connection.database,
+            user: connection.user,
+            password: connection.password,
+            application_name: connection.applicationName || DEFAULT_APPLICATION_NAME,
+            connectionTimeoutMillis: connection.connectTimeoutMs ?? PG_LIMITS.connectTimeoutDefaultMs,
+            keepAlive: true,
+            ssl: connection.ssl,
+        };
+        if (config.ssl === undefined) delete config.ssl;
+        if (config.password === undefined) delete config.password;
+        const factory = this.options.clientFactory ?? defaultClientFactory;
+        return factory(config);
+    }
+
+    private normalizeConnection(value: unknown): PgConnectionConfig {
+        if (!value || typeof value !== 'object' || Array.isArray(value)) {
+            throw new PgToolError(PG_ERROR_CODES.invalidRequest, 'connect 需要 connection 对象。');
+        }
+        const raw = value as Record<string, unknown>;
+        const host = String(raw.host ?? '').trim();
+        const database = String(raw.database ?? '').trim();
+        const user = String(raw.user ?? '').trim();
+        const schema = assertSafeIdentifier(raw.schema ?? 'public', 'schema');
+        const port = clampInt(raw.port, 1, 65535, 5432);
+        if (!host || !database || !user) {
+            throw new PgToolError(
+                PG_ERROR_CODES.invalidRequest,
+                'connect 需要 host / database / user / schema（port 默认 5432）。',
+            );
+        }
+        return {
+            id: String(raw.id ?? database),
+            host,
+            port,
+            database,
+            schema,
+            user,
+            password: typeof raw.password === 'string' ? raw.password : undefined,
+            ssl: raw.ssl as PgConnectionConfig['ssl'],
+            applicationName: typeof raw.applicationName === 'string' ? raw.applicationName : undefined,
+            maxRows: typeof raw.maxRows === 'number' ? raw.maxRows : undefined,
+            statementTimeoutMs: typeof raw.statementTimeoutMs === 'number' ? raw.statementTimeoutMs : undefined,
+            connectTimeoutMs: typeof raw.connectTimeoutMs === 'number' ? raw.connectTimeoutMs : undefined,
+        };
+    }
+
+    private toPgError(error: unknown): PgToolError {
+        if (error instanceof PgToolError) return error;
+        const err = error as { code?: string; message?: string; detail?: string; hint?: string; position?: string };
+        const message = this.redact(err?.message || String(error));
+        return new PgToolError(PG_ERROR_CODES.pgError, message, {
+            detail: err?.detail ? this.redact(err.detail) : undefined,
+            hint: err?.hint ? this.redact(err.hint) : undefined,
+            pgCode: err?.code,
+        });
+    }
+
+    private toConnectError(error: unknown, connection: PgConnectionConfig): PgToolError {
+        if (error instanceof PgToolError) return error;
+        const err = error as { code?: string; message?: string; detail?: string };
+        const message = this.redact(err?.message || String(error), connection);
+        return new PgToolError(
+            PG_ERROR_CODES.connectFailed,
+            message,
+            {
+                detail: err?.detail ? this.redact(err.detail, connection) : undefined,
+                pgCode: err?.code,
+                hint: `目标 ${connection.host}:${connection.port}/${connection.database}；`
+                    + '请检查网络、pg_hba.conf、用户与密码（密码不会出现在日志中）。',
+            },
+        );
+    }
+
+    private redact(text: string, connection?: PgConnectionConfig): string {
+        return redactSecrets(text, [connection?.password ?? this.connection?.password]);
+    }
+}

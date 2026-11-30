@@ -14,6 +14,7 @@ const EXPECTED_SKILLS = [
     'knowledge-graph',
     'md-to-pdf',
     'office-docs',
+    'pg-query',
     'ppt-design',
     'svg-diagram',
     'temp-hygiene',

@@ -1,6 +1,7 @@
 import { ToolLogger } from '@/utils/ToolLogger.js';
 import { AgentService } from "@/services/AgentService.js";
 import { DuckDbProcessClient } from '@/duckdb/DuckDbProcessClient.js';
+import { PgProcessClient } from '@/pg/PgProcessClient.js';
 import { resolveToolName } from '@/tools/toolNames.js';
 
 export interface ToolExecutionContext {
@@ -283,10 +284,13 @@ export class ToolManager {
         this.validateParams(safeArgs, tool.parameters, resolvedToolName);
 
         const workspaceRoot = executionContext?.workspaceRoot || AgentService.getInstance().getWorkspaceRoot(userId);
-        // 长任务（run_workflow wait:true、长命令、大导入）期间给 DuckDB Worker 保活：
-        // 否则空闲回收会在任务中途停掉 Worker，后续 kg 步骤全部冷启动，日志也像报错。
-        const releaseKeepAlive = workspaceRoot
+        // 长任务（run_workflow wait:true、长命令、大导入）期间给 DuckDB / PostgreSQL Worker 保活：
+        // 否则空闲回收会在任务中途停掉 Worker，后续步骤全部冷启动，日志也像报错。
+        const releaseDuckDbKeepAlive = workspaceRoot
             ? DuckDbProcessClient.getInstance().acquireKeepAlive(workspaceRoot)
+            : () => undefined;
+        const releasePgKeepAlive = workspaceRoot
+            ? PgProcessClient.getInstance().acquireKeepAlive(workspaceRoot)
             : () => undefined;
 
         const startedAt = Date.now();
@@ -319,7 +323,8 @@ export class ToolManager {
             }
             throw error;
         } finally {
-            releaseKeepAlive();
+            releaseDuckDbKeepAlive();
+            releasePgKeepAlive();
         }
     }
 

@@ -94,6 +94,12 @@ const READ_ONLY_TOOL_NAMES = new Set<string>([
     'kg_vocab',
     'kg_list_attrs',
     'kg_lint',
+    'pg_list_connections',
+    'pg_open_session',
+    'pg_list_sessions',
+    'pg_close_session',
+    'pg_query',
+    'pg_inspect',
 ]);
 
 /** 「某个动作已经做完」的中文完成标记：已/成功 + 动作动词 */

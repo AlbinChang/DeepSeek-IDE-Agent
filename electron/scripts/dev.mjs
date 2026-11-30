@@ -145,6 +145,21 @@ function buildDuckdbWorker() {
     }
 }
 
+// ── 步骤 2.6: 编译 PostgreSQL Worker ──
+function buildPgWorker() {
+    log('PG-WORKER', colors.magenta, 'Building PostgreSQL worker...');
+    try {
+        execSync('node scripts/build-pg-worker.mjs', {
+            cwd: ELECTRON_ROOT,
+            stdio: 'pipe',
+        });
+        log('PG-WORKER', colors.green, 'PostgreSQL worker built → dist/workers/pgWorker.cjs');
+    } catch (err) {
+        log('PG-WORKER', colors.red, 'PostgreSQL worker build failed:', err.message);
+        process.exit(1);
+    }
+}
+
 // ── 步骤 2.7: 编译 Playwright MCP Worker ──
 function buildPlaywrightWorker() {
     log('PW-WORKER', colors.magenta, 'Building Playwright MCP worker...');
@@ -527,6 +542,9 @@ async function main() {
 
     // 2.5 编译 DuckDB Worker（独立进程，CJS）
     buildDuckdbWorker();
+
+    // 2.6 编译 PostgreSQL Worker（独立进程，CJS）
+    buildPgWorker();
 
     // 2.7 编译 Playwright MCP Worker（独立进程，CJS）
     buildPlaywrightWorker();

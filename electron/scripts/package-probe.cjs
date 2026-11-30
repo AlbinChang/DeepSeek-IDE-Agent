@@ -100,7 +100,7 @@ async function main() {
     });
 
     check('resources:workers', () => {
-        const names = ['workflowWorker.cjs', 'duckdbWorker.cjs', 'playwrightMcpWorker.cjs'];
+        const names = ['workflowWorker.cjs', 'duckdbWorker.cjs', 'pgWorker.cjs', 'playwrightMcpWorker.cjs'];
         const missing = names.filter((name) => !fs.existsSync(path.join(resources, 'workers', name)));
         if (missing.length) throw new Error(`missing workers: ${missing.join(', ')}`);
         return names.join(', ');
@@ -179,6 +179,63 @@ async function main() {
         } finally {
             try { connection.closeSync(); } catch { /* ignore */ }
             try { instance.closeSync(); } catch { /* ignore */ }
+        }
+    });
+
+    await checkAsync('runtime:pg-worker', async () => {
+        const entry = path.join(resources, 'workers', 'pgWorker.cjs');
+        if (!fs.existsSync(entry)) throw new Error(`missing ${entry}`);
+        const { spawn } = require('node:child_process');
+        const child = spawn(process.execPath, [entry], {
+            env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+            stdio: ['pipe', 'pipe', 'pipe'],
+            windowsHide: true,
+        });
+        let stderr = '';
+        child.stderr.setEncoding('utf8');
+        child.stderr.on('data', (chunk) => { stderr += chunk; });
+        try {
+            const pong = await new Promise((resolve, reject) => {
+                let buffer = '';
+                const timer = setTimeout(() => {
+                    reject(new Error(`pg worker handshake timed out; stderr=${stderr.slice(-400)}`));
+                }, 15_000);
+                child.once('exit', (code) => {
+                    clearTimeout(timer);
+                    reject(new Error(`pg worker exited early (code=${code}); stderr=${stderr.slice(-400)}`));
+                });
+                child.stdout.setEncoding('utf8');
+                child.stdout.on('data', (chunk) => {
+                    buffer += chunk;
+                    let index;
+                    while ((index = buffer.indexOf('\n')) >= 0) {
+                        const line = buffer.slice(0, index).trim();
+                        buffer = buffer.slice(index + 1);
+                        if (!line) continue;
+                        let message;
+                        try {
+                            message = JSON.parse(line);
+                        } catch {
+                            continue;
+                        }
+                        if (message.type === 'ready') {
+                            child.stdin.write(`${JSON.stringify({ id: 1, op: 'ping' })}\n`);
+                        }
+                        if (message.id === 1) {
+                            clearTimeout(timer);
+                            resolve(message);
+                            return;
+                        }
+                    }
+                });
+            });
+            if (!pong.ok || !pong.result || pong.result.pong !== true) {
+                throw new Error(`unexpected pg worker reply: ${JSON.stringify(pong)}`);
+            }
+            return 'NDJSON handshake OK';
+        } finally {
+            try { child.stdin.end(); } catch { /* ignore */ }
+            try { child.kill(); } catch { /* ignore */ }
         }
     });
 

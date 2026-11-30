@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "connections": [
+    {
+      "id": "crm-prod",
+      "name": "CRM 生产库（只读）",
+      "description": "示例：仅授权 app schema 的 SELECT；密码通过环境变量注入",
+      "host": "10.0.0.12",
+      "port": 5432,
+      "database": "crm",
+      "schema": "app",
+      "user": "crm_ro",
+      "password": "${CRM_DB_PASSWORD}",
+      "ssl": "require",
+      "maxRows": 200,
+      "statementTimeoutMs": 30000
+    },
+    {
+      "id": "report-local",
+      "name": "本地报表库",
+      "host": "127.0.0.1",
+      "port": 5432,
+      "database": "report",
+      "schema": "public",
+      "user": "report_ro",
+      "passwordFile": "C:\\secrets\\report_ro.pw",
+      "ssl": "prefer"
+    }
+  ]
+}
