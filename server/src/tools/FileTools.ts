@@ -104,6 +104,57 @@ function buildCompactEditPreview(lines: string[], startIdx: number, endIdx: numb
     };
 }
 
+/** read_file 的规范分页参数（归一化后） */
+export interface NormalizedReadArgs {
+    startLine?: number;
+    lineCount?: number;
+    /** 命中并被接受的非规范参数名，用于在结果头里提示模型改用规范名 */
+    aliases: string[];
+}
+
+/** 模型会把其他工具的分页参数名带过来，这里列全常见别名 */
+const READ_ARG_ALIASES: Record<'startLine' | 'lineCount', readonly string[]> = {
+    startLine: ['offset', 'start', 'from', 'start_line', 'startline'],
+    lineCount: ['count', 'limit', 'lines', 'numlines', 'num_lines', 'line_count', 'linecount', 'take'],
+};
+
+function pickPositiveInt(value: unknown): number | undefined {
+    const num = typeof value === 'string' && value.trim() !== '' ? Number(value) : value;
+    if (typeof num !== 'number' || !Number.isFinite(num)) return undefined;
+    const int = Math.floor(num);
+    return int > 0 ? int : undefined;
+}
+
+/**
+ * 归一 read_file 的参数别名。
+ *
+ * 旧实现直接忽略未知键：模型写 `count: 25` 时 `lineCount` 仍是 undefined，于是返回「从 startLine
+ * 到文件末尾」的全部内容 —— 真实日志里一次 `{count:25, startLine:1068}` 的调用返回了 68,358 字符，
+ * 模型以为只读了 25 行，尾部内容全部挤进后续每一轮上下文。这里把别名映射到规范参数，并把命中的
+ * 别名回报给调用方写进结果头，让模型下次自己改过来。
+ */
+export function normalizeReadFileArgs(params: Record<string, unknown> | undefined | null): NormalizedReadArgs {
+    const source = params && typeof params === 'object' ? params : {};
+    const aliases: string[] = [];
+
+    const resolve = (canonical: 'startLine' | 'lineCount'): number | undefined => {
+        const direct = pickPositiveInt(source[canonical]);
+        if (direct !== undefined) return direct;
+        for (const alias of READ_ARG_ALIASES[canonical]) {
+            const value = pickPositiveInt(source[alias]);
+            if (value !== undefined) {
+                aliases.push(`${alias}→${canonical}`);
+                return value;
+            }
+        }
+        return undefined;
+    };
+
+    const startLine = resolve('startLine');
+    const lineCount = resolve('lineCount');
+    return { startLine, lineCount, aliases };
+}
+
 export class FileTools {
     private static readonly LIST_FILES_MAX_DEPTH = 10;
     private static readonly LIST_FILES_MAX_ITEMS = 1200;
@@ -370,6 +421,21 @@ export class FileTools {
     }
 
     /**
+     * 按 UTF-8 字节预算截断，且不切断多字节字符。
+     *
+     * 旧实现把 `maxContentBytes`（字节）直接当成字符数比较：含中文时 200KB 预算实际会放到
+     * 约 200K 字符 ≈ 600KB 字节，配置项名与真实行为不一致。
+     */
+    private static truncateToUtf8Budget(text: string, maxBytes: number): { text: string; truncated: boolean } {
+        const buf = Buffer.from(text, 'utf8');
+        if (buf.length <= maxBytes) return { text, truncated: false };
+        let end = maxBytes;
+        // 回退到多字节字符的起始字节（UTF-8 续字节形如 10xxxxxx）
+        while (end > 0 && (buf[end] & 0xc0) === 0x80) end -= 1;
+        return { text: buf.toString('utf8', 0, end), truncated: true };
+    }
+
+    /**
      * Agent 受控文件读取 (按行读取，单次上限 1000 行)
      * 相关限制统一由 config.readFile 控制，避免工具描述与实际行为漂移。
      */
@@ -447,7 +513,7 @@ export class FileTools {
             const requestedCount = lineCount !== undefined ? lineCount : (totalLines - startIdx);
             const actualCount = Math.min(requestedCount, maxAllowed);
 
-            const MAX_CHARS = readFileConfig.maxContentBytes;
+            const MAX_BYTES = readFileConfig.maxContentBytes;
 
             const selectedLines = lines.slice(startIdx, startIdx + actualCount);
             // 每行前缀行号（右对齐到总行数宽度），格式：" 27: code..."
@@ -458,16 +524,16 @@ export class FileTools {
                 .join('\n');
 
             let truncated = false;
-            if (content.length > MAX_CHARS) {
+            const clipped = FileTools.truncateToUtf8Budget(content, MAX_BYTES);
+            if (clipped.truncated) {
                 const LONG_LINE_THRESHOLD = readFileConfig.longLineThreshold;
                 const hasLongLine = selectedLines.some(l => l.length > LONG_LINE_THRESHOLD);
-                // 截断到字符边界，确保不截断行号前缀中间（找最后一个完整行边界）
-                const cutoff = FileIO.safeSubstring(content, MAX_CHARS);
-                const lastNewline = cutoff.lastIndexOf('\n');
+                // 截断到行边界，避免把行号前缀或一行代码劈成两半
+                const lastNewline = clipped.text.lastIndexOf('\n');
                 const truncMsg = hasLongLine
                     ? `\n--- [截断：存在单行超过 ${LONG_LINE_THRESHOLD} 字符的超长行，后续内容请改用 read_file_by_byte 按字节读取] ---`
-                    : `\n--- [截断：内容总量超过 ${Math.round(MAX_CHARS / 1024)}KB 上限，请使用 read_file 配合 startLine 参数继续读取后续内容] ---`;
-                content = (lastNewline > 0 ? cutoff.substring(0, lastNewline) : cutoff) + truncMsg;
+                    : `\n--- [截断：内容超过 ${Math.round(MAX_BYTES / 1024)}KB 上限，请使用 read_file 配合 startLine 参数继续读取后续内容] ---`;
+                content = (lastNewline > 0 ? clipped.text.substring(0, lastNewline) : clipped.text) + truncMsg;
                 truncated = true;
             }
 

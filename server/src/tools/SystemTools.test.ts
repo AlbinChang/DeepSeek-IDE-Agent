@@ -8,7 +8,9 @@ import {
     buildPowerShellWriteHint,
     decodeCommandOutput,
     findDestructiveCommand,
+    resetEncodingHintThrottle,
     stripPowerShellErrorRecords,
+    takeEncodingHintOnce,
     terminatePosixCommandGroup,
 } from '@/tools/SystemTools.js';
 import { ProcessSafetyGuard } from '@/services/ProcessSafetyGuard.js';
@@ -424,5 +426,35 @@ describe('SystemTools destructive command detection', () => {
         expect(findDestructiveCommand('git log > /dev/null 2>&1')).toBeNull();
         expect(findDestructiveCommand('net use Z: \\\\server\\share')).toBeNull();
         expect(findDestructiveCommand('reg query HKCU\\Software')).toBeNull();
+    });
+});
+
+describe('takeEncodingHintOnce', () => {
+    const getContentCmd = "Get-Content '报告.md'";
+
+    it('每条温和建议每个进程只发一次', () => {
+        resetEncodingHintThrottle();
+        // 中文输出但未乱码：属于「温和提示」，第一次发，之后不重复
+        const first = takeEncodingHintOnce(getContentCmd, '封面图：最近 8 期营业收入', '');
+        const second = takeEncodingHintOnce(getContentCmd, '另一份中文输出', '');
+
+        expect(first).toContain('未指定 -Encoding');
+        expect(second).toBe('');
+    });
+
+    it('真正乱码每次都报，不受节流影响', () => {
+        resetEncodingHintThrottle();
+        takeEncodingHintOnce(getContentCmd, '正常中文', '');
+
+        const garbled1 = takeEncodingHintOnce(getContentCmd, '\uFFFD\uFFFD\uFFFD', '');
+        const garbled2 = takeEncodingHintOnce(getContentCmd, '\uFFFD\uFFFD\uFFFD', '');
+
+        expect(garbled1).toContain('疑似乱码');
+        expect(garbled2).toContain('疑似乱码');
+    });
+
+    it('不读文本的命令不受影响', () => {
+        resetEncodingHintThrottle();
+        expect(takeEncodingHintOnce('python build.py --name 中文', '中文输出', '')).toBe('');
     });
 });

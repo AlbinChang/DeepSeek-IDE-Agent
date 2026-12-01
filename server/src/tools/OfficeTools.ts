@@ -53,51 +53,76 @@ export function buildOfficeReadArgs(params: {
     limit?: number;
     columns?: string;
     range?: string;
-}): { args: string[]; json: boolean; mode: string } {
+    /** 分页别名：模型常把 limit/offset/count 混用进来 */
+    offset?: number;
+    count?: number;
+}): { args: string[]; json: boolean; mode: string; aliases: string[] } {
     const mode = String(params.mode ?? 'outline').toLowerCase().trim();
     const file = params.file;
+    const aliases: string[] = [];
+    // 分页别名归一：同一份日志里 office_read 出现过 limit / start+end / maxLines / offset 四种写法，
+    // 非当前 mode 的参数原先被静默忽略，模型以为截断了其实拿到了全量（或反过来）。
+    // 只在对应 mode 真正消费该参数时才登记别名，避免不同 mode 的同名别名互相污染。
+    const aliasOf = <T>(value: T | undefined, aliasName: string, canonicalName: string): T | undefined => {
+        if (value !== undefined) aliases.push(`${aliasName}→${canonicalName}`);
+        return value;
+    };
+    const pickCount = (canonical: number | undefined, first: number | undefined, firstKey: string,
+        second: number | undefined, secondKey: string, canonicalName: string): number | undefined => {
+        if (canonical !== undefined) return canonical;
+        if (first !== undefined) return aliasOf(first, firstKey, canonicalName);
+        if (second !== undefined) return aliasOf(second, secondKey, canonicalName);
+        return undefined;
+    };
 
     switch (mode) {
         case 'text': {
             const args = ['view', file, 'text'];
+            const start = params.start ?? aliasOf(params.offset, 'offset', 'start');
+            const maxLines = pickCount(
+                params.maxLines, params.count, 'count', params.limit, 'limit', 'maxLines',
+            );
             if (params.range) args.push('--range', params.range);
-            if (params.start !== undefined) args.push('--start', String(params.start));
+            if (start !== undefined) args.push('--start', String(start));
             if (params.end !== undefined) args.push('--end', String(params.end));
-            if (params.maxLines !== undefined) args.push('--max-lines', String(params.maxLines));
+            if (maxLines !== undefined) args.push('--max-lines', String(maxLines));
             if (params.columns) args.push('--cols', params.columns);
-            return { args, json: false, mode };
+            return { args, json: false, mode, aliases };
         }
         case 'annotated':
-            return { args: ['view', file, 'annotated'], json: false, mode };
+            return { args: ['view', file, 'annotated'], json: false, mode, aliases };
         case 'stats': {
             const args = ['view', file, 'stats', '--json'];
             if (params.pageCount) args.push('--page-count');
-            return { args, json: true, mode };
+            return { args, json: true, mode, aliases };
         }
         case 'issues': {
             const args = ['view', file, 'issues', '--json'];
+            const limit = pickCount(
+                params.limit, params.maxLines, 'maxLines', params.count, 'count', 'limit',
+            );
             if (params.issueType) args.push('--type', params.issueType);
-            if (params.limit !== undefined) args.push('--limit', String(params.limit));
-            return { args, json: true, mode };
+            if (limit !== undefined) args.push('--limit', String(limit));
+            return { args, json: true, mode, aliases };
         }
         case 'forms':
-            return { args: ['view', file, 'forms', '--json'], json: true, mode };
+            return { args: ['view', file, 'forms', '--json'], json: true, mode, aliases };
         case 'element': {
             if (!params.path) throw new Error('mode=element 需要 path（如 /slide[1]/shape[2]、/body/p[1]、/Sheet1/A1）');
             const args = ['get', file, params.path, '--json'];
             if (params.depth !== undefined) args.push('--depth', String(params.depth));
-            return { args, json: true, mode };
+            return { args, json: true, mode, aliases };
         }
         case 'query': {
             if (!params.selector) throw new Error('mode=query 需要 selector（如 "paragraph:has(text=\'预算\')"）');
-            return { args: ['query', file, params.selector, '--json'], json: true, mode };
+            return { args: ['query', file, params.selector, '--json'], json: true, mode, aliases };
         }
         case 'dump':
-            return { args: ['dump', file, params.path || '/', '--json'], json: true, mode };
+            return { args: ['dump', file, params.path || '/', '--json'], json: true, mode, aliases };
         case 'raw':
-            return { args: ['raw', file, params.path || '/document'], json: false, mode };
+            return { args: ['raw', file, params.path || '/document'], json: false, mode, aliases };
         case 'outline':
-            return { args: ['view', file, 'outline', '--json'], json: true, mode };
+            return { args: ['view', file, 'outline', '--json'], json: true, mode, aliases };
         default:
             throw new Error(`未知 mode "${mode}"，可选：${READ_MODES.join(' / ')}`);
     }
@@ -220,7 +245,7 @@ export class OfficeTools {
         return [
             {
                 name: 'office_read',
-                description: '读 docx/xlsx/pptx 的结构与内容：outline 结构树、text 正文、element 按路径、query 选择器、stats、issues、forms、dump、raw。Office 文件禁止用 read_file。',
+                description: '读 docx/xlsx/pptx 的结构与内容：outline 结构树、text 正文、element 按路径、query 选择器、stats、issues、forms、dump、raw。Office 禁止用 read_file。分页别名自动归一（offset/count/limit）。',
                 parameters: {
                     type: 'object',
                     properties: {
@@ -350,7 +375,7 @@ export class OfficeTools {
     private async read(params: any, signal?: AbortSignal): Promise<string> {
         const file = assertOfficeFile(params?.file);
         const absPath = PathUtils.resolveReadPath(file, this.workspaceRoot);
-        const { args, json, mode } = buildOfficeReadArgs({ ...params, file });
+        const { args, json, mode, aliases } = buildOfficeReadArgs({ ...params, file });
 
         const result = await this.service.run(args, {
             cwd: this.workspaceRoot,
@@ -365,8 +390,9 @@ export class OfficeTools {
         const body = json
             ? JSON.stringify(result.data ?? null)
             : (result.text ?? '');
+        const aliasNote = aliases.length > 0 ? ` (alias ${aliases.join(',')})` : '';
         return this.clamp([
-            `[${mode}] ${file}`,
+            `[${mode}] ${file}${aliasNote}`,
             body.trim() || '(空)',
             this.warningsBlock(result),
         ].filter(Boolean).join('\n'));

@@ -10,11 +10,14 @@ import {
 import type { PowerShellSessionRunResult } from '@/services/PowerShellSessionManager.js';
 import { GitService } from '@/services/GitService.js';
 import { FileIO } from '@/utils/FileIO.js';
+import { config } from '@/config/index.js';
 
 export interface CommandResult {
     stdout: string;
     stderr: string;
     status: 'success' | 'error';
+    /** 统一成败信号（见 tools/toolStatus.ts）：与其他工具的词表对齐 */
+    ok: boolean;
     code: number | string | null;
 }
 
@@ -56,6 +59,29 @@ export function buildEncodingHint(command: string, stdout: string, stderr: strin
         return '\n[编码提示] Get-Content 未指定 -Encoding；若中文异常，改用 read_file（自动识别 GBK/UTF-8，可传 encoding）或显式 -Encoding Default（GBK）或 -Encoding UTF8。';
     }
     return '';
+}
+
+/** 已发过的「温和」编码建议（真正乱码不节流）。中文工作区里几乎每次 Get-Content 都会命中，
+ * 反复重复同一句只会挤占上下文 —— 真实日志里这句话发了 840 次。 */
+const emittedAdvisoryEncodingHints = new Set<string>();
+
+/**
+ * buildEncodingHint 的节流包装：
+ * - 输出确实疑似乱码 → 每次都报（真问题，模型必须立刻改）；
+ * - 只是「未指定 -Encoding」的建议 → 每个进程同一句只报一次。
+ */
+export function takeEncodingHintOnce(command: string, stdout: string, stderr: string): string {
+    const hint = buildEncodingHint(command, stdout, stderr);
+    if (!hint) return '';
+    if (hint.includes('疑似乱码')) return hint;
+    if (emittedAdvisoryEncodingHints.has(hint)) return '';
+    emittedAdvisoryEncodingHints.add(hint);
+    return hint;
+}
+
+/** 仅供测试：重置编码提示节流状态 */
+export function resetEncodingHintThrottle(): void {
+    emittedAdvisoryEncodingHints.clear();
 }
 
 /**
@@ -773,6 +799,7 @@ export class SystemTools {
                         stdout: '',
                         stderr: `[${toolName}] CMD 仅支持 Windows 平台，当前平台: ${process.platform}`,
                         status: 'error',
+                        ok: false,
                         code: -1,
                     });
                     return;
@@ -978,6 +1005,7 @@ export class SystemTools {
                     stdout: output.stdoutFinal,
                     stderr: err.message,
                     status: 'error',
+                    ok: false,
                     code: -1
                 });
             });
@@ -986,7 +1014,7 @@ export class SystemTools {
 
     /** 完整字节流解码 + 截断（一次性 spawn 与长驻会话共用）。 */
     private static finalizeBuffers(stdoutChunks: Buffer[], stderrChunks: Buffer[]): FinalizedCommandOutput {
-        const LLM_MAX_OUTPUT = 2560;
+        const LLM_MAX_OUTPUT = config.agent.shellMaxOutputChars;
         const fullStdout = stdoutChunks.length ? decodeCommandOutput(Buffer.concat(stdoutChunks)) : '';
         const fullStderr = stderrChunks.length ? decodeCommandOutput(Buffer.concat(stderrChunks)) : '';
 
@@ -1037,7 +1065,7 @@ export class SystemTools {
             workspaceRoot, output, hardKilled, durationMs,
         } = params;
 
-        const encodingHint = buildEncodingHint(
+        const encodingHint = takeEncodingHintOnce(
             command,
             output.stdoutFinal,
             output.stderrFinal + extraStderr,
@@ -1065,6 +1093,7 @@ export class SystemTools {
             stdout: (output.isTruncated ? '[截断，保留头尾]\n' : '') + output.stdoutFinal + fileHint,
             stderr: resultStderr,
             status,
+            ok: status === 'success',
             code: exitCode,
         };
     }

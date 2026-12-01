@@ -1,6 +1,7 @@
 import type { ToolDefinition, ToolExecutionContext } from '@/services/ToolManager.js';
 import { WorkflowService } from '@/workflow/WorkflowService.js';
 import type { WorkflowRunRequest } from '@/workflow/types.js';
+import { toolOkFromStatus } from '@/tools/toolStatus.js';
 
 function resolveScope(context?: ToolExecutionContext): { userId: string; root: string } {
     const userId = typeof context?.userId === 'string' ? context.userId : '';
@@ -48,10 +49,13 @@ function summarizeRun(run: any, includeStepOutput: boolean): any {
     const steps = Array.isArray(run.steps) ? run.steps : [];
     return {
         ...run,
+        // 统一成败信号：同一次回答里模型不必再区分 succeeded/failed 与 success/error 两套词表
+        ok: toolOkFromStatus(run.status),
         steps: steps.slice(0, MAX_STEP_ENTRIES).map((step: any) => ({
             path: step.path,
             name: step.name,
             status: step.status,
+            ok: toolOkFromStatus(step.status),
             attempts: step.attempts,
             startedAt: step.startedAt,
             finishedAt: step.finishedAt,
@@ -190,7 +194,7 @@ export class WorkflowTools {
             },
             {
                 name: 'run_workflow',
-                description: '入队执行工作流；默认返回 runId，wait=true 时等到终态或审批暂停。执行前先 validate_workflow；inputs 需匹配 document.input.schema；DSL 见 read_skill("workflow")。',
+                description: '入队执行工作流；默认返回 runId，wait=true 时等到终态或审批暂停。执行前先 validate_workflow；inputs 需匹配 document.input.schema；DSL 见 read_skill("workflow")。返回的 `ok` 是统一成败信号（running/queued 不设 ok，看 status）。',
                 parameters: {
                     type: 'object',
                     properties: {
@@ -235,7 +239,7 @@ export class WorkflowTools {
             },
             {
                 name: 'get_workflow_run',
-                description: '查询工作流运行状态、步骤、用量、审批与错误。',
+                description: '查询工作流运行状态、步骤、用量、审批与错误。返回的 `ok` 是统一成败信号（running/queued/waiting_approval 不设 ok，看 status）。',
                 parameters: {
                     type: 'object',
                     properties: {
@@ -262,30 +266,36 @@ export class WorkflowTools {
             },
             {
                 name: 'list_workflow_runs',
-                description: '列出工作区运行记录（默认最近 50 条）。',
+                description: '列出工作区运行记录（默认最近 50 条）。每条带统一成败信号 `ok`。',
                 parameters: {
                     type: 'object',
                     properties: {
                         status: {
                             type: 'string',
-                            enum: ['queued', 'running', 'waiting_approval', 'succeeded', 'failed', 'cancelled', 'interrupted'],
-                            description: '可选：按状态过滤',
+                            enum: ['queued', 'running', 'waiting_approval', 'succeeded', 'failed', 'cancelled', 'interrupted', 'success', 'error'],
+                            description: '可选：按状态过滤（success/error 是 ok 词表别名，分别等价于 succeeded/failed）',
                         },
                     },
                     additionalProperties: false,
                 },
                 execute: async (params, context) => {
                     const { userId, root } = resolveScope(context);
+                    // 兼容统一词表：模型可能拿 ok 词表里的 success/error 来过滤
+                    const rawStatus = typeof params?.status === 'string' ? params.status : undefined;
+                    const status = rawStatus === 'success'
+                        ? 'succeeded'
+                        : rawStatus === 'error' ? 'failed' : rawStatus;
                     const runs = await service().listRuns({
                         userId,
                         root,
-                        status: typeof params?.status === 'string' ? params.status : undefined,
+                        status,
                     });
                     return {
                         runs: runs.slice(0, 50).map((run) => ({
                             runId: run.runId,
                             workflow: run.workflow,
                             status: run.status,
+                            ok: toolOkFromStatus(run.status),
                             createdAt: run.createdAt,
                             startedAt: run.startedAt,
                             finishedAt: run.finishedAt,

@@ -58,6 +58,25 @@ describe('office_read 参数构造', () => {
         expect(() => buildOfficeReadArgs({ file: 'd.pptx', mode: 'query' })).toThrow(/需要 selector/);
         expect(() => buildOfficeReadArgs({ file: 'd.pptx', mode: 'nope' })).toThrow(/未知 mode/);
     });
+
+    it('分页别名归一：offset/count 在 text 模式下不再被静默忽略', () => {
+        const built = buildOfficeReadArgs({ file: 'a.docx', mode: 'text', offset: 40, count: 12 });
+        expect(built.args).toEqual(['view', 'a.docx', 'text', '--start', '40', '--max-lines', '12']);
+        expect(built.aliases).toEqual(['offset→start', 'count→maxLines']);
+    });
+
+    it('分页别名归一：maxLines/count 在 issues 模式下映射到 limit', () => {
+        expect(buildOfficeReadArgs({ file: 'a.docx', mode: 'issues', maxLines: 7 }).args)
+            .toEqual(['view', 'a.docx', 'issues', '--json', '--limit', '7']);
+        expect(buildOfficeReadArgs({ file: 'a.docx', mode: 'issues', count: 9 }).args)
+            .toEqual(['view', 'a.docx', 'issues', '--json', '--limit', '9']);
+    });
+
+    it('规范参数优先于别名，且不产生额外 alias 标记', () => {
+        const built = buildOfficeReadArgs({ file: 'a.docx', mode: 'text', start: 3, offset: 99, limit: 5, maxLines: 8 });
+        expect(built.args).toEqual(['view', 'a.docx', 'text', '--start', '3', '--max-lines', '8']);
+        expect(built.aliases).toEqual([]);
+    });
 });
 
 describe('office_edit batch 归一化', () => {

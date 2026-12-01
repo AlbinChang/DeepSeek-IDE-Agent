@@ -50,7 +50,11 @@ interface FileTreeProps {
 
 const FILE_TREE_POLL_INTERVAL_MS = 15000;
 const MAX_AUTO_REFRESH_PATHS = 25;
-const AUTO_REFRESH_SKIP_SEGMENTS = new Set(['node_modules', '.git', 'dist', 'build', '.ide-agent']);
+const AUTO_REFRESH_SKIP_SEGMENTS = new Set([
+  'node_modules', '.git', 'dist', 'build', '.ide-agent',
+  // 每次模型调用都会往这两个目录写日志；不跳过会让文件树被无意义地反复刷新
+  '.llm-request', '.llm_response',
+]);
 
 const shouldSkipAutoRefreshPath = (targetPath: string) => {
   const segments = targetPath.replace(/\\/g, '/').split('/').filter(Boolean);

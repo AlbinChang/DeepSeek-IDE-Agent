@@ -11,7 +11,7 @@ import { UserPreferenceTools } from '@/tools/UserPreferenceTools.js';
 import { MainAgentReplyTools } from '@/tools/MainAgentReplyTools.js';
 import { KnowledgeGraphTools } from '@/tools/KnowledgeGraphTools.js';
 import { PgTools } from '@/pg/PgTools.js';
-import { FileTools } from '@/tools/FileTools.js';
+import { FileTools, normalizeReadFileArgs } from '@/tools/FileTools.js';
 import { Scene3dTools } from '@/tools/Scene3dTools.js';
 import { OfficeTools, buildOfficeSystemPrompt } from '@/tools/OfficeTools.js';
 import { BrowserMcpAdapter } from '@/services/BrowserMcpAdapter.js';
@@ -294,7 +294,7 @@ export class AgentService extends EventEmitter {
         // 注册文件核心工具 (原子化 IO)
         this.toolManager.registerTool({
             name: 'read_file',
-            description: `按行读工作区文件，自动识别 UTF-8/GBK/UTF-16，乱码可传 encoding 强制；上限 ${globalConfig.readFile.maxLines} 行/约 ${Math.round(globalConfig.readFile.maxContentBytes / 1024)}KB；大文件用 startLine/lineCount 分段且不要重叠回读，超长行改用 read_file_by_byte。相同范围重复读取只返回摘要，需要正文传 force:true。`,
+            description: `按行读工作区文件，自动识别 UTF-8/GBK/UTF-16，乱码可传 encoding；上限 ${globalConfig.readFile.maxLines} 行/约 ${Math.round(globalConfig.readFile.maxContentBytes / 1024)}KB（按 UTF-8 字节计）；大文件用 startLine/lineCount 分段、不要重叠回读，超长行用 read_file_by_byte。别名 count/limit≡lineCount、offset/start≡startLine（结果头标 alias）。相同范围重复读只返回摘要，要正文传 force:true。`,
             parameters: {
                 type: 'object',
                 properties: {
@@ -312,11 +312,12 @@ export class AgentService extends EventEmitter {
                 if (!params || !params.path || typeof params.path !== 'string') {
                     throw new Error('The "path" parameter is missing or invalid.');
                 }
+                const readArgs = normalizeReadFileArgs(params);
                 const encodingOverride = typeof params.encoding === 'string' && params.encoding.trim()
                     ? params.encoding.trim()
                     : undefined;
                 const result = await FileTools.readFile(
-                    root, params.path, params.startLine, params.lineCount, params.force === true, encodingOverride,
+                    root, params.path, readArgs.startLine ?? 1, readArgs.lineCount, params.force === true, encodingOverride,
                 );
                 // 【Token 优化】将结构化 JSON 对象扁平化为纯文本字符串。
                 // 消除 JSON.stringify 导致的 \n → \\n 和 \" → \\\" 双重转义（实测节省 10-15% token）。
@@ -328,9 +329,11 @@ export class AgentService extends EventEmitter {
                 const ok = result as any;
                 const flags: string[] = [];
                 if (ok.truncated) flags.push('truncated');
-                // 内容被 MAX_CHARS 截断时不能给出续读行号：endLine 只反映选中行数，不是真实停止位置
+                // 内容被字节预算截断时不能给出续读行号：endLine 只反映选中行数，不是真实停止位置
                 if (ok.hasMore) flags.push(ok.truncated ? 'has more' : `has more, next startLine=${ok.endLine + 1}`);
                 if (ok.deduplicated) flags.push('duplicate-omitted');
+                // 命中别名时明确回报，避免模型下次继续用非规范参数名（会导致整段误读）
+                if (readArgs.aliases.length > 0) flags.push(`alias ${readArgs.aliases.join(',')}`);
                 const flagStr = flags.length > 0 ? ` (${flags.join(', ')})` : '';
                 const header = `[read_file] path=${params.path} lines=${ok.startLine}-${ok.endLine}/${ok.totalLines} encoding=${ok.encoding}${flagStr}`;
                 return header + '\n' + (ok.content || '');

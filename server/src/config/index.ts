@@ -155,6 +155,9 @@ export const config = {
         apiRetryMaxElapsedMs: parsePositiveInt(process.env.AGENT_API_RETRY_MAX_ELAPSED_MS, 10 * 60 * 1000, 0),
         maxHistoryBytes: parsePositiveInt(process.env.AGENT_MAX_HISTORY_BYTES, 1024 * 1024, 1),
         lowWatermarkBytes: parsePositiveInt(process.env.AGENT_LOW_WATERMARK_BYTES, 128 * 1024, 1),
+        // 单次 shell 输出回传给模型的上限（字符）。stdout 走「头部 55% + 尾部 45%」双窗口，
+        // stderr 只保留头部；完整输出始终落盘到 .command/output.txt。
+        shellMaxOutputChars: parsePositiveInt(process.env.AGENT_SHELL_MAX_OUTPUT_CHARS, 2560, 256),
         // 单次模型输出 token 上限；0 = 不发送 max_tokens，采用供应商默认值。
         // 生产网关常把默认值设得很小，导致评估报告等长输出被截断，可按需显式设置。
         maxOutputTokens: parsePositiveInt(process.env.AGENT_MAX_OUTPUT_TOKENS, 0, 0),

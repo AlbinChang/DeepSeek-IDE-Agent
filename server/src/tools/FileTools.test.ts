@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import iconv from 'iconv-lite';
 
 import { config as globalConfig } from '@/config/index.js';
-import { FileTools, buildNearestMatchHint } from '@/tools/FileTools.js';
+import { FileTools, buildNearestMatchHint, normalizeReadFileArgs } from '@/tools/FileTools.js';
 import { hasLoneSurrogate } from '@/utils/UnicodeUtils.js';
 
 describe('FileTools.readFile', () => {
@@ -422,5 +422,67 @@ describe('FileTools.searchInFiles', () => {
 
         expect(result.matches).toHaveLength(1);
         expect(result.matches[0].line).toBe(2);
+    });
+});
+
+describe('normalizeReadFileArgs', () => {
+    it('keeps canonical parameters untouched', () => {
+        expect(normalizeReadFileArgs({ path: 'a.md', startLine: 10, lineCount: 5 }))
+            .toEqual({ startLine: 10, lineCount: 5, aliases: [] });
+    });
+
+    it('maps the aliases the model actually sends', () => {
+        // 真实日志：{count:25, path:.workflow/README.md, startLine:1068}
+        expect(normalizeReadFileArgs({ path: 'a.md', startLine: 1068, count: 25 }))
+            .toEqual({ startLine: 1068, lineCount: 25, aliases: ['count→lineCount'] });
+
+        expect(normalizeReadFileArgs({ path: 'a.md', offset: 40, limit: 12 }))
+            .toEqual({ startLine: 40, lineCount: 12, aliases: ['offset→startLine', 'limit→lineCount'] });
+    });
+
+    it('lets the canonical name win over an alias', () => {
+        expect(normalizeReadFileArgs({ startLine: 3, lineCount: 7, count: 99 }))
+            .toEqual({ startLine: 3, lineCount: 7, aliases: [] });
+    });
+
+    it('ignores unusable alias values instead of producing NaN ranges', () => {
+        expect(normalizeReadFileArgs({ count: 'abc', offset: 0 }).lineCount).toBeUndefined();
+        expect(normalizeReadFileArgs({ count: 'abc', offset: 0 }).startLine).toBeUndefined();
+    });
+
+    it('alias 归一后只返回请求的行数（旧实现会一路读到文件末尾）', async () => {
+        const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'deepseek-ide-agent-read-alias-'));
+        try {
+            const file = path.join(dir, 'big.txt');
+            await fs.writeFile(file, Array.from({ length: 200 }, (_, i) => `line-${i + 1}`).join('\n'), 'utf8');
+
+            const args = normalizeReadFileArgs({ path: 'big.txt', startLine: 10, count: 25 });
+            const result: any = await FileTools.readFile(dir, 'big.txt', args.startLine, args.lineCount);
+
+            expect(result.startLine).toBe(10);
+            expect(result.endLine).toBe(34);
+        } finally {
+            await fs.rm(dir, { recursive: true, force: true });
+        }
+    });
+});
+
+describe('read_file 内容上限按 UTF-8 字节计', () => {
+    it('中文内容的实际返回体积不再被放大到字符数上限', async () => {
+        const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'deepseek-ide-agent-read-bytes-'));
+        const original = globalConfig.readFile.maxContentBytes;
+        globalConfig.readFile.maxContentBytes = 3 * 1024;
+        try {
+            const file = path.join(dir, 'cjk.md');
+            await fs.writeFile(file, Array.from({ length: 200 }, () => '中文内容占三字节'.repeat(5)).join('\n'), 'utf8');
+
+            const result: any = await FileTools.readFile(dir, 'cjk.md');
+
+            expect(result.truncated).toBe(true);
+            expect(Buffer.byteLength(result.content, 'utf8')).toBeLessThan(3 * 1024 + 400);
+        } finally {
+            globalConfig.readFile.maxContentBytes = original;
+            await fs.rm(dir, { recursive: true, force: true });
+        }
     });
 });
