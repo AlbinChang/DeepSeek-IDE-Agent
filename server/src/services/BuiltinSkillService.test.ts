@@ -10,6 +10,7 @@ const EXPECTED_SKILLS = [
     '3d-asset',
     'code-review',
     'doc-writing',
+    'esb-tcp',
     'jar-analysis',
     'knowledge-graph',
     'md-to-pdf',

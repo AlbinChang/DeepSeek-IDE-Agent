@@ -93,6 +93,10 @@ release/
 .pg/
 .pg-connections.json
 
+# 忽略 ESB TCP 目标配置、执行历史与导出（配置含内网地址，只能经 esb_tcp_* 工具读取）
+.esb-tcp/
+esb-tcp-targets.json
+
 # 忽略用户自定义 LLM 配置目录（包含 API Key）
 .llm/
 

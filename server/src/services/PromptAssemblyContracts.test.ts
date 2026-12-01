@@ -39,11 +39,13 @@ describe('system prompt assembly contracts', () => {
         const tipChars = (config.important_tips as string[])
             .reduce((total, text) => total + text.length, 0);
 
-        expect(Object.keys(config.operation_guidelines).length).toBeLessThanOrEqual(15);
-        // 预算含「知识图谱」「数值计算」与「Office 文档」约束；新增常驻能力时同步评估，避免提示词持续膨胀。
+        expect(Object.keys(config.operation_guidelines).length).toBeLessThanOrEqual(16);
+        // 预算含「知识图谱」「数值计算」「Office 文档」「ESB TCP」约束；新增常驻能力时同步评估，避免提示词持续膨胀。
         // 2026-11 新增 office_document_contract（189 字符）：Office 是三格式一体的重型能力，
         // 细则已下沉到 skills/office-docs 与动态 office 提示块，常驻只留禁令与入口。
-        expect(guidelineChars).toBeLessThanOrEqual(2650);
+        // 2026-12 新增 esb_tcp_contract（154 字符）：TCP 组包/用例/历史细则下沉到 skills/esb-tcp，
+        // 常驻只留「只经 esb_tcp_* + dryRun 预检 + 短连接默认 + 错误码定位」。
+        expect(guidelineChars).toBeLessThanOrEqual(2800);
         expect(tipChars).toBeLessThanOrEqual(800);
     });
 

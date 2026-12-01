@@ -100,7 +100,7 @@ async function main() {
     });
 
     check('resources:workers', () => {
-        const names = ['workflowWorker.cjs', 'duckdbWorker.cjs', 'pgWorker.cjs', 'playwrightMcpWorker.cjs'];
+        const names = ['workflowWorker.cjs', 'duckdbWorker.cjs', 'pgWorker.cjs', 'esbTcpWorker.cjs', 'playwrightMcpWorker.cjs'];
         const missing = names.filter((name) => !fs.existsSync(path.join(resources, 'workers', name)));
         if (missing.length) throw new Error(`missing workers: ${missing.join(', ')}`);
         return names.join(', ');
@@ -234,6 +234,89 @@ async function main() {
             }
             return 'NDJSON handshake OK';
         } finally {
+            try { child.stdin.end(); } catch { /* ignore */ }
+            try { child.kill(); } catch { /* ignore */ }
+        }
+    });
+
+    await checkAsync('runtime:esb-tcp-worker', async () => {
+        const entry = path.join(resources, 'workers', 'esbTcpWorker.cjs');
+        if (!fs.existsSync(entry)) throw new Error(`missing ${entry}`);
+        const { spawn } = require('node:child_process');
+        const { createServer } = require('node:net');
+        const server = createServer((socket) => {
+            // ishead=true + msglength=5：总长 = 5(头) + 4(body) = 9 → "00009" + "PONG"
+            socket.once('data', () => socket.end('00009PONG'));
+        });
+        const port = await new Promise((resolve, reject) => {
+            server.once('error', reject);
+            server.listen(0, '127.0.0.1', () => resolve(server.address().port));
+        });
+        const child = spawn(process.execPath, [entry], {
+            env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+            stdio: ['pipe', 'pipe', 'pipe'],
+            windowsHide: true,
+        });
+        let stderr = '';
+        child.stderr.setEncoding('utf8');
+        child.stderr.on('data', (chunk) => { stderr += chunk; });
+        try {
+            const reply = await new Promise((resolve, reject) => {
+                let buffer = '';
+                let sequence = 0;
+                const timer = setTimeout(() => {
+                    reject(new Error(`esb-tcp worker handshake timed out; stderr=${stderr.slice(-400)}`));
+                }, 15_000);
+                const sendRequest = (op, payload) => {
+                    child.stdin.write(`${JSON.stringify({ id: ++sequence, op, payload })}\n`);
+                };
+                child.once('exit', (code) => {
+                    clearTimeout(timer);
+                    reject(new Error(`esb-tcp worker exited early (code=${code}); stderr=${stderr.slice(-400)}`));
+                });
+                child.stdout.setEncoding('utf8');
+                child.stdout.on('data', (chunk) => {
+                    buffer += chunk;
+                    let index;
+                    while ((index = buffer.indexOf('\n')) >= 0) {
+                        const line = buffer.slice(0, index).trim();
+                        buffer = buffer.slice(index + 1);
+                        if (!line) continue;
+                        let message;
+                        try {
+                            message = JSON.parse(line);
+                        } catch {
+                            continue;
+                        }
+                        if (message.type === 'ready') {
+                            sendRequest('session.send', {
+                                sessionId: 'probe',
+                                config: {
+                                    sessionId: 'probe',
+                                    host: '127.0.0.1',
+                                    port,
+                                    mode: 'SHORT',
+                                    connectTimeoutMs: 3000,
+                                    readTimeoutMs: 3000,
+                                    protocol: { msglength: 5, strhead: true, ishead: true, encoding: 'UTF-8', maxBodyBytes: 1048576 },
+                                },
+                                request: { text: 'PING' },
+                            });
+                        }
+                        if (message.id === 1) {
+                            clearTimeout(timer);
+                            resolve(message);
+                            return;
+                        }
+                    }
+                });
+            });
+            if (!reply.ok || !reply.result || reply.result.responseText !== 'PONG') {
+                throw new Error(`unexpected esb-tcp worker reply: ${JSON.stringify(reply)}; stderr=${stderr.slice(-400)}`);
+            }
+            return 'TCP round-trip OK';
+        } finally {
+            server.close();
             try { child.stdin.end(); } catch { /* ignore */ }
             try { child.kill(); } catch { /* ignore */ }
         }

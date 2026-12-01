@@ -21,7 +21,7 @@ export const SEARCH_SKIP_DIRS: ReadonlySet<string> = new Set([
     // Agent 自身的 LLM 请求/响应落盘目录：每次模型调用都会新增一个大 JSON，
     // 既不是用户资产也不该被内容检索命中
     '.llm-request', '.llm_response',
-    '.tools', '.memory', '.cursor', '.duckdb', '.pg',
+    '.tools', '.memory', '.cursor', '.duckdb', '.pg', '.esb-tcp',
     // 语言与框架缓存
     '__pycache__', '.pytest_cache', '.mypy_cache', '.ruff_cache', '.gradle', '.cargo', 'tmp', 'temp',
 ]);
@@ -36,7 +36,7 @@ export const FILE_TREE_SKIP_DIRS: ReadonlySet<string> = new Set([
     // LLM 请求/响应日志：每次调用都会落一个几百 KB 的 JSON，纯 Agent 内部产物
     '.llm-request', '.llm_response',
     '.tools',
-    '.memory', '__pycache__', '.vscode', 'dist', '.next', '.duckdb', '.pg',
+    '.memory', '__pycache__', '.vscode', 'dist', '.next', '.duckdb', '.pg', '.esb-tcp',
 ]);
 
 /** 文件树可展示但不再向下递归的目录。 */

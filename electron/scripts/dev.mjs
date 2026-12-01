@@ -160,7 +160,22 @@ function buildPgWorker() {
     }
 }
 
-// ── 步骤 2.7: 编译 Playwright MCP Worker ──
+// ── 步骤 2.7: 编译 ESB TCP Worker ──
+function buildEsbTcpWorker() {
+    log('ESBTCP', colors.magenta, 'Building ESB TCP worker...');
+    try {
+        execSync('node scripts/build-esb-tcp-worker.mjs', {
+            cwd: ELECTRON_ROOT,
+            stdio: 'pipe',
+        });
+        log('ESBTCP', colors.green, 'ESB TCP worker built → dist/workers/esbTcpWorker.cjs');
+    } catch (err) {
+        log('ESBTCP', colors.red, 'ESB TCP worker build failed:', err.message);
+        process.exit(1);
+    }
+}
+
+// ── 步骤 2.8: 编译 Playwright MCP Worker ──
 function buildPlaywrightWorker() {
     log('PW-WORKER', colors.magenta, 'Building Playwright MCP worker...');
     try {
@@ -545,6 +560,9 @@ async function main() {
 
     // 2.6 编译 PostgreSQL Worker（独立进程，CJS）
     buildPgWorker();
+
+    // 2.65 编译 ESB TCP Worker（独立进程，CJS，一进程多会话）
+    buildEsbTcpWorker();
 
     // 2.7 编译 Playwright MCP Worker（独立进程，CJS）
     buildPlaywrightWorker();

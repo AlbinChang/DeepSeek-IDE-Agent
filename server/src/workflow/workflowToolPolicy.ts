@@ -27,6 +27,11 @@ export const READONLY_AGENT_TOOLS = [
     'pg_close_session',
     'pg_query',
     'pg_inspect',
+    'esb_tcp_list_targets',
+    'esb_tcp_open_session',
+    'esb_tcp_list_sessions',
+    'esb_tcp_close_session',
+    'esb_tcp_list_history',
 ];
 
 export const READONLY_EVALUATOR_TOOLS = [
@@ -49,6 +54,9 @@ export const READONLY_EVALUATOR_TOOLS = [
     'pg_close_session',
     'pg_query',
     'pg_inspect',
+    'esb_tcp_list_targets',
+    'esb_tcp_list_sessions',
+    'esb_tcp_list_history',
 ];
 
 /** 禁止在 workflow 内部递归/管理的工具 */
@@ -76,6 +84,9 @@ export const EVALUATOR_FORBIDDEN_WRITE_TOOLS = [
     'run_cmd_command',
     'office_edit',
     'office_render',
+    // TCP 发包会写下游业务系统，评估阶段一律禁止（只允许 list_* 观察）
+    'esb_tcp_send',
+    'esb_tcp_batch',
 ];
 
 /** 历史（宾+动）工具名统一转成规范（动+宾）名，保证老工作流仍能执行。 */

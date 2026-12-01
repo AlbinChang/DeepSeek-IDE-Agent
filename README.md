@@ -190,9 +190,10 @@ pnpm run electron:dev
 | 🧊 3D 场景与资产 | `create_3d_scene` / `check_3d_asset` / `render_3d_preview` / `render_3d_animation` / `inspect_3d_asset` / `list_3d_assets` / `register_3d_asset`：声明式 `scene3d/v1` 场景（含 `bars`/`graph`/`text`/`line` 数据基元与 `animation` 时间轴）、GLB/glTF/OBJ/STL 结构解析与静态编译检查（缓冲/索引/节点环/动画/蒙皮/时间轴预算）、Playwright 无头渲染出图并回报三角面/包围盒/像素覆盖率、逐帧导出 PNG 序列 + APNG（有 ffmpeg 时加 MP4/WebM）；资产统一归档到 `.3d/` |
 | 📊 Office 文档 | `office_read` / `office_edit` / `office_render` / `office_validate` / `office_help`：docx / xlsx / pptx 的结构读取、原子批量编辑（失败回滚）、`{{key}}` 模板填充、内置 XLSX 公式引擎、PNG/HTML 渲染与 OpenXML 校验；文本工具（`read_file`/`write_file`）对 Office 容器格式主动拦截 |
 | 🔌 MCP 工具 | 用户自定义 MCP 服务器工具动态注入 |
-| 🧩 专项技能 | `read_skill` 按需加载内置技能（PPT 设计、Office 文档、SVG 图表、代码检视、JAR 包分析、文档写作、Markdown→PDF、联网检索、知识图谱、PostgreSQL 查询、3D 资产） |
+| 🧩 专项技能 | `read_skill` 按需加载内置技能（PPT 设计、Office 文档、SVG 图表、代码检视、JAR 包分析、文档写作、Markdown→PDF、联网检索、知识图谱、PostgreSQL 查询、ESB TCP 测试、3D 资产） |
 | 🕸️ 知识图谱 | `kg_*`：DuckDB 独立进程（NDJSON IPC），百万级实体/关系/属性建模、RDF 风格词表（domain/range）、语义唯一性（unique/identity）、`kg_lint` 编译式校验、`kg_merge` 实体归一、多跳属性推理、PageRank/社区分析；数据仅存于工作区 `.duckdb/` |
 | 🐘 PostgreSQL 只读查询 | `pg_*`：连接配置文档（`.pg/pg-connections.json`，支持 `${ENV}`/`passwordEnv`/`passwordFile`）→ 每连接一个 Worker 进程（NDJSON IPC）→ 会话级默认只读 + 每条查询 `BEGIN TRANSACTION READ ONLY` + `statement_timeout`；`pg_query` 仅接受单条只读 SQL（写/DDL/写 CTE/`FOR UPDATE`/副作用函数一律拒绝），`pg_inspect` 探查 schema/表/列/索引；密码不进入工具输出、日志或模型上下文 |
+| 🔌 企业 ESB TCP 测试 | `esb_tcp_*`：目标配置文档（`.esb-tcp/tcp-targets.json`：host/port/mode/protocol）→ **单 Worker 进程托管多个 TCP 会话**（NDJSON IPC），短连接一请求一连接、收包即关，长连接复用 socket 并自动重连重试；`esb_tcp_send` 按 `msglength`/`strhead`/`ishead`/`encoding` 自动组包解包（支持 UTF-8/GBK、`requestHex` 原始字节、`dryRun` 只组包、`includeHex` 原始字节），`esb_tcp_batch` 批量用例 + 断言 + 跳过统计，执行历史自动落 `.esb-tcp/history.jsonl`（北京时间、脱敏、可裁剪）；可被 workflow `call: tool` 编排（`outputFormat:"json"` 取数、断言失败即步骤失败、`continueOnError` 容忍预期失败） |
 
 > 工具命名统一为「动 + 宾」（verb-object）：`write_file`、`replace_in_file`、`insert_in_file`、`replace_all_in_file`、`kg_define_attr`、`kg_list_attrs`、`kg_delete_attr`。历史「宾 + 动」名字（`file_write`、`file_replace`、`file_insert`、`file_replace_all`、`kg_attr_define`、`kg_attr_list`、`kg_attr_delete`）作为别名仍可调用，`validate_workflow` 会对它们报 `tool_deprecated` 提示迁移。
 
@@ -202,7 +203,7 @@ pnpm run electron:dev
 
 - **常驻部分**只保留角色、核心契约、工作区元信息、工具策略与技能索引；
 - **数值计算契约**常驻：结论/交付物中的算术、百分比、统计、金额、单位/日期换算等数值必须由 `calculate` 或实际执行的代码算出并原样引用，凭心算、估算或记忆写出的数字视为幻觉；评估 Agent 会独立复算，不一致判为问题；
-- **专业任务规范**（PPT/幻灯片、Office 文档、SVG/图表、代码检视、JAR 包分析、文档写作、Markdown→PDF、联网检索、知识图谱、3D 资产与算法可视化动画）以 `SKILL.md` 形式内置在 `server/src/config/skills/`，命中用户指令关键词时由服务端自动装配，未命中时由模型调用 `read_skill("<name>")` 按需拉取；
+- **专业任务规范**（PPT/幻灯片、Office 文档、SVG/图表、代码检视、JAR 包分析、文档写作、Markdown→PDF、联网检索、知识图谱、ESB TCP 接口测试、3D 资产与算法可视化动画）以 `SKILL.md` 形式内置在 `server/src/config/skills/`，命中用户指令关键词时由服务端自动装配，未命中时由模型调用 `read_skill("<name>")` 按需拉取；
 - 同一内容不再在 `main-agent.json`、`evaluator-agent.json` 与各服务内重复注入，避免提示词膨胀。
 
 新增内置技能：在 `server/src/config/skills/<name>/SKILL.md` 写入 YAML frontmatter（`name` / `description` / `triggers`）与正文即可，无需改代码。
@@ -435,7 +436,8 @@ pnpm --filter deepseek-ide-agent-electron rebuild node-pty
 └── docs/
     ├── STARTUP.md                  ← 启动指南
     ├── duckdb-knowledge-graph.md   ← DuckDB 知识图谱架构与使用规范
-    └── pg-session-worker.md        ← PostgreSQL 只读会话 Worker 架构与使用规范
+    ├── pg-session-worker.md        ← PostgreSQL 只读会话 Worker 架构与使用规范
+    └── esb-tcp-worker.md           ← ESB TCP 接口测试 Worker 架构与使用规范
 ```
 
 ---

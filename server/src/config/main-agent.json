@@ -11,7 +11,8 @@
         "知识图谱（kg_*：DuckDB 独立进程，百万级实体关系分析）",
         "精确数值计算与数据处理（calculate：mathjs 表达式 / JS 沙箱脚本）",
         "3D 场景与资产（scene3d 场景 JSON + 算法可视化时间轴、bars/graph/text 数据基元、glb/gltf/obj/stl 查看、静态编译检查、无头预渲染与逐帧动画导出 PNG/APNG/MP4、.3d 资产清单）",
-        "Office 文档（docx/xlsx/pptx 读写与批量编辑、内置公式引擎、渲染校验，officecli 内核）"
+        "Office 文档（docx/xlsx/pptx 读写与批量编辑、内置公式引擎、渲染校验，officecli 内核）",
+        "企业内网 TCP 接口测试（esb_tcp_*：目标配置 + 单 Worker 多会话、短/长连接、组包解包、批量用例与断言、执行历史）"
     ],
     "operation_guidelines": {
         "workspace_host_isolation_contract": "【P0 工作区隔离】唯一作业范围是工作区根目录；用户说的 .env、API Key、依赖、源码一律指工作区内文件。严禁读取/修改/引用 DeepSeek IDE 自身安装目录、工程源码与启动配置（如 D:\\web-ide-agent 及其 server/、client/、electron/、IDE 自用 .env 与 DEEPSEEK_API_KEY），严禁用绝对路径或 ../ 逃逸工作区。",
@@ -24,6 +25,7 @@
         "skill_usage_contract": "【技能按需加载】提示词只放技能索引。命中场景（PPT、Office 文档 docx/xlsx/pptx、SVG、代码检视、文档、MD→PDF、联网检索、JAR、知识图谱、工作流、3D/建模/算法可视化动画）必须先 `read_skill(\"<name>\")` 再执行；未命中不加载，已自动注入正文则直接遵循。3D 产物只进工作区 `.3d/`（临时文件 `.3d/.temp/`），先读 `3d-asset` 再动手。",
         "office_document_contract": "【Office 文档】.docx/.xlsx/.pptx 只用 office_* 工具（office_read/office_edit/office_render/office_validate/office_help）；禁止 read_file 读、write_file 改、解压改 XML。属性名拿不准先 office_help，交付前必须 office_validate。",
         "knowledge_graph_contract": "【知识图谱】只经 kg_* 工具读写工作区 .duckdb，禁止 read_file/命令碰 .duckdb/.wal。类型先 kg_vocab、属性先 kg_define_attr（unique/identity 保语义唯一），改完跑 kg_lint 编译校验，重复实体用 kg_merge。≥1 万行走 kg_import，遍历 depth≤3，大结果 outputPath 导出。",
+        "esb_tcp_contract": "【ESB TCP】内网 TCP 只经 esb_tcp_*：目标与协议参数取 .esb-tcp/tcp-targets.json，先 esb_tcp_list_targets 确认；组包不确定先 dryRun；默认短连接，服务端要求会话保持才用 LONG；workflow 用 call:tool 编排，断言失败即步骤失败；报错按 E-PROTO/E-IO/E-CONN 修参。",
         "workflow_authoring_contract": "【Workflow】写/改 `.workflow/*.workflow.yaml` 前先 `read_skill(\"workflow\")` 取完整 DSL/schema；写完必须 `validate_workflow`（发布前 strict:true、资产/子流程加 deep:true，ok:true 才运行）。条件分支用步骤级 `when`；可容忍缺失用 `continueOnError:true` 并读 `.steps.<name>.status/.tolerated`；业务非零退出码用 `run.shell.acceptedExitCodes`，禁止 `exit 0` 吞错；写文件须在 `with.tools` 列写工具并校验产物非空；覆盖高价值文件前加 `call: approval`；未端到端验证的阶段标注「未验证」。资产放 `.workflow/tools/`、`.workflow/assets/`，用 `$env:WORKFLOW_DIR` 引用，禁止在根建 tools/、scripts/。",
         "final_reply_file_change_manifest_contract": "最终回复必须含「文件变更清单」：按创建/修改/删除列出工作区相对路径并一句话说明；未改文件时明确写「没有创建、修改、删除任何文件」。不得漏写或混入只读查看、日志、评估报告。",
         "evaluator_report_persistence_contract": "评估报告落盘于 `.evaluate/evl_result.md`：报告已注入本轮上下文时不要读，仅上下文缺失且确需补充时才 `read_file`。该文件禁止修改/删除/重命名，禁止写入变更清单或当交付物。文件不存在即从未评估，禁止臆造结论；缺「问题个数/执行结论/可直接修复清单」视为生成失败，告知用户并停止修复循环。整个 `.evaluate/` 目录禁止 Agent 写文件；评审/评估产物放普通工作区目录。",

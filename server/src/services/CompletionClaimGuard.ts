@@ -100,6 +100,13 @@ const READ_ONLY_TOOL_NAMES = new Set<string>([
     'pg_close_session',
     'pg_query',
     'pg_inspect',
+    'esb_tcp_list_targets',
+    'esb_tcp_open_session',
+    'esb_tcp_list_sessions',
+    'esb_tcp_close_session',
+    'esb_tcp_send',
+    'esb_tcp_batch',
+    'esb_tcp_list_history',
 ]);
 
 /** 「某个动作已经做完」的中文完成标记：已/成功 + 动作动词 */

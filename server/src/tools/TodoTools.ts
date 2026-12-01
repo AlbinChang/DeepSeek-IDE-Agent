@@ -1,4 +1,13 @@
-import { TodoService } from '@/services/TodoService.js';
+import { TodoService, normalizeTodoStatus } from '@/services/TodoService.js';
+
+/** 状态枚举：schema 给模型看规范值；同义词由 normalizeArgs + TodoService 归一。 */
+const TODO_STATUS_ENUM = ['not-started', 'in-progress', 'completed', 'failed'];
+
+const TODO_STATUS_SCHEMA = {
+    type: 'string',
+    enum: TODO_STATUS_ENUM,
+    description: 'not-started|in-progress|completed|failed；pending/done/error/in_progress 等同义值自动归一',
+};
 
 /**
  * Todo 工具集 (Task Management Tools)
@@ -22,6 +31,26 @@ export class TodoTools {
     private normalizeTodos(raw: any): any[] {
         if (!raw) return [];
         return Array.isArray(raw) ? raw : [raw];
+    }
+
+    /**
+     * 校验前语义归一：把模型常写的同义状态（pending/done/error/in_progress…）
+     * 映射成 schema 规范值，避免「一个词写错 → 整批 append 失败」。
+     * 由 ToolManager 在 coerceParams 之后、validateParams 之前调用。
+     */
+    static normalizeArgs(args: any): any {
+        if (!args || typeof args !== 'object') return args;
+        const raw = (args as any).todos;
+        const list = Array.isArray(raw) ? raw : (raw && typeof raw === 'object' ? [raw] : null);
+        if (!list) return args;
+
+        const normalized = list.map((item: any) => {
+            if (!item || typeof item !== 'object') return item;
+            const status = normalizeTodoStatus(item.status);
+            if (!status || item.status === status) return item;
+            return { ...item, status };
+        });
+        return { ...args, todos: Array.isArray(raw) ? normalized : normalized[0] };
     }
 
     private async totalCount(userId: string): Promise<number> {
@@ -58,7 +87,10 @@ export class TodoTools {
         this.guardBackgroundService(context);
         const userId = context?.userId || 'system';
         const normalizedTodos = this.normalizeTodos(params.todos);
-        if (!normalizedTodos.length) throw new Error('append_todo 需要提供 todos 数组，每项至少包含 title');
+        if (!normalizedTodos.length) {
+            throw new Error('append_todo 需要提供 todos 数组，每项至少包含 title（status 可省略）。');
+        }
+        // 校验/归一在 TodoService.appendTodos 内完成：任一条非法整批拒绝，不写入半成品。
         const appended = await TodoService.appendTodos(this.workspaceRoot, userId, normalizedTodos);
         const total = await this.totalCount(userId);
         return {
@@ -73,7 +105,9 @@ export class TodoTools {
         this.guardBackgroundService(context);
         const userId = context?.userId || 'system';
         const normalizedTodos = this.normalizeTodos(params.todos);
-        if (!normalizedTodos.length) throw new Error('update_todo 需要提供 todos 数组，每项至少包含 id');
+        if (!normalizedTodos.length) {
+            throw new Error('update_todo 需要提供 todos 数组，每项至少包含 id（可改 status/title/description）。');
+        }
         const updated: any[] = [];
         for (const item of normalizedTodos) {
             if (!item.id) throw new Error('update_todo 每项必须提供 id');
@@ -120,7 +154,7 @@ export class TodoTools {
             },
             {
                 name: 'append_todo',
-                description: '向 TODO 清单追加任务。',
+                description: '追加任务。status: not-started|in-progress|completed|failed（默认 not-started，pending/done 归一）。',
                 parameters: {
                     type: 'object',
                     properties: {
@@ -131,7 +165,7 @@ export class TodoTools {
                                 type: 'object',
                                 properties: {
                                     title: { type: 'string', description: '简短任务标题' },
-                                    status: { type: 'string', enum: ['not-started', 'in-progress', 'completed', 'failed'], description: '默认 not-started' },
+                                    status: TODO_STATUS_SCHEMA,
                                     description: { type: 'string', description: '任务说明' }
                                 },
                                 required: ['title']
@@ -143,7 +177,7 @@ export class TodoTools {
             },
             {
                 name: 'update_todo',
-                description: '更新已有 TODO。',
+                description: '更新 TODO（status 同 append_todo，可改 title/description）。',
                 parameters: {
                     type: 'object',
                     properties: {
@@ -154,7 +188,8 @@ export class TodoTools {
                                 type: 'object',
                                 properties: {
                                     id: { type: 'string', description: 'TODO ID' },
-                                    status: { type: 'string', enum: ['not-started', 'in-progress', 'completed', 'failed'], description: '新状态' },
+                                    status: TODO_STATUS_SCHEMA,
+                                    title: { type: 'string', description: '新标题' },
                                     description: { type: 'string', description: '更新说明' }
                                 },
                                 required: ['id']

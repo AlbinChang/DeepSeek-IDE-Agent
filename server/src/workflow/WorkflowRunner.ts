@@ -2,6 +2,7 @@ import { config as globalConfig } from '@/config/index.js';
 import { isDeepStrictEqual } from 'node:util';
 import { DuckDbProcessClient } from '@/duckdb/DuckDbProcessClient.js';
 import { PgProcessClient } from '@/pg/PgProcessClient.js';
+import { EsbTcpProcessClient } from '@/esbtcp/EsbTcpProcessClient.js';
 import {
     WorkflowApprovalPause,
     WorkflowBudgetExceededError,
@@ -150,6 +151,11 @@ export class WorkflowRunner {
         }
         try {
             releases.push(PgProcessClient.getInstance().acquireKeepAlive(root));
+        } catch {
+            // ignore
+        }
+        try {
+            releases.push(EsbTcpProcessClient.getInstance().acquireKeepAlive(root));
         } catch {
             // ignore
         }

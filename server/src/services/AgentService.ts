@@ -11,6 +11,7 @@ import { UserPreferenceTools } from '@/tools/UserPreferenceTools.js';
 import { MainAgentReplyTools } from '@/tools/MainAgentReplyTools.js';
 import { KnowledgeGraphTools } from '@/tools/KnowledgeGraphTools.js';
 import { PgTools } from '@/pg/PgTools.js';
+import { EsbTcpTools } from '@/esbtcp/EsbTcpTools.js';
 import { FileTools, normalizeReadFileArgs } from '@/tools/FileTools.js';
 import { Scene3dTools } from '@/tools/Scene3dTools.js';
 import { OfficeTools, buildOfficeSystemPrompt } from '@/tools/OfficeTools.js';
@@ -121,6 +122,7 @@ export class AgentService extends EventEmitter {
             const toolName = def.name;
             this.toolManager.registerTool({
                 ...def,
+                normalizeArgs: TodoTools.normalizeArgs,
                 execute: async (params, context) => {
                     const root = this.resolveWorkspaceRootFromContext(context);
                     if (!root) throw new Error('Workspace not initialized');
@@ -248,6 +250,32 @@ export class AgentService extends EventEmitter {
                         case 'pg_query': return await tools.query(params, context);
                         case 'pg_inspect': return await tools.inspect(params, context);
                         default: throw new Error(`Unknown postgres tool: ${toolName}`);
+                    }
+                }
+            });
+        }
+
+        console.log('[AgentService] Registering EsbTcpTools (atomic)...');
+        // 注册 ESB TCP 接口测试原子工具集 (esb_tcp_list_targets / esb_tcp_open_session / esb_tcp_list_sessions /
+        // esb_tcp_close_session / esb_tcp_send / esb_tcp_batch / esb_tcp_list_history)；
+        // 一个 Worker 进程管理多个 TCP 会话，短连接按请求建连、收包即关。
+        for (const def of EsbTcpTools.getDefinitions()) {
+            const toolName = def.name;
+            this.toolManager.registerTool({
+                ...def,
+                execute: async (params, context) => {
+                    const root = this.resolveWorkspaceRootFromContext(context);
+                    if (!root) throw new Error('Workspace not initialized');
+                    const tools = new EsbTcpTools(root);
+                    switch (toolName) {
+                        case 'esb_tcp_list_targets': return await tools.listTargets(params, context);
+                        case 'esb_tcp_open_session': return await tools.openSession(params, context);
+                        case 'esb_tcp_list_sessions': return await tools.listSessions(params, context);
+                        case 'esb_tcp_close_session': return await tools.closeSession(params, context);
+                        case 'esb_tcp_send': return await tools.send(params, context);
+                        case 'esb_tcp_batch': return await tools.batch(params, context);
+                        case 'esb_tcp_list_history': return await tools.listHistory(params, context);
+                        default: throw new Error(`Unknown esb-tcp tool: ${toolName}`);
                     }
                 }
             });
@@ -1411,7 +1439,7 @@ export class AgentService extends EventEmitter {
         const intentBlock = [
             '### 用户意图与 TODO 对齐',
             '1. 所有行为与工具调用必须服务【当前意图】，严防意图漂移；【当前意图】模糊或涉及连续操作时参考 assistant 消息补全上下文，但不要被旧任务带偏。',
-            '2. `list_todos` 是纯只读真值（SSOT），无必填参数，传 `{}` 即取全量；新建任务用 `append_todo`，改状态用 `update_todo`。状态/ID 不确定、历史被裁剪或用户询问时先 `list_todos`；与【当前意图】冲突时以【当前意图】为准。仅顶层 Agent 可操作。',
+            '2. `list_todos` 是纯只读真值（SSOT），无必填参数，传 `{}` 即取全量；新建任务用 `append_todo`，改状态用 `update_todo`（status 仅 `not-started`/`in-progress`/`completed`/`failed`，pending/done 等常见同义值会自动归一）。状态/ID 不确定、历史被裁剪或用户询问时先 `list_todos`；与【当前意图】冲突时以【当前意图】为准。仅顶层 Agent 可操作。',
             '3. **【终态门禁】最终答复前**：调 `list_todos` → 把 `not-started`/`in-progress` 项置为 `completed`/`failed` → 全部终态才可答复；仍有可推进任务时禁止强行终态。',
             '4. **【完成声明凭证】每条「已完成/已加入/已修改/已提交」都必须有本轮真实工具调用支撑**；用户点名的目标（文件名、条目名、键名）必须先用 `read_file` 回读（或用 `search_in_files` 检索）确认它确实存在且内容正确，才可宣称完成。没做或失败就写「未完成：<原因>」，禁止用完成措辞掩盖。系统会对最终答复做凭证核验，无凭证的声明会被退回重答并在答复末尾附加核验提示。',
             '5. **【记忆反思】终态确认后**：失败模式→`append_never_mistake_rule`；用户偏好或项目知识→`upsert_user_preference`（项目知识 type=`project`、source=`inferred`）；冲突→先取旧 ID 再用 `conflictIds` 淘汰。仅记录复用≥2次/曾因此走弯路/有指导价值/用户要求记住者。'

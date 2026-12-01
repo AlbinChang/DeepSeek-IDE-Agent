@@ -2,6 +2,7 @@ import { ToolLogger } from '@/utils/ToolLogger.js';
 import { AgentService } from "@/services/AgentService.js";
 import { DuckDbProcessClient } from '@/duckdb/DuckDbProcessClient.js';
 import { PgProcessClient } from '@/pg/PgProcessClient.js';
+import { EsbTcpProcessClient } from '@/esbtcp/EsbTcpProcessClient.js';
 import { resolveToolName } from '@/tools/toolNames.js';
 
 export interface ToolExecutionContext {
@@ -38,7 +39,30 @@ export interface ToolDefinition {
     name: string;
     description: string;
     parameters: any;
+    /**
+     * 校验前的语义归一（可选）：把模型惯用的同义词映射成 schema 规范值
+     * （如 TODO 的 `pending` → `not-started`）。在 coerceParams 之后、validateParams 之前执行。
+     */
+    normalizeArgs?: (args: any) => any;
     execute: (params: any, context?: ToolExecutionContext) => Promise<any>;
+}
+
+function normalizeEnumKey(value: string): string {
+    return value.trim().toLowerCase().replace(/[\s_]+/g, '-');
+}
+
+/**
+ * 枚举值归一（校验前）：大小写/空格/下划线差异匹配到 enum 中的规范值
+ * （`Not Started` → `not-started`）。语义同义词由各工具的 `normalizeArgs` 负责，
+ * 避免在 schema 里塞非标准关键字（`strict:true` 下有兼容风险）。
+ */
+function canonicalizeEnumValue(value: string, propSchema: any): string {
+    const options: unknown[] = Array.isArray(propSchema.enum) ? propSchema.enum : [];
+    if (options.includes(value)) return value;
+
+    const key = normalizeEnumKey(value);
+    const direct = options.find((option) => typeof option === 'string' && normalizeEnumKey(option) === key);
+    return typeof direct === 'string' ? direct : value;
 }
 
 export class ToolManager {
@@ -144,6 +168,11 @@ export class ToolManager {
                     coerced[key] = this.coerceParams(coerced[key], propSchema);
                 }
             }
+
+            // 枚举归一：大小写/下划线/空格差异与 x-alias 同义词，避免「写错一个词整批失败」
+            if (typeof coerced[key] === 'string' && Array.isArray(propSchema.enum)) {
+                coerced[key] = canonicalizeEnumValue(coerced[key], propSchema);
+            }
         }
 
         return coerced;
@@ -153,11 +182,20 @@ export class ToolManager {
         const issues = this.collectSchemaIssues(args, schema, '');
         if (issues.length === 0) return;
 
+        // 批量工具（如 append_todo 一次 6 条）会把同一类错误重复 N 次；
+        // 全量回灌既占上下文又容易让模型惊慌重试，这里截断并给出剩余数量。
+        const MAX_REPORTED_ISSUES = 5;
+        const shown = issues.slice(0, MAX_REPORTED_ISSUES);
+        const overflow = issues.length - shown.length;
+        const issueText = overflow > 0
+            ? `${shown.join('；')}；…另有 ${overflow} 处同类问题（共 ${issues.length} 处），只需修正上述字段`
+            : shown.join('；');
+
         const schemaHint = schema?.required?.length
             ? `\n工具 ${toolName} 的 JSON Schema：required 字段 = [${schema.required.join(', ')}]，详见工具定义的 parameters。`
             : '';
         throw new Error(
-            `INVALID_TOOL_ARGS: ${toolName} 参数校验失败 —— ${issues.join('；')}。` +
+            `INVALID_TOOL_ARGS: ${toolName} 参数校验失败 —— ${issueText}。` +
             `请严格按工具 schema 修正参数后重新调用。` +
             `自查清单：所有 required 字段是否已显式传入？类型是否精确匹配（number 不加引号、boolean 用 true/false 不加引号、array 用 [...] 不用 {...}）？是否误传了 schema 未声明的字段？` +
             schemaHint
@@ -172,7 +210,7 @@ export class ToolManager {
         const label = path || '参数';
 
         if (Array.isArray(schema.enum) && schema.enum.length > 0 && !schema.enum.includes(value)) {
-            issues.push(`${label} 必须是以下枚举值之一: ${schema.enum.join(', ')}`);
+            issues.push(`${label} 的值 ${JSON.stringify(value)} 必须是以下枚举值之一: ${schema.enum.join(', ')}`);
         }
 
         if (schemaType === 'object') {
@@ -279,8 +317,9 @@ export class ToolManager {
             throw new Error(`Tool "${resolvedToolName}" is not allowed in this run`);
         }
 
-        // 集中式类型矫正：根据工具 Schema 自动修正 LLM 的类型偏差
-        const safeArgs = this.coerceParams(resolvedArgs, tool.parameters);
+        // 集中式类型矫正 + 工具级语义归一：根据工具 Schema 自动修正 LLM 的类型偏差
+        const coercedArgs = this.coerceParams(resolvedArgs, tool.parameters);
+        const safeArgs = tool.normalizeArgs ? tool.normalizeArgs(coercedArgs) : coercedArgs;
         this.validateParams(safeArgs, tool.parameters, resolvedToolName);
 
         const workspaceRoot = executionContext?.workspaceRoot || AgentService.getInstance().getWorkspaceRoot(userId);
@@ -291,6 +330,9 @@ export class ToolManager {
             : () => undefined;
         const releasePgKeepAlive = workspaceRoot
             ? PgProcessClient.getInstance().acquireKeepAlive(workspaceRoot)
+            : () => undefined;
+        const releaseEsbTcpKeepAlive = workspaceRoot
+            ? EsbTcpProcessClient.getInstance().acquireKeepAlive(workspaceRoot)
             : () => undefined;
 
         const startedAt = Date.now();
@@ -325,6 +367,7 @@ export class ToolManager {
         } finally {
             releaseDuckDbKeepAlive();
             releasePgKeepAlive();
+            releaseEsbTcpKeepAlive();
         }
     }
 
@@ -359,7 +402,8 @@ export class ToolManager {
                 parameters: tool.parameters,
                 execute: async (params: any, { toolCallId }: any) => {
                     const ctx = contextGetter();
-                    const safeArgs = this.coerceParams(params, tool.parameters);
+                    const coercedArgs = this.coerceParams(params, tool.parameters);
+                    const safeArgs = tool.normalizeArgs ? tool.normalizeArgs(coercedArgs) : coercedArgs;
                     this.validateParams(safeArgs, tool.parameters, name);
                     return await tool.execute(safeArgs, { ...ctx, toolCallId });
                 }

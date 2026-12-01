@@ -1,0 +1,158 @@
+/**
+ * ESB TCP 执行历史（`.esb-tcp/history.jsonl`，每行一条 JSON）。
+ *
+ * 每次单次/批量执行都会自动落一条记录（成功与失败都写），用于复盘与「上次怎么调的」恢复；
+ * 写盘失败只记日志，绝不影响本次请求结果（SRS 7.8.9）。
+ */
+import { promises as fs } from 'node:fs';
+import * as path from 'node:path';
+import type { EsbTcpMode, EsbTcpProtocolConfig } from './esbTcpProtocol.js';
+import type { EsbTcpHistoryConfig } from './esbTcpConfig.js';
+import { ESB_TCP_HISTORY_DIR, ESB_TCP_HISTORY_FILE } from './esbTcpConfig.js';
+import { ESB_TCP_TIMEZONE, formatBeijingTime } from './esbTcpUtil.js';
+
+export interface EsbTcpHistoryRecord {
+    savedAt: string;
+    timezone: string;
+    status: 'SUCCESS' | 'FAIL' | 'SKIPPED';
+    kind: 'single' | 'batch';
+    traceId?: string;
+    caseId?: string;
+    caseName?: string;
+    sessionId: string;
+    targetId?: string;
+    target: string;
+    mode: EsbTcpMode;
+    protocol: EsbTcpProtocolConfig;
+    requestText: string;
+    requestChars: number;
+    requestTruncated: boolean;
+    requestBytes?: number;
+    responseBytes?: number;
+    responseText?: string;
+    errorCode?: string;
+    errorMessage?: string;
+    costMs: number;
+    assertFailed?: boolean;
+}
+
+export interface EsbTcpHistoryQuery {
+    limit?: number;
+    traceId?: string;
+    includeRequest?: boolean;
+}
+
+export interface EsbTcpHistoryQueryResult {
+    path: string;
+    records: EsbTcpHistoryRecord[];
+    total: number;
+}
+
+export function esbTcpHistoryPath(workspaceRoot: string): string {
+    return path.join(path.resolve(workspaceRoot), ESB_TCP_HISTORY_DIR, ESB_TCP_HISTORY_FILE);
+}
+
+/** 单条记录最长保留的请求文本字符数（超长截断并标记）。 */
+export function truncateRequest(text: string, maxChars: number): { text: string; truncated: boolean } {
+    if (text.length <= maxChars) return { text, truncated: false };
+    return { text: text.slice(0, maxChars), truncated: true };
+}
+
+export function buildHistoryRecord(
+    input: Omit<EsbTcpHistoryRecord, 'savedAt' | 'timezone' | 'requestChars' | 'requestTruncated'>,
+    maxRequestChars: number,
+): EsbTcpHistoryRecord {
+    const { text, truncated } = truncateRequest(input.requestText ?? '', maxRequestChars);
+    return {
+        ...input,
+        requestText: text,
+        requestChars: input.requestText?.length ?? 0,
+        requestTruncated: truncated,
+        savedAt: formatBeijingTime(),
+        timezone: ESB_TCP_TIMEZONE,
+    };
+}
+
+/**
+ * 追加历史并裁剪到 maxRecords。
+ *
+ * 行数在进程内缓存（历史文件只由 Agent 进程写），因此常态只是一次 append；
+ * 只有真正超限时才读回文件、保留最近 maxRecords 行并以 tmp+rename 原子替换。
+ */
+const historyLineCounts = new Map<string, number>();
+
+async function countRecordLines(filePath: string): Promise<number> {
+    try {
+        const text = await fs.readFile(filePath, 'utf8');
+        return text.split(/\r?\n/).filter((line) => line.trim().length > 0).length;
+    } catch {
+        return 0;
+    }
+}
+
+export async function appendHistory(
+    workspaceRoot: string,
+    config: EsbTcpHistoryConfig,
+    records: readonly EsbTcpHistoryRecord[],
+): Promise<string> {
+    const filePath = esbTcpHistoryPath(workspaceRoot);
+    if (!records.length) return filePath;
+    await fs.mkdir(path.dirname(filePath), { recursive: true });
+    const payload = records.map((record) => `${JSON.stringify(record)}\n`).join('');
+    await fs.appendFile(filePath, payload, 'utf8');
+
+    const known = historyLineCounts.get(filePath);
+    const count = known === undefined
+        ? await countRecordLines(filePath)
+        : known + records.length;
+    historyLineCounts.set(filePath, count);
+    if (count <= config.maxRecords) return filePath;
+
+    const text = await fs.readFile(filePath, 'utf8');
+    const lines = text.split(/\r?\n/).filter((line) => line.trim().length > 0);
+    if (lines.length <= config.maxRecords) {
+        historyLineCounts.set(filePath, lines.length);
+        return filePath;
+    }
+    const kept = lines.slice(-config.maxRecords);
+    const tmpPath = `${filePath}.tmp`;
+    await fs.writeFile(tmpPath, `${kept.join('\n')}\n`, 'utf8');
+    await fs.rename(tmpPath, filePath);
+    historyLineCounts.set(filePath, kept.length);
+    return filePath;
+}
+
+/** 读取历史（最新在前）。解析失败的行直接跳过，不让脏数据阻断查询。 */
+export async function readHistory(
+    workspaceRoot: string,
+    query: EsbTcpHistoryQuery = {},
+): Promise<EsbTcpHistoryQueryResult> {
+    const filePath = esbTcpHistoryPath(workspaceRoot);
+    const limit = Math.min(50, Math.max(1, Math.trunc(query.limit ?? 10)));
+    let text: string;
+    try {
+        text = await fs.readFile(filePath, 'utf8');
+    } catch {
+        return { path: filePath, records: [], total: 0 };
+    }
+
+    const parsed: EsbTcpHistoryRecord[] = [];
+    for (const line of text.split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        try {
+            const record = JSON.parse(trimmed) as EsbTcpHistoryRecord;
+            if (record && typeof record === 'object') parsed.push(record);
+        } catch {
+            // 忽略损坏行
+        }
+    }
+
+    const filtered = query.traceId
+        ? parsed.filter((record) => record.traceId === query.traceId)
+        : parsed;
+    const records = filtered.slice(-limit).reverse().map((record) => (query.includeRequest
+        ? record
+        : { ...record, requestText: '', responseText: record.responseText?.slice(0, 200) }));
+    return { path: filePath, records, total: filtered.length };
+}

@@ -102,7 +102,7 @@ do:
 ```
 
 - `with.prompt`（或 `with.instruction`）必填；`with.tools` 省略时只有只读工具。
-- 写文件/命令/浏览器工具**必须**显式列入 `with.tools`：`write_file`、`replace_in_file`、`insert_in_file`、`replace_all_in_file`、`delete_path`、`run_powershell_command`、`run_cmd_command`、`playwright__browser_*`、`office_edit`、`office_render`（只读的 `office_read`/`office_validate`/`office_help` 可省略）。
+- 写文件/命令/浏览器工具**必须**显式列入 `with.tools`：`write_file`、`replace_in_file`、`insert_in_file`、`replace_all_in_file`、`delete_path`、`run_powershell_command`、`run_cmd_command`、`playwright__browser_*`、`office_edit`、`office_render`、`esb_tcp_send`、`esb_tcp_batch`（只读的 `office_read`/`office_validate`/`office_help`、`esb_tcp_list_*` 可省略）。
 - 默认只读工具：`read_skill`、`read_file`、`read_file_by_byte`、`list_files`、`calculate`、`check_svg`。
 - 禁止在 workflow 内调用 workflow 管理工具（`list_workflows`/`get_workflow`/`validate_workflow`/`run_workflow`/`get_workflow_run`/`cancel_workflow`/`resume_workflow`）和 TODO 写工具。
 

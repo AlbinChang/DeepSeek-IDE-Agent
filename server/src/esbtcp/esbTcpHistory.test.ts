@@ -1,0 +1,100 @@
+import { promises as fs } from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+
+import {
+    appendHistory,
+    buildHistoryRecord,
+    esbTcpHistoryPath,
+    readHistory,
+} from './EsbTcpHistory.js';
+
+const tempDirs: string[] = [];
+
+async function makeWorkspace(): Promise<string> {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'esb-tcp-history-'));
+    tempDirs.push(root);
+    return root;
+}
+
+function record(overrides: Partial<Parameters<typeof buildHistoryRecord>[0]> = {}, maxChars = 32) {
+    return buildHistoryRecord({
+        status: 'SUCCESS',
+        kind: 'single',
+        sessionId: 'crm-esb',
+        target: '10.1.1.10:9000',
+        mode: 'SHORT',
+        protocol: { msglength: 5, strhead: true, ishead: false, encoding: 'UTF-8', maxBodyBytes: 1024 },
+        requestText: 'PING',
+        responseBytes: 20,
+        responseText: 'PONG',
+        costMs: 3,
+        ...overrides,
+    }, maxChars);
+}
+
+afterEach(async () => {
+    await Promise.all(tempDirs.splice(0).map(async (dir) => { await fs.rm(dir, { recursive: true, force: true }); }));
+});
+
+describe('esb-tcp 执行历史', () => {
+    it('自动补齐北京时间与字符集统计', () => {
+        const item = record({ requestText: 'x'.repeat(40) }, 10);
+        expect(item.timezone).toBe('Asia/Shanghai');
+        expect(item.savedAt).toMatch(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}$/);
+        expect(item.requestText).toHaveLength(10);
+        expect(item.requestChars).toBe(40);
+        expect(item.requestTruncated).toBe(true);
+    });
+
+    it('追加后按最新在前读取，并支持 traceId 过滤', async () => {
+        const root = await makeWorkspace();
+        const limits = { enabled: true, maxRecords: 50, maxRequestChars: 1024 };
+
+        await appendHistory(root, limits, [
+            record({ traceId: 'aaa', requestText: 'first' }),
+            record({ traceId: 'bbb', requestText: 'second' }),
+        ]);
+
+        const all = await readHistory(root, { limit: 10 });
+        expect(all.records.map((item) => item.traceId)).toEqual(['bbb', 'aaa']);
+        expect(all.total).toBe(2);
+        // 默认不回传完整请求文本，只留摘要字段（避免历史查询撑爆上下文）
+        expect(all.records[0].requestText).toBe('');
+
+        const withRequest = await readHistory(root, { limit: 10, includeRequest: true });
+        expect(withRequest.records[0].requestText).toBe('second');
+
+        const filtered = await readHistory(root, { traceId: 'aaa' });
+        expect(filtered.records).toHaveLength(1);
+        expect(filtered.records[0].traceId).toBe('aaa');
+    });
+
+    it('超过 maxRecords 时裁剪为最近记录', async () => {
+        const root = await makeWorkspace();
+        const limits = { enabled: true, maxRecords: 2, maxRequestChars: 1024 };
+
+        for (let index = 0; index < 6; index++) {
+            await appendHistory(root, limits, [
+                record({ traceId: `t${index}`, responseText: 'y'.repeat(600) }),
+            ]);
+        }
+
+        const raw = await fs.readFile(esbTcpHistoryPath(root), 'utf8');
+        const lines = raw.split(/\r?\n/).filter(Boolean);
+        expect(lines.length).toBeLessThanOrEqual(2);
+
+        const result = await readHistory(root, { limit: 10 });
+        expect(result.records[0].traceId).toBe('t5');
+        expect(result.records.every((item) => item.traceId !== 't0')).toBe(true);
+    });
+
+    it('历史文件不存在时返回空结果而不是报错', async () => {
+        const root = await makeWorkspace();
+        const result = await readHistory(root, { limit: 5 });
+        expect(result.records).toEqual([]);
+        expect(result.total).toBe(0);
+        expect(result.path).toContain('.esb-tcp');
+    });
+});

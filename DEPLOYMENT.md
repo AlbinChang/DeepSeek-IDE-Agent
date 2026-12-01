@@ -28,6 +28,15 @@ pnpm run electron:dist
 产物位于 [electron/release/](electron/release/)：
 - **安装包**：`DeepSeek IDE Agent Setup 1.0.0.exe`（推荐）
 - **绿色便携版**：`win-unpacked/`（文件夹内含 `DeepSeek IDE Agent.exe`）
+- **便携版分卷压缩包**：`win-unpacked.7z.001` … `.7z.011`（每卷 10 MiB，合计约 106 MiB，解压后即 `win-unpacked/`；适合内网传输或 U 盘拷贝）
+
+> 分卷包与 `win-unpacked/` 必须来自同一次构建：重新 `electron:dist` 后旧分卷即失效，需按下文命令重新生成。
+>
+> ```powershell
+> cd d:\web-ide-agent\electron\release
+> Remove-Item .\win-unpacked.7z.* -Force
+> & "..\..\node_modules\.pnpm\7zip-bin@5.2.0\node_modules\7zip-bin\win\x64\7za.exe" a -t7z -v10m -mx=5 win-unpacked.7z win-unpacked
+> ```
 
 ### 构建流水线行为
 
@@ -57,6 +66,8 @@ pnpm --filter deepseek-ide-agent-electron run verify:package -- --skip-browser
 
 ### 方式 2：绿色免安装
 将 `electron/release/win-unpacked/` 打包为 zip 发送到目标机器，解压后直接双击 `DeepSeek IDE Agent.exe` 即可运行。
+
+或直接拷贝 `electron/release/` 下的 `win-unpacked.7z.001` … `.7z.011` 全部 11 个分卷（必须放在同一目录），用 7-Zip 打开 `.001` 解压即可得到完整的 `win-unpacked/`。
 
 ---
 

@@ -5,6 +5,8 @@ import * as path from 'path';
 import { describe, expect, it } from 'vitest';
 
 import { TodoService } from '@/services/TodoService.js';
+import { AgentService } from '@/services/AgentService.js';
+import { ToolManager } from '@/services/ToolManager.js';
 import { TodoTools } from '@/tools/TodoTools.js';
 
 describe('TodoTools atomic tool contract', () => {
@@ -252,5 +254,132 @@ describe('TodoTools atomic tool contract', () => {
         } finally {
             await fs.rm(workspaceRoot, { recursive: true, force: true });
         }
+    });
+});
+
+describe('TodoTools status vocabulary', () => {
+    const withWorkspace = async (run: (root: string, userId: string) => Promise<void>) => {
+        const workspaceRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'todo-status-'));
+        try {
+            await run(workspaceRoot, 'status-user');
+        } finally {
+            await fs.rm(workspaceRoot, { recursive: true, force: true });
+        }
+    };
+
+    it('appends tasks written with foreign status words and persists canonical values', async () => {
+        await withWorkspace(async (root, userId) => {
+            const tool = new TodoTools(root);
+            const result: any = await tool.appendTodo({
+                todos: [
+                    { title: 'A', status: 'pending' },
+                    { title: 'B', status: 'DONE' },
+                    { title: 'C', status: 'error' },
+                    { title: 'D', status: 'in_progress' },
+                    { title: 'E' },
+                ],
+            }, { userId });
+
+            expect(result.appended.map((item: any) => item.status))
+                .toEqual(['not-started', 'completed', 'failed', 'in-progress', 'not-started']);
+            const saved = await TodoService.getTodos(root, userId);
+            expect(saved.map((item) => item.status))
+                .toEqual(['not-started', 'completed', 'failed', 'in-progress', 'not-started']);
+        });
+    });
+
+    it('rejects an unknown status atomically without writing half the batch', async () => {
+        await withWorkspace(async (root, userId) => {
+            await TodoService.saveTodos(root, userId, [
+                { id: 'keep', title: 'Keep me', status: 'in-progress' },
+            ]);
+            const tool = new TodoTools(root);
+
+            await expect(tool.appendTodo({
+                todos: [
+                    { title: 'good one', status: 'pending' },
+                    { title: 'bad one', status: 'paused' },
+                ],
+            }, { userId })).rejects.toThrow(/第 2 条任务（bad one）\s*的 status "paused" 非法.*not-started\|in-progress\|completed\|failed/);
+
+            const saved = await TodoService.getTodos(root, userId);
+            expect(saved).toHaveLength(1);
+            expect(saved[0].id).toBe('keep');
+        });
+    });
+
+    it('updates title and normalizes status aliases', async () => {
+        await withWorkspace(async (root, userId) => {
+            await TodoService.saveTodos(root, userId, [
+                { id: 't1', title: 'Old title', status: 'not-started' },
+            ]);
+            const tool = new TodoTools(root);
+
+            const result: any = await tool.updateTodo({
+                todos: [{ id: 't1', title: 'New title', status: 'done' }],
+            }, { userId });
+
+            expect(result.updated).toMatchObject({ id: 't1', title: 'New title', status: 'completed' });
+            const saved = await TodoService.getTodos(root, userId);
+            expect(saved[0]).toMatchObject({ title: 'New title', status: 'completed' });
+        });
+    });
+
+    it('heals legacy dirty statuses when reading the SSOT file', async () => {
+        await withWorkspace(async (root, userId) => {
+            await TodoService.saveTodos(root, userId, [
+                { id: 'legacy-pending', title: 'P', status: 'pending' as any },
+                { id: 'legacy-done', title: 'D', status: 'done' as any },
+                { id: 'legacy-weird', title: 'W', status: 'something-else' as any },
+            ]);
+
+            const saved = await TodoService.getTodos(root, userId);
+            expect(saved.map((item) => item.status)).toEqual(['not-started', 'completed', 'not-started']);
+        });
+    });
+
+    it('coerces aliases through ToolManager before schema validation (screenshot regression)', async () => {
+        await withWorkspace(async (root, userId) => {
+            const manager = new ToolManager();
+            const definition = TodoTools.getDefinitions().find((item) => item.name === 'append_todo')!;
+            manager.registerTool({
+                ...definition,
+                normalizeArgs: TodoTools.normalizeArgs,
+                execute: async (params) => await new TodoTools(root).appendTodo(params, { userId }),
+            });
+
+            const result: any = await manager.executeTool('status-user', 'append_todo', {
+                todos: [
+                    { title: '精简正文', status: 'pending', description: '去掉冗余段落' },
+                    { title: '跑完整流程', status: 'pending' },
+                ],
+            }, 'trace');
+
+            expect(result.status).toBe('success');
+            expect(result.appended.map((item: any) => item.status)).toEqual(['not-started', 'not-started']);
+        });
+    });
+
+    it('keeps the AgentService-registered append_todo tolerant of pending/done', async () => {
+        await withWorkspace(async (root, userId) => {
+            const manager = AgentService.getInstance().toolManager;
+            const result: any = await manager.executeTool(
+                userId,
+                'append_todo',
+                {
+                    todos: [
+                        { title: '写方案', status: 'pending' },
+                        { title: '联调', status: 'in_progress' },
+                        { title: '收尾', status: 'done' },
+                    ],
+                },
+                'trace-screenshot',
+                { userId, workspaceRoot: root },
+            );
+
+            expect(result.status).toBe('success');
+            expect(result.appended.map((item: any) => item.status))
+                .toEqual(['not-started', 'in-progress', 'completed']);
+        });
     });
 });
