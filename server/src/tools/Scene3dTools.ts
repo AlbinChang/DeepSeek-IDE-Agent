@@ -42,6 +42,13 @@ import {
     type Scene3dAssetKind,
 } from '@/scene3d/manifest.js';
 import { renderScene3dAnimation, renderScene3dPreview, type Scene3dRenderResult } from '@/scene3d/previewRenderer.js';
+import {
+    deriveScene3dAudioCues,
+    formatScene3dAudioStats,
+    renderScene3dAudio,
+    type Scene3dAudioRenderResult,
+    type Scene3dAudioSpec,
+} from '@/scene3d/audio.js';
 import { encodeApng } from '@/scene3d/apng.js';
 import {
     checkScene3dContent,
@@ -145,6 +152,7 @@ function modelSpec(modelPath: string): Record<string, any> {
 
 /**
  * PNG 序列 → 视频（可选能力）。装了 ffmpeg 才能用；缺失时保留 APNG/PNG，工具不会失败。
+ * 传入 audioPath 时把 WAV 混流进容器：MP4 → AAC，WebM → Opus（缺 libopus 时回退 Vorbis）。
  */
 function encodeVideoFrames(
     workspaceRoot: string,
@@ -152,13 +160,16 @@ function encodeVideoFrames(
     outputPath: string,
     fps: number,
     container: 'mp4' | 'webm',
-): Promise<{ ok: true; bytes: number } | { ok: false; error: string; missing: boolean }> {
+    audioPath?: string,
+): Promise<{ ok: true; bytes: number; muxedAudio: boolean } | { ok: false; error: string; missing: boolean }> {
     return new Promise((resolve) => {
         let absoluteOutput = '';
         let absoluteFrames = '';
+        let absoluteAudio = '';
         try {
             absoluteOutput = PathUtils.resolveWritePath(outputPath, workspaceRoot);
             absoluteFrames = PathUtils.resolveReadPath(framesDir, workspaceRoot);
+            if (audioPath) absoluteAudio = PathUtils.resolveReadPath(audioPath, workspaceRoot);
         } catch (error: any) {
             resolve({ ok: false, error: String(error?.message || error), missing: false });
             return;
@@ -166,16 +177,82 @@ function encodeVideoFrames(
         const encoder = container === 'mp4'
             ? ['-vf', 'pad=ceil(iw/2)*2:ceil(ih/2)*2', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-movflags', '+faststart']
             : ['-c:v', 'libvpx-vp9', '-b:v', '0', '-crf', '32', '-pix_fmt', 'yuv420p'];
-        const args = [
-            '-y',
-            '-loglevel', 'error',
-            '-framerate', String(fps),
-            '-start_number', '0',
-            '-i', path.join(absoluteFrames, 'frame-%04d.png'),
-            ...encoder,
-            absoluteOutput,
-        ];
-        execFile('ffmpeg', args, { timeout: 180_000, windowsHide: true }, async (error, _stdout, stderr) => {
+        const audioCodecs: Array<string | null> = absoluteAudio
+            ? (container === 'mp4' ? ['aac'] : ['libopus', 'libvorbis'])
+            : [null];
+        let settled = false;
+        const finish = (value: { ok: true; bytes: number; muxedAudio: boolean } | { ok: false; error: string; missing: boolean }) => {
+            if (settled) return;
+            settled = true;
+            resolve(value);
+        };
+
+        const attempt = (index: number) => {
+            const audioCodec = audioCodecs[index];
+            const audioArgs = audioCodec
+                ? [
+                    '-i', absoluteAudio,
+                    '-map', '0:v:0',
+                    '-map', '1:a:0',
+                    '-c:a', audioCodec,
+                    '-b:a', container === 'mp4' ? '192k' : '128k',
+                    '-shortest',
+                ]
+                : [];
+            const args = [
+                '-y',
+                '-loglevel', 'error',
+                '-framerate', String(fps),
+                '-start_number', '0',
+                '-i', path.join(absoluteFrames, 'frame-%04d.png'),
+                ...audioArgs,
+                ...encoder,
+                absoluteOutput,
+            ];
+            execFile('ffmpeg', args, { timeout: 180_000, windowsHide: true }, async (error, _stdout, stderr) => {
+                if (error) {
+                    const missing = (error as any)?.code === 'ENOENT';
+                    // 音轨编码器不可用时换下一个（WebM: Opus → Vorbis）
+                    if (!missing && index + 1 < audioCodecs.length) {
+                        attempt(index + 1);
+                        return;
+                    }
+                    const detail = String(stderr || '').trim().split(/\r?\n/).pop() || error.message;
+                    finish({ ok: false, error: detail, missing });
+                    return;
+                }
+                try {
+                    const stat = await fs.stat(absoluteOutput);
+                    finish({ ok: true, bytes: stat.size, muxedAudio: Boolean(audioCodec) });
+                } catch (statError: any) {
+                    finish({ ok: false, error: String(statError?.message || statError), missing: false });
+                }
+            }).on('error', (error: any) => {
+                finish({ ok: false, error: String(error?.message || error), missing: error?.code === 'ENOENT' });
+            });
+        };
+        attempt(0);
+    });
+}
+
+/** 单条音轨转码（MP3）。ffmpeg 缺失时保留 WAV，不阻断交付。 */
+function encodeAudioFile(
+    workspaceRoot: string,
+    wavPath: string,
+    outputPath: string,
+): Promise<{ ok: true; bytes: number } | { ok: false; error: string; missing: boolean }> {
+    return new Promise((resolve) => {
+        let absoluteOutput = '';
+        let absoluteWav = '';
+        try {
+            absoluteOutput = PathUtils.resolveWritePath(outputPath, workspaceRoot);
+            absoluteWav = PathUtils.resolveReadPath(wavPath, workspaceRoot);
+        } catch (error: any) {
+            resolve({ ok: false, error: String(error?.message || error), missing: false });
+            return;
+        }
+        const args = ['-y', '-loglevel', 'error', '-i', absoluteWav, '-c:a', 'libmp3lame', '-b:a', '192k', absoluteOutput];
+        execFile('ffmpeg', args, { timeout: 120_000, windowsHide: true }, async (error, _stdout, stderr) => {
             if (error) {
                 const detail = String(stderr || '').trim().split(/\r?\n/).pop() || error.message;
                 resolve({ ok: false, error: detail, missing: (error as any)?.code === 'ENOENT' });
@@ -414,8 +491,50 @@ export class Scene3dTools {
             }
         }
 
+        // 音轨：scene.audio 有 cue/bed 时按配置合成；否则按时间轴自动推导（audio:false 关闭）。
+        // WAV 零依赖先落盘，MP4/WebM 再由 ffmpeg 混流（MP4→AAC / WebM→Opus）。
+        const audioSpec = spec.audio && typeof spec.audio === 'object' && !Array.isArray(spec.audio)
+            ? spec.audio as Scene3dAudioSpec
+            : null;
+        const hasExplicitCues = Array.isArray(audioSpec?.cues) && audioSpec!.cues!.length > 0;
+        const hasBed = Boolean(audioSpec?.bed);
+        const audioWarnings: string[] = [];
+        let audioPath = '';
+        let audioResult: Scene3dAudioRenderResult | null = null;
+        if (params?.audio !== false && audioSpec?.enabled !== false) {
+            const autoAllowed = audioSpec?.auto !== false;
+            const derivedCues = hasExplicitCues || hasBed || !autoAllowed ? 0 : deriveScene3dAudioCues(spec).length;
+            if (!hasExplicitCues && !hasBed && derivedCues === 0) {
+                // 只有 animate 预设（无轨道事件）时不出声是合理的，不必告警
+                const animated = (result.animation?.tracks ?? 0) > 0;
+                if (params?.audio === true) {
+                    audioWarnings.push('场景没有 audio 配置，时间轴也没有可推导的事件：音轨会是静音；请显式写 audio.cues');
+                } else if (animated && autoAllowed) {
+                    audioWarnings.push('场景未配置 audio：视频无音轨。加 audio.cues 或 "audio": { "auto": true } 可生成音效');
+                }
+            } else {
+                const rendered = renderScene3dAudio({
+                    audio: audioSpec,
+                    spec,
+                    duration: Math.max(0.05, to - from),
+                    offset: from,
+                    sampleRate: Number.isFinite(Number(params?.sampleRate)) ? Number(params.sampleRate) : undefined,
+                    auto: autoAllowed && !hasExplicitCues && !hasBed,
+                });
+                if (rendered.stats.silence && !hasExplicitCues && !hasBed) {
+                    audioWarnings.push('推导出的音轨为静音：时间轴没有可发声的事件');
+                } else {
+                    audioPath = `${outputDir}/animation.wav`;
+                    await writeBinaryFile(this.workspaceRoot, audioPath, rendered.wav);
+                    audioResult = rendered;
+                    audioWarnings.push(...rendered.warnings);
+                }
+            }
+        }
+
         let videoPath = '';
         let videoBytes = 0;
+        let videoHasAudio = false;
         const videoWarnings: string[] = [];
         if (wantVideo && writeFrames) {
             const candidates: Array<'mp4' | 'webm'> = requestedFormat === 'webm' ? ['webm'] : requestedFormat === 'mp4' ? ['mp4'] : ['mp4', 'webm'];
@@ -426,16 +545,21 @@ export class Scene3dTools {
                     `${outputDir}/animation.${container}`,
                     result.fps,
                     container,
+                    audioPath || undefined,
                 );
                 if (encoded.ok) {
                     videoPath = `${outputDir}/animation.${container}`;
                     videoBytes = encoded.bytes;
+                    videoHasAudio = encoded.muxedAudio;
                     break;
                 }
                 videoWarnings.push(encoded.missing
                     ? '未找到 ffmpeg，已跳过 MP4/WebM（APNG 与 PNG 序列可直接使用）'
                     : `${container.toUpperCase()} 编码失败：${encoded.error}`);
                 if (encoded.missing) break;
+            }
+            if (!videoPath && audioPath) {
+                videoWarnings.push('ffmpeg 不可用：音轨已单独输出 animation.wav，需用剪辑软件与 APNG/帧序列合成');
             }
         }
 
@@ -456,6 +580,7 @@ export class Scene3dTools {
                         to: result.to,
                         frames: result.frameCount,
                         apng: apngPath || null,
+                        audio: audioPath || null,
                         video: videoPath || null,
                         coverage: result.coverage?.mean ?? null,
                         durationMs: result.durationMs,
@@ -470,16 +595,127 @@ export class Scene3dTools {
         const lines = [
             `[3d] animation ${result.from}s → ${result.to}s @ ${result.fps}fps = ${result.frameCount} frames`,
             writeFrames ? `frames: ${outputDir}/frame-0000.png … (${formatBytes(frameBytes)})` : '',
-            apngPath ? `apng: ${apngPath} (${formatBytes(apngBytes)}, ${apngFrames.length} 帧)` : '',
-            videoPath ? `video: ${videoPath} (${formatBytes(videoBytes)})` : '',
+            apngPath ? `apng: ${apngPath} (${formatBytes(apngBytes)}, ${apngFrames.length} 帧，不含音轨)` : '',
+            audioResult ? `audio: ${audioPath} (${formatScene3dAudioStats(audioResult.stats)})` : '',
+            videoPath ? `video: ${videoPath} (${formatBytes(videoBytes)}${videoHasAudio ? '，含音轨' : ''})` : '',
             `${coverage} tracks=${result.animation?.tracks ?? 0} presets=${result.animation?.presets ?? 0} duration=${result.durationMs}ms`,
         ].filter(Boolean);
-        for (const warning of [...result.warnings, ...(apngWarning ? [apngWarning] : []), ...videoWarnings].slice(0, 4)) {
+        for (const warning of [...result.warnings, ...(apngWarning ? [apngWarning] : []), ...audioWarnings, ...videoWarnings].slice(0, 5)) {
             lines.push(`⚠ ${warning}`);
         }
         if (result.coverage && result.coverage.max < 0.005) {
             lines.push('⚠ 所有采样帧几乎为空：检查相机/位置/材质，动画可能整体在视野外');
         }
+        if (audioResult && videoPath && videoHasAudio) {
+            lines.push(`音轨已混入 ${videoPath.split('.').pop()!.toUpperCase()}（${audioResult.stats.channels}ch / ${audioResult.stats.sampleRate}Hz）`);
+        }
+        return lines.join('\n');
+    }
+
+    /** 场景 audio → WAV（可选 MP3），用于试听、剪辑与配字幕 */
+    async renderAudio(params: any) {
+        const relPath = String(params?.path ?? '').trim();
+        if (!relPath) throw new Error('render_3d_audio 需要 path 参数（.scene3d.json）');
+        if (detectScene3dFormat(relPath) !== 'scene3d') {
+            throw new Error('render_3d_audio 只支持 .scene3d.json：音效定义在场景的 audio 配置里');
+        }
+        const { validation } = await loadSceneSpec(this.workspaceRoot, relPath);
+        if (!validation.ok) throw new Error(`场景规范校验失败：\n${formatScene3dIssues(validation)}`);
+        const spec = validation.spec!;
+        const audioSpec = spec.audio && typeof spec.audio === 'object' && !Array.isArray(spec.audio)
+            ? spec.audio as Scene3dAudioSpec
+            : null;
+        const auto = params?.auto === true;
+        if (!audioSpec && !auto) {
+            throw new Error('场景没有 audio 配置：加 audio.cues（如 { "at": 1.2, "sound": "pop" }），或传 auto=true 按时间轴自动生成');
+        }
+        if (audioSpec?.enabled === false) {
+            throw new Error('audio.enabled=false：先把 enabled 改为 true 或删掉该字段');
+        }
+        const hasExplicitCues = Array.isArray(audioSpec?.cues) && audioSpec!.cues!.length > 0;
+        const hasBed = Boolean(audioSpec?.bed);
+
+        const timelineDuration = typeof spec.animation?.duration === 'number' && Number.isFinite(spec.animation.duration)
+            ? spec.animation.duration
+            : 6;
+        const from = Math.max(0, Math.min(timelineDuration, Number.isFinite(params?.from) ? Number(params.from) : 0));
+        const to = Math.max(from, Math.min(timelineDuration, Number.isFinite(params?.to) ? Number(params.to) : timelineDuration));
+        const rendered = renderScene3dAudio({
+            audio: audioSpec,
+            spec,
+            duration: Math.max(0.05, to - from),
+            offset: from,
+            sampleRate: Number.isFinite(Number(params?.sampleRate)) ? Number(params.sampleRate) : undefined,
+            auto,
+        });
+        if (rendered.stats.silence && !hasExplicitCues && !hasBed) {
+            throw new Error('音轨为静音：时间轴没有可推导的事件；请显式写 audio.cues（如 pop/whoosh/chime）');
+        }
+
+        const slug = assetIdFromPath(relPath) || 'scene';
+        const format = params?.format === 'mp3' ? 'mp3' : 'wav';
+        const requested = String(params?.output ?? `${SCENE3D_RENDERS_DIR}/${slug}/audio.${format}`).trim();
+        const extension = format === 'mp3' ? /\.mp3$/i : /\.wav$/i;
+        let outputPath = normalizeAssetPath(extension.test(requested) ? requested : `${requested}.${format}`);
+
+        let finalBytes = rendered.wav.length;
+        const warnings = [...rendered.warnings];
+        if (format === 'wav') {
+            await writeBinaryFile(this.workspaceRoot, outputPath, rendered.wav);
+        } else {
+            const wavPath = `${outputPath.replace(/\.mp3$/i, '')}.wav`;
+            await writeBinaryFile(this.workspaceRoot, wavPath, rendered.wav);
+            const encoded = await encodeAudioFile(this.workspaceRoot, wavPath, outputPath);
+            if (encoded.ok) {
+                finalBytes = encoded.bytes;
+                await fs.unlink(PathUtils.resolveWritePath(wavPath, this.workspaceRoot)).catch(() => undefined);
+            } else {
+                outputPath = wavPath;
+                finalBytes = rendered.wav.length;
+                warnings.push(encoded.missing
+                    ? '未找到 ffmpeg，已保留 WAV（无压缩，播放器/剪辑软件均可直接使用）'
+                    : `MP3 转码失败，已保留 WAV：${encoded.error}`);
+            }
+        }
+
+        if (isInsideScene3dDir(relPath) && !isScene3dTempPath(relPath)) {
+            const inspected = await inspectScene3dAsset(this.workspaceRoot, relPath).catch(() => null);
+            await upsertScene3dAsset(this.workspaceRoot, {
+                id: assetIdFromPath(relPath),
+                name: inspected?.path ? path.posix.basename(inspected.path) : path.posix.basename(relPath),
+                kind: 'scene',
+                path: relPath,
+                bytes: inspected?.bytes,
+                meta: {
+                    ...(inspected?.meta ?? {}),
+                    lastAudio: {
+                        path: outputPath,
+                        from: Number(from.toFixed(3)),
+                        to: Number(to.toFixed(3)),
+                        cues: rendered.stats.cues,
+                        peakDb: Number(rendered.stats.peakDb.toFixed(2)),
+                        derived: rendered.stats.derived,
+                    },
+                },
+            });
+        }
+
+        const previewCues = Array.isArray(audioSpec?.cues) && audioSpec!.cues!.length > 0
+            ? audioSpec!.cues!
+            : (auto ? deriveScene3dAudioCues(spec) : []);
+        const cuePreview = previewCues
+            .filter((cue) => Number.isFinite(Number(cue?.at)))
+            .slice(0, 6)
+            .map((cue) => `${Number(cue.at).toFixed(2)}s ${cue.sound}`)
+            .join(', ');
+        const lines = [
+            `[3d] audio ${outputPath} (${formatBytes(finalBytes)})`,
+            formatScene3dAudioStats(rendered.stats),
+            cuePreview ? `cues: ${cuePreview}${previewCues.length > 6 ? ' …' : ''}` : '',
+            audioSpec?.bed ? `bed: ${typeof audioSpec.bed === 'string' ? audioSpec.bed : audioSpec.bed.sound ?? 'hum'}` : '',
+        ].filter(Boolean);
+        for (const warning of warnings.slice(0, 4)) lines.push(`⚠ ${warning}`);
+        lines.push('提示：render_3d_animation 会把同一份音轨混入 MP4(AAC)/WebM(Opus)；APNG 不支持音轨。');
         return lines.join('\n');
     }
 
@@ -660,7 +896,7 @@ export class Scene3dTools {
                         name: { type: 'string', description: '场景名，生成 kebab 文件名与资产 id；建议英文/pinyin' },
                         spec: {
                             type: 'object',
-                            description: 'scene3d/v1 规范：{ schema, background?, camera?, render?, lights?, objects:[...], animation? }。objects 至少 1 个，type ∈ box|sphere|cylinder|cone|torus|torusKnot|plane|ring|capsule|text|line|bars|graph|model|group。rotation 用角度制。算法可视化用 bars(values)/graph(nodes,edges)/text 减少对象数量；animation={duration,fps,loop,tracks:[{target,property,keys,ease}]} 或对象级 animate={spin,bob,pulse}。',
+                            description: 'scene3d/v1 规范：{ schema, background?, camera?, render?, lights?, objects:[...], animation?, audio? }。objects 至少 1 个，type ∈ box|sphere|cylinder|cone|torus|torusKnot|plane|ring|capsule|text|line|bars|graph|model|group。rotation 用角度制。算法可视化用 bars(values)/graph(nodes,edges)/text 减少对象数量；animation={duration,fps,loop,tracks:[{target,property,keys,ease}]} 或对象级 animate={spin,bob,pulse}；audio={auto,master,bed,cues:[{at,sound,gain,pan,pitch}]}，sound ∈ click|tick|pop|beep|boop|whoosh|swoosh|chime|success|error|impact|riser|tone。',
                         },
                         description: { type: 'string', description: '一句话描述，写入 manifest' },
                         tags: { type: 'array', items: { type: 'string' }, description: '检索标签，最多 10 个' },
@@ -689,7 +925,7 @@ export class Scene3dTools {
             },
             {
                 name: 'render_3d_animation',
-                description: '把场景的动画导出为动画：逐帧 PNG（确定性，每帧由 setTime 计算）+ APNG（零依赖、浏览器可直接播放），装了 ffmpeg 还会合成 MP4/WebM。有 animation 时间轴或用对象级 animate 预设均可；返回帧数、覆盖率区间与体积，用于交付算法演示、流程讲解等动画。',
+                description: '把场景的动画导出为动画：逐帧 PNG（确定性，每帧由 setTime 计算）+ APNG（零依赖、浏览器可直接播放），装了 ffmpeg 还会合成带音轨的 MP4/WebM。音轨来自 scene.audio（显式 cues/bed），缺省时按时间轴自动推导；MP4 混 AAC、WebM 混 Opus，同时保留 animation.wav。返回帧数、覆盖率区间、音轨峰值/RMS 与体积。',
                 parameters: {
                     type: 'object',
                     properties: {
@@ -700,10 +936,29 @@ export class Scene3dTools {
                         from: { type: 'number', description: '起始秒，默认 0' },
                         to: { type: 'number', description: '结束秒，默认 animation.duration（最长 60s）' },
                         frames: { type: 'boolean', description: '是否导出 PNG 序列，默认 true' },
-                        apng: { type: 'boolean', description: '是否封装 APNG，默认 true（零依赖，可无限循环播放）' },
+                        apng: { type: 'boolean', description: '是否封装 APNG，默认 true（零依赖，可无限循环播放；APNG 不带音轨）' },
                         video: { type: 'boolean', description: '是否尝试 MP4/WebM，默认 true（需要本机 ffmpeg，缺失时跳过）' },
+                        audio: { type: 'boolean', description: '是否生成音轨，默认 true：有 scene.audio 用配置，否则按时间轴自动推导；false 导出无声视频' },
+                        sampleRate: { type: 'number', description: '音轨采样率，默认取 audio.sampleRate（44100），范围 8000-96000' },
                         format: { type: 'string', enum: ['auto', 'mp4', 'webm', 'apng'], description: '视频容器偏好，默认 auto（先 mp4 再 webm）' },
                         output: { type: 'string', description: '输出目录，默认 .3d/renders/<slug>/' },
+                    },
+                    required: ['path'],
+                },
+            },
+            {
+                name: 'render_3d_audio',
+                description: '把场景 audio 配置（cue 音效 + bed 背景音）单独渲染成音轨：默认 WAV（纯 TS 合成、零依赖、可复现），format=mp3 用本机 ffmpeg 转码。返回时长、cue 数、峰值/RMS 与削波数，用于先试听、配字幕或与外录画面合成；APNG 不能带音轨。',
+                parameters: {
+                    type: 'object',
+                    properties: {
+                        path: { type: 'string', description: '工作区相对路径（.scene3d.json）' },
+                        output: { type: 'string', description: '输出路径，默认 .3d/renders/<slug>/audio.wav' },
+                        format: { type: 'string', enum: ['wav', 'mp3'], description: '输出格式，默认 wav；mp3 需要 ffmpeg，缺失时保留 WAV' },
+                        from: { type: 'number', description: '起始秒，默认 0' },
+                        to: { type: 'number', description: '结束秒，默认 animation.duration' },
+                        auto: { type: 'boolean', description: '无 audio.cues 时按时间轴自动生成音效，默认 false' },
+                        sampleRate: { type: 'number', description: '采样率，默认取 audio.sampleRate（44100）' },
                     },
                     required: ['path'],
                 },

@@ -825,6 +825,7 @@ export class AgentService extends EventEmitter {
                         case 'create_3d_scene': return await tools.createScene(params);
                         case 'render_3d_preview': return await tools.renderPreview(params);
                         case 'render_3d_animation': return await tools.renderAnimation(params);
+                        case 'render_3d_audio': return await tools.renderAudio(params);
                         case 'inspect_3d_asset': return await tools.inspectAsset(params);
                         case 'check_3d_asset': return await tools.checkAsset(params);
                         case 'list_3d_assets': return await tools.listAssets(params);

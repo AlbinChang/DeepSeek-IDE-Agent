@@ -203,4 +203,83 @@ describe('scene3d 规范校验', () => {
         expect(badFps.ok).toBe(false);
         expect(badFps.errors.some((issue) => issue.path === 'animation.fps')).toBe(true);
     });
+
+    it('接受合法的 audio 配置并写入 summary', () => {
+        const result = validateScene3dSpec({
+            objects: [{ type: 'bars', name: 'arr', values: [3, 1, 2] }],
+            animation: {
+                duration: 4,
+                tracks: [{ target: 'arr[1]', property: 'position.x', keys: [[0, 0], [2, 2.5]] }],
+            },
+            audio: {
+                master: 0.8,
+                sampleRate: 48000,
+                bed: 'hum',
+                cues: [
+                    { at: 0.5, sound: 'pop', gain: 0.8, pan: -0.3 },
+                    { at: 2, sound: 'tone', wave: 'saw', freq: 220, toFreq: 660, duration: 0.4 },
+                ],
+            },
+        });
+
+        expect(result.errors).toEqual([]);
+        expect(result.ok).toBe(true);
+        expect(result.audio).toMatchObject({ cues: 2, auto: false, bed: 'hum' });
+        expect(result.summary).toContain('audio=2cues bed=hum');
+    });
+
+    it('audio 校验音效名、取值范围与 tone 必填项', () => {
+        const result = validateScene3dSpec({
+            objects: [{ type: 'box' }],
+            audio: {
+                master: 5,
+                sampleRate: 4000,
+                bed: { sound: 'wind' },
+                cues: [
+                    { at: 0.2, sound: 'explosion' },
+                    { at: -1, sound: 'pop', pan: 3, pitch: 0 },
+                    { at: 0.5, sound: 'tone' },
+                    { at: 0.9, sound: 'pop', freq: 440 },
+                ],
+            },
+        });
+
+        expect(result.ok).toBe(false);
+        const paths = result.errors.map((issue) => issue.path);
+        expect(paths).toContain('audio.master');
+        expect(paths).toContain('audio.sampleRate');
+        expect(paths).toContain('audio.bed.sound');
+        expect(paths).toContain('audio.cues[0].sound');
+        expect(paths).toContain('audio.cues[1].at');
+        expect(paths).toContain('audio.cues[1].pan');
+        expect(paths).toContain('audio.cues[1].pitch');
+        expect(paths).toContain('audio.cues[2].freq');
+        expect(result.warnings.some((issue) => issue.message.includes('只在 sound="tone"'))).toBe(true);
+    });
+
+    it('audio cue 超出时间轴与空 cues 给出告警', () => {
+        const late = validateScene3dSpec({
+            objects: [{ type: 'box' }],
+            animation: { duration: 2, tracks: [] },
+            audio: { cues: [{ at: 3, sound: 'chime' }] },
+        });
+        const empty = validateScene3dSpec({
+            objects: [{ type: 'box' }],
+            audio: { cues: [] },
+        });
+
+        expect(late.ok).toBe(true);
+        expect(late.warnings.some((issue) => issue.path === 'audio.cues[0].at')).toBe(true);
+        expect(empty.warnings.some((issue) => issue.path === 'audio.cues')).toBe(true);
+    });
+
+    it('拒绝超出 cue 上限的 audio 配置', () => {
+        const result = validateScene3dSpec({
+            objects: [{ type: 'box' }],
+            audio: { cues: Array.from({ length: 257 }, (_, index) => ({ at: index * 0.01, sound: 'tick' })) },
+        });
+
+        expect(result.ok).toBe(false);
+        expect(result.errors.some((issue) => issue.path === 'audio.cues')).toBe(true);
+    });
 });

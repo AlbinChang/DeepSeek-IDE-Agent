@@ -1,6 +1,6 @@
 ---
 name: 3d-asset
-description: 3D 场景、算法可视化动画与资产全流程：scene3d 场景 JSON、bars/graph/text 数据基元、keyframe 时间轴、glb/gltf 模型、Three.js 预览与无头渲染、逐帧动画导出（PNG/APNG/MP4）、.3d 资产治理、Blender 导出规范。
+description: 3D 场景、算法可视化动画与资产全流程：scene3d 场景 JSON、bars/graph/text 数据基元、keyframe 时间轴、音效 cue 与音频导出（WAV/MP3，MP4/WebM 带 AAC/Opus 音轨）、glb/gltf 模型、Three.js 预览与无头渲染、逐帧动画导出（PNG/APNG/MP4）、.3d 资产治理、Blender 导出规范。
 triggers:
   - 3d
   - three.js
@@ -27,6 +27,13 @@ triggers:
   - 排序动画
   - 数据结构可视化
   - apng
+  - 音效
+  - 音频
+  - 配乐
+  - 音轨
+  - sfx
+  - webm
+  - 视频导出
 ---
 
 # 3D 场景与资产规范
@@ -36,10 +43,11 @@ triggers:
 | 需求 | 方案 | 理由 |
 | --- | --- | --- |
 | 网页 3D 展示、产品旋转、交互 H5、营销页 | `scene3d/v1` 场景 + 本 IDE 预览 / Three.js | 声明式 JSON 可 diff、秒级迭代、零构建 |
-| **算法/数据结构可视化动画**（排序、图遍历、树、DP 表） | `bars`/`graph`/`text` 基元 + `animation` 时间轴 + `render_3d_animation` | 数据驱动、帧可复现、一次导出 APNG/MP4 |
+| **算法/数据结构可视化动画**（排序、图遍历、树、DP 表） | `bars`/`graph`/`text` 基元 + `animation` 时间轴 + `audio` 音效 + `render_3d_animation` | 数据驱动、帧可复现、一次导出带音轨的 MP4/WebM |
 | 需要真实建模、雕刻、绑定、动画、物理仿真、影视级渲染 | Blender 产出 `.glb` → `.3d/models/` | Three.js 不适合做资产生产管线 |
 | 扁平图表、流程图、图标 | SVG（`read_skill("svg-diagram")`） | 2D 需求不要上 3D |
 | 只差一张静态主图 | `render_3d_preview` 出 PNG | 不必引入完整 3D 前端 |
+| 只差配乐/音效 | 场景 `audio` + `render_3d_audio` 出 WAV/MP3 | 不用渲染画面，秒级出音轨 |
 
 3D 只在"空间感/材质/视角"能带来信息增量时使用；纯数据展示优先 2D。**但"过程演示"（排序、搜索、遍历）用 3D 时间轴比 2D 录屏更省事**：场景是 JSON，帧是确定的。
 
@@ -158,6 +166,43 @@ triggers:
 
 **确定性**：同一 `t` 永远渲染出同一帧（运行时按 `setTime(t)` 计算所有轨道），所以 IDE 里看到的和导出的逐帧 PNG 完全一致。
 
+### 3.3 音效（audio）
+
+3D 动画默认**带音轨**：`render_3d_animation` 有 `audio` 配置就用配置，没有就按时间轴自动推导；`audio:false` 或 `"audio": { "enabled": false }` 才导出无声。音效是场景 JSON 的一部分，可 diff、可校验、可复现。
+
+```json
+"audio": {
+  "master": 0.8,
+  "auto": false,
+  "bed": { "sound": "hum", "gain": 0.05 },
+  "cues": [
+    { "at": 0.4, "sound": "pop", "gain": 0.8, "pan": -0.3 },
+    { "at": 1.2, "sound": "whoosh", "gain": 0.6, "duration": 0.6 },
+    { "at": 2.4, "sound": "success", "pitch": 1.1 }
+  ]
+}
+```
+
+| 音效 | 听感 | 典型用法 |
+| --- | --- | --- |
+| `click` / `tick` | 短促点击/刻度 | 文字切换、指针落点 |
+| `pop` | 气泡上浮 | 颜色变化、元素出现 |
+| `beep` / `boop` | 提示音 | 状态提示、按钮 |
+| `whoosh` / `swoosh` | 扫风 | 位移、转场、镜头切换 |
+| `chime` | 铃音余韵 | 关键节点、结果呈现 |
+| `success` | 上行三音 | 排序完成、测试通过 |
+| `error` | 下行两音 | 失败、非法输入 |
+| `impact` | 低频重击 | 强调、碰撞 |
+| `riser` | 渐强上扬 | 开场、揭晓前 |
+| `bed: hum/pad/noise` | 持续底噪/和弦/环境声 | 压住空场，`gain ≤ 0.08` |
+
+- cue 字段：`at`（场景时间轴绝对秒，必填）`sound`（必填）`gain`(0–2) `pan`(-1…1) `pitch`(0.1–8) `duration`(0.01–10，覆盖预设时长)。
+- 自定义音色：`{ "at": 1, "sound": "tone", "wave": "saw", "freq": 220, "toFreq": 880, "duration": 0.4, "noise": 0.1, "filter": { "type": "lowpass", "freq": 1200, "toFreq": 400 } }`。
+- `auto: true`（cues 为空时生效）：文字轨 `tick`、颜色/自发光 `pop`、透明度 `tick`、位移/旋转/缩放落点 `whoosh`；最多 64 个、最小间隔 80ms。
+- `master` 总音量、`sampleRate` 默认 44100、`normalize` 峰值归一到 -1dBFS。
+- **节奏原则**：一步一声，不要每个关键帧都响；同屏同时发声 ≤2 个；背景 `bed` 只在需要压空场时加；整段峰值控制在 -6…-1dBFS（工具返回 `peak/rms/clip`，`clip>0` 必须调低）。
+- APNG 不带音轨；要有声交付就用 MP4/WebM。`render_3d_audio` 可单独出 WAV/MP3 先试听。
+
 ## 4. 工具调用顺序
 
 **从零做场景**
@@ -174,9 +219,11 @@ triggers:
 2. `create_3d_scene` 先写**静态基线 + 少量关键帧**，看 `coverage` 和构图
 3. `render_3d_preview path=… time=0` / `time=<中间时刻>`：分别定格首帧和中段，确认两帧画面确实不同（动画生效）
 4. 逐步补 `tracks`：状态切换用 `ease:"step"`，位移用 `inOut`；步骤文案走 `text` 轨道的字符串关键帧
-5. `render_3d_animation path=… width=960 height=540`：导出 PNG 序列 + APNG（有 ffmpeg 还会出 MP4）
-6. 读返回的 `coverage min/mean/max`：`max < 0.5%` 说明整段都空；`min` 突然变 0 说明中途主体跑出视野
-7. 改完覆盖同一场景文件，重新导出到同一目录（同名覆盖）
+5. 配 `audio`：关键的步骤切换/交换/完成各放一个 cue（`tick`/`pop`/`whoosh`/`success`），时间点与关键帧对齐；需要省事就写 `"audio": { "auto": true }` 让工具按时间轴推导
+6. `render_3d_audio path=…`：先单独出 WAV 检查 `cues / peak / rms / clip`（不渲染画面，秒级）；`clip>0` 调低 `gain/master`
+7. `render_3d_animation path=… width=960 height=540`：导出 PNG 序列 + APNG + 带音轨的 MP4/WebM（返回 `audio:` 行与 `含音轨`）
+8. 读返回的 `coverage min/mean/max`：`max < 0.5%` 说明整段都空；`min` 突然变 0 说明中途主体跑出视野
+9. 改完覆盖同一场景文件，重新导出到同一目录（同名覆盖）
 
 **导入 Blender 模型**
 
@@ -243,8 +290,9 @@ triggers:
 3. 交付时给出：场景文件路径、预览图路径、模型来源与许可、三角面/尺寸数据。
 4. 清理：删除 `.3d/.temp/` 中间稿；`renders/` 只保留最终版；`list_3d_assets` 不应有 `missing`。
 5. 需要网页直接嵌入时，产物是 `.glb` + 场景 JSON；Three.js 侧只负责加载与交互，不再"用代码复原"材质。
-6. 交互动画交付：`.3d/renders/<slug>/animation.apng`（浏览器直接播放、可循环）+ PNG 序列；装了 ffmpeg 时同目录还有 `animation.mp4`。
-7. 交付时应说明：时长、帧率、帧数、`coverage` 区间，以及"哪些帧在演示哪一步"。
+6. 交互动画交付：`.3d/renders/<slug>/animation.apng`（浏览器直接播放、可循环）+ PNG 序列；有声交付用同目录 `animation.mp4`/`animation.webm`（含 AAC/Opus 音轨），并可单独给 `animation.wav`。
+7. 交付时应说明：时长、帧率、帧数、`coverage` 区间、音轨 cue 数与峰值，以及"哪些帧在演示哪一步、哪一声对应哪一步"。
+8. 视频没有音轨时：先看返回值是否有 `⚠ 场景未配置 audio`；补 `audio.cues` 或 `"audio": { "auto": true }` 后重导出，不要用无声 WebM 交付动画。
 
 ## 10. 高频错误
 
@@ -264,12 +312,18 @@ triggers:
 | 一个 `bars` 塞 200 个值 | 柱宽过细、标签重叠、跑不动 | 拆步骤/分页，≤24 根一屏 |
 | 主体在动画中途跑出画面 | `coverage min` 掉到 0 | 用 `mode: "offset"` 小位移，或把相机拉远 |
 | 用 `animate.spin` 转整个数据主体 | 数值看不清 | 只给装饰物加动效 |
+| 导出的 WebM 没有音轨 | 播放器静音、演示缺反馈 | 场景加 `audio.cues`（或 `"audio": { "auto": true }`）；重导出后确认返回值有 `audio:` 与 `含音轨` |
+| `clip>0`（返回值削波） | 爆音、破音 | 调低 `audio.master`/`cue.gain`，或 `"normalize": true` |
+| cue 时间超过 `animation.duration` | 导出时听不到 | `at ≤ duration`；`check_3d_asset` 会告警 |
+| 每个关键帧都放音效 | 嘈杂、盖过讲解 | 一步一声；同屏同时 ≤2 个；位移只给落点 |
+| 期望 APNG 有声音 | APNG 容器不支持音轨 | 用 MP4/WebM，或单独交付 WAV |
+| `bed` 音量过大 | 整段底噪 | `bed.gain ≤ 0.08` |
 
 ## 11. 编译检查覆盖范围
 
 `check_3d_asset` 不渲染，纯静态检查，秒级返回：
 
-- **scene3d**：规范字段、引用存在性/越界、贴图头信息、零灯光、相机重合/在物体内部、模型三角面与尺寸、总三角面预算。
+- **scene3d**：规范字段、引用存在性/越界、贴图头信息、零灯光、相机重合/在物体内部、模型三角面与尺寸、总三角面预算、audio 音效名/范围/tone 必填项/cue 上限/超时长告警。
 - **glTF / GLB**：容器长度/chunk 对齐、buffer 声明与实际、bufferView/accessor 越界、索引越界与退化三角形、POSITION min/max 与实际顶点一致、法线单位化、节点环与多父节点、材质/纹理/采样器引用、动画关键帧数量与时间递增、蒙皮 IBM 数量、压缩扩展告警。
 - **OBJ**：面索引越界/0 索引、NaN 顶点、重复索引退化面、法线单位化、`mtllib` 存在性。
 - **STL**：二进制长度、NaN/零面积面、法线绕序一致性。

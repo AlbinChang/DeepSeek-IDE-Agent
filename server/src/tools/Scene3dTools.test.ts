@@ -140,6 +140,170 @@ describe('3D 工具集', () => {
         await expect(tools.checkAsset({})).rejects.toThrow(/path|content/);
     });
 
+    it('render_3d_audio 输出可播放 WAV 并回填 manifest', async () => {
+        await tools.createScene({
+            name: 'audio-demo',
+            render: false,
+            spec: {
+                objects: [{ type: 'box', name: 'cube' }],
+                animation: {
+                    duration: 2,
+                    tracks: [{ target: 'cube', property: 'position.x', keys: [[0, -1], [2, 1]] }],
+                },
+                audio: {
+                    cues: [
+                        { at: 0.4, sound: 'pop' },
+                        { at: 1.2, sound: 'chime', pan: 0.4 },
+                    ],
+                },
+            },
+        });
+
+        const result = await tools.renderAudio({ path: '.3d/scenes/audio-demo.scene3d.json' });
+
+        expect(result).toContain('.3d/renders/audio-demo/audio.wav');
+        expect(result).toContain('cues=2');
+        expect(result).toContain('peak=');
+        const wav = await readFile(path.join(workspaceRoot, '.3d', 'renders', 'audio-demo', 'audio.wav'));
+        expect(wav.toString('ascii', 0, 4)).toBe('RIFF');
+        expect(wav.toString('ascii', 8, 12)).toBe('WAVE');
+        expect(wav.readUInt16LE(22)).toBe(2);
+        expect(wav.length).toBeGreaterThan(44 + 44100);
+
+        const manifest = await readScene3dManifest(workspaceRoot);
+        const entry = manifest.assets.find((asset) => asset.path === '.3d/scenes/audio-demo.scene3d.json');
+        expect(String(entry?.meta?.lastAudio?.path ?? '')).toContain('audio.wav');
+        expect(entry?.meta?.lastAudio?.cues).toBe(2);
+    });
+
+    it('render_3d_audio 无 audio 配置时要求 cues 或 auto', async () => {
+        await tools.createScene({
+            name: 'no-audio',
+            render: false,
+            spec: { objects: [{ type: 'box' }] },
+        });
+
+        await expect(tools.renderAudio({ path: '.3d/scenes/no-audio.scene3d.json' }))
+            .rejects.toThrow(/audio|auto/);
+        await expect(tools.renderAudio({ path: '.3d/scenes/no-audio.scene3d.json', auto: true }))
+            .rejects.toThrow(/静音/);
+        await expect(tools.renderAudio({ path: '.3d/models/x.glb' }))
+            .rejects.toThrow(/scene3d\.json/);
+        await expect(tools.renderAudio({}))
+            .rejects.toThrow(/path/);
+    });
+
+    it('render_3d_audio auto 模式按时间轴推导音效', async () => {
+        await tools.createScene({
+            name: 'auto-audio',
+            render: false,
+            spec: {
+                objects: [
+                    { type: 'bars', name: 'arr', values: [3, 1, 2] },
+                    { type: 'text', name: 'caption', text: 'Step 1' },
+                ],
+                animation: {
+                    duration: 2,
+                    tracks: [
+                        { target: 'caption', property: 'text', keys: [[0, 'Step 1'], [1, 'Step 2']] },
+                        { target: 'arr[0]', property: 'color', keys: [[0, '#3b82f6'], [0.5, '#f59e0b']] },
+                    ],
+                },
+            },
+        });
+
+        const result = await tools.renderAudio({ path: '.3d/scenes/auto-audio.scene3d.json', auto: true });
+
+        expect(result).toContain('cues=2(auto)');
+        expect(result).toContain('自动推导');
+    });
+
+    it.skipIf(!RUN_RENDER)('render_3d_animation 混入音轨并输出 WAV', async () => {
+        await tools.createScene({
+            name: 'sound-demo',
+            render: false,
+            spec: {
+                background: '#0b0d12',
+                render: { grid: false, environment: 'none' },
+                lights: [{ type: 'ambient', intensity: 3 }],
+                objects: [{ type: 'box', name: 'mover', size: [1, 1, 1], position: [0, 1, 0] }],
+                animation: {
+                    duration: 1.2,
+                    fps: 10,
+                    tracks: [{ target: 'mover', property: 'position.x', keys: [[0, -1.5], [1.2, 1.5]] }],
+                },
+                audio: {
+                    cues: [
+                        { at: 0.2, sound: 'pop', gain: 0.8 },
+                        { at: 0.9, sound: 'success', gain: 0.7 },
+                    ],
+                },
+            },
+        });
+
+        const result = await tools.renderAnimation({
+            path: '.3d/scenes/sound-demo.scene3d.json',
+            width: 200,
+            height: 140,
+            fps: 5,
+            apng: false,
+            format: 'webm',
+        });
+
+        expect(result).toContain('audio:');
+        expect(result).toContain('cues=2');
+        const wav = await readFile(path.join(workspaceRoot, '.3d', 'renders', 'sound-demo', 'animation.wav'));
+        expect(wav.toString('ascii', 0, 4)).toBe('RIFF');
+
+        if (result.includes('animation.webm')) {
+            expect(result).toContain('含音轨');
+            const webm = await readFile(path.join(workspaceRoot, '.3d', 'renders', 'sound-demo', 'animation.webm'));
+            // Opus 轨道在 WebM 中以 OpusHead 标识；没有音轨时不会出现
+            expect(webm.includes(Buffer.from('OpusHead'))).toBe(true);
+        } else {
+            expect(result).toMatch(/ffmpeg/);
+        }
+
+        const manifest = await readScene3dManifest(workspaceRoot);
+        const entry = manifest.assets.find((asset) => asset.path === '.3d/scenes/sound-demo.scene3d.json');
+        expect(String(entry?.meta?.lastAnimation?.audio ?? '')).toContain('animation.wav');
+    }, 180_000);
+
+    it('create_3d_scene 对非法 audio 配置抛错并指出字段路径', async () => {
+        await expect(tools.createScene({
+            name: 'bad-audio',
+            render: false,
+            spec: {
+                objects: [{ type: 'box' }],
+                audio: { cues: [{ at: 0.5, sound: 'explosion' }] },
+            },
+        })).rejects.toThrow(/audio\.cues\[0\]\.sound/);
+    });
+
+    it('render_3d_audio format=mp3 无 ffmpeg 时回退 WAV', async () => {
+        await tools.createScene({
+            name: 'mp3-demo',
+            render: false,
+            spec: {
+                objects: [{ type: 'box' }],
+                animation: { duration: 1, tracks: [{ target: 'box', property: 'position.x', keys: [[0, 0], [1, 1]] }] },
+                audio: { cues: [{ at: 0.2, sound: 'beep' }] },
+            },
+        });
+
+        const result = await tools.renderAudio({ path: '.3d/scenes/mp3-demo.scene3d.json', format: 'mp3' });
+
+        expect(result).toMatch(/audio\.(mp3|wav)/);
+        if (result.includes('audio.mp3')) {
+            const mp3 = await readFile(path.join(workspaceRoot, '.3d', 'renders', 'mp3-demo', 'audio.mp3'));
+            const isId3 = mp3.toString('ascii', 0, 3) === 'ID3';
+            const isFrameSync = mp3[0] === 0xff && (mp3[1] & 0xe0) === 0xe0;
+            expect(isId3 || isFrameSync).toBe(true);
+        } else {
+            expect(result).toContain('已保留 WAV');
+        }
+    });
+
     it('缺失参数时抛出可操作的错误', async () => {
         await expect(tools.createScene({ name: 'x' })).rejects.toThrow(/spec/);
         await expect(tools.renderPreview({})).rejects.toThrow(/path/);

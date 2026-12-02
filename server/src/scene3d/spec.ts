@@ -6,6 +6,14 @@
  * 校验输出带路径（objects[2].rotation[0]）与修复建议，便于模型一次改对。
  */
 
+import {
+    SCENE3D_AUDIO_BEDS,
+    SCENE3D_AUDIO_FILTERS,
+    SCENE3D_AUDIO_SOUNDS,
+    SCENE3D_AUDIO_WAVES,
+    SCENE3D_MAX_AUDIO_CUES,
+} from './audio.js';
+
 export const SCENE3D_SCHEMA = 'scene3d/v1';
 export const SCENE3D_MAX_OBJECTS = 400;
 export const SCENE3D_MAX_LIGHTS = 16;
@@ -54,6 +62,11 @@ export interface Scene3dValidation {
         tracks: number;
         presets: number;
     } | null;
+    audio?: {
+        cues: number;
+        auto: boolean;
+        bed: string | null;
+    } | null;
 }
 
 const OBJECT_KEYS = new Set([
@@ -81,8 +94,17 @@ const LIGHT_KEYS = new Set([
 ]);
 
 const TOP_LEVEL_KEYS = new Set([
-    'schema', 'name', 'description', 'background', 'camera', 'render', 'lights', 'objects', 'animation',
+    'schema', 'name', 'description', 'background', 'camera', 'render', 'lights', 'objects', 'animation', 'audio',
 ]);
+
+const AUDIO_KEYS = new Set(['enabled', 'master', 'sampleRate', 'normalize', 'auto', 'bed', 'cues']);
+const AUDIO_CUE_KEYS = new Set([
+    'at', 'sound', 'gain', 'pan', 'pitch', 'duration',
+    'wave', 'freq', 'toFreq', 'attack', 'decay', 'release', 'noise', 'filter',
+]);
+const AUDIO_FILTER_KEYS = new Set(['type', 'freq', 'toFreq', 'q']);
+/** 仅 sound="tone" 生效的字段；写在预设音效上只告警 */
+const AUDIO_TONE_KEYS = ['wave', 'freq', 'toFreq', 'attack', 'decay', 'release', 'noise', 'filter'];
 
 const POSITIVE_FIELDS = ['radius', 'radiusTop', 'radiusBottom', 'height', 'width', 'innerRadius', 'outerRadius', 'tube', 'length'];
 const INTEGER_FIELDS = ['widthSegments', 'heightSegments', 'radialSegments', 'tubularSegments', 'thetaSegments', 'capSegments'];
@@ -658,6 +680,127 @@ function validateAnimation(
     };
 }
 
+function validateAudio(
+    errors: Scene3dIssue[],
+    warnings: Scene3dIssue[],
+    audio: unknown,
+    timelineDuration: number,
+): Scene3dValidation['audio'] {
+    if (audio === undefined) return null;
+    if (!isRecord(audio)) {
+        pushIssue(errors, 'error', 'audio', '应为对象', '如 { "cues": [{ "at": 0.5, "sound": "pop" }] }');
+        return null;
+    }
+    for (const key of Object.keys(audio)) {
+        if (!AUDIO_KEYS.has(key)) pushIssue(warnings, 'warning', `audio.${key}`, '未知字段（合成时会被忽略）');
+    }
+    if (audio.enabled !== undefined && typeof audio.enabled !== 'boolean') {
+        pushIssue(errors, 'error', 'audio.enabled', '应为布尔值');
+    }
+    checkNumber(errors, 'audio.master', audio.master, { min: 0, max: 2, optional: true });
+    checkNumber(errors, 'audio.sampleRate', audio.sampleRate, { min: 8000, max: 96000, integer: true, optional: true });
+    for (const flag of ['normalize', 'auto']) {
+        if (audio[flag] !== undefined && typeof audio[flag] !== 'boolean') {
+            pushIssue(errors, 'error', `audio.${flag}`, '应为布尔值');
+        }
+    }
+
+    let bed: string | null = null;
+    if (audio.bed !== undefined && audio.bed !== null) {
+        if (typeof audio.bed === 'string') {
+            if ((SCENE3D_AUDIO_BEDS as readonly string[]).includes(audio.bed)) {
+                bed = audio.bed;
+            } else {
+                pushIssue(errors, 'error', 'audio.bed', `应为 ${SCENE3D_AUDIO_BEDS.join(' | ')}`, '可写 "bed": "hum" 或 { "sound": "hum", "gain": 0.05 }');
+            }
+        } else if (isRecord(audio.bed)) {
+            const sound = audio.bed.sound;
+            if (sound !== undefined && !(SCENE3D_AUDIO_BEDS as readonly string[]).includes(String(sound))) {
+                pushIssue(errors, 'error', 'audio.bed.sound', `应为 ${SCENE3D_AUDIO_BEDS.join(' | ')}`);
+            } else {
+                bed = String(sound ?? 'hum');
+            }
+            checkNumber(errors, 'audio.bed.gain', audio.bed.gain, { min: 0, max: 1, optional: true });
+        } else {
+            pushIssue(errors, 'error', 'audio.bed', '应为字符串或对象');
+        }
+    }
+
+    let cueCount = 0;
+    if (audio.cues !== undefined && !Array.isArray(audio.cues)) {
+        pushIssue(errors, 'error', 'audio.cues', '应为数组');
+    } else if (Array.isArray(audio.cues)) {
+        if (audio.cues.length > SCENE3D_MAX_AUDIO_CUES) {
+            pushIssue(errors, 'error', 'audio.cues', `最多 ${SCENE3D_MAX_AUDIO_CUES} 个 cue（超出请合并或拆分场景）`);
+        }
+        audio.cues.slice(0, SCENE3D_MAX_AUDIO_CUES).forEach((cue: unknown, index: number) => {
+            const cuePath = `audio.cues[${index}]`;
+            if (!isRecord(cue)) {
+                pushIssue(errors, 'error', cuePath, '应为对象', '如 { "at": 1.2, "sound": "pop" }');
+                return;
+            }
+            for (const key of Object.keys(cue)) {
+                if (!AUDIO_CUE_KEYS.has(key)) pushIssue(warnings, 'warning', `${cuePath}.${key}`, '未知字段（合成时会被忽略）');
+            }
+            checkNumber(errors, `${cuePath}.at`, cue.at, { min: 0, max: SCENE3D_MAX_DURATION });
+            const sound = typeof cue.sound === 'string' ? cue.sound.trim() : '';
+            if (!sound) {
+                pushIssue(errors, 'error', `${cuePath}.sound`, `需要音效名（${SCENE3D_AUDIO_SOUNDS.join(' | ')}）`);
+            } else if (!(SCENE3D_AUDIO_SOUNDS as readonly string[]).includes(sound)) {
+                pushIssue(errors, 'error', `${cuePath}.sound`, `应为 ${SCENE3D_AUDIO_SOUNDS.join(' | ')}`, '自定义音色用 sound="tone" + freq/wave');
+            }
+            checkNumber(errors, `${cuePath}.gain`, cue.gain, { min: 0, max: 2, optional: true });
+            checkNumber(errors, `${cuePath}.pan`, cue.pan, { min: -1, max: 1, optional: true });
+            checkNumber(errors, `${cuePath}.pitch`, cue.pitch, { min: 0.1, max: 8, optional: true });
+            checkNumber(errors, `${cuePath}.duration`, cue.duration, { min: 0.01, max: 10, optional: true });
+            if (cue.wave !== undefined && !(SCENE3D_AUDIO_WAVES as readonly string[]).includes(String(cue.wave))) {
+                pushIssue(errors, 'error', `${cuePath}.wave`, `应为 ${SCENE3D_AUDIO_WAVES.join(' | ')}`);
+            }
+            checkNumber(errors, `${cuePath}.freq`, cue.freq, { min: 20, max: 20000, optional: true });
+            checkNumber(errors, `${cuePath}.toFreq`, cue.toFreq, { min: 20, max: 20000, optional: true });
+            for (const field of ['attack', 'decay', 'release']) {
+                checkNumber(errors, `${cuePath}.${field}`, cue[field], { min: 0, max: 10, optional: true });
+            }
+            checkNumber(errors, `${cuePath}.noise`, cue.noise, { min: 0, max: 1, optional: true });
+            if (cue.filter !== undefined) {
+                if (!isRecord(cue.filter)) {
+                    pushIssue(errors, 'error', `${cuePath}.filter`, '应为对象');
+                } else {
+                    for (const key of Object.keys(cue.filter)) {
+                        if (!AUDIO_FILTER_KEYS.has(key)) {
+                            pushIssue(warnings, 'warning', `${cuePath}.filter.${key}`, '未知字段（合成时会被忽略）');
+                        }
+                    }
+                    if (cue.filter.type !== undefined && !(SCENE3D_AUDIO_FILTERS as readonly string[]).includes(String(cue.filter.type))) {
+                        pushIssue(errors, 'error', `${cuePath}.filter.type`, `应为 ${SCENE3D_AUDIO_FILTERS.join(' | ')}`);
+                    }
+                    checkNumber(errors, `${cuePath}.filter.freq`, cue.filter.freq, { min: 20, max: 20000, optional: true });
+                    checkNumber(errors, `${cuePath}.filter.toFreq`, cue.filter.toFreq, { min: 20, max: 20000, optional: true });
+                    checkNumber(errors, `${cuePath}.filter.q`, cue.filter.q, { min: 0.2, max: 12, optional: true });
+                }
+            }
+            if (sound === 'tone' && cue.freq === undefined && cue.toFreq === undefined) {
+                pushIssue(errors, 'error', `${cuePath}.freq`, 'sound="tone" 需要 freq（或 toFreq）');
+            }
+            if (sound && sound !== 'tone') {
+                const ignored = AUDIO_TONE_KEYS.filter((key) => cue[key] !== undefined);
+                if (ignored.length > 0) {
+                    pushIssue(warnings, 'warning', cuePath, `${ignored.join('/')} 只在 sound="tone" 时生效，预设音效会忽略`);
+                }
+            }
+            if (timelineDuration > 0 && isFiniteNumber(cue.at) && cue.at > timelineDuration + 1e-6) {
+                pushIssue(warnings, 'warning', `${cuePath}.at`, `${cue.at}s 超出 animation.duration ${timelineDuration}s，整段导出时听不到`, '缩短时间或增大 duration');
+            }
+            cueCount += 1;
+        });
+    }
+
+    if (cueCount === 0 && audio.auto !== true && audio.enabled !== false && !bed) {
+        pushIssue(warnings, 'warning', 'audio.cues', '没有 cue 且未开启 auto：导出音轨是静音', '加 cues，或设 "auto": true 按时间轴自动生成');
+    }
+    return { cues: cueCount, auto: audio.auto === true, bed };
+}
+
 function countMotionPresets(objects: unknown): number {
     let count = 0;
     const walk = (object: any) => {
@@ -752,6 +895,7 @@ export function validateScene3dSpec(input: unknown): Scene3dValidation {
 
     const objectNames = collectScene3dObjectNames(spec.objects);
     const animation = validateAnimation(errors, warnings, spec.animation, objectNames, spec.objects);
+    const audio = validateAudio(errors, warnings, spec.audio, animation?.duration ?? 0);
 
     if (estimatedTriangles > 500_000) {
         pushIssue(warnings, 'warning', 'objects', `预估三角面 ${estimatedTriangles} 偏高，Web 端可能掉帧`, '降低分段数或改用模型');
@@ -772,6 +916,9 @@ export function validateScene3dSpec(input: unknown): Scene3dValidation {
     if (animation) {
         summaryParts.push(`anim=${animation.duration}s@${animation.fps}fps tracks=${animation.tracks} modes=${animation.presets}`);
     }
+    if (audio) {
+        summaryParts.push(`audio=${audio.cues}cues${audio.auto ? '+auto' : ''}${audio.bed ? ` bed=${audio.bed}` : ''}`);
+    }
     const summary = summaryParts.join(' ');
 
     return {
@@ -782,6 +929,7 @@ export function validateScene3dSpec(input: unknown): Scene3dValidation {
         summary,
         estimatedTriangles,
         animation,
+        audio,
     };
 }
 

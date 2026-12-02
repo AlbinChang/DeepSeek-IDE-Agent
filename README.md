@@ -187,7 +187,7 @@ pnpm run electron:dev
 | 📋 文件列表 | 受控递归目录结构获取 |
 | 🔀 Git 版本控制 | 查看状态、历史、差异、分支 |
 | 🖼️ SVG 边界校验 | `check_svg`：解析 `transform`/`path`/图元/文本，静态检测元素是否越出 `viewBox`（含描边外扩、`<use>` 引用、嵌套视口），给出越界像素、行号与修正建议；不渲染、无原生依赖 |
-| 🧊 3D 场景与资产 | `create_3d_scene` / `check_3d_asset` / `render_3d_preview` / `render_3d_animation` / `inspect_3d_asset` / `list_3d_assets` / `register_3d_asset`：声明式 `scene3d/v1` 场景（含 `bars`/`graph`/`text`/`line` 数据基元与 `animation` 时间轴）、GLB/glTF/OBJ/STL 结构解析与静态编译检查（缓冲/索引/节点环/动画/蒙皮/时间轴预算）、Playwright 无头渲染出图并回报三角面/包围盒/像素覆盖率、逐帧导出 PNG 序列 + APNG（有 ffmpeg 时加 MP4/WebM）；资产统一归档到 `.3d/` |
+| 🧊 3D 场景与资产 | `create_3d_scene` / `check_3d_asset` / `render_3d_preview` / `render_3d_animation` / `render_3d_audio` / `inspect_3d_asset` / `list_3d_assets` / `register_3d_asset`：声明式 `scene3d/v1` 场景（含 `bars`/`graph`/`text`/`line` 数据基元、`animation` 时间轴与 `audio` 音效 cue）、GLB/glTF/OBJ/STL 结构解析与静态编译检查（缓冲/索引/节点环/动画/蒙皮/时间轴预算/音效参数）、Playwright 无头渲染出图并回报三角面/包围盒/像素覆盖率、逐帧导出 PNG 序列 + APNG + 确定性音轨（WAV；有 ffmpeg 时输出带 AAC/Opus 音轨的 MP4/WebM）；资产统一归档到 `.3d/` |
 | 📊 Office 文档 | `office_read` / `office_edit` / `office_render` / `office_validate` / `office_help`：docx / xlsx / pptx 的结构读取、原子批量编辑（失败回滚）、`{{key}}` 模板填充、内置 XLSX 公式引擎、PNG/HTML 渲染与 OpenXML 校验；文本工具（`read_file`/`write_file`）对 Office 容器格式主动拦截 |
 | 🔌 MCP 工具 | 用户自定义 MCP 服务器工具动态注入 |
 | 🧩 专项技能 | `read_skill` 按需加载内置技能（PPT 设计、Office 文档、SVG 图表、代码检视、JAR 包分析、文档写作、Markdown→PDF、联网检索、知识图谱、PostgreSQL 查询、ESB TCP 测试、3D 资产） |
@@ -264,7 +264,7 @@ pnpm run electron:dev
 3. 从返回值读取三角面、包围盒、**像素覆盖率**，判断主体是否过小/全黑/被裁切；
 4. 覆盖同一文件迭代，直到构图达标；导入的 Blender 模型先用 `inspect_3d_asset` 看结构、`check_3d_asset` 查数据合法性、再 `register_3d_asset` 归档；
 5. IDE 中直接打开场景或模型即可交互查看；需要静态图时用 `render_3d_preview`（`time` 可定格动画某一帧），交付前 `check_3d_asset path=.3d` 全量体检。
-6. **算法可视化动画**：用 `bars`/`graph`/`text` 描述数据，用 `animation.tracks` 写关键帧（步骤切换 `ease:"step"`，交换用 `mode:"offset"`），`render_3d_animation` 一次导出 PNG 序列 + APNG（+ 可选 MP4），并回报逐帧覆盖率区间用于自检。
+6. **算法可视化动画**：用 `bars`/`graph`/`text` 描述数据，用 `animation.tracks` 写关键帧（步骤切换 `ease:"step"`，交换用 `mode:"offset"`），`audio.cues` 按同一时间轴放音效（也可 `"audio": { "auto": true }` 自动推导），`render_3d_animation` 一次导出 PNG 序列 + APNG + 带音轨的 MP4/WebM，并回报逐帧覆盖率区间与音轨峰值用于自检；只要音轨时用 `render_3d_audio` 出 WAV/MP3。
 
 分工原则：**资产的物理属性归 Blender（导出 GLB 勾 `+Y Up`、关闭 Draco），显示与交互归 Three.js**。完整架构、工具参考、性能预算与 Blender 导出清单见 [docs/3d-integration.md](docs/3d-integration.md)。
 
