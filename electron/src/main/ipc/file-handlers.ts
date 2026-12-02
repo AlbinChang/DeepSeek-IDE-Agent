@@ -12,8 +12,8 @@ import { compareFileSystemEntries, sortFileEntries } from '@/utils/FileOrdering.
 import { FileIO } from '@/utils/FileIO.js';
 import {
     FILE_TREE_SKIP_RECURSION,
-    SEARCH_SKIP_DIRS,
     shouldHideInFileTree,
+    shouldSkipSearchDir,
 } from '@/utils/IgnorePaths.js';
 import { PROJECT_ROOT } from '../index.js';
 
@@ -607,8 +607,9 @@ export function registerFileIpc(ipcMain: IpcMain) {
                     const fullPath = path.join(current.dir, entry.name);
 
                     if (entry.isDirectory()) {
-                        // 过滤忽略目录及隐藏目录
-                        if (!SEARCH_SKIP_DIRS.has(entry.name) && !entry.name.startsWith('.')) {
+                        // 过滤依赖/缓存目录；点目录只跳过未列入工作区白名单的部分，
+                        // 保证 .workflow/.rules/.command/.evaluate/.skills/.temp 可被检索
+                        if (!shouldSkipSearchDir(entry.name)) {
                             dirQueue.push({ dir: fullPath, depth: current.depth + 1 });
                         }
                     } else if (entry.isFile()) {

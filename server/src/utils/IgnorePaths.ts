@@ -5,6 +5,8 @@
  * 目录枚举共用这里的集合，避免同一份“忽略目录”清单在多处漂移。
  */
 
+import { WORKSPACE_SKILL_CONTAINER_DIRECTORIES } from './WorkspaceSkillPaths.js';
+
 /** 内容搜索时忽略的目录（依赖、构建产物、缓存、虚拟环境等）。 */
 export const SEARCH_SKIP_DIRS: ReadonlySet<string> = new Set([
     // 版本控制
@@ -25,6 +27,49 @@ export const SEARCH_SKIP_DIRS: ReadonlySet<string> = new Set([
     // 语言与框架缓存
     '__pycache__', '.pytest_cache', '.mypy_cache', '.ruff_cache', '.gradle', '.cargo', 'tmp', 'temp',
 ]);
+
+/**
+ * 工作区中必须能被文件工具正常检索的点目录。
+ *
+ * 这些目录承载任务资产：workflow 定义/资产、规则、命令完整输出、评估报告、
+ * 技能与临时产物。它们以 "." 开头只是因为约定，不能因此被文件树/搜索整体跳过。
+ * `.evaluate` 只做写保护（见 AgentSystemPaths），读取/列举/搜索必须放行。
+ */
+export const WORKSPACE_VISIBLE_DOT_DIRS: ReadonlySet<string> = new Set([
+    '.workflow',
+    '.rules',
+    '.command',
+    '.evaluate',
+    '.temp',
+    '.3d',
+    '.lingma',
+    ...WORKSPACE_SKILL_CONTAINER_DIRECTORIES,
+]);
+
+/**
+ * Agent 内部运行目录：默认从文件树与内容搜索中隐藏，由专用工具访问。
+ * 注意不要把 `.evaluate` 放进来——它是只读可检索的评估报告目录。
+ */
+export const AGENT_INTERNAL_DIRS: ReadonlySet<string> = new Set([
+    '.ide-agent',
+    '.llm',
+    '.llm_response',
+    '.llm-request',
+    '.tools',
+    '.memory',
+]);
+
+/**
+ * 内容搜索是否跳过该目录。
+ *
+ * 旧逻辑“点目录一律跳过”会把 `.workflow`、`.evaluate` 这类任务资产一起挡掉；
+ * 这里改为：显式黑名单 + 点目录白名单。未知点目录仍跳过，避免 `.git`、缓存目录爆炸。
+ */
+export function shouldSkipSearchDir(name: string): boolean {
+    if (!name) return false;
+    if (SEARCH_SKIP_DIRS.has(name) || AGENT_INTERNAL_DIRS.has(name)) return true;
+    return name.startsWith('.') && !WORKSPACE_VISIBLE_DOT_DIRS.has(name);
+}
 
 /**
  * 文件树中隐藏的目录（点目录）。

@@ -35,6 +35,9 @@
 `.evaluate/` 或 `.memory/` 下的任何路径时直接报错拒绝，提示改用对应记忆工具。
 记忆与报告的写入只发生在系统服务（`MemoryService`、`EvaluationAgentService`）内部。
 
+读取侧不受写保护影响：`.evaluate/` 可被 `read_file` / `list_files` / `search_in_files` 正常检索；
+`.memory/` 默认不参与 `list_files` / `search_in_files` 枚举，读取请优先使用记忆工具或 `read_file`。
+
 ---
 
 ## 2. 对话编号（dialogIndex）

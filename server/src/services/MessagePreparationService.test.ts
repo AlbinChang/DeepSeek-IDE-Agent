@@ -1,6 +1,14 @@
 import { describe, expect, it, vi } from "vitest";
 
-import { MessagePreparationService, estimateMessagesJsonBytes, markPreviousRoundReply, PREVIOUS_ROUND_REPLY_MARKER } from "./MessagePreparationService.js";
+import {
+    MessagePreparationService,
+    estimateMessagesJsonBytes,
+    markPreviousRoundReply,
+    foldPreviousReplyIntoUserIntent,
+    PREVIOUS_ROUND_REPLY_MARKER,
+    PREVIOUS_ROUND_REPLY_SECTION_HEADER,
+    CURRENT_INSTRUCTION_SECTION_HEADER,
+} from "./MessagePreparationService.js";
 
 const SYSTEM_PROMPT = "MAIN_SYSTEM_PROMPT";
 const PINNED_USER = "本轮用户原始指令";
@@ -294,7 +302,7 @@ describe("MessagePreparationService — 上一轮回复的历史标注", () => {
         expect(markPreviousRoundReply([])).toEqual([]);
     });
 
-    it("组装后的请求中标注落在置顶 user 之后的上一轮回复上", () => {
+    it("历史中没有本轮指令时追加到请求末尾，请求不以 assistant 结尾", () => {
         const result = build(
             markPreviousRoundReply([
                 { role: "user", content: "上一轮指令" },
@@ -302,11 +310,73 @@ describe("MessagePreparationService — 上一轮回复的历史标注", () => {
             ])
         );
 
+        expect(result.map((m) => m.role)).toEqual(["system", "user", "assistant", "user"]);
         expect(result[0]).toEqual({ role: "system", content: SYSTEM_PROMPT });
-        expect(result[1]).toEqual({ role: "user", content: PINNED_USER });
-        expect(result[2]).toEqual({ role: "user", content: "上一轮指令" });
-        expect(result[3].role).toBe("assistant");
-        expect(result[3].content).toBe(`${PREVIOUS_ROUND_REPLY_MARKER}\n上一轮最终回复`);
+        expect(result[1]).toEqual({ role: "user", content: "上一轮指令" });
+        expect(result[2].content).toBe(`${PREVIOUS_ROUND_REPLY_MARKER}\n上一轮最终回复`);
+        expect(result[3]).toEqual({ role: "user", content: PINNED_USER });
+    });
+});
+
+describe("MessagePreparationService — 上一轮回复并入本轮用户指令", () => {
+    it("把历史末尾的 assistant 最终回复并入 pinned user 消息，且不修改入参", () => {
+        const history = [
+            { role: "user", content: "上一轮指令" },
+            { role: "assistant", content: "上一轮最终回复" },
+        ];
+
+        const folded = foldPreviousReplyIntoUserIntent(history, "本轮新指令");
+
+        expect(folded.history).toEqual([{ role: "user", content: "上一轮指令" }]);
+        expect(folded.pinnedUserMessage).toBe([
+            PREVIOUS_ROUND_REPLY_SECTION_HEADER,
+            "上一轮最终回复",
+            "",
+            CURRENT_INSTRUCTION_SECTION_HEADER,
+            "本轮新指令",
+        ].join("\n"));
+        // 持久化用的原始历史不能被修改
+        expect(history).toHaveLength(2);
+        expect(history[1].content).toBe("上一轮最终回复");
+    });
+
+    it("历史末尾没有 assistant 最终回复时历史保持不变，指令原样返回", () => {
+        const history = [
+            { role: "user", content: "上一轮指令" },
+            assistantToolCall([{ id: "call-1", name: "read_file" }]),
+            toolResult("call-1"),
+        ];
+
+        const folded = foldPreviousReplyIntoUserIntent(history, "本轮新指令");
+
+        expect(folded.history).toEqual(history);
+        expect(folded.pinnedUserMessage).toBe("本轮新指令");
+    });
+
+    it("剥离历史回复上的旧时序标注，避免合并后重复", () => {
+        const history = [
+            { role: "user", content: "上一轮指令" },
+            { role: "assistant", content: `${PREVIOUS_ROUND_REPLY_MARKER}\n上一轮最终回复` },
+        ];
+
+        const folded = foldPreviousReplyIntoUserIntent(history, "本轮新指令");
+
+        expect(folded.pinnedUserMessage).not.toContain(PREVIOUS_ROUND_REPLY_MARKER);
+        expect(folded.pinnedUserMessage).toContain("上一轮最终回复");
+    });
+
+    it("合并后的请求以本轮用户指令收尾，且不再单独包含上一轮 assistant 消息", () => {
+        const folded = foldPreviousReplyIntoUserIntent([
+            { role: "user", content: "上一轮指令" },
+            { role: "assistant", content: "上一轮最终回复" },
+        ], "本轮新指令");
+
+        const result = build(folded.history, { pinnedUserMessage: folded.pinnedUserMessage });
+
+        expect(result.map((m) => m.role)).toEqual(["system", "user", "user"]);
+        expect(result.some((m) => m.role === "assistant")).toBe(false);
+        expect(result[result.length - 1].content).toBe(folded.pinnedUserMessage);
+        expect(String(result[result.length - 1].content)).toContain("本轮新指令");
     });
 });
 

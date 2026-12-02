@@ -1,6 +1,7 @@
 import { ToolDefinition } from '@/services/ToolManager.js';
 import * as vm from 'vm';
 import * as math from 'mathjs';
+import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
 
 // ─── 安全常量 ────────────────────────────────────────────
 const DEFAULT_TIMEOUT_MS = 10000;
@@ -14,6 +15,13 @@ const JS_SYNTAX_PATTERN = /[{};]|=>|\/\/|\/\*/;
  * `No access to method "join"`，白烧一轮），出现这些片段必须交给 vm 脚本模式。
  */
 const JS_METHOD_PATTERN = /\.\s*(?:join|map|filter|reduce|forEach|slice|splice|push|pop|shift|unshift|sort|reverse|includes|indexOf|toString|toFixed|toPrecision|padStart|padEnd|replace|split|trim|keys|values|entries|flat|some|every|find)\s*\(|\.\s*length\b|\?\?|\?\./;
+
+/**
+ * Node/沙箱能力标记：出现这些片段时不能交给 mathjs。
+ * 实测 `require('crypto')` 走 mathjs 会得到 `Undefined function require`，
+ * 再被拼上千分位/全角括号的排查提示，模型被带偏一轮。
+ */
+const NODE_API_PATTERN = /\b(?:require|process|Buffer|crypto|JSON|console|Math|Date|Number|String|Array|Object|Map|Set|RegExp|parseInt|parseFloat|isNaN|isFinite|__dirname|__filename|globalThis|module|exports)\b|\bmath\s*\.|import\s*\(/;
 
 /**
  * 千分位写法：`37,637` / `1,234,567.89`（含全角逗号）。
@@ -41,8 +49,11 @@ function isSimpleMathExpression(code: string): boolean {
     if (!trimmed) return true;
     // 多行 → 脚本模式
     if (trimmed.includes('\n')) return false;
-    // 包含 JS 关键字、语法结构或 JS 方法调用 → 脚本模式
-    return !JS_KEYWORD_PATTERN.test(trimmed) && !JS_SYNTAX_PATTERN.test(trimmed) && !JS_METHOD_PATTERN.test(trimmed);
+    // 包含 JS 关键字、语法结构、JS 方法调用或 Node 能力标记 → 脚本模式
+    return !JS_KEYWORD_PATTERN.test(trimmed)
+        && !JS_SYNTAX_PATTERN.test(trimmed)
+        && !JS_METHOD_PATTERN.test(trimmed)
+        && !NODE_API_PATTERN.test(trimmed);
 }
 
 // ─── 函数声明检测与自动调用 ──────────────────────────────
@@ -97,25 +108,105 @@ function buildFuncNotCalledHint(funcs: FuncDeclInfo[]): string {
  * 第三次才改走 run_powershell_command——报错本身没有教它怎么改。
  */
 export function buildSandboxErrorHint(message: string): string {
-    if (/require is not defined|module is not defined|exports is not defined/i.test(message)) {
-        return '（沙箱刻意不暴露 require/module/fs/process：需要读写文件或跑 Node 脚本，请改用 run_powershell_command，'
+    if (/require is not defined|require is not a function|module is not defined|exports is not defined/i.test(message)) {
+        return '（沙箱不提供 CommonJS 模块加载（仅内置 crypto）：需要其他 Node 能力请改用 run_powershell_command，'
             + '或先用 write_file 落盘 .mjs 再执行；纯计算直接把数据写进脚本或用 variables 传参。）';
     }
-    if (/await is only valid|Cannot use import statement|import is not defined|Unexpected token 'export'/i.test(message)) {
+    if (/await is only valid|Cannot use import statement|import is not defined|Unexpected token 'export'|dynamic import callback/i.test(message)) {
         return '（沙箱只跑同步脚本，不支持 import / 顶层 await：需要 Node API 时把脚本用 write_file 落盘成 .mjs，再用 run_powershell_command 执行 node。）';
     }
     if (/process is not defined/i.test(message)) {
         return '（沙箱无 process/env：需要环境变量或子进程能力请用 run_powershell_command。）';
     }
+    if (/fetch is not defined|XMLHttpRequest is not defined|WebSocket is not defined/i.test(message)) {
+        return '（沙箱不联网：抓网页请用 run_powershell_command 的 curl / Invoke-WebRequest，或先 read_skill("web-research")。）';
+    }
+    if (/setTimeout is not defined|setInterval is not defined|setImmediate is not defined/i.test(message)) {
+        return '（沙箱不支持定时器/异步等待：改用同步脚本；需要轮询或等待请用 run_powershell_command。）';
+    }
     return '';
+}
+
+/**
+ * 声明式脚本（如 `const crypto = require('crypto')`）在无返回值时的提示。
+ * 关键信息是「每次调用独立」：模型常按 REPL 习惯分两步写，第二步会找不到变量。
+ */
+function buildNoValueHint(script: string): string {
+    const stateless = '注意每次调用都是独立沙箱，上次调用的变量不会保留；请把完整脚本放进同一次调用，或用 variables 传参。';
+    if (/\brequire\s*\(\s*['"](?:node:)?crypto['"]\s*\)|\bcrypto\s*\./.test(script)) {
+        return `脚本执行完成但没有返回值。${stateless}crypto 已内置为全局，无需 require：`
+            + '可直接 return crypto.hash("sha256", "文本") 或 crypto.createHash("md5").update("文本").digest("hex")。';
+    }
+    return `脚本执行完成但没有返回值。${stateless}请确保：1) 用 return 返回计算结果；2) 最后一条语句是表达式而不是声明。`;
+}
+
+// ─── 沙箱内置的纯计算 Node 能力 ─────────────────────────
+/**
+ * 真实日志：模型把 calculate 当 Node REPL，直接写 `const crypto = require('crypto')`。
+ * 哈希/编码本身是纯计算且无 IO，内置后这类需求不必再绕道 run_powershell_command。
+ * 只放行 crypto 子集；fs/net/child_process 等模块由 require 明确拒绝并指路。
+ */
+type CryptoEncoding = 'hex' | 'base64' | 'base64url';
+
+function toHashInput(data: unknown): string {
+    if (typeof data === 'string') return data;
+    if (data === undefined || data === null) return '';
+    if (typeof data === 'object') return JSON.stringify(data);
+    return String(data);
+}
+
+function cryptoHash(algorithm: string, data: unknown, encoding: CryptoEncoding = 'hex'): string {
+    return createHash(algorithm).update(toHashInput(data), 'utf8').digest(encoding);
+}
+
+function cryptoHmac(algorithm: string, key: string, data: unknown, encoding: CryptoEncoding = 'hex'): string {
+    return createHmac(algorithm, key).update(toHashInput(data), 'utf8').digest(encoding);
+}
+
+const SANDBOX_CRYPTO = Object.freeze({
+    // 标记字段：只写 `require('crypto')` 时返回值能被序列化出可读内容，而不是 `{}`
+    __type: 'calculate.crypto',
+    createHash,
+    createHmac,
+    hash: cryptoHash,
+    hmac: cryptoHmac,
+    randomBytes,
+    randomUUID,
+});
+
+const SANDBOX_BUFFER = Object.freeze({
+    from: (value: string | ArrayLike<number>, encoding?: BufferEncoding) => Buffer.from(value as any, encoding),
+    isBuffer: (value: unknown) => Buffer.isBuffer(value),
+    byteLength: (value: string | ArrayBuffer | ArrayBufferView, encoding?: BufferEncoding) =>
+        Buffer.byteLength(value as any, encoding),
+});
+
+function buildUnsupportedModuleMessage(name: string): string {
+    const moduleName = name.replace(/^node:/, '');
+    if (/^(?:fs|fs\/promises)$/.test(moduleName)) {
+        return `calculate 沙箱不提供模块 "${name}"：读文件用 read_file、写文件用 write_file/replace_in_file；`
+            + '需要完整 Node 脚本时先 write_file 落盘 .mjs，再用 run_powershell_command 执行 node。';
+    }
+    if (moduleName === 'path') {
+        return 'calculate 沙箱不提供模块 "path"：路径拼接直接用字符串模板（Windows 路径可用正斜杠 /），目录扫描用 list_files。';
+    }
+    if (moduleName === 'os') {
+        return 'calculate 沙箱不提供模块 "os"：系统/环境信息请用 get_env_info 或 run_powershell_command。';
+    }
+    if (/^(?:child_process|net|http|https|dgram|tls)$/.test(moduleName)) {
+        return `calculate 沙箱不提供模块 "${name}"：联网/子进程请用 run_powershell_command（curl、Invoke-WebRequest 或 node 脚本）。`;
+    }
+    return `calculate 沙箱不提供模块 "${name}"：内置模块只有 crypto（crypto.hash/hmac/createHash）；`
+        + '其他 Node 能力请先 write_file 落盘 .mjs，再用 run_powershell_command 执行 node。';
 }
 
 // ─── 沙箱构造 ────────────────────────────────────────────
 
 /**
- * 构造安全的 vm 沙箱上下文。
- * 仅暴露安全的全局 API + mathjs + 用户注入变量。
- * 刻意不暴露：require / process / fs / net / child_process / Buffer / setTimeout / setInterval 等。
+ * 构造 vm 沙箱上下文。
+ * 暴露安全的全局 API + mathjs + 用户注入变量。
+ * 刻意不暴露：process / fs / net / child_process / setTimeout / setInterval 等；
+ * require 只放行无 IO 的 crypto 子集，其余模块抛错并指向替代工具。
  */
 function createSandbox(
     variables: Record<string, any>,
@@ -125,7 +216,7 @@ function createSandbox(
         logs.push(prefix + args.map(a => (typeof a === 'string' ? a : JSON.stringify(a))).join(' '));
     };
     const sandbox: Record<string, any> = {
-        // ── 用户变量（优先级最高，允许覆盖内置） ──
+        // ── 用户变量先铺底，内置能力随后覆盖同名键 ──
         ...variables,
 
         // ── 日志别名：模型常写 log()/print()（实测报 log is not defined） ──
@@ -154,6 +245,16 @@ function createSandbox(
         isFinite: Number.isFinite.bind(Number),
         Infinity,
         NaN,
+
+        // ── 纯计算 Node 子集（无 IO）：哈希/编码/UUID ──
+        crypto: SANDBOX_CRYPTO,
+        require: (name: string) => {
+            if (String(name ?? '').replace(/^node:/, '') === 'crypto') return SANDBOX_CRYPTO;
+            throw new Error(buildUnsupportedModuleMessage(String(name)));
+        },
+        Buffer: SANDBOX_BUFFER,
+        btoa: (value: string) => Buffer.from(value, 'binary').toString('base64'),
+        atob: (value: string) => Buffer.from(value, 'base64').toString('binary'),
 
         // ── mathjs 桥接（精确数学运算 + 单位转换） ──
         math: {
@@ -324,8 +425,8 @@ function executeAndCapture(script: string, sandbox: Record<string, any>, timeout
  */
 export const CalculatorTool: ToolDefinition = {
     name: 'calculate',
-    description: `精确数学计算：结论/交付物中的任何数值都必须先用本工具算出，禁止心算或估算。覆盖算术、百分比、统计、单位/进制转换、日期与字符串运算。
-单行数学表达式走 mathjs；多行或含 JS 语法走 vm 沙箱脚本（可用 math.evaluate/math.unit，console 输出收集到 logs，可用 return 或末表达式返回）。沙箱无 require/process/fs/net/child_process。`,
+    description: `精确数学/数据处理：结论中的任何数值都必须先用本工具算出，禁止心算或估算；覆盖算术、百分比、统计、单位/进制/日期/字符串。
+单行表达式走 mathjs；多行或含 JS 语法走纯 JS 沙箱（每次调用独立无状态，无 process/fs/联网）。已内置全局 crypto（crypto.hash/hmac/createHash）、Buffer、math；需要 Node 模块或文件/命令时改用 run_powershell_command。`,
 
     parameters: {
         type: 'object',
@@ -333,7 +434,7 @@ export const CalculatorTool: ToolDefinition = {
             expression: {
                 type: 'string',
                 description:
-                    '单行数学表达式，或含 JS 语法的脚本内容',
+                    '单行数学表达式，或一次性完整 JS 脚本（无跨调用状态；哈希用 crypto.hash("sha256", data)，无需 require）',
             },
             variables: {
                 type: 'object',
@@ -437,7 +538,7 @@ export const CalculatorTool: ToolDefinition = {
                 } else {
                     // 普通脚本无返回值（如纯声明、空循环等）
                     status = 'no_value';
-                    hint = '脚本执行完成但未返回任何值。请确保：1) 使用 return 语句返回计算结果；2) 确保最后一个语句是表达式（非声明语句）。';
+                    hint = buildNoValueHint(expression);
                 }
             } else {
                 status = 'success';

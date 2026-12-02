@@ -9,7 +9,7 @@ import { AgentTurnEngine, type PrepareMessagesOptions } from "@/services/AgentTu
 import { EvaluationAgentService } from "@/services/EvaluationAgentService.js";
 import { requiresUserInputOrDecision } from "@/services/UserInputIntent.js";
 import type { ToolEvidence } from "@/services/CompletionClaimGuard.js";
-import { MessagePreparationService, markPreviousRoundReply } from "@/services/MessagePreparationService.js";
+import { MessagePreparationService, foldPreviousReplyIntoUserIntent } from "@/services/MessagePreparationService.js";
 import { FileIO } from "@/utils/FileIO.js";
 import { getBeijingLogTimePrefix } from "@/utils/TimeUtils.js";
 import { accumulateTokenUsage, type TokenUsage } from "@/utils/TokenUsage.js";
@@ -281,13 +281,25 @@ export class AgentChatComponent {
             const finalLocale = locale || "zh-CN";
             const firstUserIntent = lastUserMsgRecord.content;
 
-            // 当前置顶（pinned）用户消息：普通轮次为原始用户意图；
+            // 新一轮对话：上一轮 assistant 最终回复并入本轮 pinned user 指令，不再作为独立
+            // assistant 消息回传（避免请求以 assistant 结尾被模型当成本轮待续写的输入）。
+            // 持久化仍使用未合并的 optimizedMessages，保证会话历史完整。
+            const requestContext = resumeRequest
+                ? {
+                    history: optimizedMessages,
+                    pinnedUserMessage: recoveryContext?.pinnedUserMessage || firstUserIntent,
+                }
+                : foldPreviousReplyIntoUserIntent(optimizedMessages, firstUserIntent);
+
+            // 当前 pinned 用户消息：普通轮次为「上一轮最终回复 + 本轮用户指令」；
             // 进入迭代修复轮后切换为评估报告的修复指令，避免 prepareMessages
             // 重建时把修复指令丢失并重新注入原始意图（导致评估反馈闭环断裂）。
-            let currentPinnedUserMessage = recoveryContext?.pinnedUserMessage || firstUserIntent;
+            let currentPinnedUserMessage = requestContext.pinnedUserMessage;
             
             const prepareMessages = async (msgs: any[], options?: PrepareMessagesOptions) => {
-                const systemPrompt = await agentService.buildSystemPrompt(userId, finalLocale, 'main-agent.json', root, effectiveRequestId, currentPinnedUserMessage);
+                // 技能自动装配仍以用户原始指令为关键词来源：pinned 消息现在含上一轮最终回复，
+                // 用它做关键词会误命中报告正文里的技能词条。
+                const systemPrompt = await agentService.buildSystemPrompt(userId, finalLocale, 'main-agent.json', root, effectiveRequestId, firstUserIntent);
                 return MessagePreparationService.buildMessages({
                     systemPrompt,
                     pinnedUserMessage: currentPinnedUserMessage,
@@ -299,9 +311,9 @@ export class AgentChatComponent {
 
             let activeHistory = resumeRequest
                 ? [...resumeRequest.payload.messages]
-                : // 上一轮最终回复会排在置顶的新指令之后（与时序相反），先加上历史标注再组装请求；
-                // 标注只进请求，持久化仍用未标注的 optimizedMessages，避免污染会话历史。
-                await prepareMessages(markPreviousRoundReply(optimizedMessages));
+                : // 历史按原序保留（上一轮 assistant 回复已并入本轮 user 指令），
+                // buildMessages 会把本轮指令追加到历史之后，保证请求以 user 收尾。
+                await prepareMessages(requestContext.history);
             const toolsMetadata = agentService.getSharedToolsMetadata();
 
             const client = AIProviderFactory.getClient(resolvedProvider);

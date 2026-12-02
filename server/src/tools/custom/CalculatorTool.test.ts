@@ -286,6 +286,27 @@ describe('calculate — 模式自动检测', () => {
         expect(r.status).toBe('success');
         expect(r.result).toBe('348 , 364');
     });
+
+    it('单行 require → 脚本模式，不再落到 mathjs 的数学报错', async () => {
+        const r = await calc("require('crypto').createHash('md5').update('a').digest('hex')");
+        expect(r.mode).toBe('js-script');
+        expect(r.status).toBe('success');
+        expect(r.result).toBe('0cc175b9c0f1b6a831c399e269772661');
+    });
+
+    it('单行 crypto.hash → 脚本模式，不再落到 mathjs 的数学报错', async () => {
+        const r = await calc("crypto.hash('sha256', 'abc')");
+        expect(r.mode).toBe('js-script');
+        expect(r.status).toBe('success');
+        expect(r.result).toBe('ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad');
+    });
+
+    it('单行 Math.* → 脚本模式，不再落到 mathjs 的数学报错', async () => {
+        const r = await calc('Math.PI * 2');
+        expect(r.mode).toBe('js-script');
+        expect(r.status).toBe('success');
+        expect(r.result).toBeCloseTo(Math.PI * 2, 6);
+    });
 });
 
 // ═══════════════════════════════════════════════════════════
@@ -333,13 +354,67 @@ describe('calculate — 返回值捕获', () => {
 });
 
 // ═══════════════════════════════════════════════════════════
+// 内置 crypto / Buffer（真实日志：require('crypto') 失败）
+// ═══════════════════════════════════════════════════════════
+describe('calculate — 内置 crypto / Buffer', () => {
+    it('crypto.hash 计算 sha256', async () => {
+        const r = await calc("return crypto.hash('sha256', 'abc')");
+        expect(r.status).toBe('success');
+        expect(r.result).toBe('ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad');
+    });
+
+    it("require('crypto') + createHash 计算 md5", async () => {
+        const r = await calc(
+            "const crypto = require('crypto'); return crypto.createHash('md5').update('abc').digest('hex')",
+        );
+        expect(r.status).toBe('success');
+        expect(r.result).toBe('900150983cd24fb0d6963f7d28e17f72');
+    });
+
+    it('crypto.hmac 计算 HMAC-SHA256', async () => {
+        // RFC 4231 Test Case 1
+        const r = await calc(
+            "return crypto.hmac('sha256', 'key', 'The quick brown fox jumps over the lazy dog')",
+        );
+        expect(r.status).toBe('success');
+        expect(r.result).toBe('f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8');
+    });
+
+    it('Buffer 编解码 base64', async () => {
+        const r = await calc("return Buffer.from('中文').toString('base64')");
+        expect(r.status).toBe('success');
+        expect(r.result).toBe('5Lit5paH');
+    });
+
+    it('跨调用共享的内置 crypto 不可被篡改', async () => {
+        const mutate = await calc("crypto.hash = null; return 'mutated'");
+        expect(mutate.status).toBe('success');
+        const r = await calc("return crypto.hash('sha256', 'abc')");
+        expect(r.status).toBe('success');
+        expect(r.result).toBe('ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad');
+    });
+
+    it('只声明 crypto 不返回 → no_value，并提示不跨调用保留', async () => {
+        const r = await calc("const crypto = require('crypto')");
+        expect(r.status).toBe('no_value');
+        expect(r.hint).toContain('独立沙箱');
+        expect(r.hint).toContain('不会保留');
+        expect(r.hint).toContain('crypto');
+    });
+});
+
+// ═══════════════════════════════════════════════════════════
 // 安全隔离
 // ═══════════════════════════════════════════════════════════
 describe('calculate — 安全隔离', () => {
-    it('require 不可用', async () => {
-        const r = await calc('return typeof require');
-        expect(r.status).toBe('success');
-        expect(r.result).toBe('undefined');
+    it('require 只放行 crypto，不提供 fs 等模块', async () => {
+        const ok = await calc("return typeof require('crypto').createHash");
+        expect(ok.status).toBe('success');
+        expect(ok.result).toBe('function');
+
+        const blocked = await calc("return require('fs')");
+        expect(blocked.status).toBe('error');
+        expect(blocked.error).toContain('fs');
     });
 
     it('process 不可用', async () => {
@@ -454,13 +529,14 @@ function goodFunc() { return 'ok'; }
 });
 
 describe('calculate — 沙箱限制的报错引导', () => {
-    it('require 报错时指向 run_powershell_command / write_file', async () => {
-        // 真实日志：agent 连续两次在这里写 require('fs')，只收到 require is not defined
+    it('require 非 crypto 模块时指向 read_file / run_powershell_command', async () => {
+        // 真实日志：agent 把 calculate 当 Node REPL，写 require('fs') 读文件
         const r = await calc("const fs = require('fs'); return fs.readFileSync('a.txt', 'utf8');");
         expect(r.status).toBe('error');
-        expect(r.error).toContain('require is not defined');
+        expect(r.error).toContain('fs');
+        expect(r.error).toContain('read_file');
         expect(r.error).toContain('run_powershell_command');
-        expect(r.error).toContain('write_file');
+        expect(r.error).not.toContain('require is not defined');
     });
 
     it('顶层 await / import 报错时给 .mjs 落盘路径', async () => {

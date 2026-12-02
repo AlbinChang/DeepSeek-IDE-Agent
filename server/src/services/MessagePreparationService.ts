@@ -35,11 +35,10 @@ export function estimateMessagesJsonBytes(messages: any[]): number {
 }
 
 /**
- * 「上一轮对话历史回复」标注。
+ * 「上一轮对话历史回复」标注（兼容保留）。
  *
- * 多轮对话的请求顺序并不是按时间排的：最新用户指令被置顶（紧跟 system），上一轮的最终回复
- * 则作为 assistant 消息排在它之后。模型很容易把这条 assistant 消息当成「已经在回答当前指令」，
- * 因此必须在正文前显式声明它的真实时序。
+ * 现行策略是把上一轮最终回复直接并入本轮 user 消息（见 foldPreviousReplyIntoUserIntent），
+ * 不再单独回传 assistant 消息。该标注仅用于剥离/兼容带旧标注的历史消息。
  */
 export const PREVIOUS_ROUND_REPLY_MARKER =
     "【上一轮对话历史回复｜生成于当前用户指令之前，不是对本轮指令的回复】";
@@ -72,6 +71,58 @@ export function markPreviousRoundReply(messages: any[]): any[] {
     return messages;
 }
 
+/** 合并「上一轮最终回复」与「本轮用户指令」时的分段标题。 */
+export const PREVIOUS_ROUND_REPLY_SECTION_HEADER = "【上一轮最终回复（仅作为上下文）】";
+export const CURRENT_INSTRUCTION_SECTION_HEADER = "【最新用户指令】";
+
+/**
+ * 新一轮对话：把历史末尾的 assistant 最终回复并入本轮 pinned user 消息。
+ *
+ * 请求若以上一轮 assistant 最终回复结尾，模型会把它当作本轮输入继续补写
+ * （assistant 前缀续写语义），最新用户指令因此被忽略。这里不再把这条 assistant
+ * 消息单独回传，而是与最新用户指令合并成一条 user 消息。
+ *
+ * 返回新数组，不修改入参：调用方仍需用原始历史做持久化。
+ */
+export function foldPreviousReplyIntoUserIntent(
+    history: any[],
+    userIntent: string,
+): { history: any[]; pinnedUserMessage: string } {
+    const remaining = Array.isArray(history) ? [...history] : [];
+    let previousReply = "";
+
+    // 正常历史只有一条末尾最终回复；异常历史连续多条时按原序拼接
+    while (remaining.length > 0) {
+        const last = remaining[remaining.length - 1];
+        if (last?.role !== "assistant") break;
+        if (Array.isArray(last.tool_calls) && last.tool_calls.length > 0) break;
+        remaining.pop();
+        const rawContent = typeof last.content === "string" ? last.content.trim() : "";
+        if (!rawContent) continue;
+        // 防御：历史可能带着旧的时序标注，合并前剥离，避免同一句话出现两份标注
+        const content = isPreviousRoundReplyMarked(rawContent)
+            ? rawContent.replace(/^【上一轮对话历史回复[^\n]*】\s*/, "").trim()
+            : rawContent;
+        if (!content) continue;
+        previousReply = previousReply ? `${content}\n\n${previousReply}` : content;
+    }
+
+    if (!previousReply) {
+        return { history: remaining, pinnedUserMessage: userIntent };
+    }
+
+    return {
+        history: remaining,
+        pinnedUserMessage: [
+            PREVIOUS_ROUND_REPLY_SECTION_HEADER,
+            previousReply,
+            "",
+            CURRENT_INSTRUCTION_SECTION_HEADER,
+            userIntent,
+        ].join("\n"),
+    };
+}
+
 export interface MessagePreparationOptions {
     systemPrompt: string;
     pinnedUserMessage: string;
@@ -95,7 +146,7 @@ export interface MessagePreparationOptions {
 
 /**
  * 统一的消息预处理器：
- * - 维持固定前缀（system + 历史  + pinned user intent）
+ * - 历史按原序保留；历史中没有本轮指令时，把它追加到末尾作为请求收尾
  * - 按字节阈值裁剪历史，避免上下文无限膨胀
  * - 支持 forceCompact：连续限流时忽略常规上限，直接裁剪到低水位
  * - 校验工具调用链完整性，防止 API 400
@@ -123,6 +174,11 @@ export class MessagePreparationService {
             (m) => m.role === "user" && m.content === pinnedUserMsg.content
         );
 
+        // 历史中没有本轮指令（用户刚开始新一轮对话）：先按原序处理历史，
+        // 最后再把本轮指令追加到末尾，保证请求以 user 消息收尾；
+        // 否则最后一条 assistant 会被模型当成本轮待续写的输入。
+        const appendPinnedUserAtEnd = pinnedUserIndex < 0;
+
         // pinnedUserIndex之前的消息不做裁剪，直接加入结果
         if (pinnedUserIndex > 0) {
             // Qwen 兼容：该区间内若存在中途 system 指令（非首条系统提示词），
@@ -136,9 +192,9 @@ export class MessagePreparationService {
             ); //1是因为第0条是system消息，已经加入result了
             msgsToProcess = msgsToProcess.slice(pinnedUserIndex+1);
         }
-        else
+        else if (pinnedUserIndex === 0)
         {
-            // 如果 pinnedUserMsg 不在 incomingMessages 中，则将其加入结果
+            // 历史本身以本轮指令开头（没有 system 头）：先加入，循环内按内容去重
             result.push(pinnedUserMsg);
         }
 
@@ -202,7 +258,7 @@ export class MessagePreparationService {
             }
 
             if (m.role === "user") {
-                // 去重：与置顶 pinned user 完全相同的消息已加入结果，跳过；
+                // 去重：与已加入的 pinned user 完全相同的消息跳过（pinnedUserIndex === 0 的场景）；
                 // 其余 user 消息（如 Qwen 模式下降级而来的中途指令、迭代修复指令）必须保留，
                 // 否则 Qwen 的中途系统提示语义会在 prepareMessages 重建后被丢弃。
                 if (m.content === pinnedUserMsg.content) {
@@ -255,6 +311,11 @@ export class MessagePreparationService {
             }
 
             result.push(clean);
+        }
+
+        // 历史中没有本轮指令时，在历史之后追加，确保请求以 user 消息收尾
+        if (appendPinnedUserAtEnd) {
+            result.push(pinnedUserMsg);
         }
 
         return result;

@@ -6,10 +6,10 @@ import { PathUtils } from '@/utils/PathUtils.js';
 import { FileIO } from '@/utils/FileIO.js';
 import { compareFileSystemEntries } from '@/utils/FileOrdering.js';
 import { config as globalConfig } from '@/config/index.js';
-import { WORKSPACE_SKILL_CONTAINER_DIRECTORIES, isWorkspaceSkillPath } from '@/utils/WorkspaceSkillPaths.js';
+import { isWorkspaceSkillPath } from '@/utils/WorkspaceSkillPaths.js';
 import { assertAgentStatePathWritable } from '@/utils/AgentSystemPaths.js';
 import { sanitizeLoneSurrogates } from '@/utils/UnicodeUtils.js';
-import { SEARCH_SKIP_DIRS } from '@/utils/IgnorePaths.js';
+import { AGENT_INTERNAL_DIRS, SEARCH_SKIP_DIRS, WORKSPACE_VISIBLE_DOT_DIRS } from '@/utils/IgnorePaths.js';
 
 const EDIT_PREVIEW_MAX_CHARS = 480;
 const EDIT_PREVIEW_LINE_MAX_CHARS = 180;
@@ -165,24 +165,13 @@ export class FileTools {
     private static readonly REPEAT_READ_TTL_MS = 30 * 60_000;
     private static readonly REPEAT_READ_MAX_ENTRIES = 256;
     private static readonly recentReads = new Map<string, { hash: string; rangeHash: string; count: number; at: number }>();
-    private static readonly AGENT_SYSTEM_DIR_NAMES = new Set([
-        '.ide-agent',
-        '.llm',
-        // Agent 自身的 LLM 请求/响应落盘目录（真实日志里 list_files 反复列出，纯噪音）
-        '.llm_response',
-        '.llm-request',
-        '.tools',
-        '.memory',
-        '.evaluate'
-    ]);
-    private static readonly DIRECTORY_TREE_VISIBLE_DOT_DIR_NAMES = new Set([
-        ...WORKSPACE_SKILL_CONTAINER_DIRECTORIES,
-        '.rules',
-        '.lingma',
-        // 3D 资产与临时目录是工作区常规产物，默认可见（其余点目录仍隐藏）
-        '.3d',
-        '.temp'
-    ]);
+    /**
+     * Agent 内部运行目录（.memory/.tools/.llm* 等）：不参与 list_files / search_in_files 枚举。
+     * `.evaluate` 不在其中——它只做写保护，评估报告必须可读可检索。
+     */
+    private static readonly AGENT_SYSTEM_DIR_NAMES = AGENT_INTERNAL_DIRS;
+    /** 文件树中允许展示的点目录（与文件/搜索工具白名单共用）。 */
+    private static readonly DIRECTORY_TREE_VISIBLE_DOT_DIR_NAMES = WORKSPACE_VISIBLE_DOT_DIRS;
 
     private static isAgentSystemDirPath(relativePath: string): boolean {
         const normalized = relativePath.replace(/\\/g, '/').replace(/^\.\//, '');
@@ -203,6 +192,10 @@ export class FileTools {
         const normalized = relativePath.replace(/\\/g, '/').replace(/^\.\//, '');
         return normalized === '.rules' || normalized.startsWith('.rules/')
             || normalized === '.lingma/rules' || normalized.startsWith('.lingma/rules/')
+            // 任务资产目录：文件本身也要出现在目录树里，便于模型直接定位
+            || normalized === '.workflow' || normalized.startsWith('.workflow/')
+            || normalized === '.command' || normalized.startsWith('.command/')
+            || normalized === '.evaluate' || normalized.startsWith('.evaluate/')
             || isWorkspaceSkillPath(normalized);
     }
 
@@ -358,7 +351,7 @@ export class FileTools {
         const buildTree = async (currentPath: string, depth: number): Promise<string[]> => {
             // 当 maxDepth=0（仅首层）时，必须禁用任何深度穿透，避免额外 IO 与 Prompt 抖动。
             const allowImportantDirDepthBypass = maxDepth > 0;
-            // 对 workspace skills 和 .rules 目录放宽最大深度限制，确保重要的规则和提示文件都能暴露。
+            // 对 workspace skills、.rules 与任务资产目录放宽最大深度限制，确保关键文件能暴露。
             const currentRelativePath = PathUtils.getRelativePath(currentPath, workspaceRoot);
             const isImportantDir = allowImportantDirDepthBypass && FileTools.isDirectoryTreeImportantPath(currentRelativePath);
             if (depth > maxDepth && !isImportantDir) return [];
@@ -383,7 +376,8 @@ export class FileTools {
                 for (const entry of entries) {
                     if (ignoreList.includes(entry.name)) continue;
 
-                    // . 开头的目录也跳过，除非是 workspace skills 或 .rules 相关目录
+                    // 点目录只展示工作区白名单（.workflow/.rules/.command/.evaluate/.skills/.temp 等）；
+                    // 其余点目录（.git/.memory/.llm* 等）仍隐藏，避免污染 Prompt。
                     if (entry.name.startsWith('.') && !FileTools.DIRECTORY_TREE_VISIBLE_DOT_DIR_NAMES.has(entry.name)) continue;
                     
                     const indent = '  '.repeat(depth);
@@ -392,7 +386,8 @@ export class FileTools {
                         const subTree = await buildTree(path.join(currentPath, entry.name), depth + 1);
                         lines.push(...subTree);
                     } else {
-                        // 针对 workspace skills 和 .rules 目录，特别展示其内部所有的文件（如 .md, schema, scripts 等）
+                        // 重要目录（skills/.rules/.workflow/.command/.evaluate）的文件也展示；
+                        // 普通目录仍只展示目录，减少超大项目下的 IO 与 context 过载
                         if (FileTools.isDirectoryTreeImportantPath(currentRelativePath)) {
                             lines.push(`${indent}📄 ${entry.name}`);
                         } else {

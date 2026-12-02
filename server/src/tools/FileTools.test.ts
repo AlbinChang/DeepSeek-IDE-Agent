@@ -425,6 +425,104 @@ describe('FileTools.searchInFiles', () => {
     });
 });
 
+describe('FileTools 工作区点目录检索', () => {
+    const tempDirs: string[] = [];
+    const visibleDirs = ['.workflow', '.rules', '.command', '.evaluate', '.skills', '.temp'] as const;
+
+    const createWorkspace = async () => {
+        const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'deepseek-ide-agent-dot-dirs-'));
+        tempDirs.push(dir);
+        return dir;
+    };
+
+    const seed = async (workspaceRoot: string, relativePath: string, content: string) => {
+        const absolutePath = path.join(workspaceRoot, ...relativePath.split('/'));
+        await fs.mkdir(path.dirname(absolutePath), { recursive: true });
+        await fs.writeFile(absolutePath, content, 'utf8');
+    };
+
+    afterEach(async () => {
+        await Promise.all(tempDirs.splice(0).map((dir) => fs.rm(dir, { recursive: true, force: true })));
+    });
+
+    it('list_files 能看到六个任务目录，但仍隐藏 .memory / .llm-request', async () => {
+        const workspaceRoot = await createWorkspace();
+        await seed(workspaceRoot, '.workflow/demo.workflow.yaml', 'name: demo');
+        await seed(workspaceRoot, '.rules/rule.md', '# rule');
+        await seed(workspaceRoot, '.command/output.txt', 'full output');
+        await seed(workspaceRoot, '.evaluate/evl_result.md', '# report');
+        await seed(workspaceRoot, '.skills/demo/SKILL.md', '---\nname: demo\n---');
+        await seed(workspaceRoot, '.temp/run/manifest.json', '{}');
+        await seed(workspaceRoot, '.memory/never.json', '{}');
+        await seed(workspaceRoot, '.llm-request/log.json', '{}');
+
+        const result: any = await FileTools.listFiles(workspaceRoot, '.', 2);
+
+        expect(result.status).toBe('success');
+        for (const dir of visibleDirs) {
+            expect(result.tree, dir).toContain(`${dir}/`);
+        }
+        expect(result.tree).toContain('.evaluate/evl_result.md');
+        expect(result.tree).not.toContain('.memory');
+        expect(result.tree).not.toContain('.llm-request');
+
+        const direct: any = await FileTools.listFiles(workspaceRoot, '.evaluate', 1);
+        expect(direct.status).toBe('success');
+        expect(direct.tree).toContain('evl_result.md');
+
+        const read: any = await FileTools.readFile(workspaceRoot, '.evaluate/evl_result.md');
+        expect(read.content).toContain('# report');
+    });
+
+    it('search_in_files 能命中六个任务目录，但不命中 Agent 内部目录', async () => {
+        const workspaceRoot = await createWorkspace();
+        const token = 'DOT_DIR_TOKEN_42';
+        await seed(workspaceRoot, '.workflow/demo.workflow.yaml', `name: ${token}`);
+        await seed(workspaceRoot, '.rules/rule.md', token);
+        await seed(workspaceRoot, '.command/output.txt', token);
+        await seed(workspaceRoot, '.evaluate/evl_result.md', token);
+        await seed(workspaceRoot, '.skills/demo/SKILL.md', token);
+        await seed(workspaceRoot, '.temp/run/manifest.json', token);
+        await seed(workspaceRoot, '.memory/never.json', token);
+        await seed(workspaceRoot, '.llm-request/log.json', token);
+
+        const result: any = await FileTools.searchInFiles(workspaceRoot, { query: token, maxResults: 50 });
+        const matched = new Set(result.matches.map((match: any) => match.path));
+
+        expect(result.status).toBe('success');
+        for (const dir of visibleDirs) {
+            expect([...matched].some((file) => String(file).startsWith(`${dir}/`)), dir).toBe(true);
+        }
+        expect([...matched].some((file) => String(file).startsWith('.memory/'))).toBe(false);
+        expect([...matched].some((file) => String(file).startsWith('.llm-request/'))).toBe(false);
+    });
+
+    it('系统提示目录树展示六个任务目录及其关键文件', async () => {
+        const workspaceRoot = await createWorkspace();
+        await seed(workspaceRoot, '.workflow/demo.workflow.yaml', 'name: demo');
+        await seed(workspaceRoot, '.rules/rule.md', '# rule');
+        await seed(workspaceRoot, '.command/output.txt', 'full output');
+        await seed(workspaceRoot, '.evaluate/evl_result.md', '# report');
+        await seed(workspaceRoot, '.skills/demo/SKILL.md', '---\nname: demo\n---');
+        await seed(workspaceRoot, '.temp/run/manifest.json', '{}');
+        await seed(workspaceRoot, '.memory/never.json', '{}');
+        await seed(workspaceRoot, '.llm-request/log.json', '{}');
+
+        const tree = await FileTools.getDirectoryTree(workspaceRoot, 2);
+
+        for (const dir of visibleDirs) {
+            expect(tree, dir).toContain(`📁 ${dir}/`);
+        }
+        expect(tree).toContain('📄 demo.workflow.yaml');
+        expect(tree).toContain('📄 output.txt');
+        expect(tree).toContain('📄 evl_result.md');
+        expect(tree).toContain('📄 rule.md');
+        expect(tree).toContain('📄 SKILL.md');
+        expect(tree).not.toContain('.memory');
+        expect(tree).not.toContain('.llm-request');
+    });
+});
+
 describe('normalizeReadFileArgs', () => {
     it('keeps canonical parameters untouched', () => {
         expect(normalizeReadFileArgs({ path: 'a.md', startLine: 10, lineCount: 5 }))
