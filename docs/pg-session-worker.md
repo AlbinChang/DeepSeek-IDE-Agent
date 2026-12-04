@@ -1,6 +1,8 @@
 # PostgreSQL 只读会话 Worker 体系
 
 > 目标：模型只能通过 `pg_*` 工具对 PostgreSQL 做**只读查询**；连接凭据、连接对象、会话生命周期全部由后台 Worker 进程托管。
+>
+> 第一次接入请先看新用户配置指南：[pg-config-guide.md](./pg-config-guide.md)。
 
 ## 1. 架构
 

@@ -436,7 +436,9 @@ pnpm --filter deepseek-ide-agent-electron rebuild node-pty
 └── docs/
     ├── STARTUP.md                  ← 启动指南
     ├── duckdb-knowledge-graph.md   ← DuckDB 知识图谱架构与使用规范
+    ├── pg-config-guide.md          ← PostgreSQL 工具新用户配置指南
     ├── pg-session-worker.md        ← PostgreSQL 只读会话 Worker 架构与使用规范
+    ├── esb-tcp-config-guide.md     ← ESB TCP 工具新用户配置指南
     └── esb-tcp-worker.md           ← ESB TCP 接口测试 Worker 架构与使用规范
 ```
 

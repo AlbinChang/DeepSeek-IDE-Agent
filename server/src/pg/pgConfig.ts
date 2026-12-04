@@ -307,7 +307,7 @@ export async function loadPgConfig(
             PG_ERROR_CODES.configInvalid,
             '未找到 PostgreSQL 连接配置文档。',
             {
-                hint: `在工作区创建 .pg/${CONFIG_FILE_NAME}（或 .pg-connections.json），`
+                hint: `在工作区创建 .pg/${CONFIG_FILE_NAME}（或工作区根目录的 ${CONFIG_FILE_NAME}），`
                     + '或设置 PG_CONFIG_PATH 指向配置文件。格式见 docs/pg-session-worker.md。',
             },
         );

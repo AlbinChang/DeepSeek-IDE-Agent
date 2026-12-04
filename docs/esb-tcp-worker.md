@@ -2,6 +2,8 @@
 
 > 把企业内部 `D:\tcp-client` 的 TCP 测试能力（组包 / 解包 / 用例 / 历史）收编为 Agent 工具 `esb_tcp_*`：
 > **一个 Worker 进程托管多个 TCP 会话**，短连接按请求建连、收包即关，长连接复用 socket 并自动重连。
+>
+> 第一次接入请先看新用户配置指南：[esb-tcp-config-guide.md](./esb-tcp-config-guide.md)。
 
 ## 1. 架构
 
