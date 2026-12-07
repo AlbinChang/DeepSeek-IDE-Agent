@@ -70,14 +70,25 @@ do:
       set:
         greeting: "Hello ${ .inputs.name }"
 
+  - inventory:
+      call: tool
+      with:
+        tool: list_files
+        args: { path: . }
+
   - answer:
       call: agent
       with:
         prompt: |
           ${ .context.greeting }
-          请用一句话说明当前工作区有哪些文件。
-        tools: [list_files]
-        maxTurns: 6
+          根据以下文件列表，用一句话说明当前工作区有哪些文件：
+          ${ .steps.inventory.output | json }
+      output:
+        schema:
+          type: object
+          required: [summary]
+          properties:
+            summary: { type: string }
 
   - done:
       set:
@@ -93,6 +104,7 @@ do:
 | `${ .inputs.name }` | 工作流输入 |
 | `${ .workspace }` | 工作区绝对路径 |
 | `${ .run.id }` / `${ .run.traceId }` | 运行 ID / Trace ID |
+| `${ .steps.plan.input }` | 步骤求值后的输入快照；支持 `with` / `run` / `set` |
 | `${ .steps.plan.output }` | 步骤输出 |
 | `${ .steps.plan.status }` | 步骤状态 |
 | `${ .context.key }` | `set` 写入的上下文 |
@@ -101,6 +113,8 @@ do:
 - 运算符：`==`、`!=`、`>`、`<`、`>=`、`<=`、`&&`、`||`、`!`、`+`、`-`、`*`、`/`、`%`。
 - 过滤器：`default(x)`、`json`、`join(sep)`、`upper`、`lower`、`length`、`keys`、`string`、`number`、`boolean`。
 - 整个字符串只有一个 `${...}` 时保留原始类型；否则按字符串插值。
+- `input` 是步骤参数完成表达式求值后的脱敏、限长快照，不是原始输入的完整副本；敏感值会显示为脱敏占位符，不能用它还原密钥。循环和重试中读取当前记录，不保留供表达式遍历的历史尝试。
+- 并行分支之间没有隐式等待：引用另一分支的 `.steps.<name>.input/output` 不会让引擎等待该步骤完成。有先后依赖时应放在同一顺序分支或 `fork` 之后。
 - 结果单值上限 256 KB。
 
 ## 4. 步骤类型
@@ -114,7 +128,14 @@ do:
     when: ${ .inputs.mode == 'full' }
     call: agent
     with:
-      prompt: 执行完整核验
+      prompt: 根据已提供的证据执行完整核验，只返回核验结论。
+    output:
+      schema:
+        type: object
+        required: [passed]
+        properties:
+          passed: { type: boolean }
+
 
 - handleMissing:
     when: ${ .steps.collect.status == 'failed' }
@@ -137,32 +158,41 @@ do:
       count: 3
 ```
 
-### 4.2 `call: agent`
+### 4.2 `call: agent`（纯 LLM 推理）
 
 ```yaml
 - implement:
     call: agent
     with:
       prompt: |
-        按计划实现：
-        ${ .steps.plan.output }
-      tools: [read_file, list_files, write_file, replace_in_file]
-      maxTurns: 20
+        根据以下计划设计一个文件变更，只推理，不读写文件或执行命令：
+        ${ .steps.plan.output | json }
+      maxTokens: 8192
     output:
       schema:
         type: object
-        required: [files]
+        required: [path, content]
         properties:
-          files: { type: array, items: { type: string } }
+          path: { type: string }
+          content: { type: string }
+
+- write:
+    call: tool
+    with:
+      tool: write_file
+      args:
+        path: ${ .steps.implement.output.path }
+        content: ${ .steps.implement.output.content }
 ```
 
-- 默认只读工具：`read_skill`、`read_file`、`read_file_by_byte`、`list_files`、`calculate`、`check_svg`、`inspect_3d_asset`、`check_3d_asset`、`list_3d_assets`、`office_read`、`office_validate`、`office_help`。
-- 3D 出片工作流必须把 `create_3d_scene` / `render_3d_animation` / `render_3d_audio` 等写工具显式写进 `tools`（它们会写 `.3d/`，不在只读默认集）；`render_3d_animation` 默认带音轨，配错 `audio` 会在 `check_3d_asset` / 运行时报出字段路径。
-- 写文件/命令/浏览器/Office 写工具必须显式写进 `tools`（Office 写工具指 `office_edit` / `office_render`）。
-- `verify` / `render` 这类会生成 `verify.csv`、报告 Markdown 的 LLM 阶段，必须把 `write_file` / `replace_in_file` / `insert_in_file` 等写工具列入 `tools`；否则模型只有只读工具，阶段会产出缺失或直接失败。建议在后续 shell 步骤或 `output.schema` 中校验目标文件存在且非空，避免“阶段没有真正落盘”却继续执行。
-- 如果要覆盖既有高价值文件（例如已存在的百 KB 报告），先在写文件 agent 前放一个 `call: approval`；批准后再执行，拒绝则流程取消。
-- 禁止在工作流内调用 `run_workflow` / `resume_workflow` / `cancel_workflow`，以及 TODO 写工具。
-- `output.schema` 使用内置轻量校验（type/required/properties/items/enum/数值与长度约束）。
+- Agent **不挂载任何工具**，只进行单步推理并强制思考；读文件、数据库/ESB、HTTP、写文件、浏览器、Office 和命令等操作必须拆成独立的 `call: tool`、`call: http` 或 `run.shell` / `call: shell` 节点，再把显式步骤输出交给 Agent。复杂操作不要合并进一个 Agent 节点。
+- 旧定义中的 `with.tools: []` 仅为兼容保留，不推荐；不要声明非空工具列表，也不要依赖 Agent 自行探索工作区。
+- `output.schema` **必填**，根 `type` 必须是 `object`。请求固定使用 `response_format: json_object`；最终输出只接受严格 JSON 对象，不接受 Markdown 代码围栏、解释文字、数组或 `null`。
+- 默认 `max_tokens` 为 `8192`，可用 `with.maxTokens` 调整。Schema 使用内置轻量校验（type/required/properties/items/enum/数值与长度约束）。
+- 输出或 Schema 校验失败时，Agent 节点会先做一次初始语义请求，再做最多 **3 次**纠错；每次纠错都携带上一轮原始输出和具体校验错误。每次语义请求（包括每次纠错）又独立拥有“初次请求 + 最多 **10 次**网络错误、HTTP 429 或临时服务错误重试”，这些传输重试共享指数退避。
+- 上述 Schema 纠错与传输重试都是 Agent 节点内部机制；`try.catch.retry` 是在内部重试耗尽后重放整个步骤的第三层，三者不要混为一谈，也不要用外层重试替代必填 Schema。
+- 覆盖既有高价值文件前，在显式写工具节点前放一个 `call: approval`；批准后再执行，拒绝则流程取消。
+- Agent 与 evaluator 的模型 KV 身份按 `节点类型 + workflowId(document.name) + 完整 stepPath + workspace` 隔离；逻辑身份使用 SHA-256 固定长度摘要，避免长路径截断碰撞。不同节点、循环迭代、并行分支和子流程调用位置互不复用显式 KV 命名空间；同一节点跨 run、重试保持稳定，因为不包含 runId/traceId/attempt。业务 `ctx.userId`、工具权限与 Provider 配置仍使用原用户身份，不受该缓存标识影响；Qwen 保持不发送 DeepSeek 专属 `extra_body.user_id`。
 
 ### 4.3 `call: tool`
 
@@ -175,7 +205,70 @@ do:
         path: README.md
 ```
 
+### 4.3.1 PostgreSQL 结构化查询与流式 CSV 导出
+
+`pg_query` 默认仍返回适合模型阅读的文本；设置 `resultFormat: json` 后返回 `{ columns, rows, rowCount, truncated, elapsedMs, connection }`，可直接参与表达式、`for`、数据库断言和后续工具调用：
+
+```yaml
+- loadCases:
+    call: tool
+    with:
+      tool: pg_query
+      args:
+        connection: ${ .inputs.connection }
+        sql: SELECT id, acct_no, bill_no, expected_bill_tp FROM app.test_cases WHERE enabled = true ORDER BY id
+        resultFormat: json
+        maxRows: 1000
+
+- runCases:
+    for:
+      each: testCase
+      at: caseIndex
+      in: ${ .steps.loadCases.output.rows }
+    do:
+      - verifyDb:
+          call: tool
+          with:
+            tool: pg_query
+            args:
+              connection: ${ .inputs.connection }
+              sql: SELECT bill_tp FROM app.bill_result WHERE case_id = $1
+              params: ["${ testCase[0] }"]
+              resultFormat: json
+```
+
+`pg_export_csv` 在 PG Worker 的同一个只读事务中声明服务端游标，按 `batchSize` 分批 `FETCH` 并用文件流写入；不会把整表拉回模型、主进程或 IPC。成功后才原子发布目标文件，失败会清理临时文件：
+
+```yaml
+- exportEvidence:
+    call: tool
+    with:
+      tool: pg_export_csv
+      args:
+        connection: ${ .inputs.connection }
+        sql: SELECT * FROM app.test_evidence WHERE run_id = $1 ORDER BY id
+        params: ["${ .run.id }"]
+        path: exports/evidence-${ .run.id }.csv
+        batchSize: 1000
+        timeoutMs: 30000
+        exportTimeoutMs: 3600000
+        bom: true
+        overwrite: false
+
+- summary:
+    set:
+      artifact: ${ .steps.exportEvidence.output.path }
+      exportedRows: ${ .steps.exportEvidence.output.rowCount }
+```
+
+- 输出为 `{ path, connection, columns, columnCount, rowCount, bytes, batches, batchSize, rowLimitReached, elapsedMs, readOnly }`。
+- 默认 UTF-8 BOM、逗号、CRLF、写表头、NULL 为空字符串；支持 `delimiter/includeHeader/bom/nullValue/quoteAll/lineEnding`。
+- `path` 必须是工作区内 `.csv`；默认写入 `exports/`。默认不覆盖；显式 `overwrite: true` 时先备份旧文件再发布，失败会回滚。
+- `timeoutMs` 是 DECLARE/单次 FETCH 的服务端超时；`exportTimeoutMs` 是整个导出的预算（默认 1 小时，最大 24 小时）。取消会中断 PG 查询并回收 Worker。
+- 大数据导出与交互查询分离：`pg_query` 仍最多 5000 行；需要完整分析明细时使用 `pg_export_csv`，不要提高模型上下文中的行数。
+
 ### 4.4 `run.shell` / `call: shell`
+
 
 ```yaml
 - test:
@@ -242,10 +335,24 @@ do:
     switch:
       - when: ${ .inputs.mode == 'fast' }
         do:
-          - fast: { call: agent, with: { prompt: 快速模式 } }
+          - fast:
+              call: agent
+              with: { prompt: 给出快速模式结论 }
+              output:
+                schema:
+                  type: object
+                  required: [summary]
+                  properties: { summary: { type: string } }
       - default:
           do:
-            - slow: { call: agent, with: { prompt: 完整模式 } }
+            - slow:
+                call: agent
+                with: { prompt: 给出完整模式结论 }
+                output:
+                  schema:
+                    type: object
+                    required: [summary]
+                    properties: { summary: { type: string } }
 ```
 
 ### 4.8 `for`
@@ -260,7 +367,12 @@ do:
       - work:
           call: agent
           with:
-            prompt: "处理第 ${ index } 项：${ item }"
+            prompt: "分析第 ${ index } 项：${ item }"
+          output:
+            schema:
+              type: object
+              required: [result]
+              properties: { result: { type: string } }
 ```
 
 ### 4.9 `try` / `catch` / `retry`
@@ -271,7 +383,12 @@ do:
       - implement:
           call: agent
           with:
-            prompt: 实现功能
+            prompt: 给出功能实现方案，不执行工具。
+          output:
+            schema:
+              type: object
+              required: [plan]
+              properties: { plan: { type: string } }
     catch:
       retry:
         delay: { seconds: 5 }
@@ -301,10 +418,24 @@ do:
       branches:
         - do:
             - readA: { call: tool, with: { tool: read_file, args: { path: A.md } } }
-            - summarizeA: { call: agent, with: { prompt: "总结 ${ .steps.readA.output }" } }
+            - summarizeA:
+                call: agent
+                with: { prompt: "总结 ${ .steps.readA.output }" }
+                output:
+                  schema:
+                    type: object
+                    required: [summary]
+                    properties: { summary: { type: string } }
         - do:
             - readB: { call: tool, with: { tool: read_file, args: { path: B.md } } }
-            - summarizeB: { call: agent, with: { prompt: "总结 ${ .steps.readB.output }" } }
+            - summarizeB:
+                call: agent
+                with: { prompt: "总结 ${ .steps.readB.output }" }
+                output:
+                  schema:
+                    type: object
+                    required: [summary]
+                    properties: { summary: { type: string } }
 ```
 
 - 分支在同一个 Worker/进程内并行执行；默认等待全部分支（`allSettled`），任一分支失败则整个 fork 失败。同时运行的分支数受 `WORKFLOW_MAX_FORK_PARALLEL`（默认 4）限制，其余分支排队。
@@ -395,7 +526,7 @@ do:
 
 ## 5.1 编译检查（`validate_workflow`）
 
-`validate_workflow` 是 workflow 的**编译检查**：结构校验（字段类型）之外，还会解析表达式、解析 `steps.*` / `inputs.*` 引用、按工具策略检查 `with.tools`、校验 `output.schema` 自身合法性，并把结论收敛为 `ok`。
+`validate_workflow` 是 workflow 的**编译检查**：结构校验（字段类型）之外，还会解析表达式、解析 `steps.*` / `inputs.*` 引用、检查显式工具节点的权限、校验 Agent 必填的 `output.schema` 及其根对象约束，并把结论收敛为 `ok`。
 
 ```text
 validate_workflow { name: "feature-delivery", strict: true, deep: true }
@@ -426,7 +557,7 @@ validate_workflow { name: "feature-delivery", strict: true, deep: true }
 | 控制流 | `then_unknown`（`then` 只支持 `exit`）、`step_after_exit` | warning |
 | 控制流 | `sequence_after_exit`（exit 之后的步骤数提示） | info |
 | 工具权限 | `tools_invalid`、tool 步骤调用禁用工具（`tool_forbidden`） | error |
-| 工具权限 | `with.tools` 含被静默移除的禁用工具（`tool_forbidden`）、evaluator 请求写工具（`tool_readonly`）、未注册工具（`tool_unknown`）、历史宾+动命名（`tool_deprecated`） | warning |
+| 工具权限 | evaluator 请求写工具（`tool_readonly`）、未注册工具（`tool_unknown`）、历史宾+动命名（`tool_deprecated`） | warning |
 | 配置 | `wait_invalid`、`retry_invalid`、`for_in_missing` | error |
 | 配置 | `timeout_invalid`、`retry_delay_invalid` | warning |
 | 输出 | `output_schema_invalid`（type/required/properties/items/enum/组合器不合法） | error |
@@ -438,7 +569,7 @@ validate_workflow { name: "feature-delivery", strict: true, deep: true }
 
 1. 写完 YAML 立即 `validate_workflow { name }`，`ok:true` 再运行。
 2. 合并/发布前跑 `strict:true`（warning 也必须清零），涉及脚本/子工作流时加 `deep:true`。
-3. 引用一律走 `${ .steps.<name>.output }` / `${ .inputs.x }`；不要依赖前向引用。
+3. 引用前序节点的输入或输出时走 `${ .steps.<name>.input }` / `${ .steps.<name>.output }`，工作流输入走 `${ .inputs.x }`；不要依赖前向引用或并行分支间隐式等待。
 4. 长流程用 `call: workflow` 拆子流程，避免嵌套超过 8 层。
 5. `run_workflow` / `get_workflow_run` 的结果默认裁剪（步骤最多 100 条、每个步骤只给 ≤300 字符 `outputPreview`、不含 `output` 全文）以控制上下文开销；需要某个步骤的输出全文时再传 `includeStepOutput:true`（每个 output ≤2000 字符）——不要为了看输出重复整轮运行结果。
 
@@ -473,7 +604,7 @@ validate_workflow { name: "feature-delivery", strict: true, deep: true }
 | `WORKFLOW_MAX_SUBWORKFLOW_DEPTH` | `3` | 子工作流最大嵌套深度 |
 | `WORKFLOW_MAX_STEP_OUTPUT_CHARS` | `65536` | 单步骤输出持久化上限 |
 | `WORKFLOW_DEFAULT_STEP_TIMEOUT_MS` | `600000` | 默认步骤超时 |
-| `WORKFLOW_AGENT_STEP_MAX_TURNS` | `12` | Agent 步骤默认轮次 |
+
 | `WORKFLOW_AGENT_CONCURRENCY_PER_PROVIDER` | `2` | 同一 provider:model 的 agent/evaluator 并发上限（Worker 模式跨进程生效） |
 | `WORKFLOW_AGENT_REQUESTS_PER_MINUTE` | `0` | 同一 provider:model 每分钟实际模型请求数（含重试）；`0` 关闭 |
 | `WORKFLOW_AGENT_REQUEST_BURST` | `2` | 请求令牌桶突发容量 |
@@ -526,7 +657,13 @@ do:
   - review:
       call: agent
       with:
-        prompt: "检查当前工作区，模式：${ .inputs.mode }"
+        prompt: "根据触发输入给出审查计划，模式：${ .inputs.mode }"
+      output:
+        schema:
+          type: object
+          required: [plan]
+          properties:
+            plan: { type: string }
 ```
 
 - `interval.every` 支持 `1s`、`5m`、`PT1H` 或 duration 对象，范围为 1 秒至 365 天；首次触发在一个完整间隔后。

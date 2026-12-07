@@ -284,7 +284,8 @@ function readExact(
     }
 
     return new Promise((resolve, reject) => {
-        let buffer = buffered;
+        const chunks: Buffer[] = buffered.length ? [buffered] : [];
+        let bufferedLength = buffered.length;
         bufferState.remainder = Buffer.alloc(0);
         let settled = false;
         const finish = (error?: Error, value?: Buffer) => {
@@ -302,27 +303,30 @@ function readExact(
             socket.destroy();
             finish(new EsbTcpError(
                 ESB_TCP_ERROR_CODES.readTimeout,
-                `读取超时：${timeoutMs}ms 内未收到完整报文（已收到 ${buffer.length}/${length} 字节）。`,
+                `读取超时：${timeoutMs}ms 内未收到完整报文（已收到 ${bufferedLength}/${length} 字节）。`,
                 { hint: '确认服务端确实回包；必要时调大 readTimeoutMs，或核对 msglength/ishead/strhead。' },
             ));
         }, timeoutMs);
         timer.unref?.();
         const onData = (chunk: Buffer) => {
-            buffer = buffer.length ? Buffer.concat([buffer, chunk]) : chunk;
-            if (buffer.length < length) {
+            chunks.push(chunk);
+            bufferedLength += chunk.length;
+            if (bufferedLength < length) {
                 // 有进展就续期，避免慢速分片被整体超时误杀（对齐 tcp-client 的 lastProgressAt 语义）
                 timer.refresh();
                 return;
             }
+            // 分片阶段只累计长度；读满后一次复制，避免逐片 concat 的 O(B²) 拷贝。
+            const buffer = Buffer.concat(chunks, bufferedLength);
             bufferState.remainder = buffer.subarray(length);
             finish(undefined, buffer.subarray(0, length));
         };
         const onClose = () => finish(new EsbTcpError(
             ESB_TCP_ERROR_CODES.incompletePacket,
-            `连接提前关闭，报文读取不完整（已收到 ${buffer.length}/${length} 字节）。`,
+            `连接提前关闭，报文读取不完整（已收到 ${bufferedLength}/${length} 字节）。`,
             { hint: '服务端可能未回包即断开，或解析出的长度与实际报文不一致。' },
         ));
-        const onSocketError = (error: Error) => finish(buffer.length === 0
+        const onSocketError = (error: Error) => finish(bufferedLength === 0
             // 一个字节都没收到就断开：属于「报文不完整」，比读超时更贴近事实
             ? new EsbTcpError(
                 ESB_TCP_ERROR_CODES.incompletePacket,

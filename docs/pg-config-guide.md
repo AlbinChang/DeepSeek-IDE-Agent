@@ -322,7 +322,7 @@ Get-Content -Raw .pg\pg-connections.json | ConvertFrom-Json | Out-Null
 
 ### 7.4 Workflow 编排
 
-`pg_*` 全部属于只读工具集，workflow 的 `call: tool` 与 `call: agent` 步骤默认就能用：
+`pg_*` 通过 workflow 的 `call: tool` 节点显式执行；`call: agent` 不挂载工具，只接收查询结果做纯 JSON 推理：
 
 ```yaml
 schema: "1.0"
@@ -342,10 +342,12 @@ do:
         args:
           connection: crm-prod
           sql: "SELECT count(*) AS n FROM app.orders"
+          resultFormat: json
 ```
 
-`pg_query` 返回文本结果（没有 `outputFormat` 参数）。需要结构化取值时改用 `call: agent` 步骤，
-并在 `with.tools` 中列 `pg_query`，让 Agent 把结果整理成所需结构。
+`pg_query` 默认返回文本；设置 `resultFormat: json` 后直接返回 `{ columns, rows, rowCount, ... }`，
+可供表达式和后续节点结构化取值，无需 Agent 代查。需要语义整理时，再把
+`${ .steps.count.output }` 传给带根对象 `output.schema` 的纯 LLM Agent。
 
 ---
 

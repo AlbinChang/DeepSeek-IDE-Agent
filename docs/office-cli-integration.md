@@ -54,7 +54,7 @@ Agent 工具层
 | `AgentService.buildSystemPrompt` | 动态注入 `### Office 文档` 能力块（含二进制就绪状态），放在 DYNAMIC SUFFIX |
 | `AgentChatComponent.handleChat` | 指令命中 Office 关键词时后台预热下载，避免首次调用被 33MB 下载拖死 |
 | `ToolManager` | 统一注册；沿用 `coerceParams` / `validateParams` / `.tools/tools.log` 审计 |
-| `workflow` | `with.tools` 可直接列 `office_*`，作为文档流水线的步骤工具 |
+| `workflow` | 通过 `call: tool` 显式执行 `office_*`，再把输出交给无工具的 `call: agent` 做纯 JSON 推理 |
 
 ---
 

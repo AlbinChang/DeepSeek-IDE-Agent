@@ -1,6 +1,6 @@
 ---
 name: pg-query
-description: PostgreSQL 只读查询与会话管理规范；涉及 PostgreSQL、pg_* 工具、数据库表结构探查、只读 SQL 查询或连接配置时使用。
+description: PostgreSQL 只读查询、批量流式 CSV 导出与会话管理规范；涉及 PostgreSQL、pg_* 工具、数据库表结构探查、只读 SQL 查询或连接配置时使用。
 triggers:
   - postgres
   - postgresql
@@ -26,7 +26,8 @@ triggers:
 | 打开/重建会话 | `pg_open_session`（改密码后加 `force:true`） |
 | 看会话状态 | `pg_list_sessions` |
 | 关闭会话 | `pg_close_session`（`all:true` 全部关闭） |
-| 查数据 | `pg_query` |
+| 查数据 | `pg_query`；Workflow 需要流转 rows 时加 `resultFormat:"json"` |
+| 大结果流式导出 CSV | `pg_export_csv` |
 | 看 schema / 表 / 列 / 索引 | `pg_inspect` |
 
 ## 2. 标准流程
@@ -39,6 +40,7 @@ triggers:
    - 一定带 `LIMIT` 或明确的聚合，宽表只取需要的列；
    - `schema.table` 全限定，避免 `search_path` 歧义。
 5. 结果被截断时（提示 `maxRows`），提高 `maxRows`（≤5000）或加 `WHERE` 缩小范围。
+6. Workflow 后续步骤需要直接消费行数据时使用 `resultFormat:"json"`；需要完整大表明细做数据分析时改用 `pg_export_csv`，不要把整表放进模型上下文。
 
 ## 3. 查询模式
 

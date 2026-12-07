@@ -28,8 +28,14 @@ export interface DuckDbClientOptions {
     queryTimeoutMs?: number;
     /** 空闲多久后自动回收 Worker */
     idleTimeoutMs?: number;
-    /** 同时存活的 Worker 上限 */
+    /** starting/running/stopping Worker 的硬上限 */
     maxWorkers?: number;
+    /** 每个工作区最多等待执行的请求数（不含 running） */
+    maxQueueSize?: number;
+    /** 请求在同工作区队列和全局容量等待中的最长总时间 */
+    queueTimeoutMs?: number;
+    /** stop/close 等待真实 exit 的总 deadline */
+    stopTimeoutMs?: number;
     /** 显式指定 Worker bundle 路径 */
     entryPath?: string;
     /** 显式指定 Node/Electron 可执行文件 */
@@ -47,9 +53,42 @@ interface PendingRequest {
     timer?: NodeJS.Timeout;
 }
 
+interface QueuedRequest {
+    op: DuckDbOperation;
+    payload: Record<string, unknown>;
+    timeoutMs: number;
+    signal?: AbortSignal;
+    waitController: AbortController;
+    waiting: boolean;
+    timer?: NodeJS.Timeout;
+    onAbort?: () => void;
+    resolve: (value: unknown) => void;
+    reject: (error: Error) => void;
+}
+
+interface WorkerHandle {
+    child: ChildProcessWithoutNullStreams;
+    generation: number;
+    intentionalStop: boolean;
+    exited: boolean;
+    exitPromise: Promise<void>;
+    resolveExit: () => void;
+}
+
+interface CapacityWaiter {
+    session: WorkspaceSession;
+    signal?: AbortSignal;
+    onAbort?: () => void;
+    resolve: () => void;
+    reject: (error: Error) => void;
+}
+
 const DEFAULT_QUERY_TIMEOUT_MS = 120_000;
 const DEFAULT_IDLE_TIMEOUT_MS = 5 * 60_000;
 const DEFAULT_MAX_WORKERS = 3;
+const DEFAULT_MAX_QUEUE_SIZE = 100;
+const DEFAULT_QUEUE_TIMEOUT_MS = 30_000;
+const DEFAULT_STOP_TIMEOUT_MS = 5_000;
 const READY_TIMEOUT_MS = 20_000;
 const RESTART_WINDOW_MS = 60_000;
 const MAX_RESTARTS_IN_WINDOW = 5;
@@ -60,14 +99,21 @@ function readEnvInt(name: string, fallback: number, min: number, max: number): n
     return Math.min(max, Math.max(min, Math.trunc(raw)));
 }
 
+function abortReason(signal: AbortSignal | undefined, fallback: Error): Error {
+    return signal?.reason instanceof Error ? signal.reason : fallback;
+}
+
 export class DuckDbProcessClient {
     private static instance?: DuckDbProcessClient;
 
     private readonly sessions = new Map<string, WorkspaceSession>();
+    private readonly workerSlots = new Set<WorkspaceSession>();
+    private readonly capacityQueue: CapacityWaiter[] = [];
     /** 工作区 → 保活计数（长任务期间阻止空闲回收；即使 Worker 尚未启动也记录，启动后立即生效） */
     private readonly keepAliveCounts = new Map<string, number>();
-    private readonly options: Required<Pick<DuckDbClientOptions, 'memoryLimitMb' | 'threads' | 'queryTimeoutMs' | 'idleTimeoutMs' | 'maxWorkers'>> &
-        Pick<DuckDbClientOptions, 'entryPath' | 'nodePath' | 'env'>;
+    private readonly options: Required<Pick<DuckDbClientOptions,
+        'memoryLimitMb' | 'threads' | 'queryTimeoutMs' | 'idleTimeoutMs' | 'maxWorkers' | 'maxQueueSize' | 'queueTimeoutMs' | 'stopTimeoutMs'
+    >> & Pick<DuckDbClientOptions, 'entryPath' | 'nodePath' | 'env'>;
 
     public static getInstance(): DuckDbProcessClient {
         if (!DuckDbProcessClient.instance) {
@@ -88,16 +134,16 @@ export class DuckDbProcessClient {
             queryTimeoutMs: options.queryTimeoutMs ?? readEnvInt('DUCKDB_QUERY_TIMEOUT_MS', DEFAULT_QUERY_TIMEOUT_MS, 1_000, 600_000),
             idleTimeoutMs: options.idleTimeoutMs ?? readEnvInt('DUCKDB_IDLE_TIMEOUT_MS', DEFAULT_IDLE_TIMEOUT_MS, 10_000, 3_600_000),
             maxWorkers: options.maxWorkers ?? readEnvInt('DUCKDB_MAX_WORKERS', DEFAULT_MAX_WORKERS, 1, 16),
+            maxQueueSize: options.maxQueueSize ?? readEnvInt('DUCKDB_MAX_QUEUE_SIZE', DEFAULT_MAX_QUEUE_SIZE, 0, 100_000),
+            queueTimeoutMs: options.queueTimeoutMs ?? readEnvInt('DUCKDB_QUEUE_TIMEOUT_MS', DEFAULT_QUEUE_TIMEOUT_MS, 1, 3_600_000),
+            stopTimeoutMs: options.stopTimeoutMs ?? readEnvInt('DUCKDB_STOP_TIMEOUT_MS', DEFAULT_STOP_TIMEOUT_MS, 100, 60_000),
             entryPath: options.entryPath,
             nodePath: options.nodePath,
             env: options.env,
         };
     }
 
-    /**
-     * 向指定工作区的 DuckDB Worker 发一条请求。
-     * payload 必须可 JSON 序列化；超出上限的批量由上层拆分。
-     */
+    /** 向指定工作区的 DuckDB Worker 发一条请求。 */
     public async run(
         workspaceRoot: string,
         op: DuckDbOperation,
@@ -122,14 +168,23 @@ export class DuckDbProcessClient {
         const session = this.sessions.get(root);
         if (!session) return;
         this.sessions.delete(root);
-        await session.stop();
+        this.cancelCapacityWait(session, new DuckDbToolError(
+            DUCKDB_ERROR_CODES.workerExited,
+            'DuckDB 工作区已关闭。',
+        ));
+        await session.close();
+        this.pumpCapacityQueue();
     }
 
     public async shutdownAll(): Promise<void> {
         const sessions = Array.from(this.sessions.values());
         this.sessions.clear();
         this.keepAliveCounts.clear();
-        await Promise.all(sessions.map((session) => session.stop()));
+        const error = new DuckDbToolError(DUCKDB_ERROR_CODES.workerExited, 'DuckDB Worker 已关闭。');
+        for (const session of sessions) this.cancelCapacityWait(session, error);
+        await Promise.all(sessions.map((session) => session.close()));
+        this.capacityQueue.splice(0).forEach((waiter) => waiter.reject(error));
+        this.pumpCapacityQueue();
     }
 
     /** 只读诊断：当前存活的工作区 Worker。 */
@@ -142,13 +197,7 @@ export class DuckDbProcessClient {
         }));
     }
 
-    /**
-     * 长任务保活：调用期间不回收 Worker。
-     *
-     * 典型场景：`run_workflow { wait:true, timeoutSeconds:2400 }` 期间可能几分钟不碰 kg_*，
-     * 空闲回收会把 Worker 停掉，之后每个 kg 步骤都要冷启动，日志还会误导用户以为出错。
-     * 返回释放函数（可重复调用）。
-     */
+    /** 长任务保活：调用期间不回收 Worker。 */
     public acquireKeepAlive(workspaceRoot: string): () => void {
         const root = path.resolve(workspaceRoot);
         this.keepAliveCounts.set(root, (this.keepAliveCounts.get(root) ?? 0) + 1);
@@ -161,6 +210,7 @@ export class DuckDbProcessClient {
             if (next === 0) this.keepAliveCounts.delete(root);
             else this.keepAliveCounts.set(root, next);
             this.sessions.get(root)?.notifyPinChanged();
+            this.pumpCapacityQueue();
         };
     }
 
@@ -184,25 +234,83 @@ export class DuckDbProcessClient {
     private getOrCreateSession(root: string): WorkspaceSession {
         const existing = this.sessions.get(root);
         if (existing) return existing;
-
-        if (this.sessions.size >= this.options.maxWorkers) {
-            const idle = Array.from(this.sessions.entries())
-                .filter(([, session]) => !session.busy)
-                .sort((left, right) => left[1].lastUsedAt - right[1].lastUsedAt)[0];
-            if (idle) {
-                this.sessions.delete(idle[0]);
-                void idle[1].stop();
-                console.log(`[DuckDbWorker] evicted idle worker for ${idle[0]}`);
-            }
-        }
-
-        const session = new WorkspaceSession(
+        const session: WorkspaceSession = new WorkspaceSession(
             root,
             this.options,
             () => (this.keepAliveCounts.get(root) ?? 0) > 0,
+            (signal) => this.acquireWorkerSlot(session, signal),
+            () => this.releaseWorkerSlot(session),
         );
         this.sessions.set(root, session);
         return session;
+    }
+
+    private async acquireWorkerSlot(session: WorkspaceSession, signal?: AbortSignal): Promise<void> {
+        if (this.workerSlots.has(session)) return;
+        if (signal?.aborted) {
+            throw abortReason(signal, new DuckDbToolError(DUCKDB_ERROR_CODES.interrupted, '请求已被取消。'));
+        }
+
+        if (this.workerSlots.size < this.options.maxWorkers) {
+            this.workerSlots.add(session);
+            return;
+        }
+
+        await new Promise<void>((resolve, reject) => {
+            const waiter: CapacityWaiter = { session, signal, resolve, reject };
+            const onAbort = (): void => {
+                const index = this.capacityQueue.indexOf(waiter);
+                if (index < 0) return; // 已 grant 或由 close 原子移除，不能双结算。
+                this.capacityQueue.splice(index, 1);
+                signal?.removeEventListener('abort', onAbort);
+                reject(abortReason(signal, new DuckDbToolError(DUCKDB_ERROR_CODES.interrupted, '请求已被取消。')));
+            };
+            waiter.onAbort = onAbort;
+            if (signal) signal.addEventListener('abort', onAbort, { once: true });
+            this.capacityQueue.push(waiter);
+            this.pumpCapacityQueue();
+        });
+    }
+
+    private releaseWorkerSlot(session: WorkspaceSession): void {
+        this.workerSlots.delete(session);
+        this.pumpCapacityQueue();
+    }
+
+    private cancelCapacityWait(session: WorkspaceSession, error: Error): void {
+        for (let index = this.capacityQueue.length - 1; index >= 0; index -= 1) {
+            const waiter = this.capacityQueue[index];
+            if (waiter.session !== session) continue;
+            this.capacityQueue.splice(index, 1);
+            if (waiter.onAbort && waiter.signal) waiter.signal.removeEventListener('abort', waiter.onAbort);
+            waiter.reject(error);
+        }
+    }
+
+    private pumpCapacityQueue(): void {
+        if (this.workerSlots.size >= this.options.maxWorkers && this.capacityQueue.length) {
+            const idle = Array.from(this.sessions.values())
+                .filter((session) => this.workerSlots.has(session) && session.canEvict)
+                .sort((left, right) => left.lastUsedAt - right.lastUsedAt)[0];
+            if (idle) {
+                void idle.stop().catch((error) => {
+                    console.error(`[DuckDbWorker] eviction did not complete for ${idle.workspaceRoot}: ${(error as Error).message}`);
+                });
+            }
+        }
+        while (this.workerSlots.size < this.options.maxWorkers && this.capacityQueue.length) {
+            const waiter = this.capacityQueue.shift() as CapacityWaiter;
+            if (waiter.onAbort && waiter.signal) waiter.signal.removeEventListener('abort', waiter.onAbort);
+            if (waiter.signal?.aborted || waiter.session.closed) {
+                waiter.reject(abortReason(
+                    waiter.signal,
+                    new DuckDbToolError(DUCKDB_ERROR_CODES.interrupted, '请求已被取消。'),
+                ));
+                continue;
+            }
+            this.workerSlots.add(waiter.session);
+            waiter.resolve();
+        }
     }
 }
 
@@ -210,36 +318,48 @@ class WorkspaceSession {
     public pid?: number;
     public startedAt?: number;
     public lastUsedAt = Date.now();
-    public busy = false;
+    public closed = false;
 
-    private child?: ChildProcessWithoutNullStreams;
+    private handle?: WorkerHandle;
     private startPromise?: Promise<void>;
     private readonly pending = new Map<number, PendingRequest>();
-    private queue: Promise<unknown> = Promise.resolve();
+    private readonly queue: QueuedRequest[] = [];
+    private active?: QueuedRequest;
     private sequence = 0;
+    private generation = 0;
     private stderrTail = '';
     private idleTimer?: NodeJS.Timeout;
     private restarts: number[] = [];
     private lastExit?: { code: number | null; at: number };
-    private stopping = false;
     private stopPromise?: Promise<void>;
 
     constructor(
-        private readonly workspaceRoot: string,
+        public readonly workspaceRoot: string,
         private readonly options: {
             memoryLimitMb: number;
             threads: number;
             queryTimeoutMs: number;
             idleTimeoutMs: number;
+            maxQueueSize: number;
+            queueTimeoutMs: number;
+            stopTimeoutMs: number;
             entryPath?: string;
             nodePath?: string;
             env?: NodeJS.ProcessEnv;
         },
-        /** 长任务保活期间不得回收（由 client 的保活计数驱动） */
         private readonly isPinned: () => boolean = () => false,
+        private readonly acquireWorkerSlot: (signal?: AbortSignal) => Promise<void>,
+        private readonly releaseWorkerSlot: () => void,
     ) {}
 
-    /** 保活计数变化时重排空闲回收计时器。 */
+    public get busy(): boolean {
+        return Boolean(this.active || this.queue.length);
+    }
+
+    public get canEvict(): boolean {
+        return Boolean(this.handle && !this.busy && !this.stopPromise && !this.isPinned());
+    }
+
     public notifyPinChanged(): void {
         if (this.isPinned()) {
             if (this.idleTimer) clearTimeout(this.idleTimer);
@@ -249,9 +369,9 @@ class WorkspaceSession {
         this.touchIdle();
     }
 
-    /** 进程是否真的在跑（pid 会保留用于诊断，不能用来判断存活）。 */
+    /** starting/stopping 也视为存活，避免诊断与容量口径不一致。 */
     public get isRunning(): boolean {
-        return Boolean(this.child);
+        return Boolean(this.handle || this.startPromise || this.stopPromise);
     }
 
     public async run(
@@ -260,208 +380,342 @@ class WorkspaceSession {
         timeoutMs: number,
         signal?: AbortSignal,
     ): Promise<unknown> {
+        if (this.closed) {
+            throw new DuckDbToolError(DUCKDB_ERROR_CODES.workerExited, 'DuckDB 工作区已关闭。');
+        }
         if (signal?.aborted) {
             throw new DuckDbToolError(DUCKDB_ERROR_CODES.interrupted, '请求已被取消。');
         }
-        const task = async () => {
-            this.busy = true;
-            try {
-                await this.ensureStarted();
-                if (signal?.aborted) {
-                    throw new DuckDbToolError(DUCKDB_ERROR_CODES.interrupted, '请求已被取消。');
-                }
-                return await this.send(op, payload, timeoutMs, signal);
-            } finally {
-                this.busy = false;
-                this.lastUsedAt = Date.now();
-                this.touchIdle();
-            }
-        };
-        const result = this.queue.then(task, task);
-        this.queue = result.then(() => undefined, () => undefined);
-        return await result;
+        if ((this.active || this.queue.length > 0) && this.queue.length >= this.options.maxQueueSize) {
+            throw new DuckDbToolError(
+                DUCKDB_ERROR_CODES.limitExceeded,
+                `DuckDB 请求队列已满（${this.options.maxQueueSize}）。`,
+            );
+        }
+
+        return await new Promise<unknown>((resolve, reject) => {
+            const request: QueuedRequest = {
+                op,
+                payload,
+                timeoutMs,
+                signal,
+                waitController: new AbortController(),
+                waiting: true,
+                resolve,
+                reject,
+            };
+            request.onAbort = () => this.failQueueWait(
+                request,
+                new DuckDbToolError(DUCKDB_ERROR_CODES.interrupted, '排队请求已被取消。'),
+            );
+            if (signal) signal.addEventListener('abort', request.onAbort, { once: true });
+            request.timer = setTimeout(() => {
+                this.failQueueWait(request, new DuckDbToolError(
+                    DUCKDB_ERROR_CODES.workerTimeout,
+                    `DuckDB 请求排队超时（含全局容量等待，${this.options.queueTimeoutMs}ms）：${op}。`,
+                ));
+            }, this.options.queueTimeoutMs);
+            request.timer.unref?.();
+            this.queue.push(request);
+            void this.pumpQueue();
+        });
     }
 
+    /** permit 获取后立即结束 queue timeout；运行期改由 query timeout/abort 管理。 */
+    private clearQueueWait(request: QueuedRequest): void {
+        if (!request.waiting) return;
+        request.waiting = false;
+        if (request.timer) clearTimeout(request.timer);
+        request.timer = undefined;
+        if (request.onAbort && request.signal) request.signal.removeEventListener('abort', request.onAbort);
+    }
+
+    /** 队列与 CapacityWaiter 共用一个原子结算入口。 */
+    private failQueueWait(request: QueuedRequest, error: Error): void {
+        if (!request.waiting) return;
+        const index = this.queue.indexOf(request);
+        this.clearQueueWait(request);
+        if (index >= 0) {
+            this.queue.splice(index, 1);
+            request.reject(error);
+            return;
+        }
+        request.waitController.abort(error);
+    }
+
+    private async pumpQueue(): Promise<void> {
+        if (this.active || this.closed) return;
+        const request = this.queue.shift();
+        if (!request) return;
+        this.active = request;
+
+        try {
+            if (request.signal?.aborted) {
+                throw new DuckDbToolError(DUCKDB_ERROR_CODES.interrupted, '请求已被取消。');
+            }
+            await this.ensureStarted(request.waitController.signal, () => this.clearQueueWait(request));
+            if (this.closed) throw new DuckDbToolError(DUCKDB_ERROR_CODES.workerExited, 'DuckDB 工作区已关闭。');
+            if (request.signal?.aborted) {
+                throw new DuckDbToolError(DUCKDB_ERROR_CODES.interrupted, '请求已被取消。');
+            }
+            const result = await this.send(request.op, request.payload, request.timeoutMs, request.signal);
+            request.resolve(result);
+        } catch (error) {
+            request.reject(error as Error);
+        } finally {
+            this.clearQueueWait(request);
+            this.active = undefined;
+            this.lastUsedAt = Date.now();
+            this.touchIdle();
+            void this.pumpQueue();
+        }
+    }
+
+    public async close(): Promise<void> {
+        if (this.closed && !this.handle && !this.startPromise && !this.stopPromise) return;
+        this.closed = true;
+        const error = new DuckDbToolError(DUCKDB_ERROR_CODES.workerExited, 'DuckDB 工作区已关闭。');
+        this.rejectQueued(error);
+        await this.stop();
+    }
+
+    /** 回收进程但保留排队请求；下一请求会在实际 exit 后继续。 */
     public async stop(): Promise<void> {
         if (this.stopPromise) return await this.stopPromise;
-        this.stopPromise = this.stopInternal();
+        const promise = this.stopInternal();
+        this.stopPromise = promise;
         try {
-            await this.stopPromise;
+            await promise;
         } finally {
-            this.stopPromise = undefined;
+            if (this.stopPromise === promise) this.stopPromise = undefined;
         }
     }
 
     private async stopInternal(): Promise<void> {
-        this.stopping = true;
         if (this.idleTimer) clearTimeout(this.idleTimer);
         this.idleTimer = undefined;
         this.rejectAll(new DuckDbToolError(DUCKDB_ERROR_CODES.workerExited, 'DuckDB Worker 已关闭。'));
-        const child = this.child;
-        this.child = undefined;
-        this.startPromise = undefined;
-        if (!child) return;
+        const handle = this.handle;
+        if (!handle) {
+            this.releaseWorkerSlot();
+            return;
+        }
+        handle.intentionalStop = true;
         try {
-            child.stdin.end();
+            handle.child.stdin.end();
         } catch {
             // ignore
         }
-        await new Promise<void>((resolve) => {
-            const timer = setTimeout(() => {
-                try {
-                    child.kill();
-                } catch {
-                    // ignore
-                }
-                resolve();
-            }, 800);
-            timer.unref?.();
-            child.once('exit', () => {
-                clearTimeout(timer);
-                resolve();
-            });
-        });
-    }
-
-    private async ensureStarted(): Promise<void> {
-        if (this.stopPromise) {
-            await this.stopPromise;
-        }
-        if (this.child && this.startPromise) {
-            await this.startPromise;
-            return;
-        }
-        if (!this.startPromise) {
-            this.startPromise = this.start().catch((error) => {
-                this.startPromise = undefined;
-                throw error;
-            });
-        }
-        await this.startPromise;
-    }
-
-    private async start(): Promise<void> {
-        this.stopping = false;
-        const now = Date.now();
-        this.restarts = this.restarts.filter((timestamp) => now - timestamp < RESTART_WINDOW_MS);
-        if (this.restarts.length >= MAX_RESTARTS_IN_WINDOW) {
-            throw new DuckDbToolError(
-                DUCKDB_ERROR_CODES.workerUnavailable,
-                `DuckDB Worker 在 ${RESTART_WINDOW_MS / 1000}s 内崩溃 ${this.restarts.length} 次，已暂停重启。请检查 stderr 日志。`,
-                this.stderrTail.slice(-2000),
-            );
-        }
-
-        const entry = resolveWorkerEntry(this.options.entryPath);
-        if (!entry) {
-            throw new DuckDbToolError(
-                DUCKDB_ERROR_CODES.workerUnavailable,
-                '未找到 duckdbWorker 入口。请先运行 `pnpm --filter deepseek-ide-agent-electron run build:duckdb-worker`，或设置 DUCKDB_WORKER_ENTRY。',
-            );
-        }
-
-        const execPath = this.options.nodePath || process.env.DUCKDB_NODE_PATH || process.execPath;
-        const isElectronRuntime = Boolean(process.versions.electron);
-        const env: NodeJS.ProcessEnv = {
-            ...process.env,
-            ...(this.options.env || {}),
-            ...(isElectronRuntime ? { ELECTRON_RUN_AS_NODE: '1' } : {}),
-        };
-        const nodePath = buildNodePath(entry);
-        if (nodePath) {
-            env.NODE_PATH = env.NODE_PATH ? `${nodePath}${path.delimiter}${env.NODE_PATH}` : nodePath;
-        }
-
-        const heapMb = readEnvInt('DUCKDB_WORKER_HEAP_MB', 2048, 256, 65536);
-        const child = spawn(execPath, [`--max-old-space-size=${heapMb}`, entry], {
-            cwd: this.workspaceRoot,
-            env,
-            stdio: ['pipe', 'pipe', 'pipe'],
-            windowsHide: true,
-        }) as ChildProcessWithoutNullStreams;
-        this.child = child;
-        this.startedAt = Date.now();
-        this.pid = child.pid;
-        this.stderrTail = '';
-
-        child.stderr.setEncoding('utf8');
-        child.stderr.on('data', (chunk: string | Buffer) => {
-            this.stderrTail = `${this.stderrTail}${String(chunk)}`.slice(-8000);
-        });
-        child.on('error', (error) => {
-            this.stderrTail = `${this.stderrTail}\nspawn error: ${error.message}`.slice(-8000);
-        });
-
-        const ready = new Promise<void>((resolve, reject) => {
-            const timer = setTimeout(() => {
-                reject(new DuckDbToolError(
-                    DUCKDB_ERROR_CODES.workerUnavailable,
-                    `DuckDB Worker 启动超时（${READY_TIMEOUT_MS}ms）。`,
-                    this.stderrTail.slice(-2000),
-                ));
-            }, READY_TIMEOUT_MS);
-            timer.unref?.();
-
-            const lineReader = createInterface({ input: child.stdout, crlfDelay: Infinity });
-            lineReader.on('line', (line) => {
-                const parsed = this.parseMessage(line);
-                if (!parsed) return;
-                if ('type' in parsed && parsed.type === 'ready') {
-                    if (parsed.protocolVersion !== DUCKDB_PROTOCOL_VERSION) {
-                        clearTimeout(timer);
-                        reject(new DuckDbToolError(
-                            DUCKDB_ERROR_CODES.workerUnavailable,
-                            `DuckDB Worker 协议版本不匹配：${parsed.protocolVersion} != ${DUCKDB_PROTOCOL_VERSION}。`,
-                        ));
+        const timeoutMs = this.options.stopTimeoutMs;
+        const gracefulMs = Math.min(800, Math.max(1, Math.floor(timeoutMs / 2)));
+        let killDetail = '';
+        const killTimer = setTimeout(() => {
+            if (handle.exited) return;
+            try {
+                if (!handle.child.kill()) killDetail = 'kill() 返回 false';
+            } catch (error) {
+                killDetail = `kill() 失败：${(error as Error).message}`;
+            }
+        }, gracefulMs);
+        killTimer.unref?.();
+        let deadlineTimer: NodeJS.Timeout | undefined;
+        try {
+            await new Promise<void>((resolve, reject) => {
+                let settled = false;
+                const cleanup = (): void => {
+                    if (deadlineTimer) clearTimeout(deadlineTimer);
+                };
+                handle.exitPromise.then(() => {
+                    if (settled) return;
+                    settled = true;
+                    cleanup();
+                    resolve();
+                });
+                deadlineTimer = setTimeout(() => {
+                    if (settled) return;
+                    settled = true;
+                    cleanup();
+                    if (handle.exited) {
+                        resolve();
                         return;
                     }
-                    clearTimeout(timer);
-                    resolve();
-                    return;
-                }
-                if ('type' in parsed && parsed.type === 'log') {
-                    this.stderrTail = `${this.stderrTail}${parsed.message}\n`.slice(-8000);
-                    return;
-                }
-                this.handleResponse(parsed);
+                    reject(new DuckDbToolError(
+                        DUCKDB_ERROR_CODES.workerUnavailable,
+                        `DuckDB Worker 未在停止 deadline（${timeoutMs}ms）内退出；slot 继续保留，禁止启动替代进程。`,
+                        killDetail || 'stdin.end 后已升级为 kill()，但未观察到 exit。',
+                    ));
+                }, timeoutMs);
+                deadlineTimer.unref?.();
             });
-            lineReader.on('close', () => {
-                clearTimeout(timer);
-                reject(new DuckDbToolError(
-                    DUCKDB_ERROR_CODES.workerExited,
-                    'DuckDB Worker 在就绪前退出。',
-                    this.stderrTail.slice(-2000),
-                ));
-            });
-        });
-
-        child.once('exit', (code) => {
-            this.lastExit = { code, at: Date.now() };
-            // 只有非预期退出才计入崩溃窗口；空闲回收/主动关闭不算，否则反复回收会触发"暂停重启"。
-            if (!this.stopping) this.restarts.push(Date.now());
-            const detail = this.stderrTail.slice(-2000);
-            this.child = undefined;
-            this.startPromise = undefined;
-            this.rejectAll(new DuckDbToolError(
-                DUCKDB_ERROR_CODES.workerExited,
-                `DuckDB Worker 退出（code=${code ?? 'null'}）。下次调用会自动重启。`,
-                detail,
-            ));
-        });
-
-        try {
-            await ready;
-        } catch (error) {
-            try {
-                child.kill();
-            } catch {
-                // ignore
+        } finally {
+            clearTimeout(killTimer);
+            if (deadlineTimer) clearTimeout(deadlineTimer);
+            // 只有真实 exit 才能清空 handle 并释放容量；超时路径保留二者。
+            if (handle.exited) {
+                if (this.handle === handle) this.handle = undefined;
+                this.releaseWorkerSlot();
             }
-            throw error;
         }
+    }
 
-        console.log(`[DuckDbWorker] started pid=${child.pid} workspace=${this.workspaceRoot}`);
+    private rejectQueued(error: Error): void {
+        const queued = this.queue.splice(0);
+        for (const request of queued) {
+            this.clearQueueWait(request);
+            request.reject(error);
+        }
+    }
+
+    private async ensureStarted(signal: AbortSignal, onPermit: () => void): Promise<void> {
+        if (this.stopPromise) await this.stopPromise;
+        if (this.closed) throw new DuckDbToolError(DUCKDB_ERROR_CODES.workerExited, 'DuckDB 工作区已关闭。');
+        if (this.handle && this.startPromise) await this.startPromise;
+        if (this.handle) onPermit();
+        if (!this.handle) {
+            const promise = this.start(signal, onPermit);
+            this.startPromise = promise;
+            try {
+                await promise;
+            } catch (error) {
+                if (this.startPromise === promise) this.startPromise = undefined;
+                throw error;
+            }
+        }
+        if (!this.handle || this.handle.exited) {
+            throw new DuckDbToolError(DUCKDB_ERROR_CODES.workerExited, 'DuckDB Worker 已退出。');
+        }
+    }
+
+    private async start(signal: AbortSignal, onPermit: () => void): Promise<void> {
+        await this.acquireWorkerSlot(signal);
+        onPermit();
+        let acquired = true;
+        let handle: WorkerHandle | undefined;
         try {
+            if (signal.aborted) throw abortReason(signal, new DuckDbToolError(DUCKDB_ERROR_CODES.interrupted, '请求已被取消。'));
+            if (this.closed) throw new DuckDbToolError(DUCKDB_ERROR_CODES.workerExited, 'DuckDB 工作区已关闭。');
+            const now = Date.now();
+            this.restarts = this.restarts.filter((timestamp) => now - timestamp < RESTART_WINDOW_MS);
+            if (this.restarts.length >= MAX_RESTARTS_IN_WINDOW) {
+                throw new DuckDbToolError(
+                    DUCKDB_ERROR_CODES.workerUnavailable,
+                    `DuckDB Worker 在 ${RESTART_WINDOW_MS / 1000}s 内崩溃 ${this.restarts.length} 次，已暂停重启。请检查 stderr 日志。`,
+                    this.stderrTail.slice(-2000),
+                );
+            }
+
+            const entry = resolveWorkerEntry(this.options.entryPath);
+            if (!entry) {
+                throw new DuckDbToolError(
+                    DUCKDB_ERROR_CODES.workerUnavailable,
+                    '未找到 duckdbWorker 入口。请先运行 `pnpm --filter deepseek-ide-agent-electron run build:duckdb-worker`，或设置 DUCKDB_WORKER_ENTRY。',
+                );
+            }
+            const execPath = this.options.nodePath || process.env.DUCKDB_NODE_PATH || process.execPath;
+            const isElectronRuntime = Boolean(process.versions.electron);
+            const env: NodeJS.ProcessEnv = {
+                ...process.env,
+                ...(this.options.env || {}),
+                ...(isElectronRuntime ? { ELECTRON_RUN_AS_NODE: '1' } : {}),
+            };
+            const nodePath = buildNodePath(entry);
+            if (nodePath) env.NODE_PATH = env.NODE_PATH ? `${nodePath}${path.delimiter}${env.NODE_PATH}` : nodePath;
+            const heapMb = readEnvInt('DUCKDB_WORKER_HEAP_MB', 2048, 256, 65536);
+            const child = spawn(execPath, [`--max-old-space-size=${heapMb}`, entry], {
+                cwd: this.workspaceRoot,
+                env,
+                stdio: ['pipe', 'pipe', 'pipe'],
+                windowsHide: true,
+            }) as ChildProcessWithoutNullStreams;
+            let resolveExit = (): void => undefined;
+            const exitPromise = new Promise<void>((resolve) => { resolveExit = resolve; });
+            handle = {
+                child,
+                generation: ++this.generation,
+                intentionalStop: false,
+                exited: false,
+                exitPromise,
+                resolveExit,
+            };
+            this.handle = handle;
+            this.startedAt = Date.now();
+            this.pid = child.pid;
+            this.stderrTail = '';
+
+            child.stderr.setEncoding('utf8');
+            child.stderr.on('data', (chunk: string | Buffer) => {
+                if (this.handle === handle) this.stderrTail = `${this.stderrTail}${String(chunk)}`.slice(-8000);
+            });
+            child.on('error', (error) => {
+                if (this.handle === handle) {
+                    this.stderrTail = `${this.stderrTail}\nspawn error: ${error.message}`.slice(-8000);
+                }
+            });
+
+            const ready = new Promise<void>((resolve, reject) => {
+                const timer = setTimeout(() => {
+                    reject(new DuckDbToolError(
+                        DUCKDB_ERROR_CODES.workerUnavailable,
+                        `DuckDB Worker 启动超时（${READY_TIMEOUT_MS}ms）。`,
+                        this.stderrTail.slice(-2000),
+                    ));
+                }, READY_TIMEOUT_MS);
+                timer.unref?.();
+                const lineReader = createInterface({ input: child.stdout, crlfDelay: Infinity });
+                lineReader.on('line', (line) => {
+                    const parsed = this.parseMessage(line);
+                    if (!parsed) return;
+                    if ('type' in parsed && parsed.type === 'ready') {
+                        clearTimeout(timer);
+                        if (parsed.protocolVersion !== DUCKDB_PROTOCOL_VERSION) {
+                            reject(new DuckDbToolError(
+                                DUCKDB_ERROR_CODES.workerUnavailable,
+                                `DuckDB Worker 协议版本不匹配：${parsed.protocolVersion} != ${DUCKDB_PROTOCOL_VERSION}。`,
+                            ));
+                        } else {
+                            resolve();
+                        }
+                        return;
+                    }
+                    if ('type' in parsed && parsed.type === 'log') {
+                        this.stderrTail = `${this.stderrTail}${parsed.message}\n`.slice(-8000);
+                        return;
+                    }
+                    this.handleResponse(parsed, handle as WorkerHandle);
+                });
+                lineReader.on('close', () => {
+                    clearTimeout(timer);
+                    reject(new DuckDbToolError(
+                        DUCKDB_ERROR_CODES.workerExited,
+                        'DuckDB Worker 在就绪前退出。',
+                        this.stderrTail.slice(-2000),
+                    ));
+                });
+            });
+
+            child.once('exit', (code) => {
+                const current = handle as WorkerHandle;
+                current.exited = true;
+                current.resolveExit();
+                if (this.handle !== current || this.generation !== current.generation) return;
+                this.lastExit = { code, at: Date.now() };
+                if (!current.intentionalStop) this.restarts.push(Date.now());
+                const detail = this.stderrTail.slice(-2000);
+                this.handle = undefined;
+                this.startPromise = undefined;
+                this.rejectAll(new DuckDbToolError(
+                    DUCKDB_ERROR_CODES.workerExited,
+                    `DuckDB Worker 退出（code=${code ?? 'null'}）。下次调用会自动重启。`,
+                    detail,
+                ));
+                this.releaseWorkerSlot();
+            });
+
+            await ready;
+            if (this.handle !== handle || handle.exited) {
+                throw new DuckDbToolError(DUCKDB_ERROR_CODES.workerExited, 'DuckDB Worker 在启动期间退出。');
+            }
+            console.log(`[DuckDbWorker] started pid=${child.pid} workspace=${this.workspaceRoot}`);
             await this.send('open', {
                 dbPath: path.join(this.workspaceRoot, '.duckdb', 'kg.duckdb'),
                 workspaceRoot: this.workspaceRoot,
@@ -469,14 +723,19 @@ class WorkspaceSession {
                 memoryLimitMb: this.options.memoryLimitMb,
                 threads: this.options.threads,
             }, READY_TIMEOUT_MS * 3);
+            acquired = false; // 正常运行期间由 stop/exit 释放额度。
         } catch (error) {
-            try {
-                child.kill();
-            } catch {
-                // ignore
+            if (handle && !handle.exited) {
+                handle.intentionalStop = true;
+                try {
+                    handle.child.kill();
+                } catch {
+                    // ignore
+                }
+                await handle.exitPromise;
             }
-            this.child = undefined;
-            this.startPromise = undefined;
+            if (this.handle === handle) this.handle = undefined;
+            if (acquired) this.releaseWorkerSlot();
             throw error;
         }
     }
@@ -487,12 +746,9 @@ class WorkspaceSession {
         timeoutMs: number,
         signal?: AbortSignal,
     ): Promise<unknown> {
-        const child = this.child;
-        if (!child) {
-            return Promise.reject(new DuckDbToolError(
-                DUCKDB_ERROR_CODES.workerUnavailable,
-                'DuckDB Worker 未运行。',
-            ));
+        const handle = this.handle;
+        if (!handle || handle.exited) {
+            return Promise.reject(new DuckDbToolError(DUCKDB_ERROR_CODES.workerUnavailable, 'DuckDB Worker 未运行。'));
         }
         const id = ++this.sequence;
         return new Promise<unknown>((resolve, reject) => {
@@ -503,23 +759,27 @@ class WorkspaceSession {
                 if (error) reject(error);
                 else resolve(value);
             };
-            const onAbort = () => {
-                this.write({ type: 'cancel', id });
-                finish(new DuckDbToolError(DUCKDB_ERROR_CODES.interrupted, '请求已被取消。'));
+            const recycle = (error: Error): void => {
+                this.write({ type: 'cancel', id }, handle);
+                finish(error);
+                if (this.handle === handle && !handle.exited) {
+                    void this.stop().catch((stopError) => {
+                        console.error(`[DuckDbWorker] recycle did not complete for ${this.workspaceRoot}: ${(stopError as Error).message}`);
+                    });
+                }
             };
+            const onAbort = () => recycle(new DuckDbToolError(DUCKDB_ERROR_CODES.interrupted, '请求已被取消。'));
             const entry: PendingRequest = { finish };
             if (signal) signal.addEventListener('abort', onAbort, { once: true });
             entry.timer = setTimeout(() => {
-                this.write({ type: 'cancel', id });
-                finish(new DuckDbToolError(
+                recycle(new DuckDbToolError(
                     DUCKDB_ERROR_CODES.workerTimeout,
                     `DuckDB 请求超时（${Math.round(timeoutMs / 1000)}s）：${op}。可用 kg_analyze iterations / kg_query 更严格的过滤条件降低规模。`,
                 ));
             }, timeoutMs);
             entry.timer.unref?.();
             this.pending.set(id, entry);
-
-            const written = this.write({ id, op, payload, timeoutMs });
+            const written = this.write({ id, op, payload, timeoutMs }, handle);
             if (!written) {
                 finish(new DuckDbToolError(
                     DUCKDB_ERROR_CODES.workerExited,
@@ -530,11 +790,10 @@ class WorkspaceSession {
         });
     }
 
-    private write(message: Record<string, unknown>): boolean {
-        const child = this.child;
-        if (!child || child.stdin.destroyed) return false;
+    private write(message: Record<string, unknown>, handle = this.handle): boolean {
+        if (!handle || handle.exited || handle.child.stdin.destroyed) return false;
         try {
-            child.stdin.write(`${JSON.stringify(message)}\n`);
+            handle.child.stdin.write(`${JSON.stringify(message)}\n`);
             return true;
         } catch {
             return false;
@@ -553,13 +812,12 @@ class WorkspaceSession {
         }
     }
 
-    private handleResponse(message: any): void {
+    private handleResponse(message: any, handle: WorkerHandle): void {
+        if (this.handle !== handle || this.generation !== handle.generation) return;
         const entry = this.pending.get(message.id);
         if (!entry) return;
-        this.pending.delete(message.id);
-        if (message.ok) {
-            entry.finish(undefined, message.result);
-        } else {
+        if (message.ok) entry.finish(undefined, message.result);
+        else {
             entry.finish(new DuckDbToolError(
                 message.error?.code || DUCKDB_ERROR_CODES.duckdbError,
                 message.error?.message || 'DuckDB 执行失败。',
@@ -571,17 +829,13 @@ class WorkspaceSession {
     private rejectAll(error: Error): void {
         const entries = Array.from(this.pending.values());
         this.pending.clear();
-        for (const entry of entries) {
-            entry.finish(error);
-        }
+        for (const entry of entries) entry.finish(error);
     }
 
     private touchIdle(): void {
         if (this.idleTimer) clearTimeout(this.idleTimer);
         this.idleTimer = undefined;
-        if (this.stopping) return;
-        // 长任务（run_workflow / run_*_command 等）执行期间不回收，避免中途停止后反复冷启动
-        if (this.isPinned()) return;
+        if (this.closed || this.isPinned() || !this.handle) return;
         this.idleTimer = setTimeout(() => {
             if (this.busy || this.isPinned()) return;
             const idleMinutes = Math.max(1, Math.round(this.options.idleTimeoutMs / 60_000));
@@ -589,24 +843,21 @@ class WorkspaceSession {
                 `[DuckDbWorker] 空闲 ${idleMinutes} 分钟，回收 Worker（${this.workspaceRoot}）；`
                 + '下次 kg_* 调用会自动重启（冷启动约 1 秒），可用 DUCKDB_IDLE_TIMEOUT_MS 调整。',
             );
-            void this.stop();
+            void this.stop().catch((error) => {
+                console.error(`[DuckDbWorker] idle recycle did not complete for ${this.workspaceRoot}: ${(error as Error).message}`);
+            });
         }, this.options.idleTimeoutMs);
         this.idleTimer.unref?.();
     }
 }
 
 function resolveWorkerEntry(explicit?: string): string | undefined {
-    // Electron 注入 process.resourcesPath；纯 Node 下不存在。
     const resourcesRoot = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
     const candidates: (string | undefined)[] = [
         explicit,
         process.env.DUCKDB_WORKER_ENTRY,
-        resourcesRoot
-            ? path.join(resourcesRoot, 'app.asar', 'dist', 'workers', 'duckdbWorker.cjs')
-            : undefined,
-        resourcesRoot
-            ? path.join(resourcesRoot, 'workers', 'duckdbWorker.cjs')
-            : undefined,
+        resourcesRoot ? path.join(resourcesRoot, 'app.asar', 'dist', 'workers', 'duckdbWorker.cjs') : undefined,
+        resourcesRoot ? path.join(resourcesRoot, 'workers', 'duckdbWorker.cjs') : undefined,
         path.join(PROJECT_ROOT, 'electron', 'dist', 'workers', 'duckdbWorker.cjs'),
     ];
     for (const candidate of candidates) {
@@ -624,9 +875,7 @@ function resolveWorkerEntry(explicit?: string): string | undefined {
 function buildNodePath(entry: string): string | undefined {
     const resourcesRoot = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
     const candidates = [
-        resourcesRoot
-            ? path.join(resourcesRoot, 'app.asar.unpacked', 'node_modules')
-            : undefined,
+        resourcesRoot ? path.join(resourcesRoot, 'app.asar.unpacked', 'node_modules') : undefined,
         path.join(path.dirname(entry), '..', '..', 'node_modules'),
         path.join(PROJECT_ROOT, 'server', 'node_modules'),
         path.join(PROJECT_ROOT, 'node_modules'),
@@ -635,13 +884,10 @@ function buildNodePath(entry: string): string | undefined {
     for (const candidate of candidates) {
         if (!candidate) continue;
         try {
-            if (fs.existsSync(candidate) && !existing.includes(candidate)) {
-                existing.push(candidate);
-            }
+            if (fs.existsSync(candidate) && !existing.includes(candidate)) existing.push(candidate);
         } catch {
             // ignore
         }
     }
     return existing.length ? existing.join(path.delimiter) : undefined;
 }
-

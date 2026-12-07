@@ -28,10 +28,14 @@ const validWorkflow = `document:
 do:
   - plan:
       call: agent
+      output:
+        schema: { type: object }
       with:
         prompt: "Plan: \${ .inputs.requirement }"
   - implement:
       call: agent
+      output:
+        schema: { type: object }
       with:
         prompt: "Implement"
 `;
@@ -151,6 +155,25 @@ do:
             '/do/0/legacy/run/shell/command',
             '/do/2/backslash/with/command',
         ]);
+    });
+
+    it('rejects steps with multiple named entries', async () => {
+        await writeFile(path.join(root, '.workflow', 'multi-name.yaml'), `document:
+  dsl: 1.0.0
+  name: multi-name
+do:
+  - first:
+      set: { a: 1 }
+    second:
+      set: { b: 2 }
+`, 'utf8');
+
+        const detail = await new WorkflowRegistry(root).get('multi-name');
+
+        expect(detail?.validation.ok).toBe(false);
+        expect(detail?.validation.issues).toEqual(expect.arrayContaining([
+            expect.objectContaining({ path: '/do/0', severity: 'error' }),
+        ]));
     });
 
     it('validates step-level when, continueOnError and acceptedExitCodes', async () => {
@@ -278,10 +301,10 @@ do:
   dsl: 1.0.0
   name: tools-check
 do:
-  - agent:
-      call: agent
+  - evaluate:
+      call: evaluator
       with:
-        prompt: hi
+        target: out.md
         tools: [read_file, typo_tool]
   - tool:
       call: tool

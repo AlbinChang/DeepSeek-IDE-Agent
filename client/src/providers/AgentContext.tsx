@@ -3,6 +3,8 @@ import type { ReactNode } from 'react';
 import { USER_ID } from '@/config';
 import { electronBridge } from '@/services/electron-bridge';
 import { addRecentWorkspace } from '@/services/RecentWorkspaces';
+import { ensureWorkspaceInitialized } from '@/services/WorkspaceSwitchService';
+import { isSameFilePath, normalizeFilePath } from '@/utils/path';
 
 /**
  * 前端诊断条目（与 electron.d.ts 中 DiagnosticEntry 对齐，
@@ -17,6 +19,7 @@ export interface ProblemEntry {
     code?: string;
     checker?: string;       // 检查器名称（如 "ts-program"、"json-parse"）
     timestamp: number;      // Date.now()
+    source?: 'agent' | 'editor';
 }
 
 export interface ModelProviderConfig {
@@ -49,6 +52,9 @@ interface AgentContextType {
     refreshSettings: () => Promise<void>;
     workspaceRoot: string | null;
     setWorkspaceRoot: (path: string | null) => void;
+    workspaceReady: boolean;
+    workspaceInitError: string | null;
+    retryWorkspaceInitialization: () => void;
 }
 
 /** 任务清单上下文：高频更新（每秒可能多次），独立上下文避免拖累其他组件 */
@@ -62,6 +68,8 @@ interface ProblemContextType {
     problems: ProblemEntry[];
     setProblems: (problems: ProblemEntry[]) => void;
     addProblems: (entries: ProblemEntry[]) => void;
+    replaceFileProblems: (filePath: string, entries: ProblemEntry[]) => void;
+    removeFileProblems: (filePath: string) => void;
     clearProblems: () => void;
 }
 
@@ -163,8 +171,41 @@ export const AgentProvider: React.FC<{ children: ReactNode }> = ({ children }) =
         
         return localStorage.getItem('agent-workspace-root');
     });
+    const [initializedWorkspaceRoot, setInitializedWorkspaceRoot] = useState<string | null>(null);
+    const [workspaceInitFailure, setWorkspaceInitFailure] = useState<{ root: string; message: string } | null>(null);
+    const [workspaceInitAttempt, setWorkspaceInitAttempt] = useState(0);
+    const workspaceReady = !!workspaceRoot && initializedWorkspaceRoot === workspaceRoot;
+    const workspaceInitError = workspaceRoot && workspaceInitFailure?.root === workspaceRoot
+        ? workspaceInitFailure.message
+        : null;
+    const retryWorkspaceInitialization = useCallback(() => {
+        setWorkspaceInitAttempt((attempt) => attempt + 1);
+    }, []);
     const [todos, setTodos] = useState<any[]>([]);
     const [problems, setProblemsState] = useState<ProblemEntry[]>([]);
+
+    // URL/localStorage 只恢复 renderer 状态；主进程内存注册表必须在每次启动后重新绑定。
+    // initializedWorkspaceRoot 与 root 派生 ready，切换 root 的当次渲染就会阻止旧 ready 状态泄漏。
+    useEffect(() => {
+        let active = true;
+        setInitializedWorkspaceRoot(null);
+        setWorkspaceInitFailure(null);
+        if (!workspaceRoot) {
+            return () => { active = false; };
+        }
+
+        void ensureWorkspaceInitialized(workspaceRoot).then(() => {
+            if (active) setInitializedWorkspaceRoot(workspaceRoot);
+        }).catch((error) => {
+            if (!active) return;
+            setWorkspaceInitFailure({
+                root: workspaceRoot,
+                message: error instanceof Error ? error.message : String(error),
+            });
+        });
+
+        return () => { active = false; };
+    }, [workspaceRoot, workspaceInitAttempt]);
 
     // 工作空间切换时，清除旧工作空间的 todos / problems 残留
     // 防止切换后短暂闪现上一个工作空间的任务列表和诊断信息。
@@ -187,20 +228,50 @@ export const AgentProvider: React.FC<{ children: ReactNode }> = ({ children }) =
             // 去重：同一文件的同一行同一消息只保留一条
             const existing = new Map<string, ProblemEntry>();
             for (const p of prev) {
-                const key = `${p.filePath}:${p.line ?? 0}:${p.message}`;
+                const key = `${normalizeFilePath(p.filePath, workspaceRoot)}:${p.line ?? 0}:${p.message}`;
                 existing.set(key, p);
             }
-            for (const e of entries) {
-                const key = `${e.filePath}:${e.line ?? 0}:${e.message}`;
-                existing.set(key, e); // 新条目覆盖旧的同位置条目
+            for (const raw of entries) {
+                const entry: ProblemEntry = {
+                    ...raw,
+                    filePath: normalizeFilePath(raw.filePath, workspaceRoot),
+                    source: raw.source ?? 'agent',
+                };
+                const key = `${entry.filePath}:${entry.line ?? 0}:${entry.message}`;
+                existing.set(key, entry); // 新条目覆盖旧的同位置条目
             }
             return Array.from(existing.values()).sort((a, b) => {
-                // 错误优先，警告次之
                 const sevOrder = { error: 0, warning: 1, info: 2 };
                 return (sevOrder[a.severity] ?? 2) - (sevOrder[b.severity] ?? 2);
             });
         });
-    }, []);
+    }, [workspaceRoot]);
+
+    /** 同文件实时诊断原子替换，不删除 Agent 或其他文件的问题。 */
+    const replaceFileProblems = useCallback((filePath: string, entries: ProblemEntry[]) => {
+        const normalizedPath = normalizeFilePath(filePath, workspaceRoot);
+        setProblemsState(prev => {
+            const retained = prev.filter(p =>
+                !(p.source === 'editor' && isSameFilePath(p.filePath, normalizedPath, workspaceRoot))
+            );
+            const next = entries.map(entry => ({
+                ...entry,
+                filePath: normalizedPath,
+                source: 'editor' as const,
+            })).filter(entry => !retained.some(p =>
+                isSameFilePath(p.filePath, normalizedPath, workspaceRoot)
+                && p.line === entry.line && p.column === entry.column
+                && p.message === entry.message && p.code === entry.code
+            ));
+            return [...retained, ...next];
+        });
+    }, [workspaceRoot]);
+
+    const removeFileProblems = useCallback((filePath: string) => {
+        setProblemsState(prev => prev.filter(p =>
+            !(p.source === 'editor' && isSameFilePath(p.filePath, filePath, workspaceRoot))
+        ));
+    }, [workspaceRoot]);
 
     const clearProblems = useCallback(() => {
         setProblemsState([]);
@@ -359,9 +430,10 @@ export const AgentProvider: React.FC<{ children: ReactNode }> = ({ children }) =
             locale, setLocale,
             settings, updateSettings, refreshSettings,
             workspaceRoot, setWorkspaceRoot,
+            workspaceReady, workspaceInitError, retryWorkspaceInitialization,
         }}>
             <TodoContext.Provider value={{ todos, setTodos }}>
-                <ProblemContext.Provider value={{ problems, setProblems, addProblems, clearProblems }}>
+                <ProblemContext.Provider value={{ problems, setProblems, addProblems, replaceFileProblems, removeFileProblems, clearProblems }}>
                     {children}
                 </ProblemContext.Provider>
             </TodoContext.Provider>

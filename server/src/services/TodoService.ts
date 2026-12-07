@@ -2,6 +2,7 @@ import * as fs from 'fs/promises';
 import * as path from 'path';
 import { UserService } from '@/services/UserService.js';
 import { PathUtils } from '@/utils/PathUtils.js';
+import { getAgentSessionStateDir, readJsonState, writeJsonStateAtomic } from '@/utils/AgentSessionState.js';
 
 export interface TodoItem {
     id: string;
@@ -118,6 +119,8 @@ function optionalDescription(value: unknown, label: string): string | undefined 
  */
 export class TodoService {
     private static getTodoFile(workspaceRoot: string, userId: string) {
+        const sessionDir = getAgentSessionStateDir('todo');
+        if (sessionDir) return path.join(sessionDir, 'todo.json');
         const userDir = UserService.getUserDataDir(workspaceRoot, userId);
         return path.join(userDir, 'todo.json');
     }
@@ -130,21 +133,17 @@ export class TodoService {
      */
     static async getTodos(workspaceRoot: string, userId: string): Promise<TodoItem[]> {
         const filePath = this.getTodoFile(workspaceRoot, userId);
-        try {
-            const content = await fs.readFile(filePath, 'utf8');
-            const parsed = JSON.parse(content);
-            if (!Array.isArray(parsed)) return [];
-            return parsed
-                .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === 'object')
-                .map((item) => ({
-                    ...item,
-                    id: String(item.id ?? ''),
-                    title: String(item.title ?? ''),
-                    status: normalizeTodoStatus(item.status) ?? 'not-started',
-                })) as TodoItem[];
-        } catch {
-            return [];
-        }
+        const parsed = await readJsonState(filePath);
+        if (parsed === undefined) return [];
+        if (!Array.isArray(parsed)) throw new Error(`Invalid TODO state file ${filePath}: expected an array`);
+        return parsed
+            .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === 'object')
+            .map((item) => ({
+                ...item,
+                id: String(item.id ?? ''),
+                title: String(item.title ?? ''),
+                status: normalizeTodoStatus(item.status) ?? 'not-started',
+            })) as TodoItem[];
     }
 
     /**
@@ -154,12 +153,9 @@ export class TodoService {
     static async clearAllTodos(workspaceRoot: string, userId: string) {
         const filePath = this.getTodoFile(workspaceRoot, userId);
         try {
-            // 物理删除文件前，先执行彻底覆盖写入一个空数组，确保文件句柄释放
-            await fs.writeFile(filePath, JSON.stringify([]), 'utf8');
-            // 彻底执行物理删除，防止残留
             await fs.unlink(filePath);
-        } catch (e) {
-            // 文件不存在或已被删除则忽略
+        } catch (error: any) {
+            if (error?.code !== 'ENOENT') throw error;
         }
     }
 
@@ -168,15 +164,8 @@ export class TodoService {
      */
     static async saveTodos(workspaceRoot: string, userId: string, todos: TodoItem[]) {
         const filePath = this.getTodoFile(workspaceRoot, userId);
-        const dir = path.dirname(filePath);
-        await fs.mkdir(dir, { recursive: true });
-        
-        // 移除强制自动排序 (Section 35.4 优化)：
         // 允许 Agent 通过插入顺序或索引来管理任务间的因果依赖。
-        // 原 status-based 排序会破坏“失败后追加补救步骤”的线性逻辑感。
-        const content = JSON.stringify(todos, null, 2);
-
-        await fs.writeFile(filePath, content, 'utf8');
+        await writeJsonStateAtomic(filePath, todos);
     }
 
     /**

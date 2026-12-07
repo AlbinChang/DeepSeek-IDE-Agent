@@ -35,7 +35,10 @@ export type DuckDbOperation =
     | 'stats'
     | 'schema'
     | 'validate'
-    | 'checkpoint';
+    | 'checkpoint'
+    | 'model'
+    | 'compile'
+    | 'reason';
 
 export interface DuckDbRequest {
     id: number;

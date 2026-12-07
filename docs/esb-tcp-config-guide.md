@@ -324,9 +324,9 @@ do:
    `responseBytes` / `traceId`。
 2. 断言失败默认抛 `E-ASSERT-001`，批量有失败抛 `E-TEST-001`——这是步骤判失败、`continueOnError`
    生效的依据。只要统计不要失败时用 `softAssert: true` / `allowFailure: true`。
-3. **agent 步骤必须显式授权发包**：`esb_tcp_send` / `esb_tcp_batch` 不在默认只读工具集内，
-   需写 `with.tools: [esb_tcp_send, esb_tcp_batch]`；`esb_tcp_list_*` / `open_session` /
-   `close_session` 默认可用。
+3. **发包使用显式工具节点**：`esb_tcp_send` / `esb_tcp_batch` 通过 `call: tool` 执行；
+   `call: agent` 不挂载工具，只接收这些节点的结构化输出做纯 JSON 推理。查询目标、会话和
+   历史同样拆成独立的 `call: tool` 节点。
 4. 评估 Agent 一律禁止 `esb_tcp_send` / `esb_tcp_batch`（它们会写下游业务系统），只能观察。
 5. 步骤超时触发的取消只中断对应会话的 socket，其他会话不受影响。
 

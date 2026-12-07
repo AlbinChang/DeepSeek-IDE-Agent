@@ -436,7 +436,7 @@ export class WorkflowRegistry {
                 issues.push({
                     path: stepPath,
                     message: '单个步骤只应包含一个命名条目',
-                    severity: 'warning',
+                    severity: 'error',
                 });
             }
             for (const stepName of names) {

@@ -8,7 +8,7 @@
  *   分析算法用迭代式聚合（PageRank / 标签传播），全部在 DuckDB 内完成。
  */
 import { promises as fs } from 'node:fs';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import * as path from 'node:path';
 import { DuckDBInstance, type DuckDBConnection } from '@duckdb/node-api';
 import {
@@ -45,8 +45,15 @@ import {
     type VocabDefinition,
     type VocabKind,
 } from './semanticVocabulary.js';
+import { OntologyCompiler } from '../ontology/OntologyCompiler.js';
+import {
+    OntologyReasoner,
+    OntologyReasonerError,
+    type OntologyReasonerStats,
+} from './OntologyReasoner.js';
 
-export const KG_SCHEMA_VERSION = '3';
+export const KG_SCHEMA_VERSION = '4';
+const ONTOLOGY_DOCUMENT_MAX_BYTES = 2 * 1024 * 1024;
 
 const NODE_PROPS_DDL = `CREATE TABLE IF NOT EXISTS kg_node_props (
         node_id VARCHAR NOT NULL,
@@ -138,6 +145,42 @@ const SCHEMA_DDL = [
     )`,
     NODE_PROPS_DDL,
     EDGE_PROPS_DDL,
+    `CREATE TABLE IF NOT EXISTS kg_ontology_models (
+        model_id VARCHAR PRIMARY KEY,
+        source_json JSON NOT NULL,
+        content_hash VARCHAR NOT NULL,
+        created_at TIMESTAMP NOT NULL DEFAULT now(),
+        updated_at TIMESTAMP NOT NULL DEFAULT now()
+    )`,
+    `CREATE TABLE IF NOT EXISTS kg_ontology_builds (
+        build_id VARCHAR PRIMARY KEY,
+        model_id VARCHAR NOT NULL,
+        ontology_hash VARCHAR NOT NULL,
+        compiled_json JSON NOT NULL,
+        diagnostics_json JSON NOT NULL,
+        graph_revision BIGINT NOT NULL,
+        status VARCHAR NOT NULL,
+        stats_json JSON,
+        created_at TIMESTAMP NOT NULL DEFAULT now(),
+        updated_at TIMESTAMP NOT NULL DEFAULT now()
+    )`,
+    `CREATE TABLE IF NOT EXISTS kg_reason_types (
+        build_id VARCHAR NOT NULL,
+        node_id VARCHAR NOT NULL,
+        type VARCHAR NOT NULL,
+        is_inferred BOOLEAN NOT NULL,
+        rule_id VARCHAR,
+        PRIMARY KEY (build_id, node_id, type)
+    )`,
+    `CREATE TABLE IF NOT EXISTS kg_reason_triples (
+        build_id VARCHAR NOT NULL,
+        src VARCHAR NOT NULL,
+        dst VARCHAR NOT NULL,
+        type VARCHAR NOT NULL,
+        is_inferred BOOLEAN NOT NULL,
+        rule_id VARCHAR,
+        PRIMARY KEY (build_id, src, dst, type)
+    )`,
     'CREATE INDEX IF NOT EXISTS idx_kg_edges_src ON kg_edges(src)',
     'CREATE INDEX IF NOT EXISTS idx_kg_edges_dst ON kg_edges(dst)',
     'CREATE INDEX IF NOT EXISTS idx_kg_edges_type ON kg_edges(type)',
@@ -149,6 +192,12 @@ const SCHEMA_DDL = [
     'CREATE INDEX IF NOT EXISTS idx_kg_edge_props_num ON kg_edge_props(key, val_num)',
     'CREATE INDEX IF NOT EXISTS idx_kg_identity_node ON kg_identity(node_id)',
     'CREATE INDEX IF NOT EXISTS idx_kg_vocab_parent ON kg_vocab_defs(kind, parent)',
+    'CREATE INDEX IF NOT EXISTS idx_kg_ontology_builds_model ON kg_ontology_builds(model_id)',
+    'CREATE INDEX IF NOT EXISTS idx_kg_reason_types_node ON kg_reason_types(build_id, node_id)',
+    'CREATE INDEX IF NOT EXISTS idx_kg_reason_types_type ON kg_reason_types(build_id, type)',
+    'CREATE INDEX IF NOT EXISTS idx_kg_reason_triples_src ON kg_reason_triples(build_id, src)',
+    'CREATE INDEX IF NOT EXISTS idx_kg_reason_triples_dst ON kg_reason_triples(build_id, dst)',
+    'CREATE INDEX IF NOT EXISTS idx_kg_reason_triples_type ON kg_reason_triples(build_id, type)',
 ];
 
 /** v2 → v3：属性规范扩展语义唯一性字段（幂等）。 */
@@ -272,6 +321,7 @@ export class DuckDbWorkerCore {
     private connection?: DuckDBConnection;
     private openOptions?: DuckDbOpenOptions;
     private openedAt = 0;
+    private activeReasonAbort?: AbortController;
     private readonly log: (level: 'info' | 'warn' | 'error', message: string) => void;
 
     constructor(options: { log?: (level: 'info' | 'warn' | 'error', message: string) => void } = {}) {
@@ -288,6 +338,7 @@ export class DuckDbWorkerCore {
 
     /** 由 Worker 主循环在超时/取消时调用。 */
     public interrupt(): void {
+        this.activeReasonAbort?.abort();
         try {
             this.connection?.interrupt();
         } catch (error) {
@@ -368,6 +419,9 @@ export class DuckDbWorkerCore {
             case 'merge': return await this.mergeEntities(payload);
             case 'validate': return await this.validate();
             case 'checkpoint': return await this.checkpoint();
+            case 'model': return await this.model(payload);
+            case 'compile': return await this.compile(payload);
+            case 'reason': return await this.reason(payload);
             default:
                 throw new DuckDbToolError(
                     DUCKDB_ERROR_CODES.invalidRequest,
@@ -445,6 +499,10 @@ export class DuckDbWorkerCore {
                  ON CONFLICT (key) DO NOTHING`,
                 [new Date().toISOString()],
             );
+            await con.run(
+                `INSERT INTO kg_meta (key, value) VALUES ('graph_revision', '0')
+                 ON CONFLICT (key) DO NOTHING`,
+            );
             await con.run('COMMIT');
         } catch (error) {
             await con.run('ROLLBACK').catch(() => undefined);
@@ -475,6 +533,7 @@ export class DuckDbWorkerCore {
             dbBytes: fileBytes,
             walBytes,
             schemaVersion: KG_SCHEMA_VERSION,
+            graphRevision: await this.graphRevision(),
             nodes: counts[0]?.nodes ?? '0',
             edges: counts[0]?.edges ?? '0',
             metrics: counts[0]?.metrics ?? '0',
@@ -489,28 +548,22 @@ export class DuckDbWorkerCore {
     }
 
     public async schema(): Promise<Record<string, unknown>> {
-        const nodes = await this.rows('DESCRIBE kg_nodes');
-        const edges = await this.rows('DESCRIBE kg_edges');
-        const metrics = await this.rows('DESCRIBE kg_metrics');
-        const attrDefs = await this.rows('DESCRIBE kg_attr_defs');
-        const nodeProps = await this.rows('DESCRIBE kg_node_props');
-        const edgeProps = await this.rows('DESCRIBE kg_edge_props');
+        const tableNames = [
+            'kg_nodes', 'kg_edges', 'kg_metrics', 'kg_attr_defs', 'kg_node_props', 'kg_edge_props',
+            'kg_ontology_models', 'kg_ontology_builds', 'kg_reason_types', 'kg_reason_triples',
+        ];
+        const tables: Record<string, Record<string, unknown>[]> = {};
+        for (const table of tableNames) tables[table] = await this.rows(`DESCRIBE ${table}`);
         const indexes = await this.rows(
             `SELECT index_name, table_name, is_unique, expressions
              FROM duckdb_indexes()
-             WHERE table_name IN ('kg_nodes','kg_edges','kg_metrics','kg_attr_defs','kg_node_props','kg_edge_props')
+             WHERE table_name IN (${tableNames.map((name) => `'${name}'`).join(',')})
              ORDER BY table_name, index_name`,
         );
         return {
             schemaVersion: KG_SCHEMA_VERSION,
-            tables: {
-                kg_nodes: nodes,
-                kg_edges: edges,
-                kg_metrics: metrics,
-                kg_attr_defs: attrDefs,
-                kg_node_props: nodeProps,
-                kg_edge_props: edgeProps,
-            },
+            graphRevision: await this.graphRevision(),
+            tables,
             indexes,
             ddl: SCHEMA_DDL,
         };
@@ -821,12 +874,14 @@ export class DuckDbWorkerCore {
                     edgeDefs,
                 );
             }
+            const graphRevision = await this.bumpGraphRevision();
             await con.run('COMMIT');
             return {
                 nodes: nodes.length,
                 edges: edges.length,
                 changedNodes,
                 changedEdges,
+                graphRevision,
                 warnings: warnings.slice(0, 10),
                 elapsedMs: Date.now() - started,
             };
@@ -861,6 +916,7 @@ export class DuckDbWorkerCore {
 
         let changedNodes = 0;
         let changedEdges = 0;
+        let graphRevision = await this.graphRevision();
         const started = Date.now();
         await con.run('BEGIN TRANSACTION');
         try {
@@ -974,16 +1030,335 @@ export class DuckDbWorkerCore {
                     )).rowsChanged;
                 }
             }
+            graphRevision = changedNodes + changedEdges > 0
+                ? await this.bumpGraphRevision()
+                : await this.graphRevision();
             await con.run('COMMIT');
         } catch (error) {
             await con.run('ROLLBACK').catch(() => undefined);
             throw error;
         }
 
-        return { changedNodes, changedEdges, elapsedMs: Date.now() - started };
+        return { changedNodes, changedEdges, graphRevision, elapsedMs: Date.now() - started };
+    }
+
+    // ─── Ontology model / compile / reason ─────────────────
+
+    public async model(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
+        const con = this.requireConnection();
+        const action = String(payload.action || '').trim().toLowerCase();
+        if (!['put', 'get', 'list', 'delete'].includes(action)) {
+            throw new DuckDbToolError(DUCKDB_ERROR_CODES.invalidRequest, 'model action 只支持 put / get / list / delete。');
+        }
+        if (action === 'list') {
+            const models = await this.rows(
+                `SELECT model_id, content_hash, created_at, updated_at
+                 FROM kg_ontology_models ORDER BY model_id`,
+            );
+            return { ok: true, action, models, count: models.length };
+        }
+        const modelId = this.requireString(payload.modelId, 'modelId');
+        const existing = await this.rows(
+            'SELECT model_id, source_json, content_hash, created_at, updated_at FROM kg_ontology_models WHERE model_id = ?',
+            [modelId],
+        );
+        if (action === 'get') {
+            if (!existing.length) {
+                throw new DuckDbToolError('MODEL_NOT_FOUND', `Ontology model 不存在：${modelId}`);
+            }
+            const row = existing[0];
+            return {
+                ok: true, action, modelId, contentHash: row.content_hash,
+                document: this.parseJsonValue(row.source_json),
+                createdAt: row.created_at, updatedAt: row.updated_at,
+            };
+        }
+        if (action === 'delete') {
+            if (payload.confirm !== true) {
+                throw new DuckDbToolError(DUCKDB_ERROR_CODES.invalidRequest, '删除 ontology model 及其派生结果需要 confirm:true。');
+            }
+            await con.run('BEGIN TRANSACTION');
+            try {
+                const builds = Number(await this.scalar(
+                    'SELECT count(*)::BIGINT FROM kg_ontology_builds WHERE model_id = ?', [modelId],
+                ) || 0);
+                const derivedTypes = Number(await this.scalar(
+                    `SELECT count(*)::BIGINT FROM kg_reason_types WHERE build_id IN (
+                         SELECT build_id FROM kg_ontology_builds WHERE model_id = ?)`, [modelId],
+                ) || 0);
+                const derivedTriples = Number(await this.scalar(
+                    `SELECT count(*)::BIGINT FROM kg_reason_triples WHERE build_id IN (
+                         SELECT build_id FROM kg_ontology_builds WHERE model_id = ?)`, [modelId],
+                ) || 0);
+                await con.run(
+                    `DELETE FROM kg_reason_types WHERE build_id IN (
+                         SELECT build_id FROM kg_ontology_builds WHERE model_id = ?)`, [modelId],
+                );
+                await con.run(
+                    `DELETE FROM kg_reason_triples WHERE build_id IN (
+                         SELECT build_id FROM kg_ontology_builds WHERE model_id = ?)`, [modelId],
+                );
+                await con.run('DELETE FROM kg_ontology_builds WHERE model_id = ?', [modelId]);
+                await con.run('DELETE FROM kg_ontology_models WHERE model_id = ?', [modelId]);
+                await con.run('COMMIT');
+                return {
+                    ok: true, action, modelId, deleted: existing.length > 0,
+                    deletedBuilds: builds, deletedTypes: derivedTypes, deletedTriples: derivedTriples,
+                };
+            } catch (error) {
+                await con.run('ROLLBACK').catch(() => undefined);
+                throw error;
+            }
+        }
+
+        if (existing.length && payload.confirm !== true) {
+            throw new DuckDbToolError(DUCKDB_ERROR_CODES.invalidRequest, '覆盖已有 ontology model 需要 confirm:true。');
+        }
+        const document = payload.document;
+        if (document === undefined || typeof document !== 'object' || document === null || Array.isArray(document)) {
+            throw new DuckDbToolError(DUCKDB_ERROR_CODES.invalidRequest, 'document 必须是 JSON 对象；语法/语义错误由 compile 诊断。');
+        }
+        const sourceJson = JSON.stringify(document);
+        const bytes = Buffer.byteLength(sourceJson, 'utf8');
+        if (bytes > ONTOLOGY_DOCUMENT_MAX_BYTES) {
+            throw new DuckDbToolError(
+                DUCKDB_ERROR_CODES.limitExceeded,
+                `ontology document 为 ${bytes} bytes，超过 2MB 限制。`,
+            );
+        }
+        const contentHash = createHash('sha256').update(sourceJson, 'utf8').digest('hex');
+        await con.run(
+            `INSERT INTO kg_ontology_models (model_id, source_json, content_hash)
+             VALUES (?, ?::JSON, ?)
+             ON CONFLICT (model_id) DO UPDATE SET
+                 source_json = excluded.source_json,
+                 content_hash = excluded.content_hash,
+                 updated_at = now()`,
+            [modelId, sourceJson, contentHash],
+        );
+        return {
+            ok: true, action: 'put', modelId, contentHash, bytes,
+            overwritten: existing.length > 0,
+        };
+    }
+
+    public async compile(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
+        const con = this.requireConnection();
+        const modelId = this.requireString(payload.modelId, 'modelId');
+        const rows = await this.rows(
+            'SELECT source_json, content_hash FROM kg_ontology_models WHERE model_id = ?', [modelId],
+        );
+        if (!rows.length) throw new DuckDbToolError('MODEL_NOT_FOUND', `Ontology model 不存在：${modelId}`);
+        const document = this.parseJsonValue(rows[0].source_json);
+        const ir = new OntologyCompiler().compile(document);
+        const errors = ir.diagnostics.filter((item) => item.severity === 'error').length;
+        const warnings = ir.diagnostics.filter((item) => item.severity === 'warning').length;
+        const strict = payload.strict === true;
+        const ok = errors === 0 && (!strict || warnings === 0);
+        const buildId = randomUUID();
+        const graphRevision = await this.graphRevision();
+        const status = ok ? 'compiled' : 'failed';
+        await con.run(
+            `INSERT INTO kg_ontology_builds (
+                 build_id, model_id, ontology_hash, compiled_json, diagnostics_json,
+                 graph_revision, status, stats_json
+             ) VALUES (?, ?, ?, ?::JSON, ?::JSON, ?, ?, NULL)`,
+            [
+                buildId, modelId, ir.contentHash, JSON.stringify(ir),
+                JSON.stringify(ir.diagnostics), graphRevision, status,
+            ],
+        );
+        return {
+            ok, modelId, buildId, status, strict,
+            ontologyHash: ir.contentHash, hash: ir.contentHash,
+            sourceHash: rows[0].content_hash,
+            graphRevision, diagnostics: ir.diagnostics, capabilities: ir.capabilities,
+            profile: ir.profile, errorCount: errors, warningCount: warnings,
+        };
+    }
+
+    public async reason(
+        payload: Record<string, unknown>,
+        externalSignal?: AbortSignal,
+    ): Promise<Record<string, unknown>> {
+        const con = this.requireConnection();
+        const buildId = this.requireString(payload.buildId, 'buildId');
+        const builds = await this.rows(
+            `SELECT build_id, model_id, ontology_hash, compiled_json, graph_revision, status, stats_json
+             FROM kg_ontology_builds WHERE build_id = ?`, [buildId],
+        );
+        if (!builds.length) throw new DuckDbToolError('BUILD_NOT_FOUND', `Ontology build 不存在：${buildId}`);
+        const build = builds[0];
+        if (build.status !== 'compiled' && build.status !== 'materialized') {
+            throw new DuckDbToolError('BUILD_NOT_OK', `Build ${buildId} 状态为 ${build.status}，只能推理编译成功的 build。`);
+        }
+        const graphRevision = await this.graphRevision();
+        const buildRevision = Number(build.graph_revision);
+        if (buildRevision !== graphRevision) {
+            throw new DuckDbToolError(
+                'STALE_BUILD',
+                `Build ${buildId} 基于 graph_revision=${buildRevision}，当前为 ${graphRevision}；请重新 compile。`,
+            );
+        }
+        let cacheHit = build.status === 'materialized';
+        let stats: OntologyReasonerStats;
+        if (cacheHit) {
+            stats = this.parseJsonValue(build.stats_json) as OntologyReasonerStats;
+        } else {
+            const controller = new AbortController();
+            const onExternalAbort = (): void => controller.abort();
+            if (externalSignal?.aborted) controller.abort();
+            externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
+            this.activeReasonAbort = controller;
+            try {
+                stats = await new OntologyReasoner(con).materialize({
+                    buildId,
+                    ontology: this.parseJsonValue(build.compiled_json),
+                    maxIterations: payload.maxIterations as number | undefined,
+                    maxTotalTypes: payload.maxTotalTypes as number | undefined,
+                    maxTotalTriples: payload.maxTotalTriples as number | undefined,
+                    maxElapsedMs: payload.maxElapsedMs as number | undefined,
+                    signal: controller.signal,
+                });
+                await con.run(
+                    `UPDATE kg_ontology_builds
+                     SET status = 'materialized', stats_json = ?::JSON, updated_at = now()
+                     WHERE build_id = ?`,
+                    [JSON.stringify(stats), buildId],
+                );
+            } catch (error) {
+                if (error instanceof OntologyReasonerError) {
+                    throw new DuckDbToolError(error.code, error.message);
+                }
+                throw error;
+            } finally {
+                if (this.activeReasonAbort === controller) this.activeReasonAbort = undefined;
+                externalSignal?.removeEventListener('abort', onExternalAbort);
+            }
+        }
+        const facts = await this.queryReasonFacts(buildId, payload);
+        return {
+            ok: true, buildId, modelId: build.model_id, ontologyHash: build.ontology_hash,
+            graphRevision, cacheHit, stats, ...facts,
+        };
+    }
+
+    private async queryReasonFacts(
+        buildId: string,
+        payload: Record<string, unknown>,
+    ): Promise<Record<string, unknown>> {
+        const maxRows = clampInt(payload.maxRows, 1, KG_LIMITS.queryRowsMax, KG_LIMITS.queryRowsDefault);
+        const includeAsserted = payload.includeAsserted !== false;
+        const includeInferred = payload.includeInferred !== false;
+        if (!includeAsserted && !includeInferred) {
+            throw new DuckDbToolError(
+                DUCKDB_ERROR_CODES.invalidRequest,
+                'includeAsserted 与 includeInferred 不能同时为 false。',
+            );
+        }
+        const nodeIds = normalizeStringArray(payload.nodeIds, 'nodeIds', KG_LIMITS.upsertBatchMax);
+        const types = normalizeStringArray(payload.types, 'types');
+        const srcIds = normalizeStringArray(payload.srcIds, 'srcIds', KG_LIMITS.upsertBatchMax);
+        const dstIds = normalizeStringArray(payload.dstIds, 'dstIds', KG_LIMITS.upsertBatchMax);
+        const edgeTypes = normalizeStringArray(payload.edgeTypes, 'edgeTypes');
+        const inferenceSql = includeAsserted
+            ? (includeInferred ? '' : ' AND NOT is_inferred')
+            : ' AND is_inferred';
+        const listSql = "IN (SELECT json_extract_string(value, '$') FROM json_each(?::JSON))";
+
+        const typeParams: SqlParam[] = [buildId];
+        let typeWhere = `build_id = ?${inferenceSql}`;
+        if (nodeIds.length) {
+            typeWhere += ` AND node_id ${listSql}`;
+            typeParams.push(jsonListParam(nodeIds));
+        }
+        if (types.length) {
+            typeWhere += ` AND type ${listSql}`;
+            typeParams.push(jsonListParam(types));
+        }
+        const totalTypes = Number(await this.scalar(
+            `SELECT count(*)::BIGINT FROM kg_reason_types WHERE ${typeWhere}`, typeParams,
+        ) || 0);
+        const typeRows = await this.rows(
+            `SELECT node_id AS nodeId, type, is_inferred AS inferred, rule_id
+             FROM kg_reason_types WHERE ${typeWhere}
+             ORDER BY is_inferred, node_id, type LIMIT ?`,
+            [...typeParams, maxRows],
+        );
+
+        const tripleParams: SqlParam[] = [buildId];
+        let tripleWhere = `build_id = ?${inferenceSql}`;
+        if (nodeIds.length) {
+            tripleWhere += ` AND (src ${listSql} OR dst ${listSql})`;
+            tripleParams.push(jsonListParam(nodeIds), jsonListParam(nodeIds));
+        }
+        if (srcIds.length) {
+            tripleWhere += ` AND src ${listSql}`;
+            tripleParams.push(jsonListParam(srcIds));
+        }
+        if (dstIds.length) {
+            tripleWhere += ` AND dst ${listSql}`;
+            tripleParams.push(jsonListParam(dstIds));
+        }
+        if (edgeTypes.length) {
+            tripleWhere += ` AND type ${listSql}`;
+            tripleParams.push(jsonListParam(edgeTypes));
+        }
+        const totalTriples = Number(await this.scalar(
+            `SELECT count(*)::BIGINT FROM kg_reason_triples WHERE ${tripleWhere}`, tripleParams,
+        ) || 0);
+        const tripleRows = await this.rows(
+            `SELECT src, dst, type, is_inferred AS inferred, rule_id
+             FROM kg_reason_triples WHERE ${tripleWhere}
+             ORDER BY is_inferred, src, dst, type LIMIT ?`,
+            [...tripleParams, maxRows],
+        );
+        return {
+            types: typeRows,
+            triples: tripleRows,
+            filtered: { types: totalTypes, triples: totalTriples },
+            maxRows,
+            truncated: {
+                types: totalTypes > typeRows.length,
+                triples: totalTriples > tripleRows.length,
+            },
+            filters: {
+                nodeIds, types, srcIds, dstIds, edgeTypes, includeAsserted, includeInferred,
+            },
+        };
+    }
+
+    private async graphRevision(): Promise<number> {
+        const value = Number(await this.scalar(
+            `SELECT COALESCE(value, '0') FROM kg_meta WHERE key = 'graph_revision'`,
+        ) ?? 0);
+        if (!Number.isSafeInteger(value) || value < 0) {
+            throw new DuckDbToolError(DUCKDB_ERROR_CODES.duckdbError, 'kg_meta.graph_revision 非法。');
+        }
+        return value;
+    }
+
+    /** 调用方必须已开启包含 nodes/edges 变更的事务。 */
+    private async bumpGraphRevision(): Promise<number> {
+        const con = this.requireConnection();
+        const next = await this.graphRevision() + 1;
+        if (!Number.isSafeInteger(next)) {
+            throw new DuckDbToolError(DUCKDB_ERROR_CODES.limitExceeded, 'graph_revision 超出安全整数范围。');
+        }
+        await con.run(
+            `INSERT INTO kg_meta (key, value) VALUES ('graph_revision', ?)
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
+            [String(next)],
+        );
+        return next;
+    }
+
+    private parseJsonValue(value: unknown): any {
+        return typeof value === 'string' ? JSON.parse(value) : value;
     }
 
     // ─── 图遍历与路径 ──────────────────────────────────────
+
 
     public async traverse(payload: Record<string, unknown>): Promise<DuckDbTraverseResult> {
         const con = this.requireConnection();
@@ -3134,9 +3509,11 @@ export class DuckDbWorkerCore {
                 edgeDefs,
             );
             const identityRows = await this.syncIdentityIndex([target]);
+            const graphRevision = await this.bumpGraphRevision();
             await con.run('COMMIT');
             return {
                 source, target, keepProps: keep,
+                graphRevision,
                 movedEdges: movingEdges.length,
                 deletedEdges,
                 droppedSelfLoops: selfLoops,
@@ -3395,6 +3772,7 @@ export class DuckDbWorkerCore {
                         updated_at = now()`);
             }
             const attrScope: AttrScope = target === 'nodes' ? 'node' : 'edge';
+            const graphRevision = await this.bumpGraphRevision();
             await con.run('COMMIT');
             const indexedRows = await this.rebuildScopeIndex(attrScope);
             const identityRows = target === 'nodes' ? await this.rebuildIdentityIndex() : 0;
@@ -3405,6 +3783,7 @@ export class DuckDbWorkerCore {
                 path: filePath,
                 columns: Array.from(available.keys()),
                 changed: result.rowsChanged,
+                graphRevision,
                 indexedRows,
                 identityRows,
                 elapsedMs: Date.now() - started,

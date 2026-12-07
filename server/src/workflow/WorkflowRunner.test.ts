@@ -111,6 +111,7 @@ describe('WorkflowRunner', () => {
     });
 
     afterEach(async () => {
+        vi.restoreAllMocks();
         await rm(root, {
             recursive: true,
             force: true,
@@ -463,6 +464,8 @@ describe('WorkflowRunner', () => {
             '      call: agent',
             '      with:',
             '        prompt: "${ .context.message }"',
+            '      output:',
+            '        schema: { type: object }',
         ].join('\n');
         await mkdir(path.join(root, '.workflow'), { recursive: true });
         await writeFile(path.join(root, '.workflow', 'child.workflow.yaml'), childYaml, 'utf8');
@@ -486,6 +489,67 @@ describe('WorkflowRunner', () => {
         expect(snapshot.steps.some((step) => step.path.includes('/subworkflow/do/0/greet'))).toBe(true);
         const subStep = snapshot.steps.find((step) => step.name === 'sub');
         expect(subStep?.status).toBe('succeeded');
+    });
+
+    it('runs subworkflows referenced by with.path and run.workflow.path', async () => {
+        const executor = new FakeExecutor();
+        const childYaml = [
+            'document:',
+            '  name: child',
+            '  input:',
+            '    schema:',
+            '      type: object',
+            '      properties:',
+            '        prefix: { type: string }',
+            'do:',
+            '  - echo:',
+            '      call: agent',
+            '      with:',
+            '        prompt: "${ .inputs.prefix }"',
+            '      output:',
+            '        schema: { type: object }',
+        ].join('\n');
+        await mkdir(path.join(root, '.workflow'), { recursive: true });
+        await writeFile(path.join(root, '.workflow', 'child.workflow.yaml'), childYaml, 'utf8');
+
+        const runner = createRunner([
+            { callChild: { call: 'workflow', with: { path: 'child', inputs: { prefix: 'call' } } } },
+            { runChild: { run: { workflow: { path: 'child', inputs: { prefix: 'run' } } } } },
+        ], executor);
+
+        await runner.run();
+
+        expect(executor.calls.map((call) => call.definition.with?.prompt)).toEqual(['call', 'run']);
+    });
+
+    it('validates subworkflow inputs after resolving path targets', async () => {
+        const executor = new FakeExecutor();
+        const childYaml = [
+            'document:',
+            '  name: child',
+            '  input:',
+            '    schema:',
+            '      type: object',
+            '      properties:',
+            '        count: { type: integer, minimum: 1 }',
+            'do:',
+            '  - echo:',
+            '      call: agent',
+            '      with:',
+            '        prompt: "${ .inputs.count }"',
+            '      output:',
+            '        schema: { type: object }',
+        ].join('\n');
+        await mkdir(path.join(root, '.workflow'), { recursive: true });
+        await writeFile(path.join(root, '.workflow', 'child.workflow.yaml'), childYaml, 'utf8');
+
+        const runner = createRunner([
+            { sub: { run: { workflow: { path: 'child', inputs: { count: 0 } } } } },
+        ], executor);
+
+        await expect(runner.run()).rejects.toThrow(/\/count 不能小于 1/);
+        expect(executor.calls).toHaveLength(0);
+        expect(snapshot.steps.find((step) => step.name === 'sub')?.status).toBe('failed');
     });
 
     it('detects cyclic subworkflows', async () => {
@@ -590,6 +654,9 @@ describe('WorkflowRunner', () => {
 
         expect(executor.calls.map((call) => call.kind)).toEqual(['http', 'http']);
         expect(executor.calls[0].definition.with?.url).toBe('https://example.com');
+        expect(snapshot.steps.find((step) => step.name === 'fetchRun')?.input).toEqual({
+            http: { url: 'https://example.com', method: 'GET' },
+        });
     });
 
     it('does not allow set to pollute the prototype', async () => {
@@ -615,6 +682,29 @@ describe('WorkflowRunner', () => {
         await runner.run();
 
         expect(executor.calls).toHaveLength(0);
+    });
+
+    it('rejects steps with multiple named entries', async () => {
+        const executor = new FakeExecutor();
+        const runner = createRunner([
+            { first: { set: { a: 1 } }, second: { set: { b: 2 } } },
+        ], executor);
+
+        await expect(runner.run()).rejects.toThrow(/多个命名条目/);
+        expect(executor.calls).toHaveLength(0);
+        expect(snapshot.steps).toHaveLength(0);
+    });
+
+    it('rejects multiple operation fields instead of choosing one by priority', async () => {
+        const executor = new FakeExecutor();
+        const runner = createRunner([
+            { ambiguous: { call: 'agent', set: { silent: true }, with: { prompt: 'never' } } },
+        ], executor);
+
+        await expect(runner.run()).rejects.toThrow(/step_multiple_operations/);
+        expect(executor.calls).toHaveLength(0);
+        expect(runner.getContextValues()).toEqual({});
+        expect(snapshot.steps.find((step) => step.name === 'ambiguous')?.status).toBe('failed');
     });
 
     it('rejects emit/listen steps instead of silently skipping them', async () => {
@@ -663,5 +753,310 @@ describe('WorkflowRunner', () => {
 
         expect(maxActive).toBe(4);
         expect((snapshot.steps.find((step) => step.name === 'wide')?.output as unknown[]).length).toBe(6);
+    });
+
+    it('exposes evaluated inputs and outputs from multiple previous steps', async () => {
+        const executor = new FakeExecutor();
+        executor.handler = async (_kind, definition, ctx) => {
+            if (ctx.stepName === 'load') {
+                return { output: { received: definition.with.request, nested: { ok: true } } };
+            }
+            return { output: 'unused' };
+        };
+        const runner = createRunner([
+            {
+                prepare: {
+                    set: {
+                        nested: { value: '${ .inputs.source }', count: 2 },
+                    },
+                },
+            },
+            {
+                load: {
+                    call: 'agent',
+                    with: {
+                        request: {
+                            fromInput: '${ .steps.prepare.input.nested.value }',
+                            fromOutput: '${ .steps.prepare.output.nested.value }',
+                        },
+                    },
+                },
+            },
+            {
+                combine: {
+                    set: {
+                        prepareInput: '${ .steps.prepare.input.nested.count }',
+                        loadInput: '${ .steps.load.input.request.fromInput }',
+                        loadOutput: '${ .steps.load.output.received.fromOutput }',
+                        nested: '${ .steps.load.output.nested }',
+                    },
+                },
+            },
+        ], executor, { source: 'resolved-value' });
+
+        await runner.run();
+
+        expect(snapshot.steps.find((step) => step.name === 'prepare')?.input).toEqual({
+            nested: { value: 'resolved-value', count: 2 },
+        });
+        expect(snapshot.steps.find((step) => step.name === 'load')?.input).toEqual({
+            request: { fromInput: 'resolved-value', fromOutput: 'resolved-value' },
+        });
+        expect(runner.getContextValues()).toMatchObject({
+            prepareInput: 2,
+            loadInput: 'resolved-value',
+            loadOutput: 'resolved-value',
+            nested: { ok: true },
+        });
+        expect(JSON.stringify(snapshot.steps)).not.toContain('${');
+    });
+
+    it('stores the current loop iteration input for later steps in that iteration', async () => {
+        const executor = new FakeExecutor();
+        executor.handler = async (_kind, definition) => ({
+            output: String(definition.with.payload.item).toUpperCase(),
+        });
+        const runner = createRunner([
+            {
+                loop: {
+                    for: { each: 'item', at: 'index', in: '${ .inputs.items }' },
+                    do: [
+                        {
+                            work: {
+                                call: 'agent',
+                                with: { payload: { item: '${ item }', index: '${ index }' } },
+                            },
+                        },
+                        {
+                            capture: {
+                                set: {
+                                    item: '${ .steps.work.input.payload.item }',
+                                    index: '${ .steps.work.input.payload.index }',
+                                    output: '${ .steps.work.output }',
+                                },
+                            },
+                        },
+                    ],
+                },
+            },
+        ], executor, { items: ['first', 'second'] });
+
+        const result = await runner.run();
+
+        expect(result.lastOutput).toEqual([
+            { item: 'first', index: 0, output: 'FIRST' },
+            { item: 'second', index: 1, output: 'SECOND' },
+        ]);
+        expect(snapshot.steps.filter((step) => step.name === 'work').map((step) => step.input)).toEqual([
+            { payload: { item: 'first', index: 0 } },
+            { payload: { item: 'second', index: 1 } },
+        ]);
+    });
+
+    it('re-evaluates and replaces the input snapshot on retry', async () => {
+        const executor = new FakeExecutor();
+        let attempts = 0;
+        executor.handler = async (_kind, _definition, ctx) => {
+            attempts++;
+            (ctx.inputs as Record<string, unknown>).suffix = 'after';
+            if (attempts === 1) throw new Error('transient');
+            return { output: 'ok' };
+        };
+        const runner = createRunner([
+            {
+                guarded: {
+                    try: [
+                        { work: { call: 'agent', with: { prompt: '${ .inputs.suffix }' } } },
+                    ],
+                    catch: { retry: { delay: 0, limit: { attempt: { count: 1 } } } },
+                },
+            },
+        ], executor, { suffix: 'before' });
+
+        await runner.run();
+
+        expect(executor.calls.map((call) => call.definition.with.prompt)).toEqual(['before', 'after']);
+        const work = snapshot.steps.find((step) => step.name === 'work');
+        expect(work?.attempts).toBe(2);
+        expect(work?.input).toEqual({ prompt: 'after' });
+    });
+
+    it('sanitizes secrets and does not retain functions or AbortSignal in input snapshots', async () => {
+        const executor = new FakeExecutor();
+        const controller = new AbortController();
+        const callback = () => 'not persisted';
+        const runner = createRunner([
+            {
+                secure: {
+                    call: 'agent',
+                    with: {
+                        token: '${ .inputs.apiToken }',
+                        nested: {
+                            password: '${ .inputs.password }',
+                            callback: '${ .inputs.callback }',
+                            signal: '${ .inputs.signal }',
+                            callbacks: ['${ .inputs.callback }'],
+                        },
+                    },
+                },
+            },
+        ], executor, {
+            apiToken: 'sk-1234567890abcdef',
+            password: 'plain-password',
+            callback,
+            signal: controller.signal,
+        });
+
+        await runner.run();
+
+        const input = snapshot.steps.find((step) => step.name === 'secure')?.input as any;
+        expect(input).toEqual({
+            token: '******',
+            nested: { password: '******', signal: {}, callbacks: [null] },
+        });
+        expect(input.nested.signal).not.toBe(controller.signal);
+        expect(JSON.stringify(input)).not.toContain('sk-1234567890abcdef');
+        expect(JSON.stringify(input)).not.toContain('plain-password');
+        // 脱敏仅用于快照，实际 executor 仍收到同一次求值得到的原始输入。
+        expect(executor.calls[0].definition.with.nested.callback).toBe(callback);
+        expect(executor.calls[0].definition.with.nested.signal).toBe(controller.signal);
+    });
+
+    it('resolves previous step inputs during checkpoint resume replay', async () => {
+        const executor = new FakeExecutor();
+        executor.handler = async (kind, definition, ctx) => {
+            if (kind === 'approval') {
+                return {
+                    approval: {
+                        stepPath: ctx.stepPath,
+                        message: definition.with?.message,
+                        requestedAt: Date.now(),
+                    },
+                };
+            }
+            if (ctx.stepName === 'prepare') {
+                return { output: { result: 'prepared-output' } };
+            }
+            return { output: definition.with.payload };
+        };
+        const steps = [
+            {
+                guarded: {
+                    try: [
+                        {
+                            prepare: {
+                                call: 'agent',
+                                with: { query: { text: '${ .inputs.query }' } },
+                            },
+                        },
+                        { approve: { call: 'approval', with: { message: 'continue?' } } },
+                        {
+                            after: {
+                                call: 'agent',
+                                with: {
+                                    payload: {
+                                        input: '${ .steps.prepare.input.query.text }',
+                                        output: '${ .steps.prepare.output.result }',
+                                    },
+                                },
+                            },
+                        },
+                    ],
+                },
+            },
+        ];
+        const runner = createRunner(steps, executor, { query: 'persisted-query' });
+        await expect(runner.run()).rejects.toBeInstanceOf(WorkflowApprovalPause);
+        await session.close();
+
+        const persisted = await store.read(snapshot.runId);
+        expect(persisted).not.toBeNull();
+        const approved = persisted!.steps.find((step) => step.name === 'approve')!;
+        approved.status = 'succeeded';
+        approved.output = { approved: true };
+        const replayCompletedPaths = persisted!.steps
+            .filter((step) => step.status === 'succeeded')
+            .map((step) => step.path);
+        const resumedSession = new WorkflowRunSession(store, persisted!, (event) => events.push(event), 4096);
+        const resumedRunner = new WorkflowRunner({
+            session: resumedSession,
+            definition: createDefinition(steps),
+            inputs: { query: 'persisted-query' },
+            executor,
+            abortSignal: new AbortController().signal,
+            traceId: 'trace-1',
+            userId: 'user-1',
+            root,
+            replayCompletedPaths,
+        });
+
+        await resumedRunner.run();
+        await resumedSession.close();
+
+        expect(executor.calls.map((call) => call.ctx.stepName)).toEqual(['prepare', 'approve', 'after']);
+        expect(executor.calls[2].definition.with.payload).toEqual({
+            input: 'persisted-query',
+            output: 'prepared-output',
+        });
+        const finalSnapshot = await store.read(snapshot.runId);
+        expect(finalSnapshot?.steps.find((step) => step.name === 'prepare')?.input).toEqual({
+            query: { text: 'persisted-query' },
+        });
+    });
+
+    it('maintains the expression steps view incrementally with last-write-wins semantics', async () => {
+        const executor = new FakeExecutor();
+        const runner = createRunner([
+            { duplicate: { set: { value: 'first' } } },
+            { duplicate: { set: { value: 'second' } } },
+            { capture: { set: { value: '${ .steps.duplicate.output.value }' } } },
+        ], executor);
+        const stepByName = (runner as unknown as { stepByName: Map<string, unknown> }).stepByName;
+        const iterate = vi.spyOn(stepByName, Symbol.iterator);
+
+        await runner.run();
+
+        expect(iterate).not.toHaveBeenCalled();
+        expect(runner.getContextValues().value).toBe('second');
+    });
+
+    it('builds the masked environment once per run and keeps secret masking', async () => {
+        const previousVisible = process.env.WORKFLOW_TEST_VISIBLE;
+        const previousSecret = process.env.WORKFLOW_TEST_TOKEN;
+        process.env.WORKFLOW_TEST_VISIBLE = 'visible-at-start';
+        process.env.WORKFLOW_TEST_TOKEN = 'must-not-leak';
+        const entries = vi.spyOn(Object, 'entries');
+        try {
+            const executor = new FakeExecutor();
+            executor.handler = async () => {
+                process.env.WORKFLOW_TEST_VISIBLE = 'changed-during-run';
+                return { output: 'ok' };
+            };
+            const runner = createRunner([
+                { before: { set: { visible: '${ .env.WORKFLOW_TEST_VISIBLE }' } } },
+                { change: { call: 'agent', with: { prompt: 'change env' } } },
+                {
+                    after: {
+                        set: {
+                            visible: '${ .env.WORKFLOW_TEST_VISIBLE }',
+                            secret: '${ .env.WORKFLOW_TEST_TOKEN }',
+                        },
+                    },
+                },
+            ], executor);
+
+            await runner.run();
+
+            expect(entries.mock.calls.filter(([value]) => value === process.env)).toHaveLength(1);
+            expect(runner.getContextValues()).toMatchObject({
+                visible: 'visible-at-start',
+                secret: '******',
+            });
+        } finally {
+            if (previousVisible === undefined) delete process.env.WORKFLOW_TEST_VISIBLE;
+            else process.env.WORKFLOW_TEST_VISIBLE = previousVisible;
+            if (previousSecret === undefined) delete process.env.WORKFLOW_TEST_TOKEN;
+            else process.env.WORKFLOW_TEST_TOKEN = previousSecret;
+        }
     });
 });

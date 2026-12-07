@@ -11,6 +11,11 @@ import { PG_ERROR_CODES, PgToolError } from './pgProtocol.js';
 export const PG_LIMITS = {
     queryRowsDefault: 200,
     queryRowsMax: 5000,
+    exportBatchSizeDefault: 1000,
+    exportBatchSizeMax: 10000,
+    exportRowsMax: 100_000_000,
+    exportTimeoutDefaultMs: 60 * 60_000,
+    exportTimeoutMaxMs: 24 * 60 * 60_000,
     inspectRowsMax: 500,
     paramsMax: 200,
     paramBytesMax: 256 * 1024,

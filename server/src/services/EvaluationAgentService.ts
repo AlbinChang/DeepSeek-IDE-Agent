@@ -8,6 +8,7 @@ import { accumulateTokenUsage, type TokenUsage } from "@/utils/TokenUsage.js";
 import type { ModelProviderConfig } from "@/services/SettingsService.js";
 import { FileIO } from "@/utils/FileIO.js";
 import { getBeijingLogTimePrefix } from "@/utils/TimeUtils.js";
+import { resolveAgentStateRoot } from "@/utils/AgentSessionState.js";
 import type { LLMRequestRecord } from "@/services/LLMRequestJournal.js";
 
 /** 最近一次评估报告落盘路径（工作区相对路径，系统内部上下文补充文件） */
@@ -662,7 +663,7 @@ export class EvaluationAgentService {
             );
             return;
         }
-        await FileIO.writeFile(EVALUATION_REPORT_RELATIVE_PATH, root, document);
+        await FileIO.writeFile(EVALUATION_REPORT_RELATIVE_PATH, resolveAgentStateRoot(root, 'evaluation'), document);
     }
 
     private normalizeDecisionLine(line: string): string {

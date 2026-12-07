@@ -35,6 +35,10 @@ export class PgTools {
         return await this.service().query(params || {}, context);
     }
 
+    async exportCsv(params: any, context?: any) {
+        return await this.service().exportCsv(params || {}, context);
+    }
+
     async inspect(params: any, context?: any) {
         return await this.service().inspect(params || {}, context);
     }
@@ -119,6 +123,55 @@ export class PgTools {
                             maximum: 300000,
                             description: '服务端语句超时，默认 30000',
                         },
+                        resultFormat: {
+                            type: 'string',
+                            enum: ['text', 'json'],
+                            description: 'text 为默认文本表格；json 返回 columns/rows 等结构化数据，供 Workflow 表达式和 for 使用',
+                        },
+                    },
+                    required: ['sql'],
+                },
+            },
+            {
+                name: 'pg_export_csv',
+                description: '把单条只读 SQL 通过服务端游标分批流式导出为工作区 CSV；文件流带背压、原子落盘，'
+                    + '默认 UTF-8 BOM、不覆盖已有文件；覆盖模式带备份回滚。返回 path/rowCount/bytes/batches 等结构化元数据，可直接用于 Workflow。',
+                parameters: {
+                    type: 'object',
+                    properties: {
+                        connection: connectionParam,
+                        sql: {
+                            type: 'string',
+                            description: '单条只读 SELECT/WITH/VALUES/TABLE/EXPLAIN/SHOW，支持 $1,$2… 参数绑定',
+                        },
+                        params: { type: 'array', items: {}, description: 'SQL 绑定参数' },
+                        path: {
+                            type: 'string',
+                            description: '工作区内 .csv 输出路径；省略时写入 exports/pg-export-<时间>.csv',
+                        },
+                        batchSize: {
+                            type: 'integer', minimum: 1, maximum: 10000,
+                            description: '每批 FETCH 行数，默认 1000；内存随批次而非整表增长',
+                        },
+                        maxRows: {
+                            type: 'integer', minimum: 1, maximum: 100000000,
+                            description: '可选最大导出行数，默认 100000000；达到上限时 rowLimitReached=true',
+                        },
+                        timeoutMs: {
+                            type: 'integer', minimum: 1000, maximum: 300000,
+                            description: 'DECLARE/每次 FETCH 的服务端语句超时，默认 30000',
+                        },
+                        exportTimeoutMs: {
+                            type: 'integer', minimum: 1000, maximum: 86400000,
+                            description: '整个导出请求的取消/超时预算，默认 3600000（1 小时）',
+                        },
+                        delimiter: { type: 'string', enum: [',', ';', '\t', '|'], description: '字段分隔符，默认逗号' },
+                        includeHeader: { type: 'boolean', description: '是否写表头，默认 true' },
+                        bom: { type: 'boolean', description: '是否写 UTF-8 BOM，默认 true，便于 Excel 正确识别中文' },
+                        nullValue: { type: 'string', maxLength: 1024, description: 'NULL 的文本表示，默认空字符串' },
+                        quoteAll: { type: 'boolean', description: '是否给所有字段加双引号，默认 false' },
+                        lineEnding: { type: 'string', enum: ['CRLF', 'LF'], description: '换行格式，默认 CRLF' },
+                        overwrite: { type: 'boolean', description: '显式允许原子覆盖已有 CSV，默认 false' },
                     },
                     required: ['sql'],
                 },

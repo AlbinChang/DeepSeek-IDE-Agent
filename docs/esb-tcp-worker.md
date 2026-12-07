@@ -253,9 +253,9 @@ do:
    需要「只记录不失败」时用 `softAssert:true` / `allowFailure:true`。
 2. **结构化输出**：`outputFormat: "json"` 时 `steps.<name>.output` 是对象，可直接
    `${ .steps.<name>.output.responseText }` / `.responseBytes` / `.traceId` / `.ok`。
-3. **agent 步骤需显式授权**：`esb_tcp_send` / `esb_tcp_batch` 不在默认只读工具集内，
-   `call: agent` 步骤必须写 `with.tools: [esb_tcp_send, esb_tcp_batch]`；
-   `esb_tcp_list_*` / `open_session` / `close_session` 默认可用。
+3. **显式工具节点发包**：`esb_tcp_send` / `esb_tcp_batch` 通过 `call: tool` 执行；
+   `call: agent` 不挂载工具，只接收这些节点的结构化输出做纯 JSON 推理。查询目标、会话和
+   历史同样拆成独立的 `call: tool` 节点。
 4. **评估 Agent 不可发包**：`esb_tcp_send` / `esb_tcp_batch` 在 `EVALUATOR_FORBIDDEN_WRITE_TOOLS` 中，
    evaluator 步骤即使显式声明也会被移除。
 5. **并发**：同一 `sessionId` 的请求在 Worker 内串行；需要并发压测时用多个 `session` 名。

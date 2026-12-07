@@ -5,6 +5,7 @@
 > **适用项目**：DeepSeek IDE Agent（Electron + Fastify + React + TypeScript）  
 > **调研范围**：原始调研阶段仅做选型与可行性验证；此后已按本报告实施。下文的“现状”分析和阶段规划保留当时背景，当前实现以 0.7 和 7.6 为准。
 > **⚠️ 后续变更（2026-11）**：standalone Fastify HTTP 运行时已整体移除（`server/src/index.ts`、`ChatSSERoute`、`Context/CompletionWebSocket`、`WorkflowHttpRoutes`、`EventDistributor`）。本报告中涉及 `standardalone`、`/api/*`、`WORKFLOW_HTTP_API_*`、`EventDistributor` 的描述均为历史记录；当前 Workflow 只有 Electron IPC 一条通道，见 `docs/workflow-usage.md` 第 8 节。
+> **当前 Agent 契约**：`call: agent` 是无工具、单步、强制思考的纯 LLM 节点，必须提供根对象 `output.schema`，只返回严格 JSON 对象；工具操作由独立节点执行。文中早期接口调研保留背景，但示例和当前实施口径均按此契约迁移。
 > **一句话结论**：当前项目最适合走「**Open Workflow DSL 1.0 子集 + 轻量自研执行器 + 复用现有 ToolManager / AgentTurnEngine**」的路线；不建议在 v1 直接嵌入 Mastra、LangGraph、Inngest、Temporal 等重型框架。
 
 ---
@@ -21,7 +22,7 @@
 | 执行器 | 自研轻量执行器（单进程 P1 约 1,200–1,800 行；含 Worker 模式的完整 P2 约 2,700–3,400 行） |
 | 执行模型 | 主进程 `WorkflowScheduler` 调度 `utilityProcess` Worker 池；默认 **worker-per-run**，多个 workflow run 可并行 |
 | Worker 隔离 | Electron `utilityProcess`（Node 20.18.3、独立进程/堆；`serviceName` 可在 `app.getAppMetrics()` 观测） |
-| Agent 步骤 | 复用 `AgentTurnEngine.runTurns` + 工具白名单 |
+| Agent 步骤 | 无工具单步推理、强制思考、根对象 `output.schema` 与严格 JSON 输出 |
 | 工具步骤 | 直接走现有 `ToolManager.executeTool` |
 | 命令步骤 | 走现有 `SystemTools` / `ProcessSafetyGuard` |
 | 评估步骤 | 可选复用 `EvaluationAgentService.runEvaluation` |
@@ -76,6 +77,7 @@
 ### 0.7 当前实现与边界
 
 - 已落地单机声明式执行、Electron `utilityProcess` 多 Worker 调度、控制流、审批/取消/恢复、桌面时间线和 Mermaid 预览；standalone server 可显式启用带 Bearer 鉴权的 REST/SSE。
+- 当前 `call: agent` 不执行工具，固定 `response_format: json_object`，默认 `max_tokens=8192`（`with.maxTokens` 可调）；必须有根对象 `output.schema`。内部执行初次 + 最多 3 次带原始输出/具体错误的 Schema 纠错，每次语义请求独立执行初次 + 最多 10 次网络/429/临时服务错误重试并共享指数退避；`try.catch.retry` 是独立的第三层整步重试。
 - 步骤级 `when` 支持条件跳过并记录 `skipped`；`continueOnError` 可显式容忍普通步骤失败/超时；`run.shell.acceptedExitCodes` 可声明业务允许的非零退出码，避免用 `exit 0` 吞掉真实错误。
 - 嵌套审批支持在父容器内重放已持久化的成功叶子步骤；上下文或输出被截断/脱敏、定义发生变化时拒绝不安全恢复。重启后被脱敏的输入需重新提供。外部操作和崩溃时在途步骤不保证 exactly-once。
 - 按 provider/model 同时限制 Agent/evaluator 步骤，并可选启用覆盖真实请求与重试的请求令牌桶；可选 token 预算只依据已报告 usage，不能保证严格计费上限。`fork` 同时运行的分支数受 `WORKFLOW_MAX_FORK_PARALLEL` 限制。
@@ -101,7 +103,7 @@
 
 | 接口域 | 现状 | 是否改造 | 优先级 | 最小动作 |
 |---|---|---|---|---|
-| `AgentTurnEngine` | 绑定具体 `AgentService`；无 `maxTurns`/工具白名单/跳过 Telemetry | **是** | P0 | 抽 `AgentTurnHost` 接口；加 `allowedToolNames`/`maxTurns`/`skipTelemetry`/`agentStage:'工作流步骤'` |
+| `AgentTurnEngine` | 绑定具体 `AgentService`；原设计面向多轮工具调用 | **是** | P0 | 抽 `AgentTurnHost` 接口；Workflow 使用无工具单步纯 JSON 适配，并保留 `skipTelemetry`/`agentStage:'工作流步骤'` |
 | 工具执行上下文 | `ToolDefinition.execute(params, context?: any)`；实际只约定 `workspaceRoot`/`userId`/`traceId` | **是** | P0 | 定义 `ToolExecutionContext`；补 `abortSignal`/`emit`/`runId`/`stepPath`/`allowedToolNames` |
 | Workflow 运行 API | 不存在 | **是（新增）** | P0 | **IPC 优先**：`workflow:*` + `workflow:event`；HTTP/SSE 仅 standalone 可选 |
 | Provider 解析 | 逻辑埋在 `electron/src/main/ipc/agent-handlers.ts` 的 `resolveProviderConfig` | **是** | P0 | 抽 `ProviderConfigResolver`/`SettingsService.resolveForUser`，主进程与 Worker 共用 |
@@ -119,7 +121,7 @@
 
 > **最重要的一条**：桌面端 `electronBridge` 已移除 HTTP/SSE/WS 回退，只保留 IPC；`EventDistributor` 只在 `server/src/index.ts` 的 Fastify 路径初始化。因此 **workflow 的桌面接口必须 IPC-first**，不能照搬 chat 的 `/api/chat/sse` 设计。
 
-> **最关键三件事**：① `AgentTurnEngine` 抽 `AgentTurnHost` + `allowedToolNames`/`maxTurns`；② `ToolExecutionContext` 补 `abortSignal`/`emit`/`runId`/`stepPath`；③ `workflow:*` IPC + `workflow:event`。这三件不做，workflow 会在“工具越权、无法取消、Worker 无法复用、事件丢失”上反复打补丁。
+> **最关键三件事**：① `AgentTurnEngine` 抽 `AgentTurnHost`，Workflow Agent 固定为无工具单步纯 JSON；② `ToolExecutionContext` 补 `abortSignal`/`emit`/`runId`/`stepPath`；③ `workflow:*` IPC + `workflow:event`。这三件不做，workflow 会在“职责混杂、无法取消、Worker 无法复用、事件丢失”上反复打补丁。
 
 ---
 
@@ -199,7 +201,7 @@ flowchart LR
 - `ToolManager.executeTool`（[`server/src/services/ToolManager.ts:215`](../server/src/services/ToolManager.ts#L215)）负责参数强制转换、JSON Schema 校验、执行和错误包装。
 - `AgentService.initializeTools`（[`server/src/services/AgentService.ts:101`](../server/src/services/AgentService.ts#L101)）注册内置工具；MCP 工具按 workspace 动态注册（[`server/src/services/AgentService.ts:610`](../server/src/services/AgentService.ts#L610)）。
 
-**结论**：Workflow 最自然的接入点是“**新增一组工具**”，而不是修改或复制 `AgentTurnEngine`。工作流步骤内部需要 LLM 时，再调用 `runTurns`，并传入受限工具集。
+**结论**：Workflow 最自然的接入点是“**新增一组工具**”，而不是修改或复制 `AgentTurnEngine`。当前工作流需要 LLM 时使用无工具的单步纯 JSON 适配；文件、命令等能力由独立工具/Shell 节点执行。
 
 ### 2.3 工具与提示词扩展点
 
@@ -330,25 +332,20 @@ do:
       call: agent
       with:
         prompt: |
-          你是实现规划者。请阅读需求并输出计划。
+          你是实现规划者。请根据需求输出计划，不调用工具。
           需求：${ .inputs.requirement }
-        tools: [read_file, list_files]
         model: deepseek-chat
-        maxTurns: 6
       output:
-        as: ${ . }
         schema:
-          format: json
-          document:
-            type: object
-            required: [files, steps]
-            properties:
-              files:
-                type: array
-                items: { type: string }
-              steps:
-                type: array
-                items: { type: string }
+          type: object
+          required: [files, steps]
+          properties:
+            files:
+              type: array
+              items: { type: string }
+            steps:
+              type: array
+              items: { type: string }
 
   - implement:
       try:
@@ -356,10 +353,15 @@ do:
             call: agent
             with:
               prompt: |
-                按以下计划实现，完成后列出变更文件。
-                计划：${ .steps.plan.output }
-              tools: [read_file, write_file, replace_in_file, insert_in_file, run_powershell_command]
-              maxTurns: 20
+                按以下计划设计一个文件变更，只返回路径和内容，不执行工具。
+                计划：${ .steps.plan.output | json }
+            output:
+              schema:
+                type: object
+                required: [path, content]
+                properties:
+                  path: { type: string }
+                  content: { type: string }
             timeout:
               after:
                 minutes: 30
@@ -375,6 +377,14 @@ do:
           limit:
             attempt:
               count: 2
+
+  - write:
+      call: tool
+      with:
+        tool: write_file
+        args:
+          path: ${ .steps.implement.output.path }
+          content: ${ .steps.implement.output.content }
 
   - test:
       run:
@@ -402,7 +412,7 @@ do:
 - `agent`、`evaluator`、`approval` 都是**自定义函数**，通过 `call: <name>` + `with:` 传参；SDK 会接受任意函数名，不会把它们误判为标准函数。
 - `catch` 在 DSL 1.0.0 中只能挂在 `try` 任务下，不能直接挂在 `call` 任务下；所以重试要写成 `try → doImplement → catch`。
 - `run.shell` 在 SDK 1.0.0 中只接受 `command`、`environment` 等字段；`arguments`、`directory`、`stdin` 在 1.0.0 的 Schema 中不被接受。执行器应统一把 cwd 设为 `workspaceRoot`，参数直接写进 `command` 字符串，避免跨平台参数解析差异。
-- `output.as: ${ . }` 表示保留任务原始输出；`output.schema` 用于运行后校验。SDK 只校验 Schema 的结构，不执行校验；运行后由执行器用 AJV 校验。
+- Agent 必须声明根对象 `output.schema`，只返回严格 JSON 对象；文件写入由后续 `call: tool` 完成。SDK 只校验 Schema 的结构，运行后由执行器校验实际输出。
 - `timeout.after` 使用 duration 对象（`minutes`/`seconds`）比 ISO 字符串更稳。
 
 ### 3.5 上下文与数据流
@@ -417,7 +427,8 @@ do:
 | `${ .run.id }` | 运行 ID |
 | `${ .run.traceId }` | 追踪 ID |
 | `${ .steps.<id>.status }` | 步骤状态 |
-| `${ .steps.<id>.output }` | 步骤输出 |
+| `${ .steps.<id>.input }` | `with` / `run` / `set` 求值后的脱敏、限长输入快照；循环/重试读取当前记录 |
+| `${ .steps.<id>.output }` | 步骤输出；跨并行分支引用不会隐式等待 |
 | `${ .steps.<id>.error }` | 步骤错误（失败时） |
 | `${ .context.<key> }` | 通过 `set` / `export` 写入的上下文 |
 
@@ -1135,7 +1146,7 @@ flowchart TD
 |---|---|---:|---|
 | `server/src/services/AgentService.ts` | `initializeTools()` 中注册 `WorkflowTools.getDefinitions()` | 8–12 | 必须 |
 | `server/src/services/PromptSectionFactory.ts` | `createStandardBuilder()` 中注册 `WorkflowIndexSection` | 2–3 | 必须 |
-| `server/src/services/AgentTurnEngine.ts` | 增加 `allowedToolNames?: Set<string>`，执行前校验；不传则保持现状 | 15–25 | **强烈建议**（Agent 步骤最小权限） |
+| `server/src/services/AgentTurnEngine.ts` | Workflow 侧使用无工具单步推理适配，强制根对象 Schema 和 JSON 输出 | 15–25 | **必须**（Agent 只负责推理） |
 | `server/src/services/ToolManager.ts` | 可选：把 `userId`/`traceId` 合并进 `executionContext` | 1–2 | 可选（用于运行事件广播） |
 | `server/src/services/AgentChatComponent.ts` | 可选：把 `providerConfig`/`modelId`/`emit` 传入 Workflow 运行上下文 | 5–10 | 可选（Agent 步骤继承当前模型/进度） |
 | `server/src/services/EvaluationAgentService.ts` | 可选：增加 `persistReport?: boolean`；workflow 评估步骤传 `false`，避免覆盖 `.evaluate/evl_result.md` | 5–10 | 可选（评估步骤复用） |
@@ -1144,7 +1155,7 @@ flowchart TD
 | `electron/scripts/dev.mjs` + `electron/package.json` | 新增 `build:workflow-worker`，与 main 一起构建 | 10–20 | **Worker 模式必须** |
 | `electron/electron-builder.yml` | `asarUnpack: ["dist/workers/**"]` 或 `extraResources` 暴露 Worker 入口 | 2–4 | **Worker 模式必须** |
 
-**最小版本**：只改前两个文件即可跑通“顺序 + tool/shell + 运行日志”；Agent 步骤建议加 `allowedToolNames`，否则会继承全局工具集。若复用评估 Agent，务必加 `persistReport: false`，否则 workflow 的评估步骤会覆盖主 Agent 的 `.evaluate/evl_result.md`。若启用进程 Worker，再增加 Electron 生命周期/构建/打包 4 处改动（约 30–50 行）。
+**最小版本**：只改前两个文件即可跑通“顺序 + tool/shell + 运行日志”；Agent 步骤固定无工具，所有工具操作由独立节点执行。若复用评估 Agent，务必加 `persistReport: false`，否则 workflow 的评估步骤会覆盖主 Agent 的 `.evaluate/evl_result.md`。若启用进程 Worker，再增加 Electron 生命周期/构建/打包 4 处改动（约 30–50 行）。
 
 > **接口层改造**（`AgentTurnHost`、`ToolExecutionContext`、Provider resolver、WorkspaceRegistry、`workflow:*` IPC）详见 **6.11**；本节只列“注册点/生命周期”的最小改动。
 
@@ -1392,7 +1403,7 @@ class NullWorkflowEventBus implements WorkflowEventBus { /* tests */ }
 |---|---|
 | **路径穿越** | 所有工作区路径走 `PathUtils.resolveReadPath/resolveWritePath`；拒绝 `..`、绝对路径、逃逸符号链接 |
 | **任意命令执行** | `shell` 步骤只允许白名单命令/前缀；统一走 `SystemTools` + `ProcessSafetyGuard`；禁止直接 `child_process` |
-| **工具越权** | `agent` 步骤工具白名单；默认只读；写/命令/浏览器/MCP 需显式声明 |
+| **工具越权** | `agent` 步骤固定无工具；工具/Shell/HTTP 操作必须显式拆成独立节点并沿用各自权限与守卫 |
 | **递归工作流** | `agent` 步骤禁用 `run_workflow`；子工作流最大深度 3；检测循环引用 |
 | **提示词注入** | 步骤输出视为不可信数据；用分隔符包裹；不要拼进 system prompt；工具白名单限制影响面 |
 | **密钥泄漏** | `${secrets.X}` 只从环境/设置读取；不写入 `run.json`/`events.jsonl`；日志脱敏（`sk-*`、`Bearer *`、token 等） |
@@ -1434,10 +1445,10 @@ class NullWorkflowEventBus implements WorkflowEventBus { /* tests */ }
 
 | # | 接口/文件 | 现状 | Workflow 需求 | 改造建议 | 兼容性 | 优先级 |
 |---|---|---|---|---|---|---|
-| 1 | `AgentTurnEngineOptions`（`AgentTurnEngine.ts`） | `agentService: AgentService` 具体类型；无 `maxTurns`/工具白名单/跳过 Telemetry | Worker 用最小上下文；限制工具/轮次/遥测 | 抽 `AgentTurnHost`；加 `allowedToolNames`/`maxTurns`/`skipTelemetry`/`agentStage` | 加可选字段，默认行为不变 | **P0** |
+| 1 | `AgentTurnEngineOptions`（`AgentTurnEngine.ts`） | `agentService: AgentService` 具体类型；原设计面向多轮工具调用 | Worker 用最小上下文；Workflow Agent 使用无工具单步纯 JSON | 抽 `AgentTurnHost`；加 `skipTelemetry`/`agentStage`，由 Workflow 适配层强制 Schema | 加可选字段，默认行为不变 | **P0** |
 | 2 | `ToolDefinition.execute` / `ToolManager.executeTool` | `context?: any`；实际合并 `userId`/`traceId`/`workspaceRoot`；无 `abortSignal`/`emit`/`runId` | Worker 取消、进度、按 run 归属、工具白名单 | 定义 `ToolExecutionContext`；补可选字段 | 现有工具忽略新字段即可 | **P0** |
 | 3 | `AgentService.initializeTools` | 构造函数全局注册全部工具；无 profile | Worker 只注册内置工具；主进程注册 workflow 工具 | `initializeTools(profile)` / `createWorkerContext()` | 默认 `full` profile 保持现状 | **P0/P1** |
-| 4 | `AgentService.getSharedToolsMetadata` | 返回全部工具 schema | Workflow Agent 步骤按白名单过滤 | 加可选 `names?: Iterable<string>` | 不传 = 全部，兼容 | **P0** |
+| 4 | `AgentService.getSharedToolsMetadata` | 返回全部工具 schema | Workflow Agent 不使用工具元数据；evaluator 仍按只读范围过滤 | 加可选 `names?: Iterable<string>` 供 evaluator 使用 | 不传 = 全部，兼容 | **P0** |
 | 5 | `AgentService.buildSystemPromptV2` | 标准 builder 注册全部 section | Workflow 步骤需要精简 prompt（不含 TODO/主 Agent 角色） | 新增 `createWorkflowStepBuilder()` 或 `omitSectionIds` | 新方法，旧方法不变 | **P1** |
 | 6 | `EvaluationAgentService.runEvaluation` | 总是写 `.evaluate/evl_result.md`；使用全部共享工具 | Workflow evaluator 不应覆盖主 Agent 报告；只读工具 | 加 `persistReport?: boolean` + `allowedToolNames` | 默认 `true`，兼容 | **P0** |
 | 7 | `TodoService` | 工作区级全局 SSOT；无 scope | Workflow 内部 TODO 隔离或禁用 | v1 Worker 禁用 TODO 工具；P2 加 `scope` | 不改现有行为 | **P1** |
@@ -1491,10 +1502,8 @@ export interface AgentTurnHost {
 export interface AgentTurnEngineOptions {
   // 原 AgentService 保持兼容；改为结构接口
   agentService: AgentTurnHost;
-  /** 只允许这些工具执行；未列出的 tool_call 返回错误，不执行 */
+  /** 通用引擎的可选工具范围；Workflow call:agent 固定为空 */
   allowedToolNames?: ReadonlySet<string>;
-  /** 最大轮次；达到后停止并要求模型给出最终答复 */
-  maxTurns?: number;
   /** Worker 内跳过 Telemetry 写盘，由主进程统一记录 */
   skipTelemetry?: boolean;
   /** 可选 usage sink（skipTelemetry 时使用） */
@@ -1505,8 +1514,8 @@ export interface AgentTurnEngineOptions {
 ```
 
 - `AgentService` 结构上已满足 `AgentTurnHost`（`toolManager`/`updateSessionHistory`/`buildSystemPrompt`/`getSharedToolsMetadata`）；TypeScript 只需改类型，运行时不变。
-- `allowedToolNames` 必须在**执行前**检查（不能只过滤 `toolsMetadata`，否则模型仍可能输出未列出的工具名）。
-- `maxTurns` 解决当前 `while(true)` 无轮次上限的问题；对 workflow/worker 是预算保护。收尾轮次保留 tools schema 并设置 `tool_choice: "none"`，兼容“带 tool_calls 历史时必须携带 tools”的供应商。
+- Workflow 的 `call: agent` 不传工具元数据，也不进入工具调用循环；通用 `allowedToolNames` 仍可用于 evaluator 等其他调用方。
+- 输出预算由 `with.maxTokens` 控制（默认 8192），严格 JSON 与根对象 Schema 由 Workflow 适配层保证。
 - `skipTelemetry` 解决多 Worker 并发写 DAU 的问题；`telemetrySink` 让 Worker 把 usage 回传主进程。
 - `agentStage:'工作流步骤'` 需同步扩展 `AgentStage`（见 P1-19）；若 `skipPersist: true`，不会写 journal。
 
@@ -1613,7 +1622,7 @@ workflow: {
 
 | 改造 | 目的 | 做法 |
 |---|---|---|
-| `ToolManager.createScoped(names)` / `getToolsMetadata(names)` / `unregisterTool` | Worker/Agent 步骤只拿白名单工具 | 返回新 `ToolManager` 或过滤视图；不改变全局单例 |
+| `ToolManager.createScoped(names)` / `getToolsMetadata(names)` / `unregisterTool` | Worker/evaluator 只拿允许的工具；纯 LLM Agent 不取工具 | 返回新 `ToolManager` 或过滤视图；不改变全局单例 |
 | `AgentService.initializeTools(profile)` | Worker 只注册内置工具，主进程注册 workflow 工具 | profile: `full` / `worker` / `readonly` |
 | `createWorkflowStepBuilder()` | Workflow 步骤 prompt 精简 | 只保留 SharedContracts/Role/SkillsIndex/ProjectRules/DateTime；不注入 TODO/主 Agent 能力 |
 | `ToolLogger` 上下文 | 多 Worker 日志可追溯 | 加 `runId`/`stepPath`/`workerId`；按 run 分文件或主进程集中写 |
@@ -1643,7 +1652,7 @@ workflow: {
 flowchart TD
   A[1. 加类型/可选字段] --> B[2. 抽 Provider resolver]
   B --> C[3. 统一 WorkspaceRegistry]
-  C --> D[4. AgentTurnHost + allowlist/maxTurns]
+  C --> D[4. AgentTurnHost + 纯 LLM Agent 适配]
   D --> E[5. ToolExecutionContext 补字段]
   E --> F[6. WorkflowRunStore + WorkflowEngine]
   F --> G[7. workflow IPC/event bus]
@@ -1674,7 +1683,7 @@ flowchart TD
 
 | 改造 | 实现位置 | 兼容性说明 |
 |---|---|---|
-| `AgentTurnHost` + 新选项 | `server/src/services/AgentTurnEngine.ts` | `AgentService` 结构上满足；默认行为不变。新增 `allowedToolNames`/`maxTurns`/`skipTelemetry`/`telemetrySink`/`skipJournal`/`runId`/`stepPath`/`workerId`，并扩展 `AgentStage` 为 `主Agent \| 评估Agent \| 工作流步骤` |
+| `AgentTurnHost` + 新选项 | `server/src/services/AgentTurnEngine.ts` | `AgentService` 结构上满足；默认行为不变。新增 `allowedToolNames`/`skipTelemetry`/`telemetrySink`/`skipJournal`/`runId`/`stepPath`/`workerId`，并扩展 `AgentStage` 为 `主Agent \| 评估Agent \| 工作流步骤`；Workflow Agent 另行固定无工具单步纯 JSON |
 | `ToolExecutionContext` | `server/src/services/ToolManager.ts` | `execute` 的 context 仍可选；白名单在执行前校验，未传时行为不变 |
 | Provider 解析 | `server/src/services/ProviderConfigResolver.ts` | 从 `agent-handlers.ts` 原样迁移读取优先级、`.electron-store` 解包与 `resolveSelection` |
 | 工作区真值 | `server/src/services/WorkspaceRegistry.ts` | `AgentService` 与 `app-handlers` 共用；reset/switch 触发监听器（监听器失败不阻断重置） |
@@ -1712,7 +1721,7 @@ flowchart TD
 
 #### Phase 0.5：接口 P0 改造（2–3 人日）
 
-- `AgentTurnEngine`：抽 `AgentTurnHost`；加 `allowedToolNames`/`maxTurns`/`skipTelemetry`/`agentStage:'工作流步骤'`。
+- `AgentTurnEngine`：抽 `AgentTurnHost`；加 `skipTelemetry`/`agentStage:'工作流步骤'`，Workflow Agent 使用无工具单步纯 JSON 适配。
 - `ToolManager`：定义 `ToolExecutionContext`；`AgentTurnEngine` 调用处补 `abortSignal`/`emit`/`runId`/`stepPath`。
 - `SettingsService`/`ProviderConfigResolver`：把 `agent-handlers.ts` 的 `resolveProviderConfig` 抽成可复用服务。
 - `WorkspaceRegistry`：统一 `app-handlers` 与 `AgentService` 的 workspace 真值；`workspace:reset` 取消 run。
@@ -1726,9 +1735,9 @@ flowchart TD
 - 实现 `WorkflowRunner` 的顺序执行 + `agent/tool/shell` 步骤。
 - 实现 `WorkflowRunStore`（`run.json` + `events.jsonl`）。
 - 新增 `run_workflow` / `get_workflow_run` / `cancel_workflow` 工具。
-- `AgentTurnEngine` 增加 `allowedToolNames`（最小权限）。
+- Workflow Agent 固定无工具、单步推理，强制根对象 Schema 和严格 JSON 输出。
 - 实现表达式求值（路径 + 有限运算符）。
-- **验收**：`hello.workflow.yaml` 能跑通；失败步骤能重试/取消；运行日志可查询；Agent 步骤只能用白名单工具。
+- **验收**：`hello.workflow.yaml` 能跑通；失败步骤能重试/取消；运行日志可查询；Agent 不执行工具，复杂操作由独立节点完成。
 
 #### Phase 1.5：进程 Worker 模式（已完成）
 
@@ -1772,7 +1781,7 @@ flowchart TD
 | A1 | `.workflow/*.workflow.yaml` 能被发现/解析/校验 | 单元测试 + 示例 |
 | A2 | 非法 YAML 返回 JSON Pointer 错误 | 单元测试 |
 | A3 | 顺序 `do` + `set` + `switch` 正确执行 | 集成测试 |
-| A4 | `agent` 步骤只能调用白名单工具 | 安全测试 |
+| A4 | `agent` 步骤不调用工具，只返回符合根对象 Schema 的严格 JSON | 安全测试 |
 | A5 | `shell` 步骤受 `ProcessSafetyGuard` 保护 | 安全测试 |
 | A6 | 运行状态/事件持久化，重启后可查询 | 集成测试 |
 | A7 | `approval` 暂停/恢复/拒绝 | 集成测试 |
@@ -1819,7 +1828,7 @@ flowchart TD
 | 风险 | 影响 | 缓解 |
 |---|---|---|
 | 范围蔓延成完整 BPM 引擎 | 进度失控 | 严格按 P0/P1/P2 分级；v1 不做 `script/container/schedule/listen` |
-| Agent 步骤不确定性 | 输出不可控 | `output.schema` + 重试/修复 + 人工审批；限制 `maxTurns` |
+| Agent 步骤不确定性 | 输出不可控 | 强制根对象 `output.schema` 与严格 JSON；初次 + 3 次 Schema 纠错、每次语义请求独立传输重试；必要时人工审批 |
 | 重试导致副作用重复 | 数据损坏 | 默认只重试幂等步骤；写/命令步骤需显式 `retryable` 或审批 |
 | 应用崩溃导致运行中断 | 用户困惑 | 启动时标记 `interrupted`；手动恢复；P3 接持久化引擎 |
 | 并发运行写冲突 | 文件损坏 | 同 workspace 串行化/限制并发；原子写；文件锁 |
@@ -1850,7 +1859,7 @@ flowchart TD
 | Schema 校验 | `server/src/workflow/schema.ts`：`output.schema` 的 type/required/properties/items/enum/数值与长度约束 |
 | Runner | `server/src/workflow/WorkflowRunner.ts`：`do` 顺序、`set`、`switch`、`for`、`fork` 并行分支、子工作流、HTTP、`try/catch/retry`、`wait`、`raise`、`then:exit`、步骤超时/预算/取消 |
 | HTTP 步骤 | `server/src/workflow/httpStep.ts`：http/https、私网/保留地址拦截、重定向复核、响应大小/超时限制、JSON 解析、`failOnError` |
-| 步骤执行器 | `server/src/workflow/WorkflowStepExecutor.ts`：`agent`（AgentTurnEngine + 工具白名单 + `output.schema`）、`tool`、`run.shell`（ProcessSafetyGuard）、`evaluator`（`persistReport:false` + 只读白名单）、`approval` |
+| 步骤执行器 | `server/src/workflow/WorkflowStepExecutor.ts`：`agent`（无工具单步推理 + 强制思考 + 必填根对象 `output.schema` + 严格 JSON）、`tool`、`run.shell`（ProcessSafetyGuard）、`evaluator`（`persistReport:false` + 只读白名单）、`approval` |
 | 运行存储 | `server/src/workflow/WorkflowRunStore.ts` / `WorkflowRunSession.ts`：`.workflow/.runs/<runId>/run.json`、`events.jsonl`、原子写、脱敏、保留最近 N 次 |
 | 执行引擎 | `server/src/workflow/InProcessWorkflowEngine.ts`：队列、`maxWorkers` 并发、同 workflow 串行、取消、审批恢复、重启 reconcile、多 run 并行；standalone server 使用 |
 | 进程 Worker 引擎 | `server/src/workflow/ProcessWorkerWorkflowEngine.ts`：主进程调度、worker-per-run、队列/准入、心跳/取消/崩溃恢复、主进程单写者；`utilityProcess` 通过可注入 `WorkflowWorkerSpawner` 端口接入；跨 Worker provider permit 限流 |
@@ -1866,7 +1875,7 @@ flowchart TD
 | 提示词 | `server/src/services/WorkflowIndexSection.ts`：只注入工作流索引；无 `.workflow` 时零影响 |
 | IPC/Electron | `workflow:*` 已接真实引擎；`WorkflowRuntime` 优先注入 `ProcessWorkerWorkflowEngine`，Worker bundle 缺失时回退 `InProcessWorkflowEngine`；workspace reset 取消 run；`before-quit` 关闭引擎/Worker |
 | standalone | `server/src/index.ts` 注入进程内引擎，SIGINT/SIGTERM 时关闭 |
-| 配置 | `config.workflow` 增加 `maxStoredRuns`/`maxSteps`/`maxStepOutputChars`/`defaultStepTimeoutMs`/`agentStepMaxTurns` |
+| 配置 | `config.workflow` 增加 `maxStoredRuns`/`maxSteps`/`maxStepOutputChars`/`defaultStepTimeoutMs`；Agent 输出预算由 `with.maxTokens` 配置，默认 8192 |
 
 **与报告的差异（有意收敛）**：
 
@@ -2045,8 +2054,13 @@ do:
   - plan:
       call: agent
       with:
-        prompt: "Plan the work"
-        tools: [read_file]
+        prompt: "Plan the work without tools"
+      output:
+        schema:
+          type: object
+          required: [plan]
+          properties:
+            plan: { type: string }
   - review:
       call: evaluator
       with:
@@ -2207,7 +2221,7 @@ EXIT 0
 | **SSPL/BSL/AGPL** | 对分发/商用有额外限制的许可证；MIT 项目需谨慎 |
 | **Run** | 一次工作流执行实例 |
 | **Step/Task** | 工作流中的一个执行单元 |
-| **Tool allowlist** | Agent 步骤可调用的工具白名单 |
+| **Tool allowlist** | evaluator 等通用调用方的工具范围；Workflow `call: agent` 固定无工具 |
 | **WorkflowEngine** | 执行器端口；可替换为不同后端 |
 | **utilityProcess** | Electron 提供的 Node.js 子进程 API；独立进程/堆，支持 `postMessage`/`serviceName` |
 | **worker-per-run** | 一个 workflow run 由一个 Worker 独占执行；多 run 并行 |

@@ -1,10 +1,10 @@
 import { useState, useCallback, useEffect, useRef } from "react";
 import { USER_ID } from "@/config";
-import { useAgentContext, useTodoContext, useProblemContext } from "@/providers/AgentContext";
+import { useAgentContext, useProblemContext } from "@/providers/AgentContext";
 import {
-    clearWorkspaceChatHistory,
-    loadChatUiState,
-    loadWorkspaceChatHistory,
+    clearSessionChatHistory,
+    loadSessionChatHistory,
+    loadSessionUiState,
     recordTokenUsage,
     type ChatMessage,
     type TokenUsage,
@@ -20,6 +20,7 @@ import {
 import { createClientId } from "@/utils/id";
 import { normalizeWorkspaceKey } from "@/utils/path";
 import { electronBridge, type AgentRecoveryInfo } from "@/services/electron-bridge";
+import { rollbackCommittedAttempt, rollbackPendingAttempt } from "@/hooks/agentAttemptRollback";
 
 export interface MessagePart {
     id: string;
@@ -38,6 +39,8 @@ export interface Message {
     parts: MessagePart[];
     timestamp: number;
     traceId?: string;
+    streamId?: string;
+    lastEventSeq?: number;
     isFinal?: boolean;
 }
 
@@ -59,13 +62,20 @@ const MAX_STAGE_ITEMS = 120;
 // 此前每个 rAF（约 16ms / 60fps）都会把整条消息提交给 React；超长任务下单条消息
 // 会累积上万个 part，60fps 的全量协调会直接吃满主线程（表现为对话越久越卡）。
 // 模型 token 的到达速率远低于 20fps，50ms（约 20fps）既看不出停顿，又把渲染开销降到 1/3。
-const STREAM_FLUSH_INTERVAL_MS = 50;
+    const STREAM_FLUSH_INTERVAL_MS = 50;
+    const BACKGROUND_STREAM_FLUSH_INTERVAL_MS = 250;
 const INLINE_STRING_LIMIT = 1200;
 const RENDERED_TEXT_LIMIT = 200_000;
 const LIVE_TEXT_PART_LIMIT = 120_000;
 const LIVE_REASONING_PART_LIMIT = 60_000;
 const MAX_ARRAY_ITEMS = 80;
 const MAX_OBJECT_KEYS = 80;
+
+/** Opt-in renderer timings used by the real Electron replay acceptance test. */
+const measureAgentStage = (name: string, startedAt: number) => {
+    if (typeof window === 'undefined' || (window as any).__AGENT_REPLAY_DIAGNOSTICS__ !== true) return;
+    performance.measure(name, { start: startedAt, end: performance.now() });
+};
 
 type RedactionMeta = {
     redacted: boolean;
@@ -281,9 +291,14 @@ const sanitizeMessageForClient = (message: any): any => ({
     parts: Array.isArray(message.parts) ? message.parts.map(sanitizeMessagePart) : [],
 });
 
-export function useAgentSSE() {
-    const { locale, workspaceRoot, provider, model, settings } = useAgentContext();
-    const { todos, setTodos } = useTodoContext();
+export type AgentStreamRunOptions = {
+    reattach?: import('@/services/electron-bridge').AgentEventStreamInfo;
+};
+
+export function useAgentSSE(sessionId: string, active = true, workspaceRootOverride?: string) {
+    const { locale, workspaceRoot: contextWorkspaceRoot, provider, model, settings } = useAgentContext();
+    const workspaceRoot = workspaceRootOverride ?? contextWorkspaceRoot;
+    const [todos, setTodos] = useState<any[]>([]);
     const { addProblems } = useProblemContext();
     const [messages, setMessages] = useState<Message[]>([]);
     const [isLoading, setIsLoading] = useState(false);
@@ -291,15 +306,32 @@ export function useAgentSSE() {
     const [data, setData] = useState<any[]>([]); 
     const [streamProgress, setStreamProgress] = useState<StreamProgress | null>(null);
     const abortControllerRef = useRef<AbortController | null>(null);
+    const attemptSequenceRef = useRef(0);
+    const clearingRef = useRef(false);
+    const activeRef = useRef(active);
+    activeRef.current = active;
+    const currentAttemptRef = useRef<{
+        id: number;
+        controller: AbortController;
+        snapshot: Message | null;
+        done: Promise<void>;
+        finish: () => void;
+        flush: () => void;
+    } | null>(null);
     // 本轮流式对话是否已通过 error 事件渲染过错误（防止 bridge 异常路径重复追加错误消息）
     const receivedErrorRef = useRef(false);
     /**
      * IndexedDB 后台持久化队列：用户消息、流式 assistant 快照、工具结果、错误提示
      * 都会在运行过程中异步落库，不再依赖 done 事件，关闭应用后重启可完整恢复。
      */
+    const disposedRef = useRef(false);
     const persistenceRef = useRef<ChatPersistence | null>(null);
+    useEffect(() => {
+        if (active) currentAttemptRef.current?.flush();
+    }, [active]);
+    const tokenWriteChainRef = useRef<Promise<void>>(Promise.resolve());
     if (!persistenceRef.current) {
-        persistenceRef.current = new ChatPersistence();
+        persistenceRef.current = new ChatPersistence(sessionId);
     }
     /** 清空会话后短暂抑制写入，避免刚删除的数据又被旧状态写回。 */
     const suppressPersistUntilRef = useRef(0);
@@ -318,6 +350,7 @@ export function useAgentSSE() {
     const persistedSignatureRef = useRef<Map<string, string>>(new Map());
     /** 从 IndexedDB 恢复出来的消息：已是落库快照，不再回写（否则每次重启都会被二次清洗，内容逐次退化）。 */
     const restoredMessageIdsRef = useRef<Set<string>>(new Set());
+    const reattachLatestStreamRef = useRef<(messages: Message[]) => Promise<void>>(async () => {});
 
     // 编辑器上下文：监听当前激活文件与选中范围，用于附加到用户指令
     const editorContextRef = useRef<{
@@ -400,18 +433,21 @@ export function useAgentSSE() {
                     return;
                 }
 
+                const indexedDbStartedAt = performance.now();
                 const [history, uiState] = await Promise.all([
-                    loadWorkspaceChatHistory(workspaceRoot, MAX_HISTORY_MESSAGES).catch((error) => {
+                    loadSessionChatHistory(sessionId, MAX_HISTORY_MESSAGES).catch((error) => {
                         console.error('[AgentChat] Failed to load chat messages:', error);
                         return [] as ChatMessage[];
                     }),
-                    loadChatUiState(workspaceRoot).catch((error) => {
+                    loadSessionUiState(sessionId).catch((error) => {
                         console.error('[AgentChat] Failed to load chat UI state:', error);
                         return undefined;
                     }),
                 ]);
                 if (cancelled) return;
+                measureAgentStage('agent.restore.indexeddb', indexedDbStartedAt);
 
+                const restoreApplyStartedAt = performance.now();
                 const restoredMessages: Message[] = [];
                 let unrestorable = 0;
                 for (const row of history) {
@@ -419,7 +455,9 @@ export function useAgentSSE() {
                     try {
                         restoredMessages.push(sanitizeMessageForClient({
                             ...row,
-                            isFinal: true,
+                            // 流式中的持久化快照通常没有 isFinal 字段；只有显式 true 才代表终态。
+                            // 将 undefined 当成已完成会跳过重载后的 active stream 重附着。
+                            isFinal: row.isFinal === true,
                             parts: Array.isArray(row.parts) && row.parts.length > 0
                                 ? row.parts
                                 : [{ id: createClientId(), type: 'text', content: row.content, timestamp: row.timestamp }],
@@ -457,6 +495,8 @@ export function useAgentSSE() {
                         ? current
                         : (typeof uiState?.input === 'string' ? uiState.input : '')
                 ));
+                measureAgentStage('agent.restore.apply', restoreApplyStartedAt);
+                void reattachLatestStreamRef.current(restoredMessages);
             } catch (error) {
                 if (cancelled) return;
                 console.error('[AgentChat] Failed to restore chat history from IndexedDB:', error);
@@ -473,7 +513,7 @@ export function useAgentSSE() {
         return () => {
             cancelled = true;
         };
-    }, [workspaceRoot, setTodos]);
+    }, [workspaceRoot, sessionId]);
 
     // ── 流式过程中的异步持久化 ──
     // 按消息粒度做「指纹差异」落库：任意一条 assistant 消息内容变化都会入队，
@@ -481,13 +521,14 @@ export function useAgentSSE() {
     // assistant 消息就再也写不进 IndexedDB（重启后表现为该轮内容丢失）。
     // 队列按 800ms 合并落库；isFinal 时立即 flush。
     useEffect(() => {
-        if (!workspaceRoot || messages.length === 0) return;
+        if (!workspaceRoot || messages.length === 0 || disposedRef.current) return;
         if (Date.now() < suppressPersistUntilRef.current) return;
 
         const persistence = persistenceRef.current;
         if (!persistence) return;
 
-        const { rows, finalized } = selectMessagesToPersist(messages, {
+        const { rows, finalized, rowSignatures } = selectMessagesToPersist(messages, {
+            sessionId,
             workspaceRoot,
             workspaceKey: normalizeWorkspaceKey(workspaceRoot),
             signatures: persistedSignatureRef.current,
@@ -495,7 +536,12 @@ export function useAgentSSE() {
         });
 
         for (const row of rows) {
-            persistence.scheduleMessage(row as ChatMessage);
+            persistence.scheduleMessage(row as ChatMessage, {
+                onCommitted: () => {
+                    const signature = rowSignatures.get(row.id);
+                    if (signature) persistedSignatureRef.current.set(row.id, signature);
+                },
+            });
         }
         if (finalized) {
             void persistence.flush();
@@ -504,12 +550,13 @@ export function useAgentSSE() {
 
     // 任务流水线 / 阶段提示 / 输入草稿与消息分开保存，重启后一并恢复。
     useEffect(() => {
-        if (!workspaceRoot || !restoreReadyRef.current) return;
+        if (!workspaceRoot || !restoreReadyRef.current || disposedRef.current) return;
         if (Date.now() < suppressPersistUntilRef.current) return;
         const persistence = persistenceRef.current;
         if (!persistence) return;
 
         persistence.scheduleUiState({
+            sessionId,
             workspaceKey: normalizeWorkspaceKey(workspaceRoot),
             workspaceRoot,
             todos,
@@ -517,7 +564,7 @@ export function useAgentSSE() {
             input,
             updatedAt: Date.now(),
         });
-    }, [workspaceRoot, todos, data, input]);
+    }, [workspaceRoot, todos, data, input, sessionId]);
 
     // 页面隐藏/关闭前尽力 flush，缩小“最后不到 1 秒内容”丢失的窗口。
     useEffect(() => {
@@ -541,31 +588,45 @@ export function useAgentSSE() {
     }, []);
 
     const stop = useCallback(async () => {
-        if (abortControllerRef.current) {
-            abortControllerRef.current.abort();
+        const attempt = currentAttemptRef.current;
+        if (!attempt) return;
+        attempt.controller.abort();
+        if (currentAttemptRef.current === attempt) {
+            currentAttemptRef.current = null;
             abortControllerRef.current = null;
+            setIsLoading(false);
         }
-        setIsLoading(false);
-        // 中止时把已生成的部分内容落库，避免恢复后只剩半截气泡却缺少工具结果。
-        void persistenceRef.current?.flush();
+        await persistenceRef.current?.flush();
     }, []);
 
     const append = useCallback(async (
         msg: { id: string, role: 'user', content: string },
         recovery?: Pick<AgentRecoveryInfo, 'requestIndex' | 'traceId'>,
+        runOptions: AgentStreamRunOptions = {},
     ): Promise<boolean> => {
-        if (!workspaceRoot) return false;
+        const reattach = runOptions.reattach;
+        if (!workspaceRoot || disposedRef.current || clearingRef.current) return false;
+        if (currentAttemptRef.current && !currentAttemptRef.current.controller.signal.aborted) return false;
+        const controller = new AbortController();
+        const attemptId = ++attemptSequenceRef.current;
+        let finishAttempt = () => {};
+        const done = new Promise<void>(resolve => { finishAttempt = resolve; });
+        const attempt = {
+            id: attemptId, controller, snapshot: null as Message | null, done,
+            finish: finishAttempt, flush: () => {},
+        };
+        currentAttemptRef.current = attempt;
+        const isCurrentAttempt = () => !disposedRef.current && currentAttemptRef.current === attempt && !controller.signal.aborted;
         
         setIsLoading(true);
         setInput("");
-        setData([]); 
+        if (!reattach) setData([]);
         setStreamProgress(null);
         receivedErrorRef.current = false;
         liveAssistantSnapshotRef.current = null;
 
-        const controller = new AbortController();
         abortControllerRef.current = controller;
-        const currentTraceId = recovery?.traceId || createClientId(); // 1. 前端强制生成 TraceID
+        const currentTraceId = reattach?.traceId || recovery?.traceId || createClientId(); // 1. 前端强制生成 TraceID
 
         // 构建编辑器上下文（附加到用户消息，前端聊天窗口可见 + 后端 Agent 可感知）
         const ctx = editorContextRef.current;
@@ -591,7 +652,7 @@ export function useAgentSSE() {
                 ].join('\n');
             }
         }
-        const userInstruct = recovery ? msg.content : msg.content + (editorContext || '');
+        const userInstruct = reattach ? '' : (recovery ? msg.content : msg.content + (editorContext || ''));
 
         const userVisibleContent = capRenderedText(userInstruct, '用户输入');
         const userMsg: Message = { 
@@ -601,10 +662,10 @@ export function useAgentSSE() {
             timestamp: Date.now(),
             traceId: currentTraceId // 关联本次链路
         };
-        setMessages(prev => trimMessagesForMemory([...prev, userMsg]));
+        if (!reattach) setMessages(prev => trimMessagesForMemory([...prev, userMsg]));
 
-        // 用户消息立即落库：即使随后崩溃/关闭应用，也不会丢失本次指令。
-        persistenceRef.current?.scheduleMessage({
+        if (!reattach) persistenceRef.current?.scheduleMessage({
+            sessionId,
             id: userMsg.id,
             workspaceRoot,
             workspaceKey: normalizeWorkspaceKey(workspaceRoot),
@@ -616,6 +677,18 @@ export function useAgentSSE() {
             traceId: userMsg.traceId,
             isFinal: true,
         }, { immediate: true });
+
+        if (reattach) {
+            // A replay always starts from a clean assistant shell. User turns stay intact.
+            const shell: Message = {
+                id: createClientId(), role: 'assistant', content: '', parts: [], timestamp: Date.now(),
+                traceId: currentTraceId, streamId: reattach.streamId, lastEventSeq: 0,
+            };
+            setMessages(prev => trimMessagesForMemory([
+                ...prev.filter(message => !(message.role === 'assistant' && message.traceId === currentTraceId)),
+                shell,
+            ]));
+        }
 
         // ═══════════════════════════════════════════════════════════════
         // 【性能优化 v2】统一 rAF 批量提交：将所有类型的 chunk 合并到
@@ -632,6 +705,7 @@ export function useAgentSSE() {
             workspaceRoot,
         });
         const persistTokenUsage = (usage: TokenUsage | null) => {
+            if (disposedRef.current) return;
             if (!usage || !Number.isFinite(usage.totalTokens) || usage.totalTokens <= 0) return;
 
             // 落库的是增量、并按北京自然日分桶（见 tokenUsageAccounting）：
@@ -647,6 +721,7 @@ export function useAgentSSE() {
 
             tokenUsagePersisted = true;
             const record = {
+                sessionId,
                 id: write.id,
                 workspaceRoot: write.workspaceRoot,
                 timestamp: write.timestamp,
@@ -657,6 +732,7 @@ export function useAgentSSE() {
             tokenUsageWriteQueue = tokenUsageWriteQueue
                 .then(() => recordTokenUsage(record))
                 .catch(console.error);
+            tokenWriteChainRef.current = tokenUsageWriteQueue;
         };
         const accumulateTokenUsage = (usage: TokenUsage) => {
             if (![usage.inputTokens, usage.outputTokens, usage.totalTokens].every(Number.isFinite)) return;
@@ -672,6 +748,7 @@ export function useAgentSSE() {
         type PendingChunk =
             | { kind: 'text'; content: string; turn?: number }
             | { kind: 'reasoning'; content: string; turn?: number }
+            | { kind: 'attempt_reset'; turn: number }
             | { kind: 'annotation'; content: string; method: string; params: any }
             | { kind: 'stage'; message: string }
             | { kind: 'progress'; progress: StreamProgress }
@@ -693,10 +770,12 @@ export function useAgentSSE() {
         type PartOp =
             | { op: 'text'; content: string; turn?: number }
             | { op: 'reasoning'; content: string; turn?: number }
+            | { op: 'attempt_reset'; turn: number }
             | { op: 'annotation'; content: string; method: string; params: any }
             | { op: 'notice'; content: string; method: string; params: any };
 
         const pendingBufferRef: { current: PendingChunk[] } = { current: [] };
+        let currentStreamSeq: number | undefined;
         let rafId: number | null = null;
         // 与 rafId 配合的节流定时器：保证两次 React 提交之间至少间隔
         // STREAM_FLUSH_INTERVAL_MS，避免高频 chunk 驱动 60fps 全量重渲染。
@@ -764,6 +843,7 @@ export function useAgentSSE() {
             const buffer = pendingBufferRef.current;
             if (buffer.length === 0) return;
             pendingBufferRef.current = [];
+            const renderStartedAt = performance.now();
 
             // ── 分离非消息状态与消息 parts 操作流 ──
             const partOps: PartOp[] = [];
@@ -781,6 +861,7 @@ export function useAgentSSE() {
                 switch (chunk.kind) {
                     case 'text': partOps.push({ op: 'text', content: chunk.content, turn: chunk.turn }); break;
                     case 'reasoning': partOps.push({ op: 'reasoning', content: chunk.content, turn: chunk.turn }); break;
+                    case 'attempt_reset': partOps.push({ op: 'attempt_reset', turn: chunk.turn }); break;
                     case 'annotation': partOps.push({ op: 'annotation', content: chunk.content, method: chunk.method, params: chunk.params }); break;
                     case 'notice': partOps.push({ op: 'notice', content: chunk.content, method: chunk.method, params: chunk.params }); break;
                     case 'stage': stages.push(chunk); break;
@@ -828,6 +909,9 @@ export function useAgentSSE() {
                             content: "",
                             parts: [],
                             timestamp: Date.now(),
+                            traceId: reattach ? currentTraceId : undefined,
+                            streamId: reattach?.streamId,
+                            lastEventSeq: reattach ? 0 : undefined,
                         };
                         next.push(last);
                         lastIndex = next.length - 1;
@@ -838,13 +922,25 @@ export function useAgentSSE() {
 
                     // init
                     if (initTraceId) last.traceId = initTraceId;
+                    if (reattach) {
+                        last.traceId = currentTraceId;
+                        last.streamId = reattach.streamId;
+                    }
+                    if (currentStreamSeq !== undefined) {
+                        last.lastEventSeq = Math.max(last.lastEventSeq || 0, currentStreamSeq);
+                    }
 
                     // 单遍按事件顺序应用 parts：
                     // 仅当「当前最后一个 part」与 delta 同类型且同 turn 时才合并，
                     // 否则新建 part —— 这样 tool annotation 与正文的相对顺序
                     // 永远与后端 emit 顺序一致，不会出现分组重排导致的颠倒。
                     for (const op of partOps) {
-                        if (op.op === 'reasoning') {
+                        if (op.op === 'attempt_reset') {
+                            const rolledBack = rollbackCommittedAttempt(last as any, op.turn);
+                            last.parts = rolledBack.parts;
+                            last.content = rolledBack.content;
+                            (last as any).contentMeta = undefined;
+                        } else if (op.op === 'reasoning') {
                             const partIndex = last.parts.length - 1;
                             const currentPart = last.parts[partIndex];
                             if (!currentPart || currentPart.type !== 'reasoning' || (op.turn !== undefined && (currentPart as any).turn !== op.turn)) {
@@ -930,10 +1026,11 @@ export function useAgentSSE() {
                     // 记录本轮 assistant 消息的最新快照：流结束时用它做终态兜底落库，
                     // 不依赖 React 副作用是否已经执行（否则最后一段内容会丢在队列外）。
                     if (last.role === 'assistant') {
-                        liveAssistantSnapshotRef.current = {
+                        attempt.snapshot = {
                             ...last,
                             parts: Array.isArray(last.parts) ? [...last.parts] : [],
                         };
+                        if (currentAttemptRef.current === attempt) liveAssistantSnapshotRef.current = attempt.snapshot;
                     }
 
                     return trimMessagesForMemory(next);
@@ -965,12 +1062,16 @@ export function useAgentSSE() {
             if (diagnosticsEntries.length > 0) {
                 addProblems(diagnosticsEntries);
             }
+            measureAgentStage('agent.stream.react-flush', renderStartedAt);
         };
 
-        // 窗口最小化/被遮挡时 rAF 不会回调，但 Agent 仍在持续产出 token。
-        // 此时改为直接提交，避免 pending 缓冲区在后台无限增长、回到前台时一次性爆发。
+        // 窗口隐藏或非活动会话都走有界定时器，不依赖 rAF，也不高频提交 React。
+        attempt.flush = () => {
+            cancelScheduledFlush();
+            flushAllPending();
+        };
         const scheduleFlushFrame = () => {
-            if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+            if (!activeRef.current || (typeof document !== 'undefined' && document.visibilityState === 'hidden')) {
                 flushAllPending();
                 return;
             }
@@ -979,20 +1080,23 @@ export function useAgentSSE() {
 
         const scheduleFlush = () => {
             if (rafId !== null || flushTimerId !== null || needsImmediateFlush) return;
+            const interval = activeRef.current ? STREAM_FLUSH_INTERVAL_MS : BACKGROUND_STREAM_FLUSH_INTERVAL_MS;
             const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
             const elapsed = now - lastFlushAt;
-            if (elapsed >= STREAM_FLUSH_INTERVAL_MS) {
+            if (elapsed >= interval) {
                 scheduleFlushFrame();
             } else {
                 flushTimerId = setTimeout(() => {
                     flushTimerId = null;
                     scheduleFlushFrame();
-                }, STREAM_FLUSH_INTERVAL_MS - elapsed);
+                }, interval - elapsed);
             }
         };
 
         // ── 统一的 Chunk 处理器（Electron IPC 和 Web SSE 共用） ──
-        const processStreamChunk = (chunk: any) => {
+        const processStreamChunk = (chunk: any, eventSeq?: number) => {
+            if (!isCurrentAttempt()) return;
+            currentStreamSeq = eventSeq;
             // terminal 事件：init / error / done → 立即刷新所有 pending + 本次数据
             const isTerminal = chunk.type === 'init' || chunk.type === 'error' || chunk.type === 'done';
 
@@ -1025,6 +1129,9 @@ export function useAgentSSE() {
                 pushPendingChunk({ kind: 'text', content: chunk.content || '', turn: chunk.turn });
             } else if (chunk.type === 'reasoning') {
                 pushPendingChunk({ kind: 'reasoning', content: chunk.content || '', turn: chunk.turn });
+            } else if (chunk.type === 'attempt_reset' && Number.isFinite(chunk.turn)) {
+                pendingBufferRef.current = rollbackPendingAttempt(pendingBufferRef.current, chunk.turn);
+                pushPendingChunk({ kind: 'attempt_reset', turn: chunk.turn });
             } else if (chunk.type === 'notice') {
                 pushPendingChunk({
                     kind: 'notice',
@@ -1135,6 +1242,105 @@ export function useAgentSSE() {
         };
 
         try {
+            if (reattach) {
+                let replaying = true;
+                let lastAppliedSeq = 0;
+                let terminalObserved = false;
+                const liveBuffer = new Map<number, any>();
+                let finishLive = () => {};
+                let rejectLive = (_error: Error) => {};
+                const liveDone = new Promise<void>((resolve, reject) => {
+                    finishLive = resolve;
+                    rejectLive = reject;
+                });
+                controller.signal.addEventListener('abort', () => finishLive(), { once: true });
+                const incomplete = (detail: string) => new Error(`无法完整续接：${detail}`);
+                const unsubscribe = electronBridge.subscribeAgentEventStream(
+                    { sessionId, streamId: reattach.streamId },
+                    (event) => {
+                        const seq = Number(event.seq);
+                        if (!Number.isSafeInteger(seq) || seq < 1) {
+                            rejectLive(incomplete('live 事件缺少有效 seq'));
+                            return;
+                        }
+                        if (seq <= lastAppliedSeq) return;
+                        if (replaying) {
+                            if (!liveBuffer.has(seq)) liveBuffer.set(seq, event);
+                            return;
+                        }
+                        if (seq !== lastAppliedSeq + 1) {
+                            rejectLive(incomplete(`live 事件序号不连续（期望 ${lastAppliedSeq + 1}，收到 ${seq}）`));
+                            return;
+                        }
+                        processStreamChunk(event, seq);
+                        lastAppliedSeq = seq;
+                        if (event.type === 'done' || event.type === 'error') {
+                            terminalObserved = true;
+                            finishLive();
+                        }
+                    },
+                    controller.signal,
+                );
+                try {
+                    let afterSeq = 0;
+                    let persistedTerminal = reattach.terminal;
+                    let pageCount = 0;
+                    // listAgentEventStreams 返回的是重附着开始时的快照。只读取到这个边界，
+                    // 之后仍在写入的事件由已建立的 live 订阅接续；否则 hasMore 会让分页
+                    // 一直追赶 active writer，历史恢复被整条流的结束时间阻塞。
+                    const replayTargetSeq = Math.max(0, reattach.latestSeq || reattach.eventCount || 0);
+                    while (afterSeq < replayTargetSeq) {
+                        if (controller.signal.aborted) throw new DOMException('Reattach aborted', 'AbortError');
+                        const readStartedAt = performance.now();
+                        const page = await electronBridge.readAgentStreamEvents({
+                            sessionId, streamId: reattach.streamId, afterSeq,
+                            limit: Math.min(500, replayTargetSeq - afterSeq),
+                        });
+                        measureAgentStage('agent.reattach.page-read', readStartedAt);
+                        if (!isCurrentAttempt()) throw new DOMException('Reattach aborted', 'AbortError');
+                        if (!page.success) throw incomplete(page.error || '读取持久事件失败');
+                        const processStartedAt = performance.now();
+                        const entries = [...(page.entries || [])].sort((left, right) => left.seq - right.seq);
+                        for (const entry of entries) {
+                            if (entry.seq <= afterSeq) continue;
+                            if (entry.seq > replayTargetSeq) break;
+                            if (entry.seq !== afterSeq + 1) throw incomplete(`持久事件序号不连续（期望 ${afterSeq + 1}，收到 ${entry.seq}）`);
+                            processStreamChunk(entry.event, entry.seq);
+                            afterSeq = entry.seq;
+                            lastAppliedSeq = entry.seq;
+                            if (entry.event.type === 'done' || entry.event.type === 'error') terminalObserved = true;
+                        }
+                        measureAgentStage('agent.reattach.page-process', processStartedAt);
+                        persistedTerminal = page.terminal ?? persistedTerminal;
+                        if (++pageCount > 10000 || (afterSeq < replayTargetSeq && entries.length === 0)) {
+                            throw incomplete('持久事件分页未能推进');
+                        }
+                    }
+                    if ((reattach.eventCount > 0 || reattach.firstSeq > 0) && afterSeq === 0) throw incomplete('事件日志缺失');
+                    if (reattach.firstSeq > 1) throw incomplete(`日志仅从 seq ${reattach.firstSeq} 开始`);
+
+                    replaying = false;
+                    const liveReplayStartedAt = performance.now();
+                    const buffered = [...liveBuffer.values()].sort((left, right) => left.seq - right.seq);
+                    for (const event of buffered) {
+                        const seq = event.seq;
+                        if (seq <= lastAppliedSeq) continue;
+                        if (seq !== lastAppliedSeq + 1) throw incomplete(`live 缓冲与持久事件之间存在空洞（期望 ${lastAppliedSeq + 1}，收到 ${seq}）`);
+                        processStreamChunk(event, seq);
+                        lastAppliedSeq = seq;
+                        if (event.type === 'done' || event.type === 'error') {
+                            terminalObserved = true;
+                            finishLive();
+                        }
+                    }
+                    measureAgentStage('agent.reattach.live-buffer-process', liveReplayStartedAt);
+                    if (persistedTerminal && !terminalObserved) throw incomplete('流已终止，但 done/error 事件缺失');
+                    if (!terminalObserved) await liveDone;
+                } finally {
+                    replaying = false;
+                    unsubscribe();
+                }
+            } else {
             const activeProvider = settings?.providers?.find(p => p.id === provider) || settings?.providers?.[0];
             const defaultEffort: 'default' | 'low' | 'high' | 'max' =
                 activeProvider?.defaultReasoningEffort === 'max' ? 'max'
@@ -1160,6 +1366,7 @@ export function useAgentSSE() {
             // ═══════════════════════════════════════
             await electronBridge.startAgentChat(
                 {
+                    sessionId,
                     userId: USER_ID,
                     userInstruct,
                     root: workspaceRoot,
@@ -1176,10 +1383,12 @@ export function useAgentSSE() {
                 controller.signal
             );
             
+            // A newer attempt owns all visible state; old stream errors cannot overwrite it.
+            if (currentAttemptRef.current && currentAttemptRef.current !== attempt) return false;
             // 流结束后刷新 pending
             cancelScheduledFlush();
-            flushAllPending();
-            return !receivedErrorRef.current && !controller.signal.aborted;
+            if (!currentAttemptRef.current || currentAttemptRef.current === attempt) flushAllPending();
+            }
         } catch (e: any) { 
             // 异常时也刷新剩余的 pending
             cancelScheduledFlush();
@@ -1194,6 +1403,11 @@ export function useAgentSSE() {
                 // 若错误已通过流内 error 事件渲染过，则不再重复创建错误消息，
                 // 避免同一错误在界面中出现两次。
                 if (receivedErrorRef.current) return false;
+                if (reattach && isCurrentAttempt()) {
+                    processStreamChunk({ type: 'error', content: e.message || '无法完整续接' }, currentStreamSeq);
+                    return false;
+                }
+                if (currentAttemptRef.current && currentAttemptRef.current !== attempt) return false;
                 const errorMsg: Message = { 
                     id: createClientId(), 
                     role: 'assistant', 
@@ -1207,15 +1421,21 @@ export function useAgentSSE() {
             return false;
         } finally { 
             cancelScheduledFlush();
-            setIsLoading(false); 
-            abortControllerRef.current = null;
+            const ownsVisibleAttempt = currentAttemptRef.current === attempt;
+            if (ownsVisibleAttempt) {
+                currentAttemptRef.current = null;
+                abortControllerRef.current = null;
+                setIsLoading(false);
+            }
+
 
             // ── 终态兜底落库（不依赖 React 副作用时序） ──
             // 流结束（正常/异常/中止）时把本轮 assistant 消息以 isFinal 立即写入 IndexedDB：
             // 1) React 的 setMessages 是异步提交，若此处只 flush 队列，最后一段内容还没入队就会丢；
             // 2) 应用紧接着被关闭时，未提交的快照会让重启后「本轮内容缺失」。
-            const snapshot = liveAssistantSnapshotRef.current as Message | null;
-            liveAssistantSnapshotRef.current = null;
+            const snapshot = attempt.snapshot;
+            attempt.snapshot = null;
+            if (ownsVisibleAttempt) liveAssistantSnapshotRef.current = null;
             // 用户刚点过「清空历史会话」时不要再把本轮快照写回（否则清空后数据重现）
             if (snapshot && Date.now() >= suppressPersistUntilRef.current) {
                 const finalRow = buildFinalizedRow(
@@ -1227,27 +1447,81 @@ export function useAgentSSE() {
                         parts: snapshot.parts,
                         timestamp: snapshot.timestamp,
                         traceId: snapshot.traceId,
+                        streamId: snapshot.streamId,
+                        lastEventSeq: snapshot.lastEventSeq,
                         isFinal: true,
                     },
                     workspaceRoot,
                     normalizeWorkspaceKey(workspaceRoot),
                 );
-                persistedSignatureRef.current.set(finalRow.id, messagePersistSignature(finalRow));
-                persistenceRef.current?.scheduleMessage(finalRow as ChatMessage, { immediate: true });
-                // 状态侧同步补上终态标记，避免该消息在本次会话里一直停留在「流式中」分支
-                setMessages(prev => prev.map(m => (
+                const finalSignature = messagePersistSignature(finalRow);
+                persistenceRef.current?.scheduleMessage({ ...finalRow, sessionId } as ChatMessage, {
+                    immediate: true,
+                    onCommitted: () => persistedSignatureRef.current.set(finalRow.id, finalSignature),
+                });
+                // 只有仍持有可见 attempt 时才允许补终态，旧 finally 不得改新消息。
+                if (ownsVisibleAttempt) setMessages(prev => prev.map(m => (
                     m.id === finalRow.id && !m.isFinal ? { ...m, isFinal: true } : m
                 )));
             }
 
             // 兜底 flush：确保队列里剩余快照（含工具结果）全部落库。
-            void persistenceRef.current?.flush();
+            const persistStartedAt = performance.now();
+            void persistenceRef.current?.flush().then(() => {
+                measureAgentStage('agent.stream.persist-flush', persistStartedAt);
+            });
             if (treeRefreshTimer !== null) {
                 clearTimeout(treeRefreshTimer);
                 treeRefreshTimer = null;
             }
+            attempt.finish();
         }
-    }, [workspaceRoot, locale, provider, model, settings]);
+        return false;
+    }, [workspaceRoot, locale, provider, model, settings, sessionId]);
+
+    const reattachLatestStream = useCallback(async (restoredMessages: Message[]) => {
+        if (disposedRef.current || clearingRef.current || currentAttemptRef.current) return;
+        const latestTraceMessage = [...restoredMessages].reverse().find(message => message.traceId);
+        if (!latestTraceMessage?.traceId) return;
+        const traceId = latestTraceMessage.traceId;
+        const needsRecovery = latestTraceMessage.role === 'user' || latestTraceMessage.isFinal !== true;
+        if (!needsRecovery) return;
+        const showIncomplete = (detail: string) => {
+            if (disposedRef.current || clearingRef.current) return;
+            const content = `无法完整续接：${detail}`;
+            setMessages(prev => trimMessagesForMemory([...prev, {
+                id: createClientId(), role: 'assistant', content,
+                parts: [{ id: createClientId(), type: 'error', content, timestamp: Date.now() }],
+                timestamp: Date.now(), traceId, isFinal: true,
+            }]));
+        };
+        let response;
+        const listStreamsStartedAt = performance.now();
+        try {
+            response = await electronBridge.listAgentEventStreams({ sessionId });
+            measureAgentStage('agent.reattach.list-streams', listStreamsStartedAt);
+        } catch (error) {
+            showIncomplete(error instanceof Error ? error.message : String(error));
+            return;
+        }
+        if (disposedRef.current || clearingRef.current || currentAttemptRef.current) return;
+        if (!response.success) {
+            showIncomplete(response.error || '读取事件流失败');
+            return;
+        }
+        const streams = response.streams || [];
+        const candidates = streams.filter(stream =>
+            (stream.active && (!stream.traceId || stream.traceId === traceId))
+            || (stream.terminal && stream.traceId === traceId),
+        );
+        const stream = candidates.sort((left, right) => (left.updatedAt || 0) - (right.updatedAt || 0)).at(-1);
+        if (!stream) {
+            showIncomplete('未找到对应的持久事件流');
+            return;
+        }
+        await append({ id: createClientId(), role: 'user', content: '' }, undefined, { reattach: { ...stream, traceId } });
+    }, [append, sessionId]);
+    reattachLatestStreamRef.current = reattachLatestStream;
 
     const resume = useCallback(async (recovery: Pick<AgentRecoveryInfo, 'requestIndex' | 'traceId'>) => {
         return append({
@@ -1263,26 +1537,38 @@ export function useAgentSSE() {
         // 禁止在此使用 window.confirm —— Electron 中原生对话框关闭后会破坏渲染窗口的
         // 键盘焦点状态，导致输入框长时间无法聚焦（Chromium 已知 bug）。
 
-        // 先把队列里尚未完成的写入 flush 完，再丢弃快照并短暂抑制写入，
-        // 避免「清空事务」与「在途写事务」交错导致旧数据被写回。
+        clearingRef.current = true;
+        const attempt = currentAttemptRef.current;
+        currentAttemptRef.current = null;
+        setIsLoading(false);
+        abortControllerRef.current = null;
+        attempt?.controller.abort();
+        suppressPersistUntilRef.current = Number.POSITIVE_INFINITY;
+        liveAssistantSnapshotRef.current = null;
+        restoredMessageIdsRef.current = new Set();
+        persistedSignatureRef.current = new Map();
         const persistence = persistenceRef.current;
-        if (persistence) {
-            await persistence.flush();
-            persistence.clearPending();
-        }
-        suppressPersistUntilRef.current = Date.now() + 3000;
+        if (persistence) persistence.clearPending();
+        await attempt?.done;
+        if (persistence) await persistence.idle();
 
+        let result;
         try {
-            // Electron 模式：通过 IPC 调用主进程清空会话（含 TODO 持久化清理）
-            await electronBridge.clearSession({ userId: USER_ID, workspaceRoot });
+            result = await electronBridge.clearSession({ userId: USER_ID, sessionId, workspaceRoot });
         } catch (e) {
-            // 服务端清空失败不应阻塞本地 UI 内容的删除
-            console.error("Failed to clear server session:", e);
+            clearingRef.current = false;
+            suppressPersistUntilRef.current = 0;
+            throw new Error(e instanceof Error ? e.message : String(e));
+        }
+        if (!result?.success) {
+            clearingRef.current = false;
+            suppressPersistUntilRef.current = 0;
+            throw new Error(result?.error || '后端清空失败，本地消息已保留');
         }
 
         try {
             // 清空本地 IndexedDB（消息 + UI 状态）
-            await clearWorkspaceChatHistory(workspaceRoot);
+            await clearSessionChatHistory(sessionId);
         } catch (e) {
             console.error("Failed to clear local chat history:", e);
         } finally {
@@ -1296,8 +1582,26 @@ export function useAgentSSE() {
             restoredMessageIdsRef.current = new Set();
             persistedSignatureRef.current = new Map();
             liveAssistantSnapshotRef.current = null;
+            suppressPersistUntilRef.current = 0;
+            clearingRef.current = false;
         }
-    }, [workspaceRoot, setTodos]);
+    }, [workspaceRoot, sessionId]);
+
+    const dispose = useCallback(async (options: { flush?: boolean } = {}) => {
+        if (options.flush) await persistenceRef.current?.flush();
+        if (disposedRef.current) return;
+        disposedRef.current = true;
+        restoreReadyRef.current = false;
+        liveAssistantSnapshotRef.current = null;
+        suppressPersistUntilRef.current = Number.POSITIVE_INFINITY;
+        const attempt = currentAttemptRef.current;
+        currentAttemptRef.current = null;
+        abortControllerRef.current?.abort();
+        abortControllerRef.current = null;
+        await attempt?.done;
+        await persistenceRef.current?.dispose();
+        await tokenWriteChainRef.current;
+    }, []);
 
     const handleInputChange = useCallback((e: React.ChangeEvent<HTMLTextAreaElement | HTMLInputElement>) => {
         setInput(e.target.value);
@@ -1316,11 +1620,14 @@ export function useAgentSSE() {
         isLoading,
         data,
         streamProgress,
+        todos,
+        setTodos,
         handleInputChange,
         handleSubmit,
         clearHistory,
         append,
         resume,
-        stop
+        stop,
+        dispose
     };
 }

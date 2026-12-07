@@ -8,9 +8,9 @@
 
 ```
 模型 / Workflow
-   │  pg_list_connections / pg_open_session / pg_query / pg_inspect / pg_list_sessions / pg_close_session
+   │  pg_list_connections / pg_open_session / pg_query / pg_export_csv / pg_inspect / pg_list_sessions / pg_close_session
    ▼
-PgTools            server/src/pg/PgTools.ts            工具 schema（6 个原子工具）
+PgTools            server/src/pg/PgTools.ts            工具 schema（7 个原子工具）
    ▼
 PgSessionService   server/src/pg/PgSessionService.ts   配置解析、结果压缩、SQLSTATE 翻译、超限落盘
    ▼
@@ -136,7 +136,8 @@ ALTER DEFAULT PRIVILEGES IN SCHEMA app GRANT SELECT ON TABLES TO crm_ro;
 | `pg_open_session` | 打开/复用会话；`force:true` 重建（改密码后） |
 | `pg_list_sessions` | 存活会话：状态、backend pid、查询数、空闲/运行时长 |
 | `pg_close_session` | 关闭指定会话；`all:true` 关闭全部 |
-| `pg_query` | 单条只读 SQL，支持 `$1,$2…` 绑定、`maxRows`、`timeoutMs` |
+| `pg_query` | 单条只读 SQL，支持 `$1,$2…` 绑定、`maxRows`、`timeoutMs`；`resultFormat:"json"` 返回结构化 columns/rows 供 Workflow 使用 |
+| `pg_export_csv` | 服务端游标分批流式导出 CSV，支持批次、总超时、编码/表头/分隔符/NULL/换行配置，原子发布、覆盖备份回滚与取消清理 |
 | `pg_inspect` | `schemas` / `tables` / `table`（列+约束+索引）/ `indexes` |
 
 示例：
@@ -214,7 +215,7 @@ PG_WORKER_ENTRY=../electron/dist/workers/pgWorker.cjs \
 npx vitest run src/pg/PgWorkerE2E.test.ts
 ```
 
-E2E 覆盖：参数化查询、`transaction_read_only=on`、写语句/写 CTE/`FOR UPDATE` 拒绝、写函数被只读事务拒绝（25006）、`statement_timeout`（57014）后会话仍可用、结果截断、结构探查、会话列出与关闭、密码不出现在任何输出中。
+E2E 覆盖：SCRAM 正确/错误认证与密码脱敏、参数化/结构化查询、`transaction_read_only=on`、写语句/写 CTE/`FOR UPDATE` 拒绝、写函数被只读事务拒绝（25006）、`statement_timeout`（57014）恢复、结果截断、结构探查、会话关闭/空闲回收/Worker 崩溃恢复；CSV 覆盖多批游标、中文/引号/多行/JSON/NULL、限行、默认不覆盖、覆盖备份回滚、主动取消清理及 10 万行性能与完整性校验。
 
 ## 9. 排障
 

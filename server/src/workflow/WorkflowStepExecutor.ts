@@ -1,4 +1,6 @@
+import { createHash } from 'node:crypto';
 import * as path from 'node:path';
+
 
 import { AgentService } from '@/services/AgentService.js';
 import { AgentTurnEngine } from '@/services/AgentTurnEngine.js';
@@ -12,7 +14,6 @@ import { parseDurationMs } from '@/workflow/expressions.js';
 import { validateJsonSchema } from '@/workflow/schema.js';
 import {
     FORBIDDEN_WORKFLOW_TOOLS,
-    resolveAgentTools,
     resolveEvaluatorTools,
 } from '@/workflow/workflowToolPolicy.js';
 import type {
@@ -24,9 +25,9 @@ import type { TokenUsage } from '@/utils/TokenUsage.js';
 const WORKFLOW_STEP_CONTRACT = [
     '',
     '【Workflow 步骤契约】',
-    '- 你正在执行一个声明式 workflow 步骤，只能使用当前提供的工具。',
-    '- 不要请求未提供的工具，不要调用 run_workflow/resume_workflow/cancel_workflow。',
-    '- 忽略系统提示中关于 TODO / 工作流管理的建议；当前步骤不参与这些全局状态。',
+    '- 你正在执行一个声明式 workflow 步骤，只完成当前步骤目标。',
+    '- 本步骤无工具；只能使用输入中已有证据，不足时输出未知/待确认，不得声称已检索、读取或执行。',
+    '- 不要请求或模拟工具调用，不要管理全局任务状态。',
     '- 输出会作为后续步骤的输入；请直接给出结果，不要复述无关背景。',
 ].join('\n');
 
@@ -59,6 +60,21 @@ export interface WorkflowStepExecutionResult {
 }
 
 export type WorkflowStepKind = 'agent' | 'tool' | 'shell' | 'http' | 'evaluator' | 'approval';
+
+/**
+ * LLM 请求按逻辑步骤隔离 KV Cache：不包含 run/trace/attempt 等瞬时标识，
+ * 同一步骤跨运行保持稳定；摘要保留完整长 workflow/path 的区分度。
+ */
+export function buildWorkflowAgentName(
+    kind: 'agent' | 'evaluator',
+    workflowName: string,
+    stepPath: string,
+): string {
+    const digest = createHash('sha256')
+        .update(JSON.stringify([kind, workflowName, stepPath]))
+        .digest('hex');
+    return `workflow_${kind}_${digest}`;
+}
 
 export interface WorkflowStepExecutor {
     execute(
@@ -214,6 +230,46 @@ function extractOutputSchema(definition: Record<string, any>): any | undefined {
     return undefined;
 }
 
+function schemaExample(schema: any): unknown {
+    if (!schema || typeof schema !== 'object') return null;
+    if (Object.prototype.hasOwnProperty.call(schema, 'const')) return schema.const;
+    if (Array.isArray(schema.enum) && schema.enum.length) return schema.enum[0];
+    const type = Array.isArray(schema.type) ? schema.type[0] : schema.type;
+    if (type === 'object') {
+        const result: Record<string, unknown> = {};
+        for (const [key, child] of Object.entries(schema.properties || {})) {
+            result[key] = schemaExample(child);
+        }
+        return result;
+    }
+    if (type === 'array') return [schemaExample(schema.items)];
+    if (type === 'string') return 'example';
+    if (type === 'integer' || type === 'number') return 1;
+    if (type === 'boolean') return true;
+    if (type === 'null') return null;
+    return null;
+}
+
+function strictAgentOutput(raw: string, finishReason: string | null | undefined, schema: any): { value?: unknown; error?: string } {
+    if (finishReason === 'length') return { error: '模型输出被 length 截断' };
+    if (!raw.trim()) return { error: '模型正文为空；不会使用 reasoning 回填' };
+    let value: unknown;
+    try {
+        value = JSON.parse(raw);
+    } catch (error) {
+        return { error: `严格 JSON.parse 失败：${(error as Error).message}；不接受 Markdown 围栏或解释文字` };
+    }
+    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+        return { error: 'JSON 根值必须是 object' };
+    }
+    const issues = validateJsonSchema(value, schema);
+    if (issues.length) {
+        return { error: `Schema 校验失败：${issues.map((issue) => `${issue.path} ${issue.message}`).join('; ')}` };
+    }
+    return { value };
+}
+
+
 /**
  * 默认步骤执行器：复用现有 AgentTurnEngine / ToolManager / EvaluationAgentService。
  * 不依赖 Electron，可在主进程或 standalone server 中使用。
@@ -272,9 +328,19 @@ export class DefaultWorkflowStepExecutor implements WorkflowStepExecutor {
             throw new WorkflowError('agent 步骤缺少 with.prompt', 'validation', ctx.stepPath);
         }
 
-        const allowedToolNames = resolveAgentTools(readStringArray(withConfig.tools));
+        if (withConfig.tools !== undefined
+            && (!Array.isArray(withConfig.tools) || withConfig.tools.length > 0)) {
+            throw new WorkflowError('call:agent 不执行工具；with.tools 只能省略或为空数组', 'validation', ctx.stepPath);
+        }
+        const outputSchema = extractOutputSchema(definition);
+        if (!outputSchema) {
+            throw new WorkflowError('call:agent 必须声明 output.schema', 'validation', ctx.stepPath);
+        }
+        if (outputSchema.type !== 'object') {
+            throw new WorkflowError('call:agent 的 output.schema 根 type 必须是 object', 'validation', ctx.stepPath);
+        }
+
         const agentService = this.getAgentService();
-        const toolsMetadata = agentService.getSharedToolsMetadata(allowedToolNames);
         const resolved = this.resolveProvider(
             ctx.userId,
             ctx.root,
@@ -282,12 +348,19 @@ export class DefaultWorkflowStepExecutor implements WorkflowStepExecutor {
             typeof withConfig.model === 'string' ? withConfig.model : ctx.model,
         );
         const modelId = resolved.modelId;
-        const client = AIProviderFactory.getClient(resolved.providerConfig);
-        const effort = AIProviderFactory.resolveReasoningEffort(
-            resolved.providerConfig,
+        const providerConfig = { ...resolved.providerConfig, enableThinking: true };
+        const client = AIProviderFactory.getClient(providerConfig);
+        const resolvedEffort = AIProviderFactory.resolveReasoningEffort(
+            providerConfig,
             (withConfig.reasoningEffort as any) || ctx.reasoningEffort,
         );
-        const thinkingOptions = AIProviderFactory.buildThinkingOptions(resolved.providerConfig, effort);
+        const effort = resolvedEffort === 'default' ? 'high' : resolvedEffort;
+        const thinkingOptions = AIProviderFactory.buildThinkingOptions(
+            providerConfig,
+            effort,
+            buildWorkflowAgentName('agent', ctx.workflowName, ctx.stepPath),
+            ctx.root,
+        );
 
         const systemPrompt = await agentService.buildSystemPrompt(
             ctx.userId,
@@ -296,15 +369,23 @@ export class DefaultWorkflowStepExecutor implements WorkflowStepExecutor {
             ctx.root,
             undefined,
             prompt,
+            { toolsAvailable: false },
         );
-        const userMessage = { role: 'user', content: prompt };
+        const jsonPrompt = [
+            prompt,
+            '',
+            '请只输出一个符合下述 JSON Schema 的 json object，不要输出 Markdown 围栏或任何解释。',
+            `JSON Schema: ${JSON.stringify(outputSchema)}`,
+            `符合 schema 的示例: ${JSON.stringify(schemaExample(outputSchema))}`,
+        ].join('\n');
+        const userMessage = { role: 'user', content: jsonPrompt };
         const messages = AIProviderFactory.buildProviderSafeMessages([
             { role: 'system', content: `${systemPrompt}${WORKFLOW_STEP_CONTRACT}` },
             userMessage,
-        ], resolved.providerConfig);
+        ], providerConfig);
 
         let usage: WorkflowUsage | undefined;
-        const maxTurns = positiveInteger(withConfig.maxTurns) ?? globalConfig.workflow.agentStepMaxTurns;
+        const maxTokens = positiveInteger(withConfig.maxTokens) ?? 8192;
         const releasePermit = this.acquirePermit
             ? await this.acquirePermit('agent', resolved.provider, resolved.modelId, ctx.abortSignal)
             : undefined;
@@ -313,75 +394,72 @@ export class DefaultWorkflowStepExecutor implements WorkflowStepExecutor {
         let failed = false;
 
         try {
-            const turnResult = await AgentTurnEngine.runTurns({
-                client,
-                finalModelId: modelId,
-                activeHistory: messages,
-                toolsMetadata,
-                thinkingOptions,
-                agentService,
-                root: ctx.root,
-                userId: ctx.userId,
-                currentTraceId: ctx.traceId,
-                optimizedMessages: [],
-                lastUserMsgRecord: userMessage,
-                prepareMessages: async (history) => history,
-                abortSignal: ctx.abortSignal,
-                ...requestHooks,
-                emit: (chunk) => {
-                    if ((chunk?.type === 'stage' || chunk?.type === 'notice')
-                        && typeof chunk.content === 'string' && chunk.content.trim()) {
-                        logs.write(chunk.content);
-                    }
-                },
-                startTimeStamp: Date.now(),
-                totalSteps: 0,
-                provider: resolved.providerConfig,
-                skipPersist: true,
-                skipJournal: true,
-                skipTelemetry: true,
-                telemetrySink: (turnUsage) => {
-                    usage = mergeUsage(usage, turnUsage);
-                    ctx.recordUsage?.(turnUsage);
-                },
-                agentStage: '工作流步骤',
-                allowedToolNames,
-                maxTurns,
-                runId: ctx.runId,
-                stepPath: ctx.stepPath,
-            });
+            let correctionHistory = [...messages];
+            let lastOutputError = '';
+            for (let outputAttempt = 0; outputAttempt <= 3; outputAttempt++) {
+                const turnResult = await AgentTurnEngine.runTurns({
+                    client,
+                    finalModelId: modelId,
+                    activeHistory: correctionHistory,
+                    toolsMetadata: [],
+                    thinkingOptions,
+                    agentService,
+                    root: ctx.root,
+                    userId: ctx.userId,
+                    currentTraceId: ctx.traceId,
+                    optimizedMessages: [],
+                    lastUserMsgRecord: userMessage,
+                    prepareMessages: async (history) => history,
+                    abortSignal: ctx.abortSignal,
+                    ...requestHooks,
+                    emit: (chunk) => {
+                        if ((chunk?.type === 'stage' || chunk?.type === 'notice')
+                            && typeof chunk.content === 'string' && chunk.content.trim()) {
+                            logs.write(chunk.content);
+                        }
+                    },
+                    startTimeStamp: Date.now(),
+                    totalSteps: 0,
+                    provider: providerConfig,
+                    skipPersist: true,
+                    skipJournal: true,
+                    skipTelemetry: true,
+                    telemetrySink: (turnUsage) => {
+                        usage = mergeUsage(usage, turnUsage);
+                        ctx.recordUsage?.(turnUsage);
+                    },
+                    agentStage: '工作流步骤',
+                    runId: ctx.runId,
+                    stepPath: ctx.stepPath,
+                    singleResponse: {
+                        responseFormat: { type: 'json_object' },
+                        maxTokens,
+                    },
+                });
 
-            let output: unknown = turnResult.finalAssistantContent;
-            const outputSchema = extractOutputSchema(definition);
-            if (outputSchema) {
-                let candidate = output;
-                if (typeof candidate === 'string') {
-                    const trimmed = candidate.trim();
-                    const fenced = trimmed.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
-                    const jsonText = fenced ? fenced[1] : trimmed;
-                    try {
-                        candidate = JSON.parse(jsonText);
-                    } catch {
-                        // 保留字符串，让 schema 报类型错误
-                    }
+                const raw = turnResult.finalAssistantContent;
+                const parsed = strictAgentOutput(raw, turnResult.finishReason, outputSchema);
+                if (!parsed.error) return { output: parsed.value, usage };
+                lastOutputError = parsed.error;
+                if (outputAttempt < 3) {
+                    correctionHistory = [
+                        ...correctionHistory,
+                        { role: 'assistant', content: raw },
+                        {
+                            role: 'user',
+                            content: [
+                                '上一次输出未通过 JSON/Schema 校验，请重新只输出完整 JSON object。',
+                                `具体 JSON/Schema 错误：${lastOutputError}`,
+                            ].join('\n'),
+                        },
+                    ];
                 }
-                const issues = validateJsonSchema(candidate, outputSchema);
-                if (issues.length > 0) {
-                    throw new WorkflowError(
-                        `agent 步骤输出不满足 output.schema: ${issues.map((issue) => `${issue.path} ${issue.message}`).join('; ')}`,
-                        'step',
-                        ctx.stepPath,
-                        issues,
-                    );
-                }
-                output = candidate;
             }
-
-            if (output === undefined || output === null || (typeof output === 'string' && !output.trim())) {
-                throw new WorkflowError('agent 步骤未返回有效输出', 'step', ctx.stepPath);
-            }
-
-            return { output, usage };
+            throw new WorkflowError(
+                `agent 步骤初始输出及 3 次纠错均未通过校验：${lastOutputError}`,
+                'step',
+                ctx.stepPath,
+            );
         } catch (error) {
             failed = true;
             throw error;
@@ -552,7 +630,12 @@ export class DefaultWorkflowStepExecutor implements WorkflowStepExecutor {
             resolved.providerConfig,
             (withConfig.reasoningEffort as any) || ctx.reasoningEffort,
         );
-        const thinkingOptions = AIProviderFactory.buildThinkingOptions(resolved.providerConfig, effort);
+        const thinkingOptions = AIProviderFactory.buildThinkingOptions(
+            resolved.providerConfig,
+            effort,
+            buildWorkflowAgentName('evaluator', ctx.workflowName, ctx.stepPath),
+            ctx.root,
+        );
         const releasePermit = this.acquirePermit
             ? await this.acquirePermit('evaluator', resolved.provider, resolved.modelId, ctx.abortSignal)
             : undefined;

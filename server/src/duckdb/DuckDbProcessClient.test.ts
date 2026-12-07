@@ -1,7 +1,7 @@
 import { promises as fs } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 
 import { DuckDbProcessClient } from '@/duckdb/DuckDbProcessClient.js';
 
@@ -22,6 +22,7 @@ rl.on('line', (line) => {
         default: return send({ id: request.id, ok: false, error: { code: 'INVALID_REQUEST', message: 'unknown' } });
     }
 });
+rl.on('close', () => setTimeout(() => process.exit(0), 75));
 `;
 
 let tempRoot: string;
@@ -130,4 +131,169 @@ describe('DuckDbProcessClient idle recycle', () => {
         const result = await idleClient.run(idleRoot, 'ping') as any;
         expect(result.pong).toBe(true);
     }, 90_000);
+});
+
+describe('DuckDbProcessClient bounded queues and worker capacity', () => {
+    const clients: DuckDbProcessClient[] = [];
+
+    async function workspace(name: string): Promise<string> {
+        const root = path.join(tempRoot, name);
+        await fs.mkdir(path.join(root, '.duckdb'), { recursive: true });
+        return root;
+    }
+
+    function governed(options: Partial<ConstructorParameters<typeof DuckDbProcessClient>[0]> = {}): DuckDbProcessClient {
+        const governedClient = new DuckDbProcessClient({
+            entryPath,
+            queryTimeoutMs: 5_000,
+            queueTimeoutMs: 5_000,
+            idleTimeoutMs: 60_000,
+            memoryLimitMb: 256,
+            threads: 1,
+            ...options,
+        });
+        clients.push(governedClient);
+        return governedClient;
+    }
+
+    afterEach(async () => {
+        await Promise.all(clients.splice(0).map((item) => item.shutdownAll()));
+    });
+
+    it('rejects work beyond maxQueueSize', async () => {
+        const governedClient = governed({ maxQueueSize: 1 });
+        const root = await workspace('queue-full');
+        const running = expect(governedClient.run(root, 'schema')).rejects.toMatchObject({ code: 'WORKER_EXITED' });
+        const queued = expect(governedClient.run(root, 'ping')).rejects.toMatchObject({ code: 'WORKER_EXITED' });
+        await expect(governedClient.run(root, 'ping')).rejects.toMatchObject({ code: 'LIMIT_EXCEEDED' });
+        await governedClient.closeWorkspace(root);
+        await running;
+        await queued;
+    });
+
+    it('times out queued requests without cancelling the running request', async () => {
+        const governedClient = governed({ queueTimeoutMs: 100 });
+        const root = await workspace('queue-timeout');
+        const running = expect(governedClient.run(root, 'schema')).rejects.toMatchObject({ code: 'WORKER_EXITED' });
+        await expect(governedClient.run(root, 'ping')).rejects.toMatchObject({
+            code: 'WORKER_TIMEOUT',
+            message: expect.stringContaining('排队超时'),
+        });
+        await governedClient.closeWorkspace(root);
+        await running;
+    });
+
+    it('removes an aborted queued request immediately and admits later work', async () => {
+        const governedClient = governed({ maxQueueSize: 1 });
+        const root = await workspace('queue-abort');
+        const running = expect(governedClient.run(root, 'schema')).rejects.toMatchObject({ code: 'WORKER_EXITED' });
+        const controller = new AbortController();
+        const aborted = governedClient.run(root, 'ping', {}, { signal: controller.signal });
+        controller.abort();
+        await expect(aborted).rejects.toMatchObject({ code: 'INTERRUPTED' });
+        const queued = expect(governedClient.run(root, 'ping')).rejects.toMatchObject({ code: 'WORKER_EXITED' });
+        await governedClient.closeWorkspace(root);
+        await running;
+        await queued;
+    });
+
+    it('enforces maxWorkers and does not evict a pinned idle worker', async () => {
+        const governedClient = governed({ maxWorkers: 1 });
+        const first = await workspace('capacity-first');
+        const second = await workspace('capacity-second');
+        await governedClient.run(first, 'ping');
+        const release = governedClient.acquireKeepAlive(first);
+        let settled = false;
+        const waiting = governedClient.run(second, 'ping').finally(() => { settled = true; });
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        expect(settled).toBe(false);
+        expect(governedClient.describeIdlePolicy(first).running).toBe(true);
+        release();
+        await expect(waiting).resolves.toMatchObject({ pong: true });
+    });
+
+    it('applies queueTimeoutMs to global capacity waits without an AbortSignal', async () => {
+        const governedClient = governed({ maxWorkers: 1, queueTimeoutMs: 100 });
+        const first = await workspace('capacity-timeout-first');
+        const second = await workspace('capacity-timeout-second');
+        await governedClient.run(first, 'ping');
+        const release = governedClient.acquireKeepAlive(first);
+        await expect(governedClient.run(second, 'ping')).rejects.toMatchObject({
+            code: 'WORKER_TIMEOUT',
+            message: expect.stringContaining('容量等待'),
+        });
+        expect(governedClient.describeIdlePolicy(first).running).toBe(true);
+        expect((governedClient as any).capacityQueue).toHaveLength(0);
+        release();
+    });
+
+    it('queues a new workspace while the only worker is busy', async () => {
+        const governedClient = governed({ maxWorkers: 1 });
+        const first = await workspace('capacity-busy-first');
+        const second = await workspace('capacity-busy-second');
+        const running = expect(governedClient.run(first, 'schema')).rejects.toMatchObject({ code: 'WORKER_EXITED' });
+        let settled = false;
+        const waiting = governedClient.run(second, 'ping').finally(() => { settled = true; });
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        expect(settled).toBe(false);
+        expect(governedClient.listSessions().filter((session) => session.pid)).toHaveLength(1);
+        await governedClient.closeWorkspace(first);
+        await running;
+        await expect(waiting).resolves.toMatchObject({ pong: true });
+    });
+
+    it('recycles after timeout and waits for the old process before restarting', async () => {
+        const governedClient = governed();
+        const root = await workspace('timeout-restart');
+        const before = await governedClient.run(root, 'ping') as any;
+        const timedOut = governedClient.run(root, 'schema', {}, { timeoutMs: 100 });
+        const next = governedClient.run(root, 'ping');
+        await expect(timedOut).rejects.toMatchObject({ code: 'WORKER_TIMEOUT' });
+        const after = await next as any;
+        expect(after.pong).toBe(true);
+        expect(after.pid).not.toBe(before.pid);
+        expect(governedClient.listSessions()).toHaveLength(1);
+    });
+
+    it('settles close at the stop deadline without releasing a live worker slot', async () => {
+        const governedClient = governed({ maxWorkers: 1, stopTimeoutMs: 120, queueTimeoutMs: 1_000 });
+        const first = await workspace('stop-deadline-first');
+        const second = await workspace('stop-deadline-second');
+        await governedClient.run(first, 'ping');
+        const session = (governedClient as any).sessions.get(first);
+        const handle = session.handle;
+        const originalEnd = handle.child.stdin.end;
+        const originalKill = handle.child.kill;
+        // 模拟 stdin.end 无效且首次 kill 被接受但进程不退出。
+        handle.child.stdin.end = () => handle.child.stdin;
+        handle.child.kill = () => true;
+
+        await expect(governedClient.closeWorkspace(first)).rejects.toMatchObject({
+            code: 'WORKER_UNAVAILABLE',
+            message: expect.stringContaining('deadline'),
+        });
+        let started = false;
+        const waiting = governedClient.run(second, 'ping').then(() => { started = true; });
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        expect(started).toBe(false);
+        const waitingRejection = expect(waiting).rejects.toMatchObject({ code: 'WORKER_EXITED' });
+        await governedClient.shutdownAll();
+
+        handle.child.stdin.end = originalEnd;
+        handle.child.kill = originalKill;
+        handle.child.kill();
+        await handle.exitPromise;
+        await waitingRejection;
+    });
+
+    it('rejects queued and running requests on shutdownAll', async () => {
+        const governedClient = governed();
+        const root = await workspace('shutdown-queued');
+        const running = expect(governedClient.run(root, 'schema')).rejects.toMatchObject({ code: 'WORKER_EXITED' });
+        const queued = expect(governedClient.run(root, 'ping')).rejects.toMatchObject({ code: 'WORKER_EXITED' });
+        await governedClient.shutdownAll();
+        await running;
+        await queued;
+        expect(governedClient.listSessions()).toHaveLength(0);
+    });
 });

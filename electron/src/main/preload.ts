@@ -7,6 +7,8 @@
  */
 import { contextBridge, ipcRenderer, IpcRendererEvent } from 'electron';
 import * as os from 'node:os';
+import type { GitDiffScope, GitStatusPageParams, GitStatusPageResult } from '@/types/git.js';
+import type { AgentEventStreamEntry, AgentEventStreamInfo } from '@/session/types.js';
 
 // ── 注入 Electron 环境标记（供 electron-bridge.ts 多重检测兜底） ──
 contextBridge.exposeInMainWorld('__IS_ELECTRON__', true);
@@ -16,12 +18,26 @@ contextBridge.exposeInMainWorld('__ELECTRON_USER_ID__', electronUserId);
 
 // ── 类型定义 ──
 export interface ElectronAPI {
-    // Agent 对话（替换 SSE）
+    // Agent 会话与对话
+    createAgentSession: (params: { userId: string; root: string; title?: string; sessionId?: string }) => Promise<{ success: boolean; session?: AgentSessionInfo; evicted?: AgentSessionInfo[]; error?: string }>;
+    listAgentSessions: (params: { userId: string }) => Promise<{ success: boolean; sessions?: AgentSessionInfo[]; error?: string }>;
+    updateAgentSession: (params: { sessionId: string; title?: string }) => Promise<{ success: boolean; session?: AgentSessionInfo; error?: string }>;
+    deleteAgentSession: (params: { sessionId: string }) => Promise<{ success: boolean; error?: string }>;
     startAgentChat: (params: AgentChatParams) => Promise<string>; // 返回 streamId
     cancelAgentChat: (streamId: string) => void;
-    clearSession: (params: { userId: string; workspaceRoot?: string }) => Promise<{ success: boolean; error?: string }>;
-    getAgentRecovery: (params: { userId: string; root: string }) => Promise<{ success: boolean; recovery: AgentRecoveryInfo | null; error?: string }>;
-    discardAgentRecovery: (params: { userId: string; root: string; requestIndex: number }) => Promise<{ success: boolean; error?: string }>;
+    clearSession: (params: { sessionId: string; userId: string; workspaceRoot?: string }) => Promise<{ success: boolean; error?: string }>;
+    getAgentRecovery: (params: { sessionId: string; userId: string; root: string }) => Promise<{ success: boolean; recovery: AgentRecoveryInfo | null; error?: string }>;
+    discardAgentRecovery: (params: { sessionId: string; userId: string; root: string; requestIndex: number }) => Promise<{ success: boolean; error?: string }>;
+    listAgentEventStreams: (params: { sessionId: string }) => Promise<{ success: boolean; streams?: AgentEventStreamInfo[]; error?: string }>;
+    readAgentStreamEvents: (params: { sessionId: string; streamId: string; afterSeq?: number; limit?: number }) => Promise<{
+        success: boolean;
+        entries?: AgentEventStreamEntry[];
+        latestSeq?: number;
+        hasMore?: boolean;
+        active?: boolean;
+        terminal?: boolean;
+        error?: string;
+    }>;
     onAgentEvent: (callback: (event: AgentEvent) => void) => () => void; // 返回取消订阅函数
 
     // 文件操作（替换 REST /api/files/*）
@@ -47,10 +63,20 @@ export interface ElectronAPI {
 
     // Git 操作
     gitInit: (params: GitParams) => Promise<any>;
-    gitStatus: (params: GitParams) => Promise<any>;
+    gitStatus: (params: GitParams & { summaryOnly?: boolean }) => Promise<any>;
+    gitStatusPage: (params: Omit<GitStatusPageParams, 'root'> & GitParams) => Promise<GitIpcResult<GitStatusPageResult>>;
     gitLog: (params: GitParams & { maxCount?: number }) => Promise<any>;
-    gitDiff: (params: GitParams & { file?: string }) => Promise<any>;
+    gitDiff: (params: GitParams & { path?: string; file?: string; scope?: GitDiffScope; commitHash?: string }) => Promise<any>;
     gitFileHistory: (params: GitParams & { filePath: string }) => Promise<any>;
+    gitStage: (params: GitParams & { paths: string[]; expectedRevision: string }) => Promise<any>;
+    gitUnstage: (params: GitParams & { paths: string[]; expectedRevision: string }) => Promise<any>;
+    gitDiscard: (params: GitParams & { paths: string[]; expectedRevision: string }) => Promise<any>;
+    gitCommit: (params: GitParams & { message: string; expectedRevision: string }) => Promise<any>;
+    gitGenerateCommitMessage: (params: GitParams & { userId: string; provider?: string; model?: string; expectedRevision?: string }) => Promise<any>;
+    gitBranches: (params: GitParams) => Promise<any>;
+    gitMerge: (params: GitParams & { branch: string; expectedRevision: string }) => Promise<any>;
+    gitAbortMerge: (params: GitParams) => Promise<any>;
+    gitResolveConflict: (params: GitParams & { path: string; resolution: 'ours' | 'theirs' | 'worktree'; expectedRevision: string }) => Promise<any>;
 
     // 设置
     getSettings: (userId: string) => Promise<any>;
@@ -80,8 +106,8 @@ export interface ElectronAPI {
     onSystemEvent: (callback: (event: SystemEvent) => void) => () => void;
 
     // 诊断
-    getDiagnostics: (params: { filePath: string }) => Promise<DiagnosticsResult>;
-    getDiagnosticsBatch: (params: { filePaths: string[] }) => Promise<DiagnosticsResult[]>;
+    getDiagnostics: (params: { filePath: string; content?: string; root?: string }) => Promise<DiagnosticsResult>;
+    getDiagnosticsBatch: (params: { filePaths: string[]; root?: string }) => Promise<DiagnosticsResult[]>;
 
     // Workflow
     workflow: WorkflowApi;
@@ -89,7 +115,18 @@ export interface ElectronAPI {
 }
 
 // ── 参数/结果类型 ──
+interface AgentSessionInfo {
+    sessionId: string;
+    userId: string;
+    workspaceRoot: string;
+    title: string;
+    createdAt: number;
+    updatedAt: number;
+    status?: 'idle' | 'running' | 'error';
+}
+
 interface AgentChatParams {
+    sessionId: string;
     userId: string;
     userInstruct: string;
     traceId: string;
@@ -112,7 +149,9 @@ interface AgentRecoveryInfo {
 }
 
 interface AgentEvent {
+    sessionId: string;
     streamId: string;
+    seq: number;
     type: 'init' | 'stage' | 'reasoning' | 'text' | 'annotation' | 'progress' | 'usage' | 'error' | 'done' | 'heartbeat';
     content?: string;
     traceId?: string;
@@ -158,10 +197,12 @@ interface TerminalResizeParams { sessionId: string; cols: number; rows: number; 
 interface TerminalOutputEvent { sessionId: string; data: string; type: 'delta' | 'snapshot' | 'exit'; exitCode?: number; }
 
 interface GitParams { root?: string; }
+type GitIpcResult<T> = { success: true; data: T } | { success: false; error: string; code: string | number };
 interface SettingsParams { userId: string; settings: any; root?: string; }
 interface SettingsSyncParams { userId: string; settings: any; root?: string; }
 
 interface EditorContext {
+    sessionId?: string;
     userId: string;
     currentFile?: string | null;
     selection?: { startLine: number; startColumn: number; endLine: number; endColumn: number } | null;
@@ -217,6 +258,7 @@ interface DiagnosticsResult {
     summary: string;
     diagnostics: DiagnosticEntry[];
     durationMs: number;
+    workerPid?: number;
 }
 
 // ── Workflow ──
@@ -386,11 +428,17 @@ interface WorkflowApi {
 // ── 暴露 API 到渲染进程 ──
 contextBridge.exposeInMainWorld('electronAPI', {
     // Agent 对话
+    createAgentSession: (params: { userId: string; root: string; title?: string; sessionId?: string }) => ipcRenderer.invoke('agent:session:create', params),
+    listAgentSessions: (params: { userId: string }) => ipcRenderer.invoke('agent:session:list', params),
+    updateAgentSession: (params: { sessionId: string; title?: string }) => ipcRenderer.invoke('agent:session:update', params),
+    deleteAgentSession: (params: { sessionId: string }) => ipcRenderer.invoke('agent:session:delete', params),
     startAgentChat: (params: AgentChatParams) => ipcRenderer.invoke('agent:chat', params),
     cancelAgentChat: (streamId: string) => ipcRenderer.send('agent:cancel', streamId),
-    clearSession: (params: { userId: string; workspaceRoot?: string }) => ipcRenderer.invoke('agent:clear', params),
-    getAgentRecovery: (params: { userId: string; root: string }) => ipcRenderer.invoke('agent:recovery:get', params),
-    discardAgentRecovery: (params: { userId: string; root: string; requestIndex: number }) => ipcRenderer.invoke('agent:recovery:discard', params),
+    clearSession: (params: { sessionId: string; userId: string; workspaceRoot?: string }) => ipcRenderer.invoke('agent:clear', params),
+    getAgentRecovery: (params: { sessionId: string; userId: string; root: string }) => ipcRenderer.invoke('agent:recovery:get', params),
+    discardAgentRecovery: (params: { sessionId: string; userId: string; root: string; requestIndex: number }) => ipcRenderer.invoke('agent:recovery:discard', params),
+    listAgentEventStreams: (params: { sessionId: string }) => ipcRenderer.invoke('agent:events:list', params),
+    readAgentStreamEvents: (params: { sessionId: string; streamId: string; afterSeq?: number; limit?: number }) => ipcRenderer.invoke('agent:events:read', params),
     onAgentEvent: (callback: (event: AgentEvent) => void) => {
         const handler = (_event: IpcRendererEvent, data: AgentEvent) => callback(data);
         ipcRenderer.on('agent:event', handler);
@@ -424,10 +472,20 @@ contextBridge.exposeInMainWorld('electronAPI', {
 
     // Git
     gitInit: (params: GitParams) => ipcRenderer.invoke('git:init', params),
-    gitStatus: (params: GitParams) => ipcRenderer.invoke('git:status', params),
+    gitStatus: (params: GitParams & { summaryOnly?: boolean }) => ipcRenderer.invoke('git:status', params),
+    gitStatusPage: (params: Omit<GitStatusPageParams, 'root'> & GitParams) => ipcRenderer.invoke('git:statusPage', params),
     gitLog: (params: GitParams & { maxCount?: number }) => ipcRenderer.invoke('git:log', params),
-    gitDiff: (params: GitParams & { file?: string }) => ipcRenderer.invoke('git:diff', params),
+    gitDiff: (params: GitParams & { path?: string; file?: string; scope?: GitDiffScope; commitHash?: string }) => ipcRenderer.invoke('git:diff', params),
     gitFileHistory: (params: GitParams & { filePath: string }) => ipcRenderer.invoke('git:fileHistory', params),
+    gitStage: (params) => ipcRenderer.invoke('git:stage', params),
+    gitUnstage: (params) => ipcRenderer.invoke('git:unstage', params),
+    gitDiscard: (params) => ipcRenderer.invoke('git:discard', params),
+    gitCommit: (params) => ipcRenderer.invoke('git:commit', params),
+    gitGenerateCommitMessage: (params) => ipcRenderer.invoke('git:generateCommitMessage', params),
+    gitBranches: (params: GitParams) => ipcRenderer.invoke('git:branches', params),
+    gitMerge: (params) => ipcRenderer.invoke('git:merge', params),
+    gitAbortMerge: (params: GitParams) => ipcRenderer.invoke('git:abortMerge', params),
+    gitResolveConflict: (params) => ipcRenderer.invoke('git:resolveConflict', params),
 
     // 设置
     getSettings: (userId: string) => ipcRenderer.invoke('settings:get', userId),
@@ -469,8 +527,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
     },
 
     // 诊断
-    getDiagnostics: (params: { filePath: string }) => ipcRenderer.invoke('diagnostics:get', params),
-    getDiagnosticsBatch: (params: { filePaths: string[] }) => ipcRenderer.invoke('diagnostics:batch', params),
+    getDiagnostics: (params: { filePath: string; content?: string; root?: string }) => ipcRenderer.invoke('diagnostics:get', params),
+    getDiagnosticsBatch: (params: { filePaths: string[]; root?: string }) => ipcRenderer.invoke('diagnostics:batch', params),
 
     // Workflow
     workflow: {

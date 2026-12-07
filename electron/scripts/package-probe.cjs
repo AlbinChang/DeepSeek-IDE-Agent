@@ -100,7 +100,7 @@ async function main() {
     });
 
     check('resources:workers', () => {
-        const names = ['workflowWorker.cjs', 'duckdbWorker.cjs', 'pgWorker.cjs', 'esbTcpWorker.cjs', 'playwrightMcpWorker.cjs'];
+        const names = ['agentWorker.cjs', 'workflowWorker.cjs', 'duckdbWorker.cjs', 'pgWorker.cjs', 'esbTcpWorker.cjs', 'playwrightMcpWorker.cjs', 'terminalWorker.cjs', 'diagnosticsWorker.cjs'];
         const missing = names.filter((name) => !fs.existsSync(path.join(resources, 'workers', name)));
         if (missing.length) throw new Error(`missing workers: ${missing.join(', ')}`);
         return names.join(', ');

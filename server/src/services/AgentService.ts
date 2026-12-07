@@ -16,6 +16,7 @@ import { FileTools, normalizeReadFileArgs } from '@/tools/FileTools.js';
 import { Scene3dTools } from '@/tools/Scene3dTools.js';
 import { OfficeTools, buildOfficeSystemPrompt } from '@/tools/OfficeTools.js';
 import { BrowserMcpAdapter } from '@/services/BrowserMcpAdapter.js';
+import { DesktopMcpAdapter } from '@/services/DesktopMcpAdapter.js';
 import { ProcessSafetyGuard } from '@/services/ProcessSafetyGuard.js';
 import { PowerShellSessionManager } from '@/services/PowerShellSessionManager.js';
 import { FileIO } from '@/utils/FileIO.js';
@@ -33,6 +34,7 @@ import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { config as globalConfig } from '@/config/index.js';
 import { SyntaxCheckService } from '@/services/SyntaxCheckService.js';
+import { readJsonState, writeJsonStateAtomic } from '@/utils/AgentSessionState.js';
 
 // SOLID 重构：新的提示词构建架构（可逐步迁移）
 
@@ -54,6 +56,11 @@ function normalizeCommandEnvironment(value: unknown): Record<string, string> | u
     return Object.keys(env).length > 0 ? env : undefined;
 }
 
+export interface SystemPromptOptions {
+    /** false 用于单次无工具调用场景，避免注入工具、全局任务状态与历史记忆指令。 */
+    toolsAvailable?: boolean;
+}
+
 export class AgentService extends EventEmitter {
     private static instance: AgentService;
     public contextStore = LiveContextStore.getInstance();
@@ -61,6 +68,8 @@ export class AgentService extends EventEmitter {
     private readonly workspaces = WorkspaceRegistry.getInstance();
     private userHistories: Map<string, any[]> = new Map();
     private readonly sessionHistoryKeepLast: number;
+    private readonly sessionHistoryMaxChars: number;
+    private historyWriteQueue: Promise<void> = Promise.resolve();
     /**
      * Maven 项目 JVM 编码缓存（每次 buildSystemPrompt 时更新）
      * - key 不存在：从未扫描 / 工作区无 pom.xml（非 Maven 项目）→ executeCommand 默认注入 UTF-8
@@ -72,6 +81,7 @@ export class AgentService extends EventEmitter {
     private currentMcpToolNames: Set<string> = new Set();
     /** 当前 workspace 已注册的 Playwright MCP 桥接工具名集合 */
     private currentPlaywrightToolNames: Set<string> = new Set();
+    private currentDesktopToolNames: Set<string> = new Set();
 
     // ============================================================
     // 系统提示词缓存（对话维度 FIFO，替代旧的时间维度 TTL 策略）
@@ -88,8 +98,8 @@ export class AgentService extends EventEmitter {
     private readonly MAX_SYSTEM_PROMPT_CACHE = 10;
 
     /** 构建缓存复合 key：`${requestId}::${agentConfigFile}` */
-    private buildCacheKey(requestId: string, agentConfigFile: string): string {
-        return `${requestId}::${agentConfigFile}`;
+    private buildCacheKey(requestId: string, agentConfigFile: string, toolsAvailable = true): string {
+        return `${requestId}::${agentConfigFile}::tools=${toolsAvailable}`;
     }
 
     public static getInstance(): AgentService {
@@ -102,15 +112,20 @@ export class AgentService extends EventEmitter {
     private constructor() {
         super();
         this.sessionHistoryKeepLast = this.resolveSessionHistoryKeepLast();
-        console.log(`[AgentService] Session history keep-last limit: ${this.sessionHistoryKeepLast}`);
+        this.sessionHistoryMaxChars = this.resolvePositiveIntegerEnv('AGENT_SESSION_HISTORY_MAX_CHARS', 200_000);
+        console.log(`[AgentService] Session history keep-last limit: ${this.sessionHistoryKeepLast}; max chars: ${this.sessionHistoryMaxChars}`);
         this.initializeTools();
     }
 
-    private resolveSessionHistoryKeepLast(): number {
-        const raw = Number(process.env.AGENT_SESSION_HISTORY_KEEP_LAST);
-        if (!Number.isFinite(raw)) return 10;
+    private resolvePositiveIntegerEnv(name: string, fallback: number): number {
+        const raw = Number(process.env[name]);
+        if (!Number.isFinite(raw)) return fallback;
         const normalized = Math.floor(raw);
-        return normalized > 0 ? normalized : 10;
+        return normalized > 0 ? normalized : fallback;
+    }
+
+    private resolveSessionHistoryKeepLast(): number {
+        return this.resolvePositiveIntegerEnv('AGENT_SESSION_HISTORY_KEEP_LAST', 10);
     }
 
     private initializeTools() {
@@ -200,7 +215,8 @@ export class AgentService extends EventEmitter {
         console.log('[AgentService] Registering KnowledgeGraphTools (atomic)...');
         // 注册 DuckDB 知识图谱原子工具集 (kg_admin / kg_query / kg_upsert / kg_delete /
         // kg_traverse / kg_path / kg_analyze / kg_import / kg_define_attr / kg_list_attrs /
-        // kg_delete_attr / kg_find / kg_vocab / kg_lint / kg_merge)；全部经独立 Worker 进程访问 .duckdb。
+        // kg_delete_attr / kg_find / kg_vocab / kg_lint / kg_merge / kg_model / kg_compile / kg_reason)；
+        // 全部经独立 Worker 进程访问 .duckdb。
         for (const def of KnowledgeGraphTools.getDefinitions()) {
             const toolName = def.name;
             this.toolManager.registerTool({
@@ -225,6 +241,9 @@ export class AgentService extends EventEmitter {
                         case 'kg_vocab': return await tools.vocab(params, context);
                         case 'kg_lint': return await tools.lint(params, context);
                         case 'kg_merge': return await tools.merge(params, context);
+                        case 'kg_model': return await tools.model(params, context);
+                        case 'kg_compile': return await tools.compile(params, context);
+                        case 'kg_reason': return await tools.reason(params, context);
                         default: throw new Error(`Unknown knowledge-graph tool: ${toolName}`);
                     }
                 }
@@ -233,7 +252,7 @@ export class AgentService extends EventEmitter {
 
         console.log('[AgentService] Registering PgTools (atomic)...');
         // 注册 PostgreSQL 只读原子工具集 (pg_list_connections / pg_open_session / pg_list_sessions /
-        // pg_close_session / pg_query / pg_inspect)；全部经独立 Worker 进程执行，密码只存在于 Worker 内存。
+        // pg_close_session / pg_query / pg_export_csv / pg_inspect)；全部经独立 Worker 进程执行，密码只存在于 Worker 内存。
         for (const def of PgTools.getDefinitions()) {
             const toolName = def.name;
             this.toolManager.registerTool({
@@ -248,6 +267,7 @@ export class AgentService extends EventEmitter {
                         case 'pg_list_sessions': return await tools.listSessions(params, context);
                         case 'pg_close_session': return await tools.closeSession(params, context);
                         case 'pg_query': return await tools.query(params, context);
+                        case 'pg_export_csv': return await tools.exportCsv(params, context);
                         case 'pg_inspect': return await tools.inspect(params, context);
                         default: throw new Error(`Unknown postgres tool: ${toolName}`);
                     }
@@ -923,6 +943,36 @@ export class AgentService extends EventEmitter {
     }
 
     /**
+     * 为当前 workspace 注册 agent-desktop 桌面自动化桥接工具
+     * 应在 workspace 初始化时调用（AgentChatComponent.handleChat）
+     * 与 registerBrowserMcpAdapter 同级，独立管理 agent-desktop MCP 连接
+     */
+    public async registerDesktopMcpAdapter(userId: string, workspaceRoot: string): Promise<void> {
+        // 1. 清理旧的桌面自动化工具
+        this.clearDesktopTools();
+
+        // 2. 连接 agent-desktop MCP 服务器
+        const adapter = DesktopMcpAdapter.getInstance();
+        await adapter.connect(userId, workspaceRoot);
+
+        // 3. 注册桥接工具
+        const definitions = adapter.getBridgeToolDefinitions(userId, workspaceRoot);
+        for (const def of definitions) {
+            this.toolManager.registerTool(def);
+            this.currentDesktopToolNames.add(def.name);
+        }
+
+        console.log(`[AgentService] Registered ${definitions.length} agent-desktop MCP tools for user ${userId} @ ${workspaceRoot}`);
+    }
+
+    /**
+     * 清理当前 workspace 的所有 agent-desktop 工具
+     */
+    private clearDesktopTools(): void {
+        this.currentDesktopToolNames.clear();
+    }
+
+    /**
      * 打印当前 ToolManager 中所有已注册工具的完整定义清单。
      * 在 Agent 初始化完成后调用，方便用户排查"哪些工具可用"。
      */
@@ -1053,16 +1103,65 @@ export class AgentService extends EventEmitter {
         return false;
     }
 
-    public updateSessionHistory(userId: string, history: any[], workspaceRoot?: string) {
+    public async updateSessionHistory(userId: string, history: any[], workspaceRoot?: string): Promise<void> {
         const safeHistory = Array.isArray(history) ? history : [];
-        const trimmed = safeHistory.length > this.sessionHistoryKeepLast
-            ? safeHistory.slice(-this.sessionHistoryKeepLast)
-            : safeHistory;
+        const trimmed = this.trimSessionHistory(safeHistory);
         this.userHistories.set(this.getWorkspaceStateKey(userId, workspaceRoot), trimmed);
+        await this.persistSessionHistories();
     }
 
-    public clearSessionHistory(userId: string, workspaceRoot?: string) {
+    public async restoreSessionHistory(userId: string, workspaceRoot?: string): Promise<void> {
+        const file = this.getSessionHistoryFile();
+        if (!file) return;
+        const stored = await readJsonState(file);
+        if (stored === undefined) return;
+        if (!stored || typeof stored !== 'object' || Array.isArray(stored)
+            || (stored as any).version !== 1 || typeof (stored as any).histories !== 'object') {
+            throw new Error(`Invalid session chat history file: ${file}`);
+        }
+        const key = this.getWorkspaceStateKey(userId, workspaceRoot);
+        const history = (stored as any).histories[key];
+        if (history !== undefined && !Array.isArray(history)) {
+            throw new Error(`Invalid session chat history entry in ${file}`);
+        }
+        this.userHistories.set(key, this.trimSessionHistory(history || []));
+    }
+
+    public async clearSessionHistory(userId: string, workspaceRoot?: string): Promise<void> {
         this.userHistories.delete(this.getWorkspaceStateKey(userId, workspaceRoot));
+        await this.persistSessionHistories();
+    }
+
+    public async flushSessionHistory(): Promise<void> {
+        await this.historyWriteQueue;
+    }
+
+    private trimSessionHistory(history: any[]): any[] {
+        let end = history.length;
+        let start = Math.max(0, end - this.sessionHistoryKeepLast);
+        // The tail is always preferred. An individually oversized tail is dropped as well,
+        // making both limits strict and the result independent of write timing.
+        while (start < end && JSON.stringify(history.slice(start, end)).length > this.sessionHistoryMaxChars) {
+            start++;
+        }
+        return history.slice(start, end);
+    }
+
+    private getSessionHistoryFile(): string | null {
+        const sessionDir = process.env.AGENT_SESSION_DIR;
+        return sessionDir ? path.join(sessionDir, 'chat-history', 'history.json') : null;
+    }
+
+    private persistSessionHistories(): Promise<void> {
+        const file = this.getSessionHistoryFile();
+        if (!file) return Promise.resolve();
+        const snapshot = {
+            version: 1,
+            histories: Object.fromEntries(this.userHistories.entries()),
+        };
+        const write = this.historyWriteQueue.then(() => writeJsonStateAtomic(file, snapshot));
+        this.historyWriteQueue = write.catch(() => undefined);
+        return write;
     }
 
     public getWorkspaceRoot(userId: string, preferredRoot?: string): string | undefined {
@@ -1093,12 +1192,12 @@ export class AgentService extends EventEmitter {
     }
 
     /**
-     * 构建系统提示词，支持 (requestId, agentConfigFile) 复合维度的缓存策略。
+     * 构建系统提示词，支持 (requestId, agentConfigFile, toolsAvailable) 复合维度缓存。
      *
-     * 缓存策略（对话维度 FIFO，Agent 隔离）：
+     * 缓存策略（对话维度 FIFO，Agent 与能力模式隔离）：
      * - 用户每次发送指令 → 后端生成 requestId
-     * - 缓存 key = `${requestId}::${agentConfigFile}`，不同 Agent 的提示词互不污染
-     * - 同一 request 同一 Agent 的多次调用命中缓存直接返回
+     * - 不同 Agent、不同工具能力模式的提示词互不污染
+     * - 同一 request、Agent 与能力模式的多次调用命中缓存直接返回
      * - 仅当主 Agent 完成任务 或 评估 Agent 判定目标达成后，调用方按 requestId 前缀批量清除
      * - 最多缓存 10 条，超出时 FIFO 淘汰最早的条目
      *
@@ -1113,10 +1212,12 @@ export class AgentService extends EventEmitter {
         workspaceRoot?: string,
         requestId?: string,
         userInstruction?: string,
+        options: SystemPromptOptions = {},
     ): Promise<string> {
-        // 【缓存命中】同一对话同一 Agent 内复用已构建的系统提示词
+        const toolsAvailable = options.toolsAvailable ?? true;
+        // 【缓存命中】同一对话、Agent 与能力模式下复用已构建的系统提示词
         if (requestId) {
-            const cacheKey = this.buildCacheKey(requestId, agentConfigFile);
+            const cacheKey = this.buildCacheKey(requestId, agentConfigFile, toolsAvailable);
             if (this.systemPromptCache.has(cacheKey)) {
                 console.log(`[AgentService] System prompt cache HIT for key: ${cacheKey}`);
                 return this.systemPromptCache.get(cacheKey)!;
@@ -1361,6 +1462,15 @@ export class AgentService extends EventEmitter {
         } catch (browserErr) {
             console.warn('[AgentService] Failed to build browser automation system prompt:', browserErr);
         }
+
+        // 桌面自动化策略：动态从 agent-desktop 适配器获取可用工具列表
+        let desktopAutomationPrompt = '';
+        try {
+            const desktopAdapter = DesktopMcpAdapter.getInstance();
+            desktopAutomationPrompt = desktopAdapter.buildSystemPrompt(userId, root);
+        } catch (desktopErr) {
+            console.warn('[AgentService] Failed to build desktop automation system prompt:', desktopErr);
+        }
         const langPrompt = config.i18n?.[locale.split('-')[0]] || config.i18n?.zh || "";
 
         // 动态检测互联网搜索结果
@@ -1437,13 +1547,21 @@ export class AgentService extends EventEmitter {
             console.warn('[AgentService] Failed to inject workspace rules:', ruleErr);
         }
 
-        const intentBlock = [
+        const evidenceBoundaryPrompt = [
+            '### 证据边界',
+            '依据不足时直接说明未知/待确认；不要把计划、工具名或内部检查术语当作结论反复陈述。一次检查没有带来新信息就停止，并说明仍缺什么证据。',
+        ].join('\n');
+
+        const intentBlock = toolsAvailable ? [
             '### 用户意图与 TODO 对齐',
             '1. 所有行为与工具调用必须服务【当前意图】，严防意图漂移；【当前意图】模糊或涉及连续操作时参考 assistant 消息补全上下文，但不要被旧任务带偏。',
             '2. `list_todos` 是纯只读真值（SSOT），无必填参数，传 `{}` 即取全量；新建任务用 `append_todo`，改状态用 `update_todo`（status 仅 `not-started`/`in-progress`/`completed`/`failed`，pending/done 等常见同义值会自动归一）。状态/ID 不确定、历史被裁剪或用户询问时先 `list_todos`；与【当前意图】冲突时以【当前意图】为准。仅顶层 Agent 可操作。',
-            '3. **【终态门禁】最终答复前**：调 `list_todos` → 把 `not-started`/`in-progress` 项置为 `completed`/`failed` → 全部终态才可答复；仍有可推进任务时禁止强行终态。',
+            '3. **【终态门禁】最终答复前**：调 `list_todos` → 把 `not-started`/`in-progress` 项置为 `completed`/`failed` → 全部终态才可答复；仍有可推进任务时禁止强行终态。空 TODO 仅表示没有追踪项，不代表用户目标已完成，仍须按实际执行结果答复。',
             '4. **【完成声明凭证】每条「已完成/已加入/已修改/已提交」都必须有本轮真实工具调用支撑**；用户点名的目标（文件名、条目名、键名）必须先用 `read_file` 回读（或用 `search_in_files` 检索）确认它确实存在且内容正确，才可宣称完成。没做或失败就写「未完成：<原因>」，禁止用完成措辞掩盖。系统会对最终答复做凭证核验，无凭证的声明会被退回重答并在答复末尾附加核验提示。',
             '5. **【记忆反思】终态确认后**：失败模式→`append_never_mistake_rule`；用户偏好或项目知识→`upsert_user_preference`（项目知识 type=`project`、source=`inferred`）；冲突→先取旧 ID 再用 `conflictIds` 淘汰。仅记录复用≥2次/曾因此走弯路/有指导价值/用户要求记住者。'
+        ].join('\n') : [
+            '### 用户意图',
+            '所有输出必须服务当前步骤意图，严防旧任务或无关背景造成意图漂移。',
         ].join('\n');
 
         // MCP 工具系统提示词（动态：随 workspace 的 .mcp/ 配置变化）
@@ -1476,23 +1594,22 @@ export class AgentService extends EventEmitter {
             '### 运行建议',
             tips,
 
-            // 2.5 编码设计规范：先画流程图后写代码
-            '### 编码设计规范：先画流程图，后写代码',
-            [
+            // 2.5 编码设计与数值计算仅适用于具备实际工具能力的 Agent
+            toolsAvailable ? '### 编码设计规范：先画流程图，后写代码' : '',
+            toolsAvailable ? [
                 '**铁律**：非平凡编码任务（多文件改动、架构调整、新模块、跨服务交互、数据流、状态机、异步流程）必须先出 Mermaid 流程图再写代码。',
                 '**触发**：≥2 文件 | 前后端/API 调用链 | 数据模型变更 | 状态管理 | 异步流程 | 组件树重构 | 第三方集成 | 用户要求。**可跳过**：单函数小改（≤20 行）| 纯文案 | 单键值配置 | 用户说"不用设计"。',
                 '**图型**：flowchart 流程分支 / sequenceDiagram 调用链 / classDiagram 类型关系 / stateDiagram 状态机 / erDiagram 表关系 / graph 拓扑。要素：参与者、流向、决策点、边界条件（异常/超时/空值）、状态变更。',
                 '**顺序**：需求分析 → 流程图 → 拆 TODO → 编码 → 对照图自检；禁止写完补画或图文脱节。',
-            ].join('\n'),
-
-            // 2.6 数值计算准则：先算后写，用工具而非心算
-            '### 数值计算准则：先算后写，禁止心算',
-            [
+            ].join('\n') : '',
+            toolsAvailable ? '### 数值计算准则：先算后写，禁止心算' : '',
+            toolsAvailable ? [
                 '**铁律**：算术、百分比/增长率、统计量、金额与税费、单位/进制换算、日期差、大数、多步公式等任何数值结果，必须先由 `calculate`（单行 mathjs 表达式或 JS 脚本）或实际执行的代码/命令算出，再写进回复、代码、文档与表格；凭心算、估算或记忆写出的数字一律视为幻觉。',
                 '**流程**：列清公式与输入 → 调 `calculate` 或跑脚本 → 原样引用返回的 `result`/`logs`，禁止手改结果或在换算后再次心算。',
                 '**追溯**：每个数字都要能对应本轮工具输出、文件原文或命令回显；对应不上就重新计算，无法计算时标注「未验证/估算」，不得写成精确值。',
                 '**例外**：直接抄录已有字面量（源码常量、命令原样输出、文件原文）无需计算。',
-            ].join('\n'),
+            ].join('\n') : '',
+            evidenceBoundaryPrompt,
 
             // 3. 工作区维度的稳定上下文（同一 workspace 内不变）
             '### 静态环境与项目元信息',
@@ -1506,14 +1623,14 @@ export class AgentService extends EventEmitter {
                 `- **可用内存**: ${envInfo.totalMemory}`,
                 `- **Shell版本**: ${envInfo.shell}`,
                 projectJavaVersion ? `- **Java 编译目标版本**: ${projectJavaVersion}\n  ⚠️ 严格遵守，禁用高版本语言特性（var/record/sealed/text block 等）。` : null,
-                projectSourceEncoding ? `- **Maven 源文件编码**: ${projectSourceEncoding}\n  ⚠️ 用 write_file 创建/覆写 Java/XML/Properties 时必须传 \`encoding: "${projectSourceEncoding}"\`。` : null,
+                projectSourceEncoding ? `- **Maven 源文件编码**: ${projectSourceEncoding}${toolsAvailable ? `\n  ⚠️ 用 write_file 创建/覆写 Java/XML/Properties 时必须传 \`encoding: "${projectSourceEncoding}"\`。` : ''}` : null,
                 projectPythonVersion ? `- **Python 版本约束**: ${projectPythonVersion}\n  ⚠️ 严格遵守，禁用高版本语言特性。` : null,
                 projectGoVersion ? `- **Go 版本**: ${projectGoVersion}` : null,
             ].filter(Boolean).join('\n'),
 
-            // 4. 工作区附加资产（Skills 与 Rules，针对 workspace 路径稳定）
-            skillPrompt,
-            projectRulePrompt,
+            // 4. 工作区附加资产仅在可按需读取时注入
+            toolsAvailable ? skillPrompt : '',
+            toolsAvailable ? projectRulePrompt : '',
 
             // ============================================================
             // 【DYNAMIC SUFFIX 动态区】 — 每个回合都可能变化
@@ -1524,40 +1641,21 @@ export class AgentService extends EventEmitter {
                 `- **当前系统日期**: ${localDate} (\`${localTimeZone}\`)`,
             ].join('\n'),
 
-            // 4.5 Git 策略（LLM 显式驱动，命令行透明执行）
-            gitAutomationPrompt,
+            // 工具能力、全局记忆与主 Agent 历史不注入无工具步骤
+            toolsAvailable ? gitAutomationPrompt : '',
+            toolsAvailable ? terminalShellPrompt : '',
+            toolsAvailable ? servicePortProtectionPrompt : '',
+            toolsAvailable ? tempFilePolicyPrompt : '',
+            toolsAvailable ? officeDocumentPrompt : '',
+            toolsAvailable ? browserAutomationPrompt : '',
+            toolsAvailable ? desktopAutomationPrompt : '',
+            toolsAvailable ? mcpSystemPrompt : '',
+            toolsAvailable ? neverMistakePrompt : '',
+            toolsAvailable ? userPreferencePrompt : '',
+            toolsAvailable ? mainAgentReplyMemoryPrompt : '',
+            toolsAvailable ? autoLoadedSkillPrompt : '',
 
-            // 4.55 终端 shell 选择策略（按可用性显式选 shell）
-            terminalShellPrompt,
-
-            // 4.555 Agent 服务端口保护（避免杀死自身或抢占核心端口）
-            servicePortProtectionPrompt,
-
-            // 4.56 临时文件治理策略（默认 .temp）
-            tempFilePolicyPrompt,
-
-            // 4.57 Office 文档处理（docx/xlsx/pptx，OfficeCLI 内核）
-            officeDocumentPrompt,
-
-            // 4.6 浏览器与网页抓取策略（Playwright MCP 直连）
-            browserAutomationPrompt,
-
-            // 4.8 用户 MCP 工具（来自 workspace .mcp/ 配置，动态注入）
-            mcpSystemPrompt,
-
-            // 6. 防重复犯错记忆（每次发新消息都会刷新）
-            neverMistakePrompt,
-
-            // 7. 用户偏好记忆（置信度衰减，高置信优先）
-            userPreferencePrompt,
-
-            // 7.2 主Agent 历史最终回复记忆（按需检索，不注入快照）
-            mainAgentReplyMemoryPrompt,
-
-            // 7.5 按用户指令自动装配的技能正文（仅命中时存在，放在动态区避免污染静态前缀缓存）
-            autoLoadedSkillPrompt,
-
-            // 8. 当前意图 + TODO 策略（最关键，放最后让模型最近期看到）
+            // 当前意图始终保留，任务状态与完成声明规则仅适用于工具 Agent
             intentBlock
         ].filter(Boolean).join('\n\n');
 
@@ -1566,7 +1664,7 @@ export class AgentService extends EventEmitter {
 
         // 【缓存写入】按复合 key 存储，同一 request 不同 Agent 各自独立
         if (requestId) {
-            this.setSystemPromptCache(requestId, agentConfigFile, systemPrompt);
+            this.setSystemPromptCache(requestId, agentConfigFile, systemPrompt, toolsAvailable);
         }
 
         return systemPrompt;
@@ -1578,8 +1676,8 @@ export class AgentService extends EventEmitter {
      * @param agentConfigFile Agent 配置文件名（如 main-agent.json / evaluator-agent.json）
      * @param prompt 系统提示词内容
      */
-    private setSystemPromptCache(requestId: string, agentConfigFile: string, prompt: string): void {
-        const cacheKey = this.buildCacheKey(requestId, agentConfigFile);
+    private setSystemPromptCache(requestId: string, agentConfigFile: string, prompt: string, toolsAvailable = true): void {
+        const cacheKey = this.buildCacheKey(requestId, agentConfigFile, toolsAvailable);
 
         if (this.systemPromptCache.has(cacheKey)) {
             // 已存在则更新（不改变 FIFO 顺序）
@@ -1654,9 +1752,11 @@ export class AgentService extends EventEmitter {
             try {
                 this.clearMcpTools();
                 this.clearPlaywrightTools();
+                this.clearDesktopTools();
                 await Promise.all([
                     McpService.getInstance().disconnectAll(userId, root),
                     BrowserMcpAdapter.getInstance().disconnect(userId, root),
+                    DesktopMcpAdapter.getInstance().disconnect(userId, root),
                 ]);
             } catch (err) {
                 console.warn('[AgentService] Failed to disconnect MCP/Playwright during workspace reset:', err);
@@ -1676,11 +1776,15 @@ export class AgentService extends EventEmitter {
         if (previousWorkspaceRoot) {
             this.clearMcpTools();
             this.clearPlaywrightTools();
+            this.clearDesktopTools();
             McpService.getInstance().disconnectAll(userId, previousWorkspaceRoot).catch((err) => {
                 console.warn('[AgentService] Failed to disconnect MCP during workspace switch:', err);
             });
             BrowserMcpAdapter.getInstance().disconnect(userId, previousWorkspaceRoot).catch((err) => {
                 console.warn('[AgentService] Failed to disconnect Playwright MCP during workspace switch:', err);
+            });
+            DesktopMcpAdapter.getInstance().disconnect(userId, previousWorkspaceRoot).catch((err) => {
+                console.warn('[AgentService] Failed to disconnect agent-desktop MCP during workspace switch:', err);
             });
         }
     }

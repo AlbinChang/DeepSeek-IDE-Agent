@@ -13,6 +13,7 @@
 
 import { promises as fs } from "node:fs";
 import * as path from "node:path";
+import { getAgentSessionStateDir } from "@/utils/AgentSessionState.js";
 
 export const LLM_RESPONSE_DIR_NAME = ".llm_response";
 
@@ -98,6 +99,8 @@ export class LLMResponseLog {
     }
 
     private resolveDirectory(root: string): string | null {
+        const sessionDir = getAgentSessionStateDir('responses');
+        if (sessionDir) return path.join(sessionDir, LLM_RESPONSE_DIR_NAME);
         if (typeof root !== "string" || !root.trim() || !path.isAbsolute(root)) {
             return null;
         }

@@ -49,7 +49,7 @@ describe('WorkflowTools', () => {
         await mkdir(path.join(root, '.workflow'), { recursive: true });
         await writeFile(
             path.join(root, '.workflow', 'demo.workflow.yaml'),
-            'document:\n  dsl: 1.0.0\n  name: demo\n  version: 1.0.0\ndo:\n  - work:\n      call: agent\n      with:\n        prompt: hi\n',
+            'document:\n  dsl: 1.0.0\n  name: demo\n  version: 1.0.0\ndo:\n  - work:\n      call: agent\n      output:\n        schema: { type: object }\n      with:\n        prompt: hi\n',
             'utf8',
         );
         engine = createEngine();
@@ -74,7 +74,7 @@ describe('WorkflowTools', () => {
         await writeFile(
             path.join(root, '.workflow', 'verbose.workflow.yaml'),
             `document:\n  dsl: 1.0.0\n  name: verbose\n  version: 1.0.0\n  summary: ${'说明'.repeat(400)}\ndo:\n`
-            + '  - work:\n      call: agent\n      with:\n        prompt: hi\n',
+            + '  - work:\n      call: agent\n      output:\n        schema: { type: object }\n      with:\n        prompt: hi\n',
             'utf8',
         );
         const listResult: any = await tool('list_workflows').execute({}, context(root));
@@ -153,6 +153,8 @@ do:
       set: { a: "\${steps.missing.output}" }
   - after:
       call: agent
+      output:
+        schema: { type: object }
       with:
         prompt: "hi"
         tools: [run_workflow]
@@ -186,6 +188,8 @@ do:
 do:
   - only:
       call: agent
+      output:
+        schema: { type: object }
       with:
         prompt: "hi \${inputs.ghost}"
       then: stop
@@ -209,9 +213,9 @@ do:
   name: tools
 do:
   - use:
-      call: agent
+      call: evaluator
       with:
-        prompt: "hi"
+        target: out.md
         tools: [read_file, totally_missing_tool]
 `,
             'utf8',

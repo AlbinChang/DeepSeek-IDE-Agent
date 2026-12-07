@@ -54,6 +54,28 @@ describe("AIProviderFactory.mapReasoningEffort", () => {
     });
 });
 
+describe("AIProviderFactory session-scoped KV identity", () => {
+    it("keeps main/evaluator identities stable per session, distinct across sessions, and absent for Qwen", () => {
+        const previous = process.env.AGENT_SESSION_ID;
+        try {
+            process.env.AGENT_SESSION_ID = "session-a";
+            const main = AIProviderFactory.buildThinkingOptions({ id: "deepseek" }, "default", "main-agent", "C:/ws");
+            const mainAgain = AIProviderFactory.buildThinkingOptions({ id: "deepseek" }, "default", "main-agent", "C:/ws");
+            const evaluator = AIProviderFactory.buildThinkingOptions({ id: "deepseek" }, "default", "evaluator-agent", "C:/ws");
+            expect(main.extra_body.user_id).toBe("main-agent-session-a__C__ws");
+            expect(mainAgain.extra_body.user_id).toBe(main.extra_body.user_id);
+            expect(evaluator.extra_body.user_id).toBe("evaluator-agent-session-a__C__ws");
+            process.env.AGENT_SESSION_ID = "session-b";
+            const other = AIProviderFactory.buildThinkingOptions({ id: "deepseek" }, "default", "main-agent", "C:/ws");
+            expect(other.extra_body.user_id).not.toBe(main.extra_body.user_id);
+            expect(AIProviderFactory.buildThinkingOptions({ id: "qwen", modelId: "qwen-max" }, "high", "main-agent", "C:/ws").extra_body).toBeUndefined();
+        } finally {
+            if (previous === undefined) delete process.env.AGENT_SESSION_ID;
+            else process.env.AGENT_SESSION_ID = previous;
+        }
+    });
+});
+
 describe("AIProviderFactory.buildThinkingOptions", () => {
     it("DeepSeek 非 default 档注入 extra_body.thinking.enabled + reasoning_effort + user_id", () => {
         const opts = AIProviderFactory.buildThinkingOptions(

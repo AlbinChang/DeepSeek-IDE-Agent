@@ -1,9 +1,6 @@
-import * as fs from 'fs/promises';
 import { XMLParser, XMLValidator } from 'fast-xml-parser';
 import svgpath from 'svgpath';
 import { svgPathBbox } from 'svg-path-bbox';
-import { PathUtils } from '@/utils/PathUtils.js';
-import { FileIO } from '@/utils/FileIO.js';
 
 /**
  * SVG 边界检查器（静态几何校验，纯 JS，无原生依赖）
@@ -1526,6 +1523,11 @@ export class SvgCheckService {
         relativePath: string,
         options: SvgCheckOptions = {},
     ): Promise<SvgCheckReport> {
+        const [{ PathUtils }, { FileIO }, fs] = await Promise.all([
+            import('@/utils/PathUtils.js'),
+            import('@/utils/FileIO.js'),
+            import('fs/promises'),
+        ]);
         const fullPath = PathUtils.resolveReadPath(relativePath, workspaceRoot);
         const raw = await fs.readFile(fullPath);
         const { content } = FileIO.decodeBuffer(raw);

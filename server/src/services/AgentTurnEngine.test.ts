@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AgentService } from "@/services/AgentService.js";
-import { AgentTurnEngine, buildToolArgumentErrorMessage } from "@/services/AgentTurnEngine.js";
+import { AgentTurnEngine, buildToolArgumentErrorMessage, migrateReplayModelIdentity } from "@/services/AgentTurnEngine.js";
 import { LLMRequestJournal } from "@/services/LLMRequestJournal.js";
 import { LLMResponseLog } from "@/services/LLMResponseLog.js";
 import { TelemetryService } from "@/services/TelemetryService.js";
@@ -52,6 +52,35 @@ describe("buildToolArgumentErrorMessage", () => {
     });
 });
 
+describe("session-scoped model identity", () => {
+    const payload = {
+        model: "m",
+        messages: [{ role: "user", content: "same" }],
+        tools: [{ type: "function", function: { name: "tool" } }],
+        stream: true,
+        extra_body: { user_id: "main-agent__old", thinking: { type: "enabled" } },
+    };
+
+    it("migrates both main and evaluator replay identities without changing other fields", () => {
+        for (const identity of ["main-agent-session-a__ws", "evaluator-agent-session-a__ws"]) {
+            const migrated = migrateReplayModelIdentity(payload, { extra_body: { user_id: identity } });
+            expect(migrated).toEqual({ ...payload, extra_body: { ...payload.extra_body, user_id: identity } });
+            expect(migrated.messages).toBe(payload.messages);
+            expect(migrated.tools).toBe(payload.tools);
+        }
+    });
+
+    it("never replays user_id to Qwen", () => {
+        expect(migrateReplayModelIdentity(payload, { reasoning_effort: "medium" })).toEqual({
+            model: payload.model,
+            messages: payload.messages,
+            tools: payload.tools,
+            stream: true,
+            extra_body: { thinking: { type: "enabled" } },
+        });
+    });
+});
+
 describe("AgentTurnEngine request recovery", () => {
     let root: string;
 
@@ -66,7 +95,7 @@ describe("AgentTurnEngine request recovery", () => {
         await fs.rm(root, { recursive: true, force: true });
     });
 
-    it("replays the exact saved request and persists it again before calling the model", async () => {
+    it("replays every saved field except the session-scoped identity and persists the exact wire payload", async () => {
         const journal = new LLMRequestJournal();
         const savedPayload = {
             model: "recovery-model",
@@ -78,6 +107,7 @@ describe("AgentTurnEngine request recovery", () => {
             stream: true,
             stream_options: { include_usage: true },
             reasoning_effort: "high",
+            extra_body: { user_id: "main-agent__old-workspace", thinking: { type: "enabled" } },
         };
         await journal.recordRequest({
             root,
@@ -95,11 +125,20 @@ describe("AgentTurnEngine request recovery", () => {
         const recoveryRecord = await journal.readPendingRequest(root, "recovery-user", 0);
 
         vi.spyOn(TodoService, "getTodos").mockResolvedValue([]);
+        const thinkingOptions = {
+            reasoning_effort: "high",
+            extra_body: { user_id: "main-agent-current-session__current-workspace", thinking: { type: "enabled" } },
+        };
+        const expectedPayload = { ...savedPayload, extra_body: thinkingOptions.extra_body };
         const create = vi.fn(async (payload: Record<string, any>) => {
-            expect(payload).toEqual(savedPayload);
+            expect(payload).toEqual(expectedPayload);
             const requestFile = await fs.readFile(path.join(root, ".llm-request", "request-1.json"), "utf8");
             const separator = requestFile.indexOf("\n");
-            expect(JSON.parse(requestFile.slice(separator + 1))).toEqual(savedPayload);
+            const savedReplay = JSON.parse(requestFile.slice(separator + 1));
+            expect(savedReplay).toEqual(expectedPayload);
+            expect(JSON.parse(requestFile.slice(0, separator)).crc32).toBe(
+                (await import("@/services/LLMRequestJournal.js")).calculateCrc32(requestFile.slice(separator + 1)),
+            );
             return (async function* () {
                 yield { choices: [{ delta: { content: "任务已继续完成" } }] };
             })();
@@ -113,7 +152,7 @@ describe("AgentTurnEngine request recovery", () => {
             finalModelId: "recovery-model",
             activeHistory: [],
             toolsMetadata: [],
-            thinkingOptions: {},
+            thinkingOptions,
             agentService,
             root,
             userId: "recovery-user",
@@ -151,7 +190,9 @@ describe("AgentTurnEngine request recovery", () => {
             }],
             stream: true,
             stream_options: { include_usage: true },
+            extra_body: { user_id: "main-agent__old" },
         };
+        const currentIdentity = { extra_body: { user_id: "main-agent-current__workspace" } };
         await journal.recordRequest({
             root,
             userId: "recovery-user",
@@ -171,7 +212,7 @@ describe("AgentTurnEngine request recovery", () => {
         const executeTool = vi.fn().mockResolvedValue("tool result");
         const create = vi.fn()
             .mockImplementationOnce(async (payload: Record<string, any>) => {
-                expect(payload).toEqual(savedPayload);
+                expect(payload).toEqual({ ...savedPayload, ...currentIdentity });
                 await fs.access(path.join(root, ".llm-request", "request-1.json"));
                 return (async function* () {
                     yield {
@@ -189,6 +230,7 @@ describe("AgentTurnEngine request recovery", () => {
                 })();
             })
             .mockImplementationOnce(async (payload: Record<string, any>) => {
+                expect(payload.extra_body.user_id).toBe(currentIdentity.extra_body.user_id);
                 expect(payload.messages).toContainEqual({
                     role: "tool",
                     tool_call_id: "call-1",
@@ -209,7 +251,7 @@ describe("AgentTurnEngine request recovery", () => {
             finalModelId: "recovery-model",
             activeHistory: [],
             toolsMetadata: savedPayload.tools,
-            thinkingOptions: {},
+            thinkingOptions: currentIdentity,
             agentService,
             root,
             userId: "recovery-user",
@@ -1998,6 +2040,7 @@ describe("AgentTurnEngine completion claim guard", () => {
             toolManager: { executeTool: vi.fn() },
             updateSessionHistory: vi.fn(),
         } as unknown as AgentService;
+        const emitted: any[] = [];
 
         const result = await AgentTurnEngine.runTurns({
             client: { chat: { completions: { create } } },
@@ -2012,7 +2055,7 @@ describe("AgentTurnEngine completion claim guard", () => {
             optimizedMessages: [],
             lastUserMsgRecord: { role: "user", content: "gitcode访问令牌.txt 添加到 gitignore" },
             prepareMessages: async (messages) => messages,
-            emit: vi.fn(),
+            emit: (chunk) => emitted.push(chunk),
             startTimeStamp: Date.now(),
             skipJournal: true,
             skipPersist: true,
@@ -2021,8 +2064,17 @@ describe("AgentTurnEngine completion claim guard", () => {
 
         expect(create).toHaveBeenCalledTimes(2);
         expect(payloads[1].messages).toContainEqual(expect.objectContaining({
-            content: expect.stringContaining("系统核验未通过"),
+            content: expect.stringContaining("请修正以下与本轮实际执行不一致的声明"),
         }));
+        expect(payloads[1].messages).toContainEqual(expect.objectContaining({
+            content: expect.stringContaining("gitcode访问令牌.txt"),
+        }));
+        // 只回放结构化问题，不回放完整的未通过草稿，避免模型锚定并机械复述幻觉。
+        expect(payloads[1].messages).not.toContainEqual(expect.objectContaining({
+            role: "assistant",
+            content: "本次任务已经完成：`gitcode访问令牌.txt` 已加入 `.gitignore`。",
+        }));
+        expect(emitted).toContainEqual(expect.objectContaining({ type: "attempt_reset", turn: expect.any(Number) }));
         expect(result.finalAssistantContent).toContain("未完成");
         expect(result.finalAssistantContent).not.toContain("系统核验提示");
     });

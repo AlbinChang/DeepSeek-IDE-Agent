@@ -706,7 +706,29 @@ export class KnowledgeGraphService {
         ].join('\n');
     }
 
+    public async model(
+        params: Record<string, unknown>,
+        context?: ToolContextLike,
+    ): Promise<Record<string, unknown>> {
+        return await this.run('model', params, context) as Record<string, unknown>;
+    }
+
+    public async compile(
+        params: Record<string, unknown>,
+        context?: ToolContextLike,
+    ): Promise<Record<string, unknown>> {
+        return await this.run('compile', params, context) as Record<string, unknown>;
+    }
+
+    public async reason(
+        params: Record<string, unknown>,
+        context?: ToolContextLike,
+    ): Promise<Record<string, unknown>> {
+        return await this.run('reason', params, context) as Record<string, unknown>;
+    }
+
     // ─── 内部实现 ──────────────────────────────────────────
+
 
     private async run(
         op: Parameters<DuckDbProcessClient['run']>[1],

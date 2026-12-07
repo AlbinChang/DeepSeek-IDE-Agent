@@ -5,7 +5,12 @@
  * 与 electron/src/main/preload.ts 中的 contextBridge 暴露的 API 保持一致。
  */
 
+import type { AgentEventStreamInfo, AgentEventStreamEntry, AgentRecoveryInfo, AgentSessionInfo, AgentSSEPayload } from '@/services/electron-bridge';
+export type AgentEvent = AgentSSEPayload;
+import type { GitDiffScope, GitStatusPageParams, GitStatusPageResult } from './git';
+
 interface AgentChatParams {
+    sessionId: string;
     userId: string;
     userInstruct: string;
     traceId: string;
@@ -17,37 +22,7 @@ interface AgentChatParams {
     recoveryRequestIndex?: number;
 }
 
-interface AgentRecoveryInfo {
-    requestIndex: number;
-    userId: string;
-    modelId: string;
-    providerId?: string;
-    agentStage: '主Agent' | '评估Agent' | '工作流步骤';
-    timestamp: number;
-    traceId?: string;
-}
 
-interface AgentEvent {
-    streamId: string;
-    type: 'init' | 'stage' | 'reasoning' | 'text' | 'annotation' | 'progress' | 'usage' | 'error' | 'done' | 'heartbeat';
-    content?: string;
-    traceId?: string;
-    model?: string;
-    method?: string;
-    params?: any;
-    channel?: string;
-    receivedChars?: number;
-    contentChars?: number;
-    reasoningChars?: number;
-    toolArgumentChars?: number;
-    deltaChars?: number;
-    toolName?: string;
-    turn?: number;
-    timestamp: number;
-    isFinal?: boolean;
-    /** 每次模型调用结束的增量用量；done 事件上则为整轮汇总用量 */
-    usage?: { inputTokens?: number; outputTokens?: number; totalTokens?: number };
-}
 
 interface FileReadParams {
     filePath: string;
@@ -165,6 +140,8 @@ interface SettingsSyncParams {
 
 interface EditorContext {
     userId: string;
+    sessionId?: string;
+    root?: string;
     currentFile?: string | null;
     selection?: {
         startLine: number;
@@ -231,6 +208,7 @@ interface DiagnosticsResult {
     summary: string;
     diagnostics: DiagnosticEntry[];
     durationMs: number;
+    workerPid?: number;
 }
 
 // ── Workflow ──
@@ -403,10 +381,16 @@ interface WorkflowApi {
 interface ElectronAPI {
     // Agent
     startAgentChat: (params: AgentChatParams) => Promise<string>;
+    createAgentSession: (params: { userId: string; root: string; title?: string; sessionId?: string }) => Promise<{ success: boolean; session?: AgentSessionInfo; evicted?: AgentSessionInfo[]; error?: string }>;
+    listAgentSessions: (params: { userId: string }) => Promise<{ success: boolean; sessions?: AgentSessionInfo[]; error?: string }>;
+    updateAgentSession: (params: { sessionId: string; title?: string }) => Promise<{ success: boolean; session?: AgentSessionInfo; error?: string }>;
+    deleteAgentSession: (params: { sessionId: string }) => Promise<{ success: boolean; error?: string }>;
     cancelAgentChat: (streamId: string) => void;
-    clearSession: (params: { userId: string; workspaceRoot?: string }) => Promise<{ success: boolean; error?: string }>;
-    getAgentRecovery: (params: { userId: string; root: string }) => Promise<{ success: boolean; recovery: AgentRecoveryInfo | null; error?: string }>;
-    discardAgentRecovery: (params: { userId: string; root: string; requestIndex: number }) => Promise<{ success: boolean; error?: string }>;
+    listAgentEventStreams: (params: { sessionId: string }) => Promise<{ success: boolean; streams?: AgentEventStreamInfo[]; error?: string }>;
+    readAgentStreamEvents: (params: { sessionId: string; streamId: string; afterSeq?: number; limit?: number }) => Promise<{ success: boolean; entries?: AgentEventStreamEntry[]; latestSeq?: number; hasMore?: boolean; active?: boolean; terminal?: boolean; error?: string }>;
+    clearSession: (params: { userId: string; sessionId: string; workspaceRoot?: string }) => Promise<{ success: boolean; error?: string }>;
+    getAgentRecovery: (params: { userId: string; root: string; sessionId: string }) => Promise<{ success: boolean; recovery: AgentRecoveryInfo | null; error?: string }>;
+    discardAgentRecovery: (params: { userId: string; root: string; sessionId: string; requestIndex: number }) => Promise<{ success: boolean; error?: string }>;
     onAgentEvent: (callback: (event: AgentEvent) => void) => () => void;
 
     // Files
@@ -427,10 +411,22 @@ interface ElectronAPI {
     onTerminalOutput: (callback: (data: TerminalOutputEvent) => void) => () => void;
 
     // Git
-    gitStatus: (params: GitParams) => Promise<any>;
+    gitInit: (params: GitParams) => Promise<any>;
+    gitStatus: (params: GitParams & { summaryOnly?: boolean }) => Promise<any>;
+    /** 旧 preload 可能没有此方法；bridge 会回退到 gitStatus。 */
+    gitStatusPage?: (params: GitStatusPageParams) => Promise<{ success: boolean; data?: GitStatusPageResult; error?: string; code?: string }>;
     gitLog: (params: GitParams & { maxCount?: number }) => Promise<any>;
-    gitDiff: (params: GitParams & { file?: string }) => Promise<any>;
+    gitDiff: (params: GitParams & { path?: string; file?: string; scope?: GitDiffScope; commitHash?: string; revision?: string }) => Promise<any>;
     gitFileHistory: (params: GitParams & { filePath: string }) => Promise<any>;
+    gitStage: (params: GitParams & { paths: string[]; expectedRevision: string }) => Promise<any>;
+    gitUnstage: (params: GitParams & { paths: string[]; expectedRevision: string }) => Promise<any>;
+    gitDiscard: (params: GitParams & { paths: string[]; expectedRevision: string }) => Promise<any>;
+    gitCommit: (params: GitParams & { message: string; expectedRevision: string }) => Promise<any>;
+    gitGenerateCommitMessage: (params: GitParams & { userId: string; provider?: string; model?: string; expectedRevision?: string }) => Promise<any>;
+    gitBranches: (params: GitParams) => Promise<any>;
+    gitMerge: (params: GitParams & { branch: string; expectedRevision: string }) => Promise<any>;
+    gitAbortMerge: (params: GitParams) => Promise<any>;
+    gitResolveConflict: (params: GitParams & { path: string; resolution: 'ours' | 'theirs' | 'worktree'; expectedRevision: string }) => Promise<any>;
 
     // Settings
     getSettings: (userId: string) => Promise<any>;
@@ -460,8 +456,8 @@ interface ElectronAPI {
     onSystemEvent: (callback: (event: SystemEvent) => void) => () => void;
 
     // Diagnostics
-    getDiagnostics: (params: { filePath: string }) => Promise<DiagnosticsResult>;
-    getDiagnosticsBatch: (params: { filePaths: string[] }) => Promise<DiagnosticsResult[]>;
+    getDiagnostics: (params: { filePath: string; content?: string; root?: string }) => Promise<DiagnosticsResult>;
+    getDiagnosticsBatch: (params: { filePaths: string[]; root?: string }) => Promise<DiagnosticsResult[]>;
 
     // Workflow
     workflow: WorkflowApi;

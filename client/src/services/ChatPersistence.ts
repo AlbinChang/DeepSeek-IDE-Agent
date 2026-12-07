@@ -1,121 +1,142 @@
-import {
-  putChatMessages,
-  saveChatUiState,
-  type ChatMessage,
-  type ChatUiState,
-} from '@/services/db';
-
-/**
- * 前端聊天内容的后台持久化队列。
- *
- * 设计目标：
- * - 与 Agent 运行生命周期解耦：用户消息、流式中的 assistant 消息、
- *   工具调用/结果、错误提示都会持续写入 IndexedDB，而不是等 done 才写。
- * - 异步 + 合并写入：同一消息在队列里只保留最新快照，按固定间隔批量落库，
- *   不阻塞 UI，也不会因为每个 token 都写库而拖慢长任务。
- * - 只在用户显式点击「清空历史会话」时由调用方清空数据；
- *   本类不包含任何自动删除逻辑。
- */
+import { putChatMessages, saveChatUiState, type ChatMessage, type ChatUiState } from '@/services/db';
 
 const MESSAGE_FLUSH_INTERVAL_MS = 800;
 const UI_STATE_FLUSH_INTERVAL_MS = 1200;
+const MAX_RETRY_DELAYS_MS = [250, 500, 1000] as const;
 
+interface MessageCommit {
+  rows: ChatMessage[];
+  onCommitted?: (messages: readonly ChatMessage[]) => void;
+  attempt: number;
+}
+
+/** Per-session, serialized persistence with failure retention and bounded backoff. */
 export class ChatPersistence {
   private pendingMessages = new Map<string, ChatMessage>();
+  private messageCommit: MessageCommit | null = null;
+  private messageRetryAttempt = 0;
   private messageTimer: ReturnType<typeof setTimeout> | null = null;
   private pendingUiState: ChatUiState | null = null;
   private uiTimer: ReturnType<typeof setTimeout> | null = null;
-  /** 串行化 IndexedDB 写事务，避免同一消息的旧快照覆盖新快照 */
   private writeChain: Promise<void> = Promise.resolve();
+  private disposed = false;
+  private sessionId: string | null;
 
-  scheduleMessage(message: ChatMessage, options: { immediate?: boolean } = {}): void {
-    if (!message?.id || !message.workspaceRoot) return;
-    this.pendingMessages.set(message.id, message);
-    if (options.immediate) {
-      void this.flushMessages();
-      return;
-    }
-    this.armMessageTimer();
+  constructor(sessionId?: string) { this.sessionId = sessionId || null; }
+
+  scheduleMessage(message: ChatMessage, options: { immediate?: boolean; onCommitted?: () => void } = {}): void {
+    if (this.disposed || !message?.id || !message.workspaceRoot) return;
+    if (!this.messageCommit) this.messageRetryAttempt = 0;
+    if (this.sessionId && message.sessionId !== this.sessionId) return;
+    const previous = this.pendingMessages.get(message.id);
+    const previousCallback = (previous as (ChatMessage & { __onCommitted?: () => void }) | undefined)?.__onCommitted;
+    const next = { ...message } as ChatMessage & { __onCommitted?: () => void };
+    next.__onCommitted = options.onCommitted || previousCallback;
+    this.pendingMessages.set(message.id, next);
+    if (options.immediate) void this.flushMessages(); else this.armMessageTimer();
   }
 
   scheduleUiState(state: ChatUiState, options: { immediate?: boolean } = {}): void {
-    if (!state?.workspaceKey && !state?.workspaceRoot) return;
+    if (this.disposed || (!state?.workspaceKey && !state?.workspaceRoot)) return;
+    if (this.sessionId && state.sessionId !== this.sessionId) return;
     this.pendingUiState = state;
-    if (options.immediate) {
-      void this.flushUiState();
-      return;
-    }
-    this.armUiTimer();
+    if (options.immediate) void this.flushUiState(); else this.armUiTimer();
   }
 
-  /** 立即落库全部待写内容（页面隐藏 / 关闭 / 清空前调用）。 */
-  async flush(): Promise<void> {
-    await Promise.all([this.flushMessages(), this.flushUiState()]);
-  }
+  async flush(): Promise<void> { await Promise.all([this.flushMessages(), this.flushUiState()]); }
 
-  /** 丢弃尚未写入的快照（仅用于清空会话，避免清空后又被旧快照写回）。 */
   clearPending(): void {
-    if (this.messageTimer !== null) {
-      clearTimeout(this.messageTimer);
-      this.messageTimer = null;
-    }
-    if (this.uiTimer !== null) {
-      clearTimeout(this.uiTimer);
-      this.uiTimer = null;
-    }
+    if (this.messageTimer !== null) clearTimeout(this.messageTimer);
+    if (this.uiTimer !== null) clearTimeout(this.uiTimer);
+    this.messageTimer = this.uiTimer = null;
     this.pendingMessages.clear();
     this.pendingUiState = null;
   }
 
-  private armMessageTimer(): void {
-    if (this.messageTimer !== null) return;
+  async idle(): Promise<void> { await this.writeChain; }
+
+  async dispose(): Promise<void> {
+    this.disposed = true;
+    this.clearPending();
+    await this.idle();
+  }
+
+  private armMessageTimer(delay = MESSAGE_FLUSH_INTERVAL_MS): void {
+    if (this.disposed || this.messageTimer !== null || this.pendingMessages.size === 0) return;
     this.messageTimer = setTimeout(() => {
       this.messageTimer = null;
       void this.flushMessages();
-    }, MESSAGE_FLUSH_INTERVAL_MS);
+    }, delay);
   }
 
   private armUiTimer(): void {
     if (this.uiTimer !== null) return;
-    this.uiTimer = setTimeout(() => {
-      this.uiTimer = null;
-      void this.flushUiState();
-    }, UI_STATE_FLUSH_INTERVAL_MS);
+    this.uiTimer = setTimeout(() => { this.uiTimer = null; void this.flushUiState(); }, UI_STATE_FLUSH_INTERVAL_MS);
   }
 
   private flushMessages(): Promise<void> {
-    if (this.messageTimer !== null) {
-      clearTimeout(this.messageTimer);
-      this.messageTimer = null;
-    }
+    if (this.messageTimer !== null) clearTimeout(this.messageTimer);
+    this.messageTimer = null;
+    // Keep newer snapshots pending until the active transaction finishes. Replacing
+    // messageCommit here would make the queued run observe null and silently drop them.
+    if (this.messageCommit) return this.writeChain.then(() => this.flushMessages());
     if (this.pendingMessages.size === 0) return this.writeChain;
-
     const rows = Array.from(this.pendingMessages.values());
     this.pendingMessages.clear();
-    this.writeChain = this.writeChain
-      .catch(() => undefined)
-      .then(() => putChatMessages(rows))
-      .catch((error) => {
-        console.error('[ChatPersistence] Failed to persist chat messages:', error);
-      });
+    this.messageCommit = { rows, attempt: this.messageRetryAttempt };
+    this.writeChain = this.writeChain.then(() => this.runMessageCommit());
     return this.writeChain;
   }
 
-  private flushUiState(): Promise<void> {
-    if (this.uiTimer !== null) {
-      clearTimeout(this.uiTimer);
-      this.uiTimer = null;
+  private async runMessageCommit(): Promise<void> {
+    const commit = this.messageCommit;
+    if (!commit || this.disposed) return;
+    try {
+      await putChatMessages(commit.rows.map(row => {
+        const clean = { ...row } as ChatMessage & { __onCommitted?: () => void };
+        delete clean.__onCommitted;
+        return clean;
+      }));
+
+      for (const message of commit.rows) (message as ChatMessage & { __onCommitted?: () => void }).__onCommitted?.();
+      this.messageRetryAttempt = 0;
+      this.messageCommit = null;
+      if (this.pendingMessages.size > 0) this.armMessageTimer(0);
+    } catch (error) {
+      console.error('[ChatPersistence] Failed to persist chat messages:', error);
+      for (const row of commit.rows) {
+        if (!this.pendingMessages.has(row.id)) this.pendingMessages.set(row.id, row);
+      }
+      this.messageCommit = null;
+      if (commit.attempt < MAX_RETRY_DELAYS_MS.length && !this.disposed) {
+        commit.attempt++;
+        this.messageRetryAttempt = commit.attempt;
+        this.messageCommit = commit;
+        // Requeue the same transaction after backoff without losing newer scheduled snapshots.
+        await new Promise(resolve => setTimeout(resolve, MAX_RETRY_DELAYS_MS[commit.attempt - 1]));
+        if (this.disposed || this.messageCommit !== commit) return;
+        this.messageCommit = null;
+        for (const row of commit.rows) this.pendingMessages.delete(row.id);
+        this.pendingMessages = new Map([...commit.rows.map(row => [row.id, row] as const), ...this.pendingMessages]);
+        this.armMessageTimer(0);
+      }
     }
+  }
+
+  private flushUiState(): Promise<void> {
+    if (this.uiTimer !== null) clearTimeout(this.uiTimer);
+    this.uiTimer = null;
     const state = this.pendingUiState;
     if (!state) return this.writeChain;
-
     this.pendingUiState = null;
-    this.writeChain = this.writeChain
-      .catch(() => undefined)
-      .then(() => saveChatUiState(state))
-      .catch((error) => {
+    this.writeChain = this.writeChain.then(async () => {
+      if (this.disposed) return;
+      try { await saveChatUiState(state); }
+      catch (error) {
         console.error('[ChatPersistence] Failed to persist chat UI state:', error);
-      });
+        if (!this.pendingUiState) this.pendingUiState = state;
+      }
+    });
     return this.writeChain;
   }
 }

@@ -36,7 +36,8 @@ export function normalizeWorkspaceKey(p: string | null | undefined): string {
   if (!p) return '';
   let norm = String(p).trim().replace(/\\/g, '/');
   norm = norm.replace(/\/+$/, '');
-  norm = norm.replace(/^([a-zA-Z]):/, (_match, drive: string) => `${drive.toLowerCase()}:`);
+  // Windows 目录身份不区分大小写。展示仍使用原始 workspaceRoot，只有存储/比较键折叠。
+  if (/^[a-zA-Z]:/.test(norm) || norm.startsWith('//')) return norm.toLowerCase();
   return norm;
 }
 

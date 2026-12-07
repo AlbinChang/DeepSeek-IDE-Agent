@@ -115,6 +115,18 @@ function buildPreload() {
     }
 }
 
+// ── 编译会话级 Agent Worker ──
+function buildAgentWorker() {
+    log('AGENT-WORKER', colors.magenta, 'Building Agent worker...');
+    try {
+        execSync('node scripts/build-agent-worker.mjs', { cwd: ELECTRON_ROOT, stdio: 'pipe' });
+        log('AGENT-WORKER', colors.green, 'Agent worker built → dist/workers/agentWorker.cjs');
+    } catch (err) {
+        log('AGENT-WORKER', colors.red, 'Agent worker build failed:', err.message);
+        process.exit(1);
+    }
+}
+
 // ── 步骤 2: 编译 Workflow Worker ──
 function buildWorkflowWorker() {
     log('WORKER', colors.magenta, 'Building workflow worker...');
@@ -190,7 +202,34 @@ function buildPlaywrightWorker() {
     }
 }
 
-// ── 步骤 2.8: 构建 scene3d 无头渲染运行时（浏览器 IIFE） ──
+// ── 步骤 2.8: 编译终端 PTY Worker ──
+function buildTerminalWorker() {
+    log('TERMINAL-WORKER', colors.magenta, 'Building terminal worker...');
+    try {
+        execSync('node scripts/build-terminal-worker.mjs', {
+            cwd: ELECTRON_ROOT,
+            stdio: 'pipe',
+        });
+        log('TERMINAL-WORKER', colors.green, 'Terminal worker built → dist/workers/terminalWorker.cjs');
+    } catch (err) {
+        log('TERMINAL-WORKER', colors.red, 'Terminal worker build failed:', err.message);
+        process.exit(1);
+    }
+}
+
+// ── 步骤 2.8: 编译诊断 Worker ──
+function buildDiagnosticsWorker() {
+    log('DIAGNOSTICS-WORKER', colors.magenta, 'Building diagnostics worker...');
+    try {
+        execSync('node scripts/build-diagnostics-worker.mjs', { cwd: ELECTRON_ROOT, stdio: 'pipe' });
+        log('DIAGNOSTICS-WORKER', colors.green, 'Diagnostics worker built → dist/workers/diagnosticsWorker.cjs');
+    } catch (err) {
+        log('DIAGNOSTICS-WORKER', colors.red, 'Diagnostics worker build failed:', err.message);
+        process.exit(1);
+    }
+}
+
+// ── 步骤 2.9: 构建 scene3d 无头渲染运行时（浏览器 IIFE） ──
 function buildSceneRuntime() {
     log('SCENE3D', colors.magenta, 'Building 3D scene runtime...');
     try {
@@ -552,6 +591,9 @@ async function main() {
     // 1. 编译 Preload（CJS，供 Electron 加载）
     buildPreload();
 
+    // 1.5 编译会话级 Agent Worker（独立进程）
+    buildAgentWorker();
+
     // 2. 编译 Workflow Worker（ESM）
     buildWorkflowWorker();
 
@@ -567,7 +609,13 @@ async function main() {
     // 2.7 编译 Playwright MCP Worker（独立进程，CJS）
     buildPlaywrightWorker();
 
-    // 2.8 构建 scene3d 无头渲染运行时
+    // 2.8 编译终端 PTY Worker（独立进程，CJS）
+    buildTerminalWorker();
+
+    // 2.8 编译诊断 Worker（独立进程，CJS）
+    buildDiagnosticsWorker();
+
+    // 2.9 构建 scene3d 无头渲染运行时
     buildSceneRuntime();
 
     // 3. 编译 Main Process（ESM）

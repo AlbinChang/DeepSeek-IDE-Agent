@@ -141,6 +141,15 @@ describe("LLMRequestJournal", () => {
         expect((await restartedJournal.recordRequest(recordOptions({ traceId: "new-trace" }))).requestIndex).toBe(1);
     });
 
+    it("does not recover user-cancelled requests but still recovers abnormal interruption", async () => {
+        await journal.recordRequest(recordOptions({ traceId: "cancelled-trace" }));
+        await journal.cancelTrace(root, "test-user", "cancelled-trace");
+        expect(await journal.getPendingRecovery(root, "test-user")).toBeNull();
+
+        await journal.recordRequest(recordOptions({ traceId: "crashed-trace" }));
+        expect((await journal.getPendingRecovery(root, "test-user"))?.metadata.traceId).toBe("crashed-trace");
+    });
+
     it("discards every pending request belonging to the interrupted trace", async () => {
         await journal.recordRequest(recordOptions({ timestamp: 1 }));
         await journal.recordRequest(recordOptions({ timestamp: 2 }));
@@ -160,6 +169,25 @@ describe("LLMRequestJournal", () => {
         await journal.completeTrace(root, "test-user", "newer-trace");
 
         expect(await journal.getPendingRecovery(root, "test-user")).toBeNull();
+    });
+
+    it("keeps an explicitly obtained crash recovery readable after a newer chat completes", async () => {
+        await journal.recordRequest(recordOptions({ traceId: "crashed-trace", timestamp: 1 }));
+        const restarted = new LLMRequestJournal();
+        const recovery = await restarted.getPendingRecovery(root, "test-user");
+        expect(recovery).toMatchObject({ requestIndex: 0, metadata: { traceId: "crashed-trace" } });
+
+        await restarted.recordRequest(recordOptions({ traceId: "new-chat", timestamp: 2 }));
+        await restarted.completeTrace(root, "test-user", "new-chat");
+
+        // Existing policy only auto-offers the newest trace. An already displayed recovery keeps
+        // its stable requestIndex and remains replayable instead of being overwritten or deleted.
+        expect(await restarted.getPendingRecovery(root, "test-user")).toBeNull();
+        expect(await restarted.readPendingRequest(root, "test-user", recovery!.requestIndex)).toMatchObject({
+            requestIndex: 0,
+            metadata: { traceId: "crashed-trace" },
+            payload: { messages: [{ role: "user", content: "Continue the task" }] },
+        });
     });
 
     it("discards a recovery request that is already consumed or missing without failing", async () => {

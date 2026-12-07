@@ -64,7 +64,12 @@ function coerceInput(type: string | undefined, raw: string): unknown {
 }
 
 export const WorkflowPanel: React.FC = () => {
-    const { workspaceRoot } = useAgentContext();
+    const {
+        workspaceRoot,
+        workspaceReady,
+        workspaceInitError,
+        retryWorkspaceInitialization,
+    } = useAgentContext();
     const [workflows, setWorkflows] = useState<WorkflowSummary[]>([]);
     const [runs, setRuns] = useState<WorkflowRunInfo[]>([]);
     const [selectedPath, setSelectedPath] = useState<string | null>(null);
@@ -85,7 +90,7 @@ export const WorkflowPanel: React.FC = () => {
     );
 
     const loadRuns = useCallback(async () => {
-        if (!workspaceRoot) return;
+        if (!workspaceRoot || !workspaceReady) return;
         try {
             const result = await workflowBridge.listRuns({ userId: USER_ID, root: workspaceRoot });
             if (result.success) {
@@ -96,7 +101,7 @@ export const WorkflowPanel: React.FC = () => {
         } catch (caught) {
             setError(caught instanceof Error ? caught.message : String(caught));
         }
-    }, [workspaceRoot]);
+    }, [workspaceRoot, workspaceReady]);
 
     const refresh = useCallback(async () => {
         if (!workspaceRoot) {
@@ -106,6 +111,7 @@ export const WorkflowPanel: React.FC = () => {
             setDetail(null);
             return;
         }
+        if (!workspaceReady) return;
         setLoading(true);
         setError(null);
         try {
@@ -122,10 +128,13 @@ export const WorkflowPanel: React.FC = () => {
         } finally {
             setLoading(false);
         }
-    }, [workspaceRoot]);
+    }, [workspaceRoot, workspaceReady]);
 
     useEffect(() => {
         selectionVersion.current++;
+        setWorkflows([]);
+        setRuns([]);
+        setError(null);
         setSelectedPath(null);
         setDetail(null);
         setInputs({});
@@ -135,18 +144,18 @@ export const WorkflowPanel: React.FC = () => {
     }, [workspaceRoot]);
 
     useEffect(() => {
-        void refresh();
-    }, [refresh]);
+        if (workspaceReady) void refresh();
+    }, [refresh, workspaceReady]);
 
     useEffect(() => {
-        if (!workspaceRoot) return;
+        if (!workspaceRoot || !workspaceReady) return;
         return workflowBridge.onEvent(() => {
             if (refreshTimer.current) clearTimeout(refreshTimer.current);
             refreshTimer.current = setTimeout(() => {
                 void loadRuns();
             }, 250);
         });
-    }, [workspaceRoot, loadRuns]);
+    }, [workspaceRoot, workspaceReady, loadRuns]);
 
     useEffect(() => () => {
         if (refreshTimer.current) clearTimeout(refreshTimer.current);
@@ -291,6 +300,9 @@ export const WorkflowPanel: React.FC = () => {
         }
     }, [workspaceRoot, loadRuns, resumeInputs]);
 
+    const workspaceInitializing = !!workspaceRoot && !workspaceReady && !workspaceInitError;
+    const displayError = workspaceInitError || error;
+
     if (!workspaceRoot) {
         return (
             <div className="h-full flex flex-col items-center justify-center gap-2 text-white/30">
@@ -308,20 +320,24 @@ export const WorkflowPanel: React.FC = () => {
                 <span className="ml-1 text-[7px] font-mono text-white/30">{workflows.length}</span>
                 <div className="ml-auto flex items-center gap-1">
                     <button
-                        onClick={() => void refresh()}
-                        disabled={loading}
+                        onClick={() => workspaceReady ? void refresh() : retryWorkspaceInitialization()}
+                        disabled={loading || workspaceInitializing}
                         className="p-1 rounded-sm hover:bg-white/10 text-white/50 hover:text-white disabled:opacity-30"
-                        title="刷新工作流"
+                        title={workspaceInitError ? '重试初始化工作区' : '刷新工作流'}
                     >
-                        <RefreshCw size={10} className={loading ? 'animate-spin' : ''} />
+                        <RefreshCw size={10} className={loading || workspaceInitializing ? 'animate-spin' : ''} />
                     </button>
                 </div>
             </div>
 
-            {error && (
-                <div className="flex items-start gap-1.5 px-2 py-1.5 text-[8px] leading-relaxed text-red-300 bg-red-500/[0.06] border-b border-red-500/20">
+            {displayError && (
+                <div
+                    role="alert"
+                    data-testid="workflow-error"
+                    className="flex items-start gap-1.5 px-2 py-1.5 text-[8px] leading-relaxed text-red-300 bg-red-500/[0.06] border-b border-red-500/20"
+                >
                     <AlertCircle size={10} className="mt-[1px] shrink-0" />
-                    <span className="break-all">{error}</span>
+                    <span className="break-all">{displayError}</span>
                     <button onClick={() => setError(null)} className="ml-auto text-white/40 hover:text-white">
                         <XCircle size={10} />
                     </button>
@@ -331,7 +347,11 @@ export const WorkflowPanel: React.FC = () => {
             <div className="flex-1 min-h-0 overflow-y-auto scrollbar-thin scrollbar-thumb-white/10">
                 <div className="px-2 py-1.5 border-b border-white/5">
                     <div className="text-[7px] font-black uppercase tracking-[0.2em] text-white/35 mb-1">可用工作流</div>
-                    {workflows.length === 0 ? (
+                    {!workspaceReady ? (
+                        <div className="text-[8px] text-white/30 py-2" data-testid="workflow-workspace-status">
+                            {workspaceInitError ? '工作区初始化失败，请点击上方刷新重试' : '正在恢复工作区…'}
+                        </div>
+                    ) : workflows.length === 0 ? (
                         <div className="text-[8px] text-white/30 py-2">工作区 `.workflow/` 下没有工作流</div>
                     ) : (
                         <div className="flex flex-col gap-[1px]">

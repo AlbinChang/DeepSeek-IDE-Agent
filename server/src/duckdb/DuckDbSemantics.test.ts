@@ -270,7 +270,7 @@ describe('DuckDbWorkerCore semantic governance', () => {
         }
     });
 
-    it('migrates a v2 database to v3 semantic columns', async () => {
+    it('migrates a v2 database to v4 semantic and ontology columns', async () => {
         const legacyDir = await fs.mkdtemp(path.join(os.tmpdir(), 'kg-semantic-legacy-'));
         const legacyRoot = path.join(legacyDir, 'workspace');
         await fs.mkdir(path.join(legacyRoot, '.duckdb'), { recursive: true });
@@ -307,7 +307,12 @@ describe('DuckDbWorkerCore semantic governance', () => {
                 threads: 1,
             });
             const stats = await legacyCore.stats() as any;
-            expect(String(stats.schemaVersion)).toBe('3');
+            expect(String(stats.schemaVersion)).toBe('4');
+            expect(Number(stats.graphRevision)).toBe(0);
+            const schema = await legacyCore.schema();
+            expect(Object.keys(schema.tables as object)).toEqual(expect.arrayContaining([
+                'kg_ontology_models', 'kg_ontology_builds', 'kg_reason_types', 'kg_reason_triples',
+            ]));
 
             const defs = await legacyCore.listAttributes({ scope: 'node' }) as any;
             expect(defs.definitions[0].key).toBe('legacy_key');

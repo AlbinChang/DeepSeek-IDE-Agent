@@ -28,6 +28,9 @@ triggers:
 | 声明类型层级与关系 domain/range、对称/传递 | `kg_vocab`（define / list / delete） |
 | 语义编译校验（发布前门禁） | `kg_lint`（strict / deep / codes） |
 | 合并重复实体（同一实体归一） | `kg_merge` |
+| 保存/读取/列出/删除本体模型 | `kg_model`（put / get / list / delete） |
+| 编译本体并查看 IR 能力/诊断/hash | `kg_compile`（modelId / strict） |
+| 物化并筛选推理事实 | `kg_reason`（buildId / filters / budgets） |
 | 任意只读统计、抽查、`props` 过滤 | `kg_query` |
 | 新增/更新少量节点或关系（≤5000） | `kg_upsert` |
 | 从 NDJSON/CSV/Parquet 批量入库（≥1 万行） | `kg_import` |
@@ -93,6 +96,18 @@ kg_identity(key_hash PK, node_id, keys_json)：identity 组合键的 md5 索引
 - **唯一性冲突不可绕过**：写入被拒时先用 `kg_merge` 归一重复实体，或修正值；不要指望 `kg_query` 改数据（只读）。
 - **词表演进是受控变更**：收紧 `domain/range` 后旧数据不会自动改写，`kg_lint` 会立刻报违规，修完才算发布。
 - **发布门禁**：`kg_lint {strict:true}` 返回 `ok:true` 才算语义一致；仅 `kg_admin validate` 通过不代表语义合规。
+
+## 2.3 Ontology JSON 编译与物化推理
+
+1. `kg_model {action:"put", modelId, document}` 保存模型；`get/list` 读取，`delete` 删除。覆盖或删除需 `confirm:true`；document 是 ≤2MB 的 JSON 对象。模型包含 `ontologyId/version/classes/properties/options`，类支持 `subClassOf/equivalentTo`，对象属性支持 `subPropertyOf/equivalentTo/domain/range/inverseOf/symmetric/transitive/chain`。
+2. `kg_compile {modelId, strict:true}` 返回 `buildId/status/diagnostics/capabilities/ontologyHash`（别名 `hash`）及 `graphRevision`，IR 本体持久化在 build 中。诊断含 `code/severity/phase/path/termIri/message/hint`；error 必然失败，strict 下 warning 也失败。hash 基于规范化语义 IR，不受声明顺序或重复公理影响。
+3. 只有 `ok:true` 才将 buildId 传给 `kg_reason`。编译失败是 `ok:false` 的工具输出，不自动抛错；Workflow 必须写 `when: "${ .steps.compile.output.ok == true }"`，不可直接 reason 失败的 build。
+4. reason 首次物化后 `cacheHit:false`，同 build 后续调用 `cacheHit:true` 并复用物化结果；过滤仅影响返回。支持 `nodeIds/types/srcIds/dstIds/edgeTypes/includeAsserted/includeInferred/maxRows`，结果含 `stats/types/triples/filtered/truncated`。
+5. 预算为 `maxIterations/maxTotalTypes/maxTotalTriples/maxElapsedMs`（默认 100 / 500万 / 500万 / 60000ms）。原始图变更后旧 build 报 `STALE_BUILD`，必须重新 compile；失败 build 报 `BUILD_NOT_OK`。
+6. OWL 子集不含不相交、类表达式、否定、datatype/annotation property；这些会报 `UNSUPPORTED_CONSTRUCT`，不是完整 OWL DL。`owl:sameAs` 参与传播，但自反边 `sameAs(x,x)` 不物化；图中使用完整 sameAs IRI。
+7. 原始 `kg_nodes/kg_edges` 不被推理修改，派生事实在 `kg_reason_types/kg_reason_triples` 按 `build_id` 隔离；需要原图与派生事实时用 reason 的 asserted/inferred 开关，不要把派生结果回写原图。
+
+最小 Workflow 数据流：`kg_model` 后用 `${ .steps.model.output.modelId }` 调 `kg_compile`，再用 `${ .steps.compile.output.buildId }` 调 `kg_reason`；后续 set 可直接引用 `${ .steps.reason.output.stats.derivedTypes }` 与 `${ .steps.reason.output.types }`。完整 YAML 和返回契约见详细文档。
 
 ## 3. 写入流程
 

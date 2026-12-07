@@ -4,6 +4,7 @@ import * as path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { ProcessWorkerWorkflowEngine } from '@/workflow/ProcessWorkerWorkflowEngine.js';
+import { ProviderRequestRateLimiter } from '@/workflow/providerRateLimiter.js';
 import { WorkflowRunStore } from '@/workflow/WorkflowRunStore.js';
 import type { WorkflowRunInfo } from '@/workflow/types.js';
 import type {
@@ -728,6 +729,97 @@ describe('ProcessWorkerWorkflowEngine', () => {
         }
     });
 
+    it('drops late rate grants after a result and isolates grant send failures', async () => {
+        const root = await createRoot();
+        roots.push(root);
+        await writeWorkflow(root, 'rate-result', 'document:\n  name: rate-result\ndo:\n  - first:\n      set:\n        value: 1\n');
+        let releaseAcquire!: () => void;
+        let releaseStepSave!: () => void;
+        let stepSaveStarted = false;
+        const lateAcquire = new Promise<void>((resolve) => { releaseAcquire = resolve; });
+        const stepSave = new Promise<void>((resolve) => { releaseStepSave = resolve; });
+        vi.spyOn(ProviderRequestRateLimiter.prototype, 'acquire')
+            .mockImplementationOnce(() => lateAcquire)
+            .mockResolvedValue(undefined);
+        const originalSave = WorkflowRunStore.prototype.save;
+        vi.spyOn(WorkflowRunStore.prototype, 'save').mockImplementation(async function (this: WorkflowRunStore, snapshot) {
+            if (snapshot.steps.some((step) => step.path === '/do/0/first' && step.status === 'succeeded')) {
+                stepSaveStarted = true;
+                await stepSave;
+            }
+            await originalSave.call(this, snapshot);
+        });
+        vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+        let firstGrantAttempts = 0;
+        let secondGrantAttempts = 0;
+        const spawner = new FakeSpawner();
+        spawner.enqueue((handle, message) => {
+            const postMessage = handle.postMessage.bind(handle);
+            vi.spyOn(handle, 'postMessage').mockImplementation((outbound) => {
+                if (outbound.type === 'run.rate.granted') {
+                    firstGrantAttempts++;
+                    throw new Error('late worker send failed');
+                }
+                postMessage(outbound);
+            });
+            handle.emit({
+                type: 'run.step', runId: message.config.runId,
+                step: { path: '/do/0/first', name: 'first', status: 'succeeded', attempts: 1 },
+            });
+            handle.emit({
+                type: 'run.rate', runId: message.config.runId, requestId: 'late-rate',
+                provider: 'OpenAI', model: 'model',
+            });
+            handle.emit({ type: 'run.result', runId: message.config.runId, status: 'succeeded' });
+        });
+        spawner.enqueue((handle, message) => {
+            const postMessage = handle.postMessage.bind(handle);
+            vi.spyOn(handle, 'postMessage').mockImplementation((outbound) => {
+                if (outbound.type === 'run.rate.granted') {
+                    secondGrantAttempts++;
+                    throw new Error('worker send failed');
+                }
+                postMessage(outbound);
+            });
+            handle.emit({
+                type: 'run.rate', runId: message.config.runId, requestId: 'send-failure',
+                provider: 'OpenAI', model: 'model',
+            });
+        });
+        const engine = new ProcessWorkerWorkflowEngine({ spawner, maxWorkers: 1 });
+        try {
+            const first = await engine.startRun({ userId: 'u1', root, name: 'rate-result' });
+            await vi.waitFor(() => expect(stepSaveStarted).toBe(true));
+            releaseAcquire();
+            await Promise.resolve();
+            await Promise.resolve();
+            expect(firstGrantAttempts).toBe(0);
+            expect(spawner.handles[0].messages.some((message) => message.type === 'run.rate.granted')).toBe(false);
+            expect((await engine.getRun({ userId: 'u1', root, runId: first.runId! }))?.status).toBe('running');
+
+            releaseStepSave();
+            expect((await waitForStatus(engine, {
+                userId: 'u1', root, runId: first.runId!,
+            }, 'succeeded')).error).toBeUndefined();
+
+            const second = await engine.startRun({ userId: 'u1', root, name: 'rate-result' });
+            await vi.waitFor(() => expect(secondGrantAttempts).toBe(1));
+            expect((await engine.getRun({ userId: 'u1', root, runId: second.runId! }))?.status).toBe('running');
+            expect(engine.getStats().active).toBe(1);
+            spawner.handles[1].emit({
+                type: 'run.result', runId: second.runId!, status: 'succeeded',
+            });
+            expect((await waitForStatus(engine, {
+                userId: 'u1', root, runId: second.runId!,
+            }, 'succeeded')).error).toBeUndefined();
+        } finally {
+            releaseAcquire();
+            releaseStepSave();
+            await engine.shutdown();
+        }
+    });
+
     it('releases permits when a worker crashes', async () => {
         const root = await createRoot();
         roots.push(root);
@@ -850,6 +942,97 @@ describe('ProcessWorkerWorkflowEngine', () => {
             expect(result.run?.status).toBe('interrupted');
             expect(result.run?.error).toContain('心跳超时');
         } finally {
+            await engine.shutdown();
+        }
+    });
+
+    it.each(['succeeded', 'waiting_approval'] as const)('lets a pending %s result finish without a later cancellation overwriting it', async (resultStatus) => {
+        const root = await createRoot();
+        roots.push(root);
+        await writeWorkflow(root, 'pending-result', 'document:\n  name: pending-result\ndo:\n  - first:\n      set:\n        value: 1\n');
+        let releaseStepSave!: () => void;
+        let stepSaveStarted = false;
+        const stepSave = new Promise<void>((resolve) => { releaseStepSave = resolve; });
+        const originalSave = WorkflowRunStore.prototype.save;
+        vi.spyOn(WorkflowRunStore.prototype, 'save').mockImplementation(async function (this: WorkflowRunStore, snapshot) {
+            if (snapshot.steps.some((step) => step.path === '/do/0/first' && step.status === 'succeeded')) {
+                stepSaveStarted = true;
+                await stepSave;
+            }
+            await originalSave.call(this, snapshot);
+        });
+
+        const spawner = new FakeSpawner();
+        spawner.defaultBehavior = (handle, message) => {
+            handle.emit({
+                type: 'run.step',
+                runId: message.config.runId,
+                step: {
+                    path: '/do/0/first', name: 'first', status: 'succeeded', attempts: 1,
+                },
+            });
+            handle.emit({
+                type: 'run.permit', runId: message.config.runId, requestId: 'before-result',
+                kind: 'agent', provider: 'test', model: 'model',
+            });
+            handle.emit({
+                type: 'run.result', runId: message.config.runId, status: resultStatus,
+                approval: resultStatus === 'waiting_approval'
+                    ? { stepPath: '/do/0/first', requestedAt: Date.now() }
+                    : undefined,
+                checkpoint: resultStatus === 'waiting_approval'
+                    ? { nextStepIndex: 1, context: {}, completedPaths: [] }
+                    : undefined,
+            });
+            handle.emit({
+                type: 'run.permit', runId: message.config.runId, requestId: 'after-result',
+                kind: 'agent', provider: 'test', model: 'model',
+            });
+        };
+        const engine = new ProcessWorkerWorkflowEngine({ spawner, maxWorkers: 1 });
+        const internal = engine as unknown as {
+            active: Map<string, {
+                resultPending: boolean;
+                resultReceived: boolean;
+                lastHeartbeatAt: number;
+            }>;
+            monitorWorkers: () => void;
+        };
+        try {
+            const started = await engine.startRun({ userId: 'u1', root, name: 'pending-result' });
+            await vi.waitFor(() => expect(stepSaveStarted).toBe(true));
+            const active = internal.active.get(started.runId!)!;
+            expect(active.resultPending).toBe(true);
+            expect(active.resultReceived).toBe(false);
+            await waitForGrant(spawner.handles[0], 'before-result');
+            expect(spawner.handles[0].messages.some((message) => (
+                message.type === 'run.permit.granted' && message.requestId === 'after-result'
+            ))).toBe(false);
+
+            active.lastHeartbeatAt = 0;
+            internal.monitorWorkers();
+            expect((await engine.getRun({ userId: 'u1', root, runId: started.runId! }))?.status).toBe('running');
+            expect(internal.active.has(started.runId!)).toBe(true);
+
+            let cancelSettled = false;
+            const cancelRequest = engine.cancelRun({ userId: 'u1', root, runId: started.runId! })
+                .then((cancelled) => {
+                    cancelSettled = true;
+                    return cancelled;
+                });
+            await Promise.resolve();
+            expect(cancelSettled).toBe(false);
+
+            releaseStepSave();
+            const final = await waitForStatus(engine, {
+                userId: 'u1', root, runId: started.runId!,
+            }, resultStatus);
+            expect(await cancelRequest).toBe(false);
+            expect(final.status).toBe(resultStatus);
+            expect(final.error).toBeUndefined();
+            expect(spawner.handles[0].messages.some((message) => message.type === 'run.cancel')).toBe(false);
+        } finally {
+            releaseStepSave();
             await engine.shutdown();
         }
     });

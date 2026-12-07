@@ -9,6 +9,25 @@ let tempRoot: string;
 let workspaceRoot: string;
 let core: DuckDbWorkerCore;
 
+async function createIsolatedCore(prefix: string): Promise<{
+    core: DuckDbWorkerCore;
+    root: string;
+    dir: string;
+}> {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
+    const root = path.join(dir, 'workspace');
+    await fs.mkdir(path.join(root, '.duckdb'), { recursive: true });
+    const isolated = new DuckDbWorkerCore();
+    await isolated.open({
+        dbPath: path.join(root, '.duckdb', 'kg.duckdb'),
+        workspaceRoot: root,
+        tempDir: path.join(root, '.duckdb', 'tmp'),
+        memoryLimitMb: 256,
+        threads: 1,
+    });
+    return { core: isolated, root, dir };
+}
+
 beforeAll(async () => {
     tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'kg-core-test-'));
     workspaceRoot = path.join(tempRoot, 'workspace');
@@ -26,6 +45,165 @@ beforeAll(async () => {
 afterAll(async () => {
     await core.close();
     await fs.rm(tempRoot, { recursive: true, force: true });
+});
+
+describe('DuckDbWorkerCore ontology integration', () => {
+    const iri = (name: string): string => `https://example.org/${name}`;
+    const document = {
+        ontologyId: iri('ontology'),
+        version: '1',
+        classes: [
+            { id: iri('Entity') },
+            { id: iri('Person'), subClassOf: [iri('Entity')] },
+            { id: iri('Organization') },
+        ],
+        properties: [{
+            id: iri('worksAt'), kind: 'object', domain: [iri('Person')], range: [iri('Organization')],
+        }],
+    };
+
+    it('supports model CRUD, compilation, materialization, filters, cache and stale detection', async () => {
+        const isolated = await createIsolatedCore('kg-ontology-core-');
+        try {
+            const c = isolated.core;
+            expect(Number((await c.stats() as any).graphRevision)).toBe(0);
+            await c.upsert({
+                nodes: [{ id: 'alice', type: iri('Person') }, { id: 'acme', type: iri('Organization') }],
+                edges: [{ src: 'alice', dst: 'acme', type: iri('worksAt') }],
+            });
+            const before = await c.query({ sql: 'SELECT * FROM kg_nodes ORDER BY id' });
+            const beforeEdges = await c.query({ sql: 'SELECT * FROM kg_edges ORDER BY src, dst, type' });
+
+            await c.model({ action: 'put', modelId: 'hr', document });
+            await expect(c.model({ action: 'put', modelId: 'hr', document })).rejects.toThrow(/confirm/);
+            const got = await c.model({ action: 'get', modelId: 'hr' }) as any;
+            expect(got.document).toEqual(document);
+            expect((await c.model({ action: 'list' }) as any).models).toHaveLength(1);
+            await expect(c.model({
+                action: 'put', modelId: 'too-large', document: { text: 'x'.repeat(2 * 1024 * 1024) },
+            })).rejects.toMatchObject({ code: 'LIMIT_EXCEEDED' });
+
+            const compiled = await c.compile({ modelId: 'hr' }) as any;
+            expect(compiled).toMatchObject({ ok: true, status: 'compiled', graphRevision: 1 });
+            expect(compiled.ontologyHash).toMatch(/^[a-f0-9]{64}$/);
+            expect(compiled.capabilities.classHierarchy).toBe(true);
+            const reasoned = await c.reason({ buildId: compiled.buildId, includeAsserted: false }) as any;
+            expect(reasoned.cacheHit).toBe(false);
+            expect(reasoned.types).toEqual(expect.arrayContaining([
+                expect.objectContaining({ nodeId: 'alice', type: iri('Entity'), inferred: true, rule_id: expect.any(String) }),
+            ]));
+            expect(reasoned.triples).toEqual([]);
+            expect(reasoned.stats.derivedTypes).toBe(1);
+            expect((await c.query({ sql: 'SELECT * FROM kg_nodes ORDER BY id' }) as any).rows).toEqual((before as any).rows);
+            expect((await c.query({ sql: 'SELECT * FROM kg_edges ORDER BY src, dst, type' }) as any).rows).toEqual((beforeEdges as any).rows);
+
+            const cached = await c.reason({
+                buildId: compiled.buildId, includeAsserted: false, nodeIds: ['alice'], maxRows: 1,
+            }) as any;
+            expect(cached.cacheHit).toBe(true);
+            expect(cached.types).toHaveLength(1);
+            expect(cached.filtered.types).toBe(1);
+            expect(cached.truncated.types).toBe(false);
+
+            await c.upsert({ nodes: [{ id: 'new-node', type: iri('Entity') }] });
+            await expect(c.reason({ buildId: compiled.buildId })).rejects.toMatchObject({ code: 'STALE_BUILD' });
+
+            await expect(c.model({ action: 'delete', modelId: 'hr' })).rejects.toThrow(/confirm/);
+            const deleted = await c.model({ action: 'delete', modelId: 'hr', confirm: true }) as any;
+            expect(deleted.deletedBuilds).toBe(1);
+            expect(deleted.deletedTypes).toBeGreaterThan(0);
+            const derived = await c.query({
+                sql: 'SELECT count(*)::INTEGER AS c FROM kg_reason_types WHERE build_id = ?', params: [compiled.buildId],
+            }) as any;
+            expect(Number(derived.rows[0].c)).toBe(0);
+        } finally {
+            await isolated.core.close();
+            await fs.rm(isolated.dir, { recursive: true, force: true });
+        }
+    });
+
+    it('persists invalid and strict-warning builds as not ok and rejects them for reasoning', async () => {
+        const isolated = await createIsolatedCore('kg-ontology-invalid-');
+        try {
+            const c = isolated.core;
+            await c.model({ action: 'put', modelId: 'invalid', document: { classes: 'bad' } });
+            const invalid = await c.compile({ modelId: 'invalid' }) as any;
+            expect(invalid.ok).toBe(false);
+            expect(invalid.status).toBe('failed');
+            expect(invalid.diagnostics.length).toBeGreaterThan(0);
+            await expect(c.reason({ buildId: invalid.buildId })).rejects.toMatchObject({ code: 'BUILD_NOT_OK' });
+
+            await c.model({
+                action: 'put', modelId: 'warning',
+                document: { ...document, classes: [...document.classes, { id: iri('Local'), subClassOf: [iri('External')] }] },
+            });
+            const warning = await c.compile({ modelId: 'warning' }) as any;
+            expect(warning).toMatchObject({ ok: true, warningCount: 1 });
+            const strict = await c.compile({ modelId: 'warning', strict: true }) as any;
+            expect(strict).toMatchObject({ ok: false, status: 'failed', warningCount: 1 });
+        } finally {
+            await isolated.core.close();
+            await fs.rm(isolated.dir, { recursive: true, force: true });
+        }
+    });
+
+    it('reuses reasoner cancellation and budgets without publishing partial facts', async () => {
+        const isolated = await createIsolatedCore('kg-ontology-budget-');
+        try {
+            const c = isolated.core;
+            await c.upsert({ nodes: [{ id: 'a', type: iri('Person') }] });
+            await c.model({ action: 'put', modelId: 'budget', document });
+            const compiled = await c.compile({ modelId: 'budget' }) as any;
+            const controller = new AbortController();
+            controller.abort();
+            await expect(c.reason({ buildId: compiled.buildId }, controller.signal))
+                .rejects.toMatchObject({ code: 'ABORTED' });
+            await expect(c.reason({ buildId: compiled.buildId, maxTotalTypes: 0 }))
+                .rejects.toMatchObject({ code: 'TYPE_BUDGET_EXCEEDED' });
+            const facts = await c.query({
+                sql: 'SELECT count(*)::INTEGER AS c FROM kg_reason_types WHERE build_id = ?', params: [compiled.buildId],
+            }) as any;
+            expect(Number(facts.rows[0].c)).toBe(0);
+            expect((await c.reason({ buildId: compiled.buildId }) as any).ok).toBe(true);
+        } finally {
+            await isolated.core.close();
+            await fs.rm(isolated.dir, { recursive: true, force: true });
+        }
+    });
+
+    it('increments graph_revision atomically for upsert, import/replace, merge and delete', async () => {
+        const isolated = await createIsolatedCore('kg-revision-core-');
+        try {
+            const c = isolated.core;
+            expect(Number((await c.stats() as any).graphRevision)).toBe(0);
+            let result = await c.upsert({
+                nodes: [{ id: 'a', type: 'x' }, { id: 'b', type: 'x' }],
+                edges: [{ src: 'a', dst: 'b', type: 'link' }],
+            }) as any;
+            expect(Number(result.graphRevision)).toBe(1);
+            result = await c.upsert({ nodes: [{ id: 'a', type: 'x', name: 'changed' }] }) as any;
+            expect(Number(result.graphRevision)).toBe(2);
+
+            const mergePath = path.join(isolated.root, 'merge.json');
+            const replacePath = path.join(isolated.root, 'replace.json');
+            await fs.writeFile(mergePath, JSON.stringify([{ id: 'c', type: 'x' }]), 'utf8');
+            await fs.writeFile(replacePath, JSON.stringify([{ id: 'a', type: 'x' }, { id: 'b', type: 'x' }]), 'utf8');
+            result = await c.importData({ target: 'nodes', path: mergePath }) as any;
+            expect(Number(result.graphRevision)).toBe(3);
+            result = await c.importData({ target: 'nodes', path: replacePath, mode: 'replace', confirm: true }) as any;
+            expect(Number(result.graphRevision)).toBe(4);
+            result = await c.mergeEntities({ source: 'a', target: 'b', confirm: true }) as any;
+            expect(Number(result.graphRevision)).toBe(5);
+            result = await c.deleteData({ nodeIds: ['missing'] }) as any;
+            expect(Number(result.graphRevision)).toBe(5);
+            result = await c.deleteData({ nodeIds: ['b'] }) as any;
+            expect(Number(result.graphRevision)).toBe(6);
+            expect(Number((await c.stats() as any).graphRevision)).toBe(6);
+        } finally {
+            await isolated.core.close();
+            await fs.rm(isolated.dir, { recursive: true, force: true });
+        }
+    });
 });
 
 describe('DuckDbWorkerCore', () => {

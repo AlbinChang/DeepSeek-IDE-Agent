@@ -34,8 +34,27 @@ async function callIpc(method: string, args: any[]): Promise<any> {
     return fn(...args);
 }
 
+import type {
+    GitCommitMessageResult,
+    GitDiffResult,
+    GitDiffScope,
+    GitStatusPageParams,
+    GitStatusPageResult,
+    GitStatusSnapshot,
+} from '../types/git';
+
+async function callGit(method: string, params: unknown): Promise<any> {
+    const response = await callIpc(method, [params]);
+    if (!response?.success) {
+        const error = new Error(response?.error || 'Git 操作失败') as Error & { code?: string };
+        error.code = response?.code;
+        throw error;
+    }
+    return response.data;
+}
+
 // ── 事件类型 ──
-export type AgentSSEEventType = 'init' | 'stage' | 'reasoning' | 'text' | 'annotation' | 'notice' | 'progress' | 'usage' | 'error' | 'done' | 'heartbeat';
+export type AgentSSEEventType = 'init' | 'stage' | 'reasoning' | 'text' | 'attempt_reset' | 'annotation' | 'notice' | 'progress' | 'usage' | 'error' | 'done' | 'heartbeat';
 
 /** token 用量载荷（与 server/src/utils/TokenUsage.ts 的 TokenUsage 对齐） */
 export interface AgentTokenUsage {
@@ -44,7 +63,21 @@ export interface AgentTokenUsage {
     totalTokens: number;
 }
 
+export interface AgentSessionInfo {
+    sessionId: string;
+    userId: string;
+    workspaceRoot: string;
+    title: string;
+    createdAt: number;
+    updatedAt: number;
+    status?: 'idle' | 'running' | 'error';
+}
+
 export interface AgentSSEPayload {
+    sessionId: string;
+    streamId: string;
+    /** Monotonic within one persisted stream, starting at 1. */
+    seq?: number;
     type: AgentSSEEventType;
     content?: string;
     traceId?: string;
@@ -63,9 +96,44 @@ export interface AgentSSEPayload {
     turn?: number;
     timestamp: number;
     isFinal?: boolean;
-    streamId?: string;
     /** 每次模型调用结束的增量用量；done 事件上则为整轮汇总用量 */
     usage?: AgentTokenUsage;
+}
+
+export interface AgentStreamEvent extends AgentSSEPayload {}
+
+export interface AgentEventStreamInfo {
+    sessionId: string;
+    streamId: string;
+    traceId?: string;
+    active: boolean;
+    terminal: boolean;
+    eventCount: number;
+    firstSeq: number;
+    latestSeq: number;
+    startedAt?: number;
+    updatedAt?: number;
+}
+
+export interface AgentEventStreamEntry {
+    seq: number;
+    event: AgentStreamEvent;
+}
+
+export interface AgentEventStreamListResult {
+    success: boolean;
+    streams?: AgentEventStreamInfo[];
+    error?: string;
+}
+
+export interface AgentEventStreamReadResult {
+    success: boolean;
+    entries?: AgentEventStreamEntry[];
+    latestSeq?: number;
+    hasMore?: boolean;
+    active?: boolean;
+    terminal?: boolean;
+    error?: string;
 }
 
 export interface AgentRecoveryInfo {
@@ -230,8 +298,21 @@ export const electronBridge = {
     isElectron: true,
 
     // ═══ Agent Chat ═══
+    async createAgentSession(params: { userId: string; root: string; title?: string; sessionId?: string }): Promise<{ success: boolean; session?: AgentSessionInfo; evicted?: AgentSessionInfo[]; error?: string }> {
+        return callIpc('createAgentSession', [params]);
+    },
+    async listAgentSessions(params: { userId: string }): Promise<{ success: boolean; sessions?: AgentSessionInfo[]; error?: string }> {
+        return callIpc('listAgentSessions', [params]);
+    },
+    async updateAgentSession(params: { sessionId: string; title?: string }): Promise<{ success: boolean; session?: AgentSessionInfo; error?: string }> {
+        return callIpc('updateAgentSession', [params]);
+    },
+    async deleteAgentSession(params: { sessionId: string }): Promise<{ success: boolean; error?: string }> {
+        return callIpc('deleteAgentSession', [params]);
+    },
     async startAgentChat(
         params: {
+            sessionId: string;
             userId: string;
             userInstruct: string;
             traceId: string;
@@ -248,24 +329,26 @@ export const electronBridge = {
         return new Promise((resolve, reject) => {
             const ipcApi = getIpcApi();
             let streamId: string | null = null;
+            let settled = false;
+            let removeAbortListener: () => void = () => {};
+            let cleanupEvents: () => void = () => {};
+            // startAgentChat resolve 之前事件可能已到；先缓存，拿到本流 ID 后再按序回放。
+            const earlyEvents: any[] = [];
 
-            const cleanup = ipcApi.onAgentEvent((event: any) => {
-                // 首次事件中捕获 streamId（用于 abort 时发送取消信号）
-                if (!streamId && event.streamId) {
-                    streamId = event.streamId;
-                }
-
-                if (abortSignal?.aborted) {
-                    if (streamId) ipcApi.cancelAgentChat(streamId);
-                    cleanup();
-                    resolve();
-                    return;
-                }
-
+            const finish = () => {
+                if (settled) return;
+                settled = true;
+                cleanupEvents();
+                removeAbortListener();
+                resolve();
+            };
+            const forward = (event: any) => {
                 onEvent({
+                    sessionId: event.sessionId,
+                    streamId: event.streamId,
+                    seq: event.seq,
                     type: event.type,
                     content: event.content,
-                    // usage 必须透传：状态栏 token 用量依赖该字段做增量更新
                     usage: event.usage,
                     traceId: event.traceId,
                     model: event.model,
@@ -282,49 +365,109 @@ export const electronBridge = {
                     turn: event.turn,
                     timestamp: event.timestamp,
                     isFinal: event.isFinal,
-                    streamId: event.streamId,
                 });
-
-                if (event.type === 'done' || event.type === 'error') {
-                    cleanup();
-                    if (event.type === 'error') {
-                        // 错误内容已通过 onEvent 转发给上层渲染（流内 error 事件）。
-                        // 此处不再 reject —— 否则上层 catch 会再创建一条重复的错误消息，
-                        // 导致同一错误在界面中被渲染两次。
-                        console.error(`[ElectronBridge] Agent error: ${event.content || 'unknown'}`);
-                        resolve();
-                    } else {
-                        resolve();
-                    }
+                if (event.type === 'error') {
+                    console.error(`[ElectronBridge] Agent error: ${event.content || 'unknown'}`);
                 }
-            });
+                if (event.type === 'done' || event.type === 'error') finish();
+            };
+            const adoptStream = (sid: string) => {
+                if (!sid || settled) return;
+                if (streamId && streamId !== sid) return;
+                streamId = sid;
+                const buffered = earlyEvents.splice(0);
+                for (const event of buffered) {
+                    if (event.sessionId === params.sessionId && event.streamId === streamId && (!event.traceId || event.traceId === params.traceId)) forward(event);
+                    if (settled) break;
+                }
+            };
+            const receive = (event: any) => {
+                if (settled) return;
+                if (abortSignal?.aborted) {
+                    if (streamId) ipcApi.cancelAgentChat(streamId);
+                    finish();
+                    return;
+                }
+                if (event.sessionId !== params.sessionId) return;
+                if (!streamId) {
+                    // 早到 init 必须同时匹配会话、流和前端 trace，禁止跨会话认领。
+                    if (event.type === 'init' && event.traceId === params.traceId && event.streamId) {
+                        adoptStream(event.streamId);
+                        if (!settled) forward(event);
+                    } else {
+                        earlyEvents.push(event);
+                        if (earlyEvents.length > 500) earlyEvents.shift();
+                    }
+                    return;
+                }
+                if (event.streamId !== streamId || (event.traceId && event.traceId !== params.traceId)) return;
+                forward(event);
+            };
+            cleanupEvents = ipcApi.onAgentEvent(receive) || (() => {});
 
-            // 启动对话并捕获 streamId
+            const onAbort = () => {
+                if (streamId) ipcApi.cancelAgentChat(streamId);
+                finish();
+            };
+            if (abortSignal) {
+                abortSignal.addEventListener('abort', onAbort, { once: true });
+                removeAbortListener = () => abortSignal.removeEventListener('abort', onAbort);
+                if (abortSignal.aborted) onAbort();
+            }
+
             callIpc('startAgentChat', [params]).then((sid: string) => {
-                if (sid && !streamId) streamId = sid;
+                if (settled) {
+                    // 启动竞态：取消可能早于 streamId 返回，拿到 ID 后仍须补发取消。
+                    if (abortSignal?.aborted && sid) ipcApi.cancelAgentChat(sid);
+                    return;
+                }
+                adoptStream(sid);
             }).catch((err: any) => {
-                cleanup();
+                if (settled) return;
+                settled = true;
+                cleanupEvents();
+                removeAbortListener();
                 reject(err);
             });
-
-            if (abortSignal) {
-                abortSignal.addEventListener('abort', () => {
-                    // 通知主进程取消会话
-                    if (streamId) {
-                        ipcApi.cancelAgentChat(streamId);
-                    }
-                    cleanup();
-                    resolve();
-                });
-            }
         });
     },
 
+    async listAgentEventStreams(params: { sessionId: string }): Promise<AgentEventStreamListResult> {
+        return callIpc('listAgentEventStreams', [params]);
+    },
+    async readAgentStreamEvents(params: { sessionId: string; streamId: string; afterSeq?: number; limit?: number }): Promise<AgentEventStreamReadResult> {
+        return callIpc('readAgentStreamEvents', [params]);
+    },
+    /** Reattach to an existing stream without starting or cancelling model work. */
+    subscribeAgentEventStream(
+        params: { sessionId: string; streamId: string },
+        onEvent: (event: AgentStreamEvent) => void,
+        abortSignal?: AbortSignal,
+    ): () => void {
+        const ipcApi = getIpcApi();
+        let subscribed = true;
+        const receive = (event: AgentStreamEvent) => {
+            if (!subscribed || abortSignal?.aborted) return;
+            if (event.sessionId !== params.sessionId || event.streamId !== params.streamId) return;
+            onEvent(event);
+        };
+        const unsubscribe = ipcApi.onAgentEvent(receive) || (() => {});
+        const cleanup = () => {
+            if (!subscribed) return;
+            subscribed = false;
+            unsubscribe();
+            abortSignal?.removeEventListener('abort', cleanup);
+        };
+        abortSignal?.addEventListener('abort', cleanup, { once: true });
+        if (abortSignal?.aborted) cleanup();
+        return cleanup;
+    },
+
     /** 清空会话（含 TODO 持久化清理） */
-    async clearSession(params: { userId: string; workspaceRoot?: string }): Promise<{ success: boolean; error?: string }> {
+    async clearSession(params: { userId: string; sessionId: string; workspaceRoot?: string }): Promise<{ success: boolean; error?: string }> {
         return callIpc('clearSession', [params]);
     },
-    async getAgentRecovery(params: { userId: string; root: string }): Promise<{
+    async getAgentRecovery(params: { userId: string; root: string; sessionId: string }): Promise<{
         success: boolean;
         recovery: AgentRecoveryInfo | null;
         error?: string;
@@ -334,6 +477,7 @@ export const electronBridge = {
     async discardAgentRecovery(params: {
         userId: string;
         root: string;
+        sessionId: string;
         requestIndex: number;
     }): Promise<{ success: boolean; error?: string }> {
         return callIpc('discardAgentRecovery', [params]);
@@ -409,19 +553,81 @@ export const electronBridge = {
 
     // ═══ Git Operations ═══
     async gitInit(params: { root?: string }) {
-        return callIpc('gitInit', [params]);
+        return callGit('gitInit', params);
     },
-    async gitStatus(params: { root?: string }) {
-        return callIpc('gitStatus', [params]);
+    async gitStatus(params: { root?: string; summaryOnly?: boolean }): Promise<GitStatusSnapshot> {
+        return callGit('gitStatus', params);
+    },
+    async gitStatusPage(params: GitStatusPageParams): Promise<GitStatusPageResult> {
+        const ipcApi = getIpcApi();
+        if (typeof ipcApi.gitStatusPage === 'function') {
+            return callGit('gitStatusPage', params);
+        }
+
+        // 旧 preload 没有分页 IPC 时保留原全量协议，由调用方继续走旧环境路径。
+        const snapshot: GitStatusSnapshot = await callGit('gitStatus', {
+            root: params.root,
+            ...(params.summaryOnly ? { summaryOnly: true } : {}),
+        });
+        const changes = snapshot.changes || [];
+        const groupCounts = snapshot.groupCounts || {
+            conflicted: changes.filter(change => change.conflicted).length,
+            staged: changes.filter(change => change.staged && !change.conflicted).length,
+            unstaged: changes.filter(change => change.unstaged && !change.untracked && !change.conflicted).length,
+            untracked: changes.filter(change => change.untracked && !change.conflicted).length,
+        };
+        const totalChanges = snapshot.totalChanges ?? changes.length;
+        return {
+            snapshot: {
+                ...snapshot,
+                structureRevision: snapshot.structureRevision || '',
+                totalChanges,
+                hasMore: false,
+                groupCounts,
+            },
+            page: {
+                offset: params.offset,
+                limit: params.limit,
+                totalChanges,
+                hasMore: false,
+            },
+        };
     },
     async gitLog(params: { root?: string; maxCount?: number }) {
-        return callIpc('gitLog', [params]);
+        return callGit('gitLog', params);
     },
-    async gitDiff(params: { root?: string; file?: string }) {
-        return callIpc('gitDiff', [params]);
+    async gitDiff(params: { root?: string; path?: string; file?: string; scope?: GitDiffScope; commitHash?: string; revision?: string }): Promise<GitDiffResult> {
+        return callGit('gitDiff', params);
     },
     async gitFileHistory(params: { root?: string; filePath: string }) {
-        return callIpc('gitFileHistory', [params]);
+        return callGit('gitFileHistory', params);
+    },
+    async gitStage(params: { root?: string; paths: string[]; expectedRevision: string }): Promise<GitStatusSnapshot> {
+        return callGit('gitStage', params);
+    },
+    async gitUnstage(params: { root?: string; paths: string[]; expectedRevision: string }): Promise<GitStatusSnapshot> {
+        return callGit('gitUnstage', params);
+    },
+    async gitDiscard(params: { root?: string; paths: string[]; expectedRevision: string }): Promise<GitStatusSnapshot> {
+        return callGit('gitDiscard', params);
+    },
+    async gitCommit(params: { root?: string; message: string; expectedRevision: string }): Promise<{ commit: string; status: GitStatusSnapshot }> {
+        return callGit('gitCommit', params);
+    },
+    async gitGenerateCommitMessage(params: { root?: string; userId: string; provider?: string; model?: string; expectedRevision?: string }): Promise<GitCommitMessageResult> {
+        return callGit('gitGenerateCommitMessage', params);
+    },
+    async gitBranches(params: { root?: string }): Promise<{ all: string[]; current: string | null }> {
+        return callGit('gitBranches', params);
+    },
+    async gitMerge(params: { root?: string; branch: string; expectedRevision: string }): Promise<GitStatusSnapshot> {
+        return callGit('gitMerge', params);
+    },
+    async gitAbortMerge(params: { root?: string }): Promise<GitStatusSnapshot> {
+        return callGit('gitAbortMerge', params);
+    },
+    async gitResolveConflict(params: { root?: string; path: string; resolution: 'ours' | 'theirs' | 'worktree'; expectedRevision: string }): Promise<GitStatusSnapshot> {
+        return callGit('gitResolveConflict', params);
     },
 
     // ═══ Workspace ═══
@@ -459,10 +665,10 @@ export const electronBridge = {
     },
 
     // ═══ Diagnostics ═══
-    async getDiagnostics(params: { filePath: string }) {
+    async getDiagnostics(params: { filePath: string; content?: string; root?: string }) {
         return callIpc('getDiagnostics', [params]);
     },
-    async getDiagnosticsBatch(params: { filePaths: string[] }) {
+    async getDiagnosticsBatch(params: { filePaths: string[]; root?: string }) {
         return callIpc('getDiagnosticsBatch', [params]);
     },
 };

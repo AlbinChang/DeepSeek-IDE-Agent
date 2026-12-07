@@ -31,11 +31,11 @@ describe('workspace isolation contracts', () => {
         ]);
     });
 
-    it('keeps chat histories separate for the same user in different workspaces', () => {
+    it('keeps chat histories separate for the same user in different workspaces', async () => {
         const agentService = AgentService.getInstance();
 
-        agentService.updateSessionHistory(userId, [{ role: 'assistant', content: 'from A' }], rootA);
-        agentService.updateSessionHistory(userId, [{ role: 'assistant', content: 'from B' }], rootB);
+        await agentService.updateSessionHistory(userId, [{ role: 'assistant', content: 'from A' }], rootA);
+        await agentService.updateSessionHistory(userId, [{ role: 'assistant', content: 'from B' }], rootB);
 
         expect(agentService.getSessionHistory(userId, rootA)).toEqual([{ role: 'assistant', content: 'from A' }]);
         expect(agentService.getSessionHistory(userId, rootB)).toEqual([{ role: 'assistant', content: 'from B' }]);

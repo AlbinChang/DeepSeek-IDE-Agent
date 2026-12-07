@@ -32,6 +32,7 @@ import type {
 import { isReplayValuePreserved, prepareWorkflowInputs, workflowDefinitionHash } from '@/workflow/engineUtils.js';
 
 const CALLABLE_KINDS = new Set<WorkflowStepKind>(['agent', 'tool', 'shell', 'http', 'evaluator', 'approval']);
+const OPERATION_KEYS = ['call', 'run', 'set', 'switch', 'for', 'try', 'fork', 'wait', 'raise'] as const;
 
 export interface WorkflowRunnerOptions {
     session: WorkflowRunChannel;
@@ -83,9 +84,16 @@ interface SequenceResult {
     exited?: boolean;
 }
 
+interface ResolvedStepInput {
+    field: 'with' | 'run' | 'set';
+    value: unknown;
+}
+
 export class WorkflowRunner {
     private readonly stepByPath = new Map<string, WorkflowStepInfo>();
     private readonly stepByName = new Map<string, WorkflowStepInfo>();
+    private readonly expressionSteps: WorkflowExpressionContext['steps'] = Object.create(null);
+    private readonly maskedEnv: Record<string, string | undefined>;
     private readonly contextValues: Record<string, unknown>;
     private readonly budgetState: { stepCount: number; totalTokens: number };
     private readonly maxTokens: number;
@@ -99,6 +107,7 @@ export class WorkflowRunner {
     private readonly maxForkParallel = globalConfig.workflow.maxForkParallel;
 
     constructor(private readonly options: WorkflowRunnerOptions) {
+        this.maskedEnv = buildMaskedEnv();
         this.contextValues = Object.assign(Object.create(null), options.initialContext || {});
         this.budgetState = options.sharedBudget || {
             stepCount: options.session.snapshot.steps.reduce((total, step) => total + (step.attempts || 0), 0),
@@ -190,6 +199,12 @@ export class WorkflowRunner {
             const names = Object.keys(entry);
             if (names.length === 0) {
                 throw new WorkflowError(`步骤 ${basePath}/${index} 缺少名称`, 'validation');
+            }
+            if (names.length > 1) {
+                throw new WorkflowError(
+                    `步骤 ${basePath}/${index} 包含多个命名条目: ${names.join(', ')}`,
+                    'validation',
+                );
             }
             const name = names[0];
             const definition = entry[name];
@@ -315,20 +330,30 @@ export class WorkflowRunner {
         const expressionContext = this.buildExpressionContext(step.vars, step.context);
         const timeoutMs = parseDurationMs(definition.timeout?.after) ?? this.defaultStepTimeoutMs;
         const record = this.beginStep(step.stepPath, step.name);
-        await this.options.session.patch({ currentTask: step.stepPath });
-        await this.options.session.upsertStep(record);
-        await this.options.session.emit('step.started', {
-            path: step.stepPath,
-            id: step.name,
-            attempts: record.attempts,
-        });
 
         try {
+            const resolvedInput = this.resolveStepInput(definition, expressionContext);
+            if (resolvedInput) {
+                record.input = this.sanitizeStepInput(resolvedInput.value);
+                if (!isReplayValuePreserved(resolvedInput.value, record.input)) {
+                    record.replayOutputUnavailable = true;
+                }
+            }
+            this.rememberStep(record);
+            await this.options.session.patch({ currentTask: step.stepPath });
+            await this.options.session.upsertStep(record);
+            await this.options.session.emit('step.started', {
+                path: step.stepPath,
+                id: step.name,
+                attempts: record.attempts,
+            });
+
             const result = await this.withTimeout(
                 (signal) => this.executeKind(definition, {
                     ...step,
                     signal,
                     expressionContext,
+                    resolvedInput,
                 }),
                 timeoutMs,
                 step.signal,
@@ -371,6 +396,7 @@ export class WorkflowRunner {
             if (error instanceof WorkflowApprovalPause) {
                 if (error.approval.stepPath !== step.stepPath) {
                     record.status = 'waiting_approval';
+                    this.rememberStep(record);
                     await this.options.session.upsertStep(record);
                 }
                 throw error;
@@ -430,8 +456,18 @@ export class WorkflowRunner {
             context: Record<string, unknown>;
             signal: AbortSignal;
             expressionContext: WorkflowExpressionContext;
+            resolvedInput?: ResolvedStepInput;
         },
     ): Promise<{ output?: unknown; usage?: WorkflowUsage; approval?: WorkflowApprovalState }> {
+        const operations = OPERATION_KEYS.filter((key) => definition[key] !== undefined);
+        if (operations.length > 1) {
+            throw new WorkflowError(
+                `step_multiple_operations: 步骤包含多个操作字段: ${operations.join(', ')}`,
+                'validation',
+                step.stepPath,
+            );
+        }
+
         const call = definition.call;
         if (typeof call === 'string') {
             if (call === 'workflow') {
@@ -461,7 +497,9 @@ export class WorkflowRunner {
         }
 
         if (definition.set !== undefined) {
-            const resolved = resolveDeep(definition.set, step.expressionContext);
+            const resolved = step.resolvedInput?.field === 'set'
+                ? step.resolvedInput.value
+                : resolveDeep(definition.set, step.expressionContext);
             if (resolved && typeof resolved === 'object' && !Array.isArray(resolved)) {
                 for (const [key, value] of Object.entries(resolved as Record<string, unknown>)) {
                     if (isForbiddenPropertyKey(key)) continue;
@@ -530,9 +568,15 @@ export class WorkflowRunner {
             signal: AbortSignal;
             context: Record<string, unknown>;
             expressionContext: WorkflowExpressionContext;
+            resolvedInput?: ResolvedStepInput;
         },
     ): Promise<{ output?: unknown; usage?: WorkflowUsage; approval?: WorkflowApprovalState }> {
-        const resolvedDefinition = this.resolveCallableDefinition(kind, definition, step.expressionContext);
+        const resolvedDefinition = this.resolveCallableDefinition(
+            kind,
+            definition,
+            step.expressionContext,
+            step.resolvedInput,
+        );
         let reported = false;
         let stepFailed = false;
         let usageFailure: unknown;
@@ -609,13 +653,18 @@ export class WorkflowRunner {
         kind: WorkflowStepKind,
         definition: Record<string, any>,
         ctx: WorkflowExpressionContext,
+        resolvedInput?: ResolvedStepInput,
     ): Record<string, any> {
         const clone: Record<string, any> = { ...definition };
         if (definition.with !== undefined) {
-            clone.with = resolveDeep(definition.with, ctx);
+            clone.with = resolvedInput?.field === 'with'
+                ? resolvedInput.value
+                : resolveDeep(definition.with, ctx);
         }
         if (definition.run !== undefined) {
-            clone.run = resolveDeep(definition.run, ctx);
+            clone.run = resolvedInput?.field === 'run'
+                ? resolvedInput.value
+                : resolveDeep(definition.run, ctx);
         }
         if (definition.output !== undefined) {
             clone.output = resolveDeep(definition.output, ctx);
@@ -975,9 +1024,15 @@ export class WorkflowRunner {
             context: Record<string, unknown>;
             signal: AbortSignal;
             expressionContext: WorkflowExpressionContext;
+            resolvedInput?: ResolvedStepInput;
         },
     ): Promise<{ output?: unknown }> {
-        const resolvedDefinition = this.resolveCallableDefinition('agent', definition, step.expressionContext);
+        const resolvedDefinition = this.resolveCallableDefinition(
+            'agent',
+            definition,
+            step.expressionContext,
+            step.resolvedInput,
+        );
         const source = resolvedDefinition.run?.workflow ?? resolvedDefinition.with;
         let target: string | undefined;
         let rawInputs: unknown;
@@ -987,6 +1042,7 @@ export class WorkflowRunner {
             const record = source as Record<string, unknown>;
             if (typeof record.name === 'string') target = record.name;
             else if (typeof record.workflow === 'string') target = record.workflow;
+            else if (typeof record.path === 'string') target = record.path;
             rawInputs = record.inputs ?? record.input;
         }
         if (rawInputs === undefined && resolvedDefinition.with && typeof resolvedDefinition.with === 'object') {
@@ -1164,30 +1220,36 @@ export class WorkflowRunner {
         });
     }
 
+    private resolveStepInput(
+        definition: Record<string, any>,
+        ctx: WorkflowExpressionContext,
+    ): ResolvedStepInput | undefined {
+        for (const field of ['with', 'run', 'set'] as const) {
+            if (definition[field] !== undefined) {
+                return { field, value: resolveDeep(definition[field], ctx) };
+            }
+        }
+        return undefined;
+    }
+
+    private sanitizeStepInput(value: unknown): unknown {
+        const sanitized = stripFunctionValues(this.options.session.sanitizeOutput(value));
+        return sanitized === FUNCTION_VALUE ? undefined : sanitized;
+    }
+
     private buildExpressionContext(
         vars: Record<string, unknown> = {},
         context: Record<string, unknown> = this.contextValues,
     ): WorkflowExpressionContext {
-        const steps: WorkflowExpressionContext['steps'] = Object.create(null);
-        for (const [name, record] of this.stepByName) {
-            if (isForbiddenPropertyKey(name)) continue;
-            steps[name] = {
-                status: record.status,
-                output: record.output,
-                error: record.error,
-                ...(record.tolerated ? { tolerated: true } : {}),
-                ...(record.skipReason ? { skipReason: record.skipReason } : {}),
-            };
-        }
         return {
             inputs: this.options.inputs,
-            env: buildMaskedEnv(),
+            env: this.maskedEnv,
             workspace: this.options.root,
             run: {
                 id: this.options.session.runId,
                 traceId: this.options.traceId,
             },
-            steps,
+            steps: this.expressionSteps,
             context,
             vars,
         };
@@ -1209,6 +1271,15 @@ export class WorkflowRunner {
     private rememberStep(record: WorkflowStepInfo): void {
         this.stepByPath.set(record.path, record);
         this.stepByName.set(record.name, record);
+        if (isForbiddenPropertyKey(record.name)) return;
+        this.expressionSteps[record.name] = {
+            status: record.status,
+            input: record.input,
+            output: record.output,
+            error: record.error,
+            ...(record.tolerated ? { tolerated: true } : {}),
+            ...(record.skipReason ? { skipReason: record.skipReason } : {}),
+        } as WorkflowExpressionContext['steps'][string];
     }
 
     private assertBudget(stepPath: string): void {
@@ -1318,6 +1389,25 @@ function normalizeCollection(value: unknown): unknown[] {
 
 function truncate(value: string, maxChars: number): string {
     return value.length <= maxChars ? value : `${value.slice(0, maxChars)}…`;
+}
+
+const FUNCTION_VALUE = Symbol('workflow-function-value');
+
+function stripFunctionValues(value: unknown): unknown {
+    if (typeof value === 'function') return FUNCTION_VALUE;
+    if (!value || typeof value !== 'object') return value;
+    if (Array.isArray(value)) {
+        return value.map((entry) => {
+            const stripped = stripFunctionValues(entry);
+            return stripped === FUNCTION_VALUE ? null : stripped;
+        });
+    }
+    const result: Record<string, unknown> = Object.create(null);
+    for (const [key, entry] of Object.entries(value)) {
+        const stripped = stripFunctionValues(entry);
+        if (stripped !== FUNCTION_VALUE) result[key] = stripped;
+    }
+    return result;
 }
 
 function buildMaskedEnv(): Record<string, string | undefined> {

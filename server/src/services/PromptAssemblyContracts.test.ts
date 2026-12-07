@@ -49,7 +49,7 @@ describe('system prompt assembly contracts', () => {
         expect(tipChars).toBeLessThanOrEqual(800);
     });
 
-    it('forces numeric results through the calculate tool instead of mental math', async () => {
+    it('keeps numeric tool requirements consistent with each agent capability', async () => {
         const main = await readJson('config/main-agent.json');
         const evaluator = await readJson('config/evaluator-agent.json');
         const workflowStep = await readJson('config/workflow-step-agent.json');
@@ -57,7 +57,8 @@ describe('system prompt assembly contracts', () => {
         expect(main.operation_guidelines.numeric_computation_contract).toContain('`calculate`');
         expect(main.operation_guidelines.numeric_computation_contract).toContain('禁止心算');
         expect(evaluator.operation_guidelines.numeric_verification_contract).toContain('`calculate`');
-        expect(workflowStep.operation_guidelines.numeric_contract).toContain('`calculate`');
+        expect(workflowStep.operation_guidelines.no_tools_contract).toContain('本步骤无工具');
+        expect(workflowStep.operation_guidelines.numeric_contract).toBeUndefined();
 
         const service = await readSource('services/AgentService.ts');
         expect(service).toContain('### 数值计算准则：先算后写，禁止心算');

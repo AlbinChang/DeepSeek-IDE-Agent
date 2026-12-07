@@ -12,6 +12,16 @@ import { useAgentContext } from '@/providers/AgentContext';
 import type { Message, MessagePart, StreamProgress } from '@/hooks/useAgentSSE';
 import { USER_ID } from '@/config';
 import { electronBridge, type AgentRecoveryInfo } from '@/services/electron-bridge';
+import { getLocalSession, putSession, loadAllSessionChatHistory, type ChatMessage } from '@/services/db';
+import { instructHistoryStorageKey, isAgentSessionTombstoned } from '@/services/agentRuntimeLifecycle';
+
+export type AgentSessionController = ReturnType<typeof useAgentSSE>;
+interface AgentChatProps {
+    sessionId: string;
+    controller: AgentSessionController;
+    onTitleChange?: (sessionId: string, title: string) => void;
+}
+
 
 const RECOVERY_EXPIRED_MESSAGE = '上次未完成的请求已失效或仍在执行中，本次恢复已跳过。可直接发送新的指令继续任务。';
 
@@ -140,8 +150,8 @@ const ChatMessageItem: React.FC<ChatMessageItemProps> = React.memo(({
     return true;
 });
 
-const AgentChatInner: React.FC = () => {
-    const { messages, input, setInput, handleInputChange, handleSubmit, isLoading, stop, data, streamProgress, clearHistory, resume } = useAgentSSE();
+const AgentChatInner: React.FC<AgentChatProps> = ({ sessionId, controller, onTitleChange }) => {
+    const { messages, input, setInput, handleInputChange, handleSubmit, isLoading, stop, data, streamProgress, clearHistory, resume, todos, setTodos } = controller;
     const { workspaceRoot, provider, model, settings, setProvider } = useAgentContext();
     const [pendingRecovery, setPendingRecovery] = useState<AgentRecoveryInfo | null>(null);
     const [isRecoveryPromptOpen, setIsRecoveryPromptOpen] = useState(false);
@@ -170,7 +180,7 @@ const AgentChatInner: React.FC = () => {
         let cancelled = false;
         void (async () => {
             try {
-                const result = await electronBridge.getAgentRecovery({ userId: USER_ID, root: workspaceRoot });
+                const result = await electronBridge.getAgentRecovery({ userId: USER_ID, root: workspaceRoot, sessionId });
                 if (cancelled) return;
                 if (!result.success) {
                     setRecoveryError(result.error || '读取上次未完成的 Agent 请求失败');
@@ -189,14 +199,14 @@ const AgentChatInner: React.FC = () => {
         return () => {
             cancelled = true;
         };
-    }, [workspaceRoot]);
+    }, [workspaceRoot, sessionId]);
 
     // 恢复弹窗里的数据来自一次快照，期间记录可能已被清理或被更早的流程标记完成。
     // 恢复/放弃前都以磁盘上的最新状态为准，避免拿着失效的序号反复失败。
     const fetchPendingRecovery = useCallback(async (): Promise<{ ok: boolean; recovery: AgentRecoveryInfo | null }> => {
         if (!workspaceRoot) return { ok: false, recovery: null };
         try {
-            const result = await electronBridge.getAgentRecovery({ userId: USER_ID, root: workspaceRoot });
+            const result = await electronBridge.getAgentRecovery({ userId: USER_ID, root: workspaceRoot, sessionId });
             if (!result.success) {
                 setRecoveryError(result.error || '读取上次未完成的 Agent 请求失败');
                 return { ok: false, recovery: null };
@@ -207,7 +217,7 @@ const AgentChatInner: React.FC = () => {
             setRecoveryError(error instanceof Error ? error.message : String(error));
             return { ok: false, recovery: null };
         }
-    }, [workspaceRoot]);
+    }, [workspaceRoot, sessionId]);
 
     const closeExpiredRecovery = useCallback(() => {
         setPendingRecovery(null);
@@ -270,6 +280,7 @@ const AgentChatInner: React.FC = () => {
             const result = await electronBridge.discardAgentRecovery({
                 userId: USER_ID,
                 root: workspaceRoot,
+                sessionId,
                 requestIndex: pendingRecovery.requestIndex,
             });
             if (!result.success) {
@@ -293,7 +304,7 @@ const AgentChatInner: React.FC = () => {
         } finally {
             setIsRecoveryBusy(false);
         }
-    }, [pendingRecovery, workspaceRoot, isRecoveryBusy, fetchPendingRecovery, closeExpiredRecovery]);
+    }, [pendingRecovery, workspaceRoot, sessionId, isRecoveryBusy, fetchPendingRecovery, closeExpiredRecovery]);
 
     // 2026.04: 思考强度控制（对齐 DeepSeek 官方 thinking mode：reasoning_effort = low | high | max）
     // default: 不发送思考强度字段，采用模型默认（官方默认 high）；low: 轻量档；
@@ -312,8 +323,8 @@ const AgentChatInner: React.FC = () => {
     const [historyIndex, setHistoryIndex] = useState<number>(-1);
     const [tempInput, setTempInput] = useState<string>('');
 
-    // 本地历史持久化 key（按工作区隔离）
-    const historyStorageKey = workspaceRoot ? `instruct_history_${workspaceRoot.replace(/[^a-zA-Z0-9\-_]/g, '_')}` : null;
+    // 输入历史严格按会话隔离。
+    const historyStorageKey = instructHistoryStorageKey(sessionId);
 
     // 初次加载和回车发送后加载记录
     const fetchInstructHistory = async () => {
@@ -355,7 +366,25 @@ const AgentChatInner: React.FC = () => {
 
     useEffect(() => {
         fetchInstructHistory();
-    }, [messages.length, workspaceRoot]); // 根据消息数和工作区变化重新获取最新记录
+    }, [messages.length, sessionId]); // 输入历史随会话切换重新读取
+
+    const titledMessageRef = useRef<string | null>(null);
+    useEffect(() => {
+        const firstUser = messages.find(message => message.role === 'user' && message.content.trim());
+        if (!firstUser || titledMessageRef.current === firstUser.id) return;
+        titledMessageRef.current = firstUser.id;
+        const title = firstUser.content.split('\n')[0].trim().slice(0, 60) || '新会话';
+        void (async () => {
+            if (isAgentSessionTombstoned(sessionId)) return;
+            const local = await getLocalSession(sessionId);
+            if (isAgentSessionTombstoned(sessionId)) return;
+            const response = await electronBridge.updateAgentSession({ sessionId, title }).catch(() => null);
+            if (isAgentSessionTombstoned(sessionId)) return;
+            const session = response?.success && response.session ? response.session : (local ? { ...local, title, updatedAt: Date.now() } : null);
+            if (session && !isAgentSessionTombstoned(sessionId)) await putSession(session);
+            if (!isAgentSessionTombstoned(sessionId)) onTitleChange?.(sessionId, title);
+        })();
+    }, [messages, sessionId, onTitleChange]);
 
     // 快捷键支持：Enter 发送，Shift+Enter 换行，上/下箭头滚动历史记录
     const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -780,20 +809,25 @@ const AgentChatInner: React.FC = () => {
         return copied;
     };
 
-    const buildSessionTranscript = (): string => {
+    const buildSessionTranscript = (exportedMessages: readonly (Message | ChatMessage)[]): string => {
+        const hasTruncation = exportedMessages.some(message => /前端已(?:截断|停止追加)显示/.test(message.content || '')
+            || (message.parts || []).some(part => /前端已(?:截断|停止追加)显示/.test(part.content || '') || JSON.stringify(part.params || {}).includes('"hidden":true')));
         const header = [
             '# Session Transcript',
             `ExportedAt: ${formatTimestamp(Date.now())}`,
+            `SessionId: ${sessionId}`,
             `WorkspaceRoot: ${workspaceRoot || 'N/A'}`,
             `Provider: ${activeProviderConfig?.name || provider || 'N/A'}`,
             `Model: ${model || activeProviderConfig?.modelId || 'N/A'}`,
-            `MessageCount: ${messages.length}`,
+            `MessageCount: ${exportedMessages.length}`,
+            'Source: IndexedDB 全量分页读取（不是内存最近 80 条）',
+            hasTruncation ? 'ExportNotice: 部分内容此前已因前端安全上限被截断或隐藏，本导出无法恢复这些原始内容。' : '',
             '',
-        ].join('\n');
+        ].filter((line, index) => line || index === 0 || index > 6).join('\n');
 
-        const blocks = messages.map((message, index) => {
+        const blocks = exportedMessages.map((message, index) => {
             const roleLabel = message.role === 'user' ? 'USER' : 'ASSISTANT';
-            const parts = getWaterfallParts(message);
+            const parts = getWaterfallParts(message as Message);
             const partText = parts.map(formatMessagePart).filter(Boolean).join('\n\n').trim();
             const fallbackText = (message.content || '').trim();
             const body = partText || fallbackText || '(empty)';
@@ -812,12 +846,12 @@ const AgentChatInner: React.FC = () => {
     };
 
     const handleCopySession = async () => {
-        if (messages.length === 0) {
+        const exportedMessages = await loadAllSessionChatHistory(sessionId).catch(() => []);
+        if (exportedMessages.length === 0) {
             setCopyFeedbackState('error', '当前无可复制会话');
             return;
         }
-
-        const transcript = buildSessionTranscript();
+        const transcript = buildSessionTranscript(exportedMessages);
 
         try {
             if (navigator.clipboard?.writeText) {
@@ -826,7 +860,7 @@ const AgentChatInner: React.FC = () => {
                 const copied = copyTextFallback(transcript);
                 if (!copied) throw new Error('clipboard fallback failed');
             }
-            setCopyFeedbackState('success', `已复制完整会话（${messages.length}条）`);
+            setCopyFeedbackState('success', `已复制完整会话（${exportedMessages.length}条）`);
         } catch (error) {
             console.error('Failed to copy session transcript:', error);
             setCopyFeedbackState('error', '复制失败，请检查浏览器剪贴板权限');
@@ -843,7 +877,11 @@ const AgentChatInner: React.FC = () => {
 
     const confirmClearHistory = useCallback(async () => {
         setIsClearConfirmOpen(false);
-        await clearHistory();
+        try {
+            await clearHistory();
+        } catch (error) {
+            setCopyFeedbackState('error', error instanceof Error ? `清空失败：${error.message}` : '清空失败，本地消息已保留');
+        }
         // 焦点恢复交给 useEffect 声明式处理
     }, [clearHistory]);
 
@@ -1081,7 +1119,7 @@ const AgentChatInner: React.FC = () => {
             <form onSubmit={handleSubmit} className='px-1.5 pt-1.5 pb-px bg-black border-t border-white/5'>
                 {/* 2026.03: 实时 TODO 任务悬浮窗 (已解耦重构) */}
                 <div className="mission-pipeline-container">
-                    <TodoList />
+                    <TodoList sessionId={sessionId} todos={todos} setTodos={setTodos} />
                 </div>
 
                 <div className='max-w-4xl mx-auto relative group'>
@@ -1269,7 +1307,7 @@ const AgentChatInner: React.FC = () => {
                             <span className='text-[11px] font-black tracking-[0.12em] text-white/90 uppercase'>清空历史会话</span>
                         </div>
                         <p className='text-[11px] text-white/50 leading-relaxed mb-4'>
-                            确定清空当前工作区的会话历史吗？此操作不可撤销。
+                            确定清空当前会话的历史吗？此操作不可撤销，其他会话不受影响。
                         </p>
                         <div className='flex items-center justify-end gap-2'>
                             <button

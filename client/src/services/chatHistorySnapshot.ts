@@ -14,11 +14,14 @@ export interface PersistableChatMessage {
     parts?: any[];
     timestamp: number;
     traceId?: string;
+    streamId?: string;
+    lastEventSeq?: number;
     isFinal?: boolean;
 }
 
 export interface PersistableChatRow {
     id: string;
+    sessionId?: string;
     workspaceRoot: string;
     workspaceKey: string;
     role: 'assistant';
@@ -27,31 +30,39 @@ export interface PersistableChatRow {
     parts: any[];
     timestamp: number;
     traceId?: string;
+    streamId?: string;
+    lastEventSeq?: number;
     isFinal?: boolean;
 }
 
-/**
- * 消息内容指纹：正文长度 + 尾部片段 + parts 数量 + 最后一部分的进度 + isFinal。
- * 只有指纹变化才需要落库，避免流式分片时对同一条消息反复写库。
- */
+const stableSerialize = (value: unknown, seen = new WeakSet<object>()): string => {
+    if (value === undefined) return 'undefined';
+    if (typeof value === 'number' && !Number.isFinite(value)) return String(value);
+    if (value === null || typeof value !== 'object') return JSON.stringify(value);
+    if (seen.has(value)) return '"[Circular]"';
+    seen.add(value);
+    if (Array.isArray(value)) return `[${value.map(item => stableSerialize(item, seen)).join(',')}]`;
+    return `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${stableSerialize((value as Record<string, unknown>)[key], seen)}`).join(',')}}`;
+};
+
+/** 64-bit FNV-1a over every persisted field, including early parts and metadata. */
 export const messagePersistSignature = (message: PersistableChatMessage): string => {
-    const parts = Array.isArray(message.parts) ? message.parts : [];
-    const lastPart = parts.length > 0 ? parts[parts.length - 1] : null;
-    const content = typeof message.content === 'string' ? message.content : '';
-    return [
-        message.role,
-        content.length,
-        content.slice(-32),
-        parts.length,
-        lastPart ? `${lastPart?.id ?? ''}:${String(lastPart?.content ?? '').length}` : '',
-        message.isFinal ? 1 : 0,
-    ].join('|');
+    const input = stableSerialize(message);
+    let high = 0x811c9dc5;
+    let low = 0x9dc5811c;
+    for (let index = 0; index < input.length; index++) {
+        const code = input.charCodeAt(index);
+        high = Math.imul(high ^ code, 0x01000193) >>> 0;
+        low = Math.imul(low ^ code, 0x01000193) >>> 0;
+    }
+    return `${high.toString(16).padStart(8, '0')}${low.toString(16).padStart(8, '0')}`;
 };
 
 export interface SelectMessagesToPersistOptions {
     workspaceRoot: string;
     workspaceKey: string;
-    /** 已落库指纹（原地更新） */
+    sessionId?: string;
+    /** 已提交指纹；本函数只比较，提交成功后才由 ChatPersistence 推进。 */
     signatures: Map<string, string>;
     /** 从 IndexedDB 恢复出来的消息，禁止回写（否则每次重启都会被二次清洗，内容逐次退化） */
     skipIds?: ReadonlySet<string>;
@@ -61,6 +72,8 @@ export interface SelectMessagesToPersistResult {
     rows: PersistableChatRow[];
     /** 本次是否有终态消息需要立即 flush */
     finalized: boolean;
+    /** 每行对应的待提交指纹 */
+    rowSignatures: Map<string, string>;
 }
 
 /**
@@ -73,6 +86,7 @@ export const selectMessagesToPersist = (
 ): SelectMessagesToPersistResult => {
     const { workspaceRoot, workspaceKey, signatures, skipIds } = options;
     const rows: PersistableChatRow[] = [];
+    const rowSignatures = new Map<string, string>();
     let finalized = false;
 
     for (const message of messages) {
@@ -81,11 +95,12 @@ export const selectMessagesToPersist = (
 
         const signature = messagePersistSignature(message);
         if (signatures.get(message.id) === signature) continue;
-        signatures.set(message.id, signature);
+        rowSignatures.set(message.id, signature);
         if (message.isFinal) finalized = true;
 
         rows.push({
             id: message.id,
+            sessionId: options.sessionId,
             workspaceRoot,
             workspaceKey,
             role: 'assistant',
@@ -94,6 +109,8 @@ export const selectMessagesToPersist = (
             parts: Array.isArray(message.parts) ? message.parts : [],
             timestamp: message.timestamp,
             traceId: message.traceId,
+            streamId: message.streamId,
+            lastEventSeq: message.lastEventSeq,
             isFinal: message.isFinal,
         });
     }
@@ -106,7 +123,7 @@ export const selectMessagesToPersist = (
         }
     }
 
-    return { rows, finalized };
+    return { rows, finalized, rowSignatures };
 };
 
 /**
@@ -127,5 +144,7 @@ export const buildFinalizedRow = (
     parts: Array.isArray(message.parts) ? message.parts : [],
     timestamp: message.timestamp,
     traceId: message.traceId,
+    streamId: message.streamId,
+    lastEventSeq: message.lastEventSeq,
     isFinal: true,
 });

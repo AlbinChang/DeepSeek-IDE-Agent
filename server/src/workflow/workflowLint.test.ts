@@ -19,11 +19,12 @@ const doc = (steps: unknown[], extra: Record<string, unknown> = {}) => ({
 
 const codes = (result: Awaited<ReturnType<typeof lintWorkflowDocument>>) =>
     result.diagnostics.map((item) => item.code);
+const agentOutput = { schema: { type: 'object', properties: { text: { type: 'string' } } } };
 
 describe('workflow lint (compile check)', () => {
     it('passes a well-formed workflow and keeps info out of diagnostics', async () => {
         const result = await lintWorkflowDocument(doc([
-            { plan: { call: 'agent', with: { prompt: 'Plan ${ .inputs.requirement }' } } },
+            { plan: { call: 'agent', with: { prompt: 'Plan ${ .inputs.requirement }' }, output: agentOutput } },
             { done: { set: { ok: true } } },
         ]));
         expect(result.ok).toBe(true);
@@ -44,7 +45,7 @@ describe('workflow lint (compile check)', () => {
     it('detects expression syntax errors in when and templates', async () => {
         const result = await lintWorkflowDocument(doc([
             { bad: { when: '${ .inputs.a == }', set: { x: 1 } } },
-            { worse: { call: 'agent', with: { prompt: 'x ${ .inputs.a + }' } } },
+            { worse: { call: 'agent', with: { prompt: 'x ${ .inputs.a + }' }, output: agentOutput } },
             { unclosed: { when: '${ .inputs.a', set: { x: 1 } } },
         ]));
         expect(result.ok).toBe(false);
@@ -87,12 +88,36 @@ describe('workflow lint (compile check)', () => {
         expect(result.ok).toBe(false);
     });
 
+    it('rejects multiple operation fields on the same step', async () => {
+        const result = await lintWorkflowDocument(doc([
+            { ambiguous: { call: 'agent', set: { silent: true }, with: { prompt: 'hi' }, output: agentOutput } },
+        ]));
+
+        expect(result.ok).toBe(false);
+        expect(codes(result)).toContain('step_multiple_operations');
+        expect(result.diagnostics.find((item) => item.code === 'step_multiple_operations')).toMatchObject({
+            severity: 'error',
+            path: '/do/0/ambiguous',
+        });
+    });
+
+    it('accepts with.path and run.workflow.path as subworkflow targets', async () => {
+        const result = await lintWorkflowDocument(doc([
+            { callChild: { call: 'workflow', with: { path: 'child.yaml' } } },
+            { runChild: { run: { workflow: { path: 'child.yaml' } } } },
+        ]), { deep: true, knownWorkflows: ['child.yaml'] });
+
+        expect(result.ok).toBe(true);
+        expect(codes(result)).not.toContain('with_missing_workflow');
+        expect(codes(result)).not.toContain('subworkflow_unknown');
+    });
+
     it('validates step kinds and required with-fields', async () => {
         const result = await lintWorkflowDocument(doc([
             { a: { call: 'bogus' } },
             { b: { run: { script: 'x.py' } } },
             { c: { when: true } },
-            { d: { call: 'agent', with: { prompt: '   ' } } },
+            { d: { call: 'agent', with: { prompt: '   ' }, output: agentOutput } },
             { e: { call: 'tool', with: {} } },
             { f: { call: 'shell', with: {} } },
             { g: { call: 'http', with: {} } },
@@ -125,6 +150,7 @@ describe('workflow lint (compile check)', () => {
                         prompt: 'hi',
                         tools: ['read_file', 'run_workflow', 'write_file', 'not_a_tool'],
                     },
+                    output: agentOutput,
                 },
             },
             {
@@ -138,10 +164,10 @@ describe('workflow lint (compile check)', () => {
         expect(byCode.some((entry) => entry.startsWith('tool_forbidden'))).toBe(true);
         expect(byCode.some((entry) => entry.startsWith('tool_unknown'))).toBe(true);
         expect(byCode.some((entry) => entry.startsWith('tool_readonly'))).toBe(true);
-        expect(result.ok).toBe(true); // 都是 warning，不阻止执行
+        expect(result.ok).toBe(false); // agent 非空 tools 是设计期错误
 
         const invalid = await lintWorkflowDocument(doc([
-            { agent: { call: 'agent', with: { prompt: 'hi', tools: 'read_file' } } },
+            { agent: { call: 'agent', with: { prompt: 'hi', tools: 'read_file' }, output: agentOutput } },
         ]));
         expect(codes(invalid)).toContain('tools_invalid');
         expect(invalid.ok).toBe(false);
@@ -153,6 +179,7 @@ describe('workflow lint (compile check)', () => {
                 agent: {
                     call: 'agent',
                     with: { prompt: 'hi', tools: ['read_file', 'file_write'] },
+                    output: agentOutput,
                 },
             },
             { step: { call: 'tool', with: { tool: 'kg_attr_list' } } },
@@ -161,7 +188,7 @@ describe('workflow lint (compile check)', () => {
         const byCode = result.diagnostics.map((item) => item.code);
         expect(byCode).toContain('tool_deprecated');
         expect(byCode).not.toContain('tool_unknown');
-        expect(result.ok).toBe(true);
+        expect(result.ok).toBe(false); // agent 非空 tools 会阻止执行
         const message = result.diagnostics
             .filter((item) => item.code === 'tool_deprecated')
             .map((item) => item.message)
@@ -207,6 +234,19 @@ describe('workflow lint (compile check)', () => {
         expect(result.ok).toBe(false);
     });
 
+    it('requires agent root-object output schema and rejects every non-empty tools declaration', async () => {
+        const result = await lintWorkflowDocument(doc([
+            { missing: { call: 'agent', with: { prompt: 'hi' } } },
+            { scalar: { call: 'agent', with: { prompt: 'hi', tools: [] }, output: { schema: { type: 'string' } } } },
+            { tools: { call: 'agent', with: { prompt: 'hi', tools: ['read_file'] }, output: agentOutput } },
+            { valid: { call: 'agent', with: { prompt: 'hi', tools: [] }, output: agentOutput } },
+        ]));
+        expect(codes(result)).toContain('agent_output_schema_required');
+        expect(codes(result)).toContain('agent_output_schema_root');
+        expect(codes(result)).toContain('agent_tools_forbidden');
+        expect(result.diagnostics.filter((item) => item.path.startsWith('/do/3/valid'))).toEqual([]);
+    });
+
     it('checks referenced .workflow assets in deep mode', async () => {
         const workflow = doc([
             {
@@ -230,7 +270,7 @@ describe('workflow lint (compile check)', () => {
     it('supports code filtering and issue limits', async () => {
         const result = await lintWorkflowDocument(doc([
             { a: { call: 'bogus' } },
-            { b: { call: 'agent', with: {} } },
+            { b: { call: 'agent', with: {}, output: agentOutput } },
         ]), { codes: ['with_missing_prompt'], maxIssues: 1 });
         expect(codes(result)).toEqual(['with_missing_prompt']);
     });

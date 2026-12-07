@@ -155,6 +155,15 @@ function collectSteps(
         const names = Object.keys(stepRecord);
         if (!names.length) return;
 
+        if (names.length > 1) {
+            state.diagnostics.push({
+                code: 'step_multiple_names',
+                severity: 'error',
+                path: stepPath,
+                message: `单个步骤只应包含一个命名条目，实际为 ${names.join(', ')}`,
+                hint: '把每个命名步骤拆成独立的数组项。',
+            });
+        }
         if (exited) {
             state.diagnostics.push({
                 code: 'step_after_exit',
@@ -496,10 +505,17 @@ function checkStepDefinition(entry: StepEntry, state: LintState): void {
         push('step_event_unsupported', 'error', entry.path,
             'emit/listen 事件步骤尚未实现',
             '改用 http / tool / shell 步骤。');
-    } else if (!OPERATION_KEYS.some((key) => definition[key] !== undefined)) {
-        push('step_no_operation', 'error', entry.path,
-            '步骤缺少可执行操作',
-            '至少声明 call / run / set / switch / for / try / fork / wait / raise 之一。');
+    } else {
+        const operations = OPERATION_KEYS.filter((key) => definition[key] !== undefined);
+        if (operations.length > 1) {
+            push('step_multiple_operations', 'error', entry.path,
+                `步骤包含多个操作字段：${operations.join(', ')}`,
+                '每个步骤只能声明一个操作；把多个操作拆成独立步骤。');
+        } else if (operations.length === 0) {
+            push('step_no_operation', 'error', entry.path,
+                '步骤缺少可执行操作',
+                '至少声明 call / run / set / switch / for / try / fork / wait / raise 之一。');
+        }
     }
 
     const kind = resolveKind(definition);
@@ -508,6 +524,22 @@ function checkStepDefinition(entry: StepEntry, state: LintState): void {
     if (kind === 'agent' && !nonEmptyString(withConfig.prompt ?? withConfig.instruction)) {
         push('with_missing_prompt', 'error', `${entry.path}/with/prompt`,
             'agent 步骤缺少 with.prompt', '补上 prompt 或 instruction。');
+    }
+    if (kind === 'agent') {
+        if (withConfig.tools !== undefined
+            && (!Array.isArray(withConfig.tools) || withConfig.tools.length > 0)) {
+            push('agent_tools_forbidden', 'error', `${entry.path}/with/tools`,
+                'call:agent 是无工具纯 LLM 节点，with.tools 只能省略或为 []。',
+                '需要工具时请拆成独立 call:tool 步骤。');
+        }
+        const schema = asRecord(definition.output)?.schema;
+        if (schema === undefined) {
+            push('agent_output_schema_required', 'error', `${entry.path}/output/schema`,
+                'call:agent 必须声明 output.schema。', '根 schema 必须显式设置 type: object。');
+        } else if (asRecord(schema)?.type !== 'object') {
+            push('agent_output_schema_root', 'error', `${entry.path}/output/schema/type`,
+                'call:agent 的 output.schema 根 type 必须是 object。', '数组或标量应放在根对象的属性中。');
+        }
     }
     if (kind === 'tool') {
         const rawToolName = withConfig.tool ?? withConfig.name;
@@ -551,7 +583,8 @@ function checkStepDefinition(entry: StepEntry, state: LintState): void {
     if (kind === 'workflow') {
         const target = withConfig.workflow ?? withConfig.name ?? withConfig.path
             ?? asRecord(runConfig.workflow)?.workflow
-            ?? asRecord(runConfig.workflow)?.name;
+            ?? asRecord(runConfig.workflow)?.name
+            ?? asRecord(runConfig.workflow)?.path;
         if (!nonEmptyString(target)) {
             push('with_missing_workflow', 'error', `${entry.path}/with/workflow`,
                 '子工作流步骤缺少目标 workflow', '用 with.workflow（名字或相对路径）指定。');

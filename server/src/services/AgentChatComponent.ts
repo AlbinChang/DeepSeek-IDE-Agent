@@ -11,6 +11,7 @@ import { requiresUserInputOrDecision } from "@/services/UserInputIntent.js";
 import type { ToolEvidence } from "@/services/CompletionClaimGuard.js";
 import { MessagePreparationService, foldPreviousReplyIntoUserIntent } from "@/services/MessagePreparationService.js";
 import { FileIO } from "@/utils/FileIO.js";
+import { resolveAgentStateRoot } from "@/utils/AgentSessionState.js";
 import { getBeijingLogTimePrefix } from "@/utils/TimeUtils.js";
 import { accumulateTokenUsage, type TokenUsage } from "@/utils/TokenUsage.js";
 import {
@@ -56,10 +57,10 @@ export class AgentChatComponent {
     public async clearSession(userId: string, workspaceRoot?: string): Promise<void> {
         const agentService = AgentService.getInstance();
         const root = workspaceRoot || agentService.getWorkspaceRoot(userId);
-        agentService.clearSessionHistory(userId, root);
+        await agentService.clearSessionHistory(userId, root);
         if (root) {
             console.log(`${getTS()} [AgentChat] Clearing session history for user: ${userId} in workspace: ${root}`);
-            void LLMRequestJournal.getInstance().discardPendingForUser(root, userId).catch((err) => {
+            await LLMRequestJournal.getInstance().discardPendingForUser(root, userId).catch((err) => {
                 console.error(`${getTS()} [AgentChat] Failed to discard pending recovery for user ${userId}:`, err);
             });
             await TodoService.clearAllTodos(root, userId).catch((err) => {
@@ -67,7 +68,7 @@ export class AgentChatComponent {
             });
             // 用户显式清空会话时才清除最近一次评估报告；await 保证清理完成后再返回，
             // 避免与新一次评估写盘产生竞态。
-            await FileIO.deletePath(".evaluate/evl_result.md", root, false).catch((err) => {
+            await FileIO.deletePath(".evaluate/evl_result.md", resolveAgentStateRoot(root, 'evaluation'), false).catch((err) => {
                 console.warn(`${getTS()} [AgentChat] Failed to clear evaluator report file for user ${userId}:`, err);
             });
             agentService.contextStore.updateContext(userId, { currentFile: null, selection: null }, root);
@@ -141,6 +142,14 @@ export class AgentChatComponent {
         } catch (browserErr) {
             console.warn(`${getTS()} [AgentChat] Failed to register Playwright MCP adapter:`, browserErr);
             // Playwright MCP 初始化失败不影响主流程
+        }
+
+        // 初始化 agent-desktop 桌面自动化适配器（无障碍树，无需截图）
+        try {
+            await agentService.registerDesktopMcpAdapter(userId, root);
+        } catch (desktopErr) {
+            console.warn(`${getTS()} [AgentChat] Failed to register agent-desktop MCP adapter:`, desktopErr);
+            // 桌面自动化初始化失败不影响主流程
         }
 
         // 预热 OfficeCLI 二进制：命中 Office 任务时后台下载（约 33MB），
@@ -217,6 +226,16 @@ export class AgentChatComponent {
                 return;
             }
 
+            if (!resumeRequest) {
+                // Persist the user turn before any model/tool work so an idle recycle or process
+                // failure can never lose the instruction that is currently being handled.
+                await agentService.updateSessionHistory(
+                    userId,
+                    [...storedHistory, lastUserMsgRecord],
+                    root,
+                );
+            }
+
             // 写入长期记忆机制 + 播种缺失的 memory 文件
             const { MemoryService } = await import('./MemoryService.js');
             // 后台对话计数器：新对话 +1；恢复同一对话沿用原编号（不重复计数）
@@ -228,7 +247,7 @@ export class AgentChatComponent {
             await MemoryService.ensureMemoryFiles(root);
 
             // 如果存在非终态任务，不清理历史，继续推进；仅在全部任务都为终态时才清理。
-            const todosAtStart = await TodoService.getTodos(root, userId).catch(() => [] as any[]);
+            const todosAtStart = await TodoService.getTodos(root, userId);
             const hasNonTerminalAtStart = todosAtStart.some(isNonTerminalTodo);
 
             if (!hasNonTerminalAtStart && !resumeRequest) {
@@ -263,7 +282,7 @@ export class AgentChatComponent {
 
                 const mainAgentFinalReply = recoveryContext?.mainAgentFinalReply;
                 if (typeof mainAgentFinalReply === "string" && mainAgentFinalReply) {
-                    agentService.updateSessionHistory(
+                    await agentService.updateSessionHistory(
                         userId,
                         [
                             ...optimizedMessages,
@@ -450,8 +469,29 @@ export class AgentChatComponent {
                 }
             }
 
+            let outerIterations = 0;
+            const maxOuterIterations = globalConfig.agent.maxOuterIterations;
             while(true)
             {
+                // 内层质量重试只约束单次语义响应；TODO 持续未终态或评估反复要求修复
+                // 会不断开启新内层循环，因此外层必须有独立硬预算，避免无休止消耗与重复改写。
+                if (outerIterations >= maxOuterIterations) {
+                    const content = mainAgentFinalReply
+                        || `本轮已达到 ${maxOuterIterations} 次外层执行上限，任务尚未确认完成，请检查剩余 TODO 或评估报告后继续。`;
+                    await markTraceCompleted();
+                    clearPromptCache();
+                    emit({
+                        type: 'notice',
+                        code: 'AGENT_OUTER_ITERATION_LIMIT',
+                        level: 'warning',
+                        content: `已停止自动迭代：达到 ${maxOuterIterations} 次外层执行上限，当前结果不能视为已核验完成。`,
+                        params: { maxOuterIterations, totalSteps },
+                    });
+                    emit({ type: 'done', content, usage: totalUsage });
+                    return;
+                }
+                outerIterations++;
+
                 // 执行 Agent 轮次引擎（AI 流式调用 → 工具执行 → 循环，直到无工具调用为止）
                 const initialResumeRequest = pendingResumeRequest;
                 pendingResumeRequest = undefined;
@@ -550,10 +590,10 @@ export class AgentChatComponent {
                 if (!mainAgentFinalReply.trim() && todos.length > 0) {
                     const completedCount = todos.filter((t: any) => String(t?.status).toLowerCase() === 'completed').length;
                     const fallbackReply = [
-                        `已完成全部任务规划（${completedCount}/${todos.length} 项达到终态）：`,
-                        ...todos.map((t: any, idx: number) => `${idx + 1}. [${t.status === 'completed' ? '已完成' : '失败'}] ${t.title || '未命名任务'}${t.description ? ` - ${t.description}` : ''}`),
+                        `任务状态汇总（${completedCount}/${todos.length} 项被标记为完成）：`,
+                        ...todos.map((t: any, idx: number) => `${idx + 1}. [${t.status === 'completed' ? '标记完成，结果待核验' : '失败'}] ${t.title || '未命名任务'}${t.description ? ` - ${t.description}` : ''}`),
                         '',
-                        '所有任务已执行完毕。'
+                        '以上仅为 TODO 状态，不代表业务目标已经执行或验证完成。'
                     ].join('\n');
                     mainAgentFinalReply = fallbackReply;
                     emit({ type: "text", content: fallbackReply });

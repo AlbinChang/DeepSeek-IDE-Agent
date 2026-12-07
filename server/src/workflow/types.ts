@@ -102,11 +102,13 @@ export interface WorkflowStepInfo {
     attempts: number;
     startedAt?: number;
     finishedAt?: number;
+    /** 求值并脱敏后的步骤输入（with/run/set），供后续步骤表达式与恢复重放使用 */
+    input?: unknown;
     /** 完整输出（受 maxStepOutputChars 截断），供后续步骤表达式使用 */
     output?: unknown;
     /** 面向 UI 的输出预览 */
     outputPreview?: string;
-    /** 持久化时输出被脱敏或截断，不能作为嵌套恢复的精确输入。 */
+    /** 持久化时输入或输出被脱敏或截断，不能作为嵌套恢复的精确数据。 */
     replayOutputUnavailable?: boolean;
     error?: string;
     /** 步骤失败但通过 continueOnError 显式容忍；run 可以继续。 */

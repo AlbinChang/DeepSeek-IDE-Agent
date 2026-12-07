@@ -167,6 +167,9 @@ export const config = {
         modelSubstitutionRetries: parsePositiveInt(process.env.AGENT_MODEL_SUBSTITUTION_RETRIES, 2, 0),
         // 模型输出异常（控制标记泄漏等）时丢弃本次响应并重试的次数（0 = 不重试，直接失败）
         modelCorruptionRetries: parsePositiveInt(process.env.AGENT_MODEL_CORRUPTION_RETRIES, 3, 0),
+        // 主 Agent 完整答复、TODO 推进和评估修复共同构成的外层循环硬上限。
+        // 内层工具轮与单次语义响应重试有独立预算，不能用它们替代这里的终止条件。
+        maxOuterIterations: parsePositiveInt(process.env.AGENT_MAX_OUTER_ITERATIONS, 16, 1),
     },
 
     // read_file 工具限制

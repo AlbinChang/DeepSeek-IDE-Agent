@@ -2,6 +2,7 @@ import * as fs from 'fs/promises';
 import * as path from 'path';
 import { config as globalConfig } from '@/config/index.js';
 import { formatBeijingIso, formatBeijingDateTime } from '@/utils/TimeUtils.js';
+import { resolveAgentStateRoot, readJsonState, writeJsonStateAtomic } from '@/utils/AgentSessionState.js';
 
 export interface UserInstructionRecord {
     timestamp: number;
@@ -110,23 +111,23 @@ export class MemoryService {
     private static readonly PREFERENCE_HALF_LIFE_MS = 30 * 24 * 60 * 60 * 1000;
 
     private static getMemoryFile(workspaceRoot: string) {
-        return path.join(workspaceRoot, '.memory', 'user_instructs.json');
+        return path.join(resolveAgentStateRoot(workspaceRoot, 'memory'), '.memory', 'user_instructs.json');
     }
 
     private static getReplyFile(workspaceRoot: string) {
-        return path.join(workspaceRoot, '.memory', 'user_instructs_reply.json');
+        return path.join(resolveAgentStateRoot(workspaceRoot, 'memory'), '.memory', 'user_instructs_reply.json');
     }
 
     private static getDialogCounterFile(workspaceRoot: string) {
-        return path.join(workspaceRoot, '.memory', 'dialog_counter.json');
+        return path.join(resolveAgentStateRoot(workspaceRoot, 'memory'), '.memory', 'dialog_counter.json');
     }
 
     private static getNeverMistakeFile(workspaceRoot: string) {
-        return path.join(workspaceRoot, '.memory', 'never_mistake_again.json');
+        return path.join(resolveAgentStateRoot(workspaceRoot, 'memory'), '.memory', 'never_mistake_again.json');
     }
 
     private static getUserPreferenceFile(workspaceRoot: string) {
-        return path.join(workspaceRoot, '.memory', 'user_preferences.json');
+        return path.join(resolveAgentStateRoot(workspaceRoot, 'memory'), '.memory', 'user_preferences.json');
     }
 
     private static normalizeRuleText(value: string): string {
@@ -134,10 +135,8 @@ export class MemoryService {
     }
 
     private static async ensureMemoryDir(workspaceRoot: string) {
-        const dir = path.join(workspaceRoot, '.memory');
-        try {
-            await fs.mkdir(dir, { recursive: true });
-        } catch (e) {}
+        const dir = path.join(resolveAgentStateRoot(workspaceRoot, 'memory'), '.memory');
+        await fs.mkdir(dir, { recursive: true });
     }
 
     /**
@@ -155,45 +154,34 @@ export class MemoryService {
         for (const filePath of arrayFiles) {
             try {
                 await fs.access(filePath);
-            } catch {
-                // 文件不存在，播种空数组
-                try {
-                    await fs.writeFile(filePath, '[]', 'utf8');
-                } catch (e) {
-                    // 权限不足或磁盘问题，静默跳过
-                }
+            } catch (error: any) {
+                if (error?.code !== 'ENOENT') throw error;
+                await writeJsonStateAtomic(filePath, []);
             }
         }
 
         const counterFile = this.getDialogCounterFile(workspaceRoot);
         try {
             await fs.access(counterFile);
-        } catch {
-            try {
-                await this.writeDialogCounter(workspaceRoot, 0);
-            } catch (e) {
-                // 权限不足或磁盘问题，静默跳过
-            }
+        } catch (error: any) {
+            if (error?.code !== 'ENOENT') throw error;
+            await this.writeDialogCounter(workspaceRoot, 0);
         }
     }
 
     // ─────────────────────────── 对话计数器 ───────────────────────────
 
     private static async readDialogCounter(workspaceRoot: string): Promise<number> {
-        try {
-            const raw = await fs.readFile(this.getDialogCounterFile(workspaceRoot), 'utf8');
-            const parsed = JSON.parse(raw);
-            const value = Number(parsed?.lastDialogIndex);
-            return Number.isInteger(value) && value > 0 ? value : 0;
-        } catch {
-            return 0;
-        }
+        const parsed = await readJsonState(this.getDialogCounterFile(workspaceRoot)) as any;
+        if (parsed === undefined) return 0;
+        const value = Number(parsed?.lastDialogIndex);
+        if (!Number.isInteger(value) || value < 0) throw new Error('Invalid memory dialog counter');
+        return value;
     }
 
     private static async writeDialogCounter(workspaceRoot: string, lastDialogIndex: number): Promise<void> {
         await this.ensureMemoryDir(workspaceRoot);
-        const payload = JSON.stringify({ lastDialogIndex }, null, 2);
-        await fs.writeFile(this.getDialogCounterFile(workspaceRoot), payload, 'utf8');
+        await writeJsonStateAtomic(this.getDialogCounterFile(workspaceRoot), { lastDialogIndex });
     }
 
     /**
@@ -225,23 +213,19 @@ export class MemoryService {
      */
     static async getInstructions(workspaceRoot: string): Promise<UserInstructionRecord[]> {
         const filePath = this.getMemoryFile(workspaceRoot);
-        try {
-            const content = await fs.readFile(filePath, 'utf8');
-            const parsed = JSON.parse(content);
-            if (!Array.isArray(parsed)) return [];
-            const records = parsed
-                .filter((item: any) => item && typeof item.instruction === 'string')
-                .slice(0, this.USER_INSTRUCTS_MAX)
-                .map((item: any) => ({
-                    timestamp: Number(item.timestamp) || 0,
-                    date: typeof item.date === 'string' ? item.date : '',
-                    instruction: item.instruction,
-                    dialogIndex: Number(item.dialogIndex),
-                } as UserInstructionRecord));
-            return this.normalizeDialogIndexes(records);
-        } catch {
-            return [];
-        }
+        const parsed = await readJsonState(filePath);
+        if (parsed === undefined) return [];
+        if (!Array.isArray(parsed)) throw new Error(`Invalid memory state file ${filePath}: expected an array`);
+        const records = parsed
+            .filter((item: any) => item && typeof item.instruction === 'string')
+            .slice(0, this.USER_INSTRUCTS_MAX)
+            .map((item: any) => ({
+                timestamp: Number(item.timestamp) || 0,
+                date: typeof item.date === 'string' ? item.date : '',
+                instruction: item.instruction,
+                dialogIndex: Number(item.dialogIndex),
+            } as UserInstructionRecord));
+        return this.normalizeDialogIndexes(records);
     }
 
     /**
@@ -291,7 +275,7 @@ export class MemoryService {
             records.length = maxStored;
         }
 
-        await fs.writeFile(filePath, JSON.stringify(records, null, 2), 'utf8');
+        await writeJsonStateAtomic(filePath, records);
 
         // 回复记忆与指令记忆一一对应：对话被淘汰后同步淘汰其全部回复
         await this.pruneMainAgentReplies(workspaceRoot, records);
@@ -460,32 +444,28 @@ export class MemoryService {
     }
 
     private static async readMainAgentReplyFile(workspaceRoot: string): Promise<MainAgentReplyRecord[]> {
-        try {
-            const content = await fs.readFile(this.getReplyFile(workspaceRoot), 'utf8');
-            const parsed = JSON.parse(content);
-            if (!Array.isArray(parsed)) return [];
-            const records = parsed
-                .filter((item: any) => item
-                    && typeof item.reply === 'string'
-                    && Number.isInteger(Number(item.dialogIndex))
-                    && Number.isInteger(Number(item.replyIndex)))
-                .map((item: any) => ({
-                    id: typeof item.id === 'string' && item.id ? item.id : `${Number(item.dialogIndex)}.${Number(item.replyIndex)}`,
-                    dialogIndex: Number(item.dialogIndex),
-                    replyIndex: Number(item.replyIndex),
-                    timestamp: Number(item.timestamp) || 0,
-                    beijingTime: typeof item.beijingTime === 'string' ? item.beijingTime : '',
-                    instruction: typeof item.instruction === 'string' ? item.instruction : '',
-                    reply: item.reply,
-                    replyChars: Number(item.replyChars) || item.reply.length,
-                    truncated: Boolean(item.truncated),
-                    steps: Number(item.steps) || 0,
-                } as MainAgentReplyRecord));
-            // 统一按「对话编号倒序、回复序号倒序」返回，避免文件被手工编辑后顺序不确定
-            return records.sort((a, b) => (b.dialogIndex - a.dialogIndex) || (b.replyIndex - a.replyIndex));
-        } catch {
-            return [];
-        }
+        const filePath = this.getReplyFile(workspaceRoot);
+        const parsed = await readJsonState(filePath);
+        if (parsed === undefined) return [];
+        if (!Array.isArray(parsed)) throw new Error(`Invalid memory state file ${filePath}: expected an array`);
+        const records = parsed
+            .filter((item: any) => item
+                && typeof item.reply === 'string'
+                && Number.isInteger(Number(item.dialogIndex))
+                && Number.isInteger(Number(item.replyIndex)))
+            .map((item: any) => ({
+                id: typeof item.id === 'string' && item.id ? item.id : `${Number(item.dialogIndex)}.${Number(item.replyIndex)}`,
+                dialogIndex: Number(item.dialogIndex),
+                replyIndex: Number(item.replyIndex),
+                timestamp: Number(item.timestamp) || 0,
+                beijingTime: typeof item.beijingTime === 'string' ? item.beijingTime : '',
+                instruction: typeof item.instruction === 'string' ? item.instruction : '',
+                reply: item.reply,
+                replyChars: Number(item.replyChars) || item.reply.length,
+                truncated: Boolean(item.truncated),
+                steps: Number(item.steps) || 0,
+            } as MainAgentReplyRecord));
+        return records.sort((a, b) => (b.dialogIndex - a.dialogIndex) || (b.replyIndex - a.replyIndex));
     }
 
     private static async writeMainAgentReplyFile(
@@ -493,7 +473,7 @@ export class MemoryService {
         records: MainAgentReplyRecord[],
     ): Promise<void> {
         await this.ensureMemoryDir(workspaceRoot);
-        await fs.writeFile(this.getReplyFile(workspaceRoot), JSON.stringify(records, null, 2), 'utf8');
+        await writeJsonStateAtomic(this.getReplyFile(workspaceRoot), records);
     }
 
     private static clip(value: string, maxChars: number): string {
@@ -507,25 +487,19 @@ export class MemoryService {
      */
     static async getNeverMistakeRules(workspaceRoot: string): Promise<NeverMistakeRecord[]> {
         const filePath = this.getNeverMistakeFile(workspaceRoot);
-        try {
-            const content = await fs.readFile(filePath, 'utf8');
-            const parsed = JSON.parse(content);
-            if (!Array.isArray(parsed)) return [];
-
-            const normalized = parsed
-                .filter((item: any) => item && typeof item.shouldNot === 'string' && typeof item.shouldDo === 'string')
-                .map((item: any) => ({
-                    id: typeof item.id === 'string' && item.id.trim() ? item.id : Math.random().toString(36).slice(2, 10),
-                    timestamp: Number(item.timestamp) || 0,
-                    date: typeof item.date === 'string' ? item.date : '',
-                    shouldNot: item.shouldNot,
-                    shouldDo: item.shouldDo
-                }));
-
-            return normalized.slice(0, this.NEVER_MISTAKE_MAX);
-        } catch {
-            return [];
-        }
+        const parsed = await readJsonState(filePath);
+        if (parsed === undefined) return [];
+        if (!Array.isArray(parsed)) throw new Error(`Invalid memory state file ${filePath}: expected an array`);
+        const normalized = parsed
+            .filter((item: any) => item && typeof item.shouldNot === 'string' && typeof item.shouldDo === 'string')
+            .map((item: any) => ({
+                id: typeof item.id === 'string' && item.id.trim() ? item.id : Math.random().toString(36).slice(2, 10),
+                timestamp: Number(item.timestamp) || 0,
+                date: typeof item.date === 'string' ? item.date : '',
+                shouldNot: item.shouldNot,
+                shouldDo: item.shouldDo
+            }));
+        return normalized.slice(0, this.NEVER_MISTAKE_MAX);
     }
 
     /**
@@ -583,7 +557,7 @@ export class MemoryService {
             merged.length = this.NEVER_MISTAKE_MAX;
         }
 
-        await fs.writeFile(filePath, JSON.stringify(merged, null, 2), 'utf8');
+        await writeJsonStateAtomic(filePath, merged);
         return merged;
     }
 
@@ -598,7 +572,7 @@ export class MemoryService {
         const idSet = new Set(idList);
         const updated = current.filter(rule => !idSet.has(rule.id));
 
-        await fs.writeFile(filePath, JSON.stringify(updated, null, 2), 'utf8');
+        await writeJsonStateAtomic(filePath, updated);
         return {
             status: 'success',
             deletedCount: current.length - updated.length,
@@ -624,25 +598,21 @@ export class MemoryService {
      */
     static async getUserPreferences(workspaceRoot: string): Promise<UserPreferenceRecord[]> {
         const filePath = this.getUserPreferenceFile(workspaceRoot);
-        try {
-            const content = await fs.readFile(filePath, 'utf8');
-            const parsed: any[] = JSON.parse(content);
-            if (!Array.isArray(parsed)) return [];
-            return parsed
-                .filter(r => r && r.id && r.type && r.content)
-                .map(r => ({
-                    id: String(r.id),
-                    timestamp: Number(r.timestamp) || 0,
-                    beijingTime: String(r.beijingTime || ''),
-                    type: String(r.type),
-                    content: String(r.content),
-                    source: r.source === 'inferred' ? 'inferred' : 'explicit',
-                } as UserPreferenceRecord))
-                .sort((a, b) => b.timestamp - a.timestamp)
-                .slice(0, this.USER_PREFERENCE_MAX);
-        } catch {
-            return [];
-        }
+        const parsed = await readJsonState(filePath);
+        if (parsed === undefined) return [];
+        if (!Array.isArray(parsed)) throw new Error(`Invalid memory state file ${filePath}: expected an array`);
+        return parsed
+            .filter(r => r && r.id && r.type && r.content)
+            .map(r => ({
+                id: String(r.id),
+                timestamp: Number(r.timestamp) || 0,
+                beijingTime: String(r.beijingTime || ''),
+                type: String(r.type),
+                content: String(r.content),
+                source: r.source === 'inferred' ? 'inferred' : 'explicit',
+            } as UserPreferenceRecord))
+            .sort((a, b) => b.timestamp - a.timestamp)
+            .slice(0, this.USER_PREFERENCE_MAX);
     }
 
     /**
@@ -730,7 +700,7 @@ export class MemoryService {
         }
 
         // 持久化（workList 已是纯 UserPreferenceRecord[]，直接存盘）
-        await fs.writeFile(filePath, JSON.stringify(workList, null, 2), 'utf8');
+        await writeJsonStateAtomic(filePath, workList);
 
         return {
             status,
@@ -752,7 +722,7 @@ export class MemoryService {
         const current = await this.getUserPreferences(workspaceRoot);
         const idSet = new Set(Array.isArray(ids) ? ids : [ids]);
         const updated = current.filter(r => !idSet.has(r.id));
-        await fs.writeFile(filePath, JSON.stringify(updated, null, 2), 'utf8');
+        await writeJsonStateAtomic(filePath, updated);
         return { status: 'success', deletedCount: current.length - updated.length, total: updated.length };
     }
 

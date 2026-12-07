@@ -75,6 +75,18 @@ export class KnowledgeGraphTools {
         return await this.service().merge(params || {}, context);
     }
 
+    async model(params: any, context?: any) {
+        return await this.service().model(params || {}, context);
+    }
+
+    async compile(params: any, context?: any) {
+        return await this.service().compile(params || {}, context);
+    }
+
+    async reason(params: any, context?: any) {
+        return await this.service().reason(params || {}, context);
+    }
+
     static getDefinitions() {
         const stringOrArray = (description: string) => ({
             description,
@@ -426,6 +438,55 @@ export class KnowledgeGraphTools {
                         confirm: { type: 'boolean', description: '必须为 true' },
                     },
                     required: ['source', 'target', 'confirm'],
+                },
+            },
+            {
+                name: 'kg_model',
+                description: '管理 ontology JSON 模型：put/get/list/delete；document≤2MB，覆盖或删除需 confirm:true。',
+                parameters: {
+                    type: 'object',
+                    properties: {
+                        action: { type: 'string', enum: ['put', 'get', 'list', 'delete'] },
+                        modelId: { type: 'string', description: '模型 ID；list 不需要' },
+                        document: { type: 'object', description: 'Ontology JSON 模型，最大 2MB' },
+                        confirm: { type: 'boolean', description: 'put 覆盖或 delete 时必须为 true' },
+                    },
+                    required: ['action'],
+                },
+            },
+            {
+                name: 'kg_compile',
+                description: '编译已保存的 ontology model，返回诊断、能力、hash 与 buildId；strict 将 warning 视为失败。',
+                parameters: {
+                    type: 'object',
+                    properties: {
+                        modelId: { type: 'string', description: 'kg_model 保存的模型 ID' },
+                        strict: { type: 'boolean', description: 'true 时任何 warning 都使 ok=false' },
+                    },
+                    required: ['modelId'],
+                },
+            },
+            {
+                name: 'kg_reason',
+                description: '对同 graph revision 的成功 build 物化/查询推理事实；支持缓存、预算、过滤与 maxRows 采样。',
+                parameters: {
+                    type: 'object',
+                    properties: {
+                        buildId: { type: 'string', description: 'kg_compile 返回且 ok=true 的 buildId' },
+                        maxRows: { type: 'integer', minimum: 1, maximum: 2000, description: 'types/triples 各自采样上限，默认 200' },
+                        nodeIds: stringOrArray('类型按 nodeId、关系按 src 或 dst 过滤'),
+                        types: stringOrArray('类型事实过滤'),
+                        srcIds: stringOrArray('关系起点过滤'),
+                        dstIds: stringOrArray('关系终点过滤'),
+                        edgeTypes: stringOrArray('关系类型过滤'),
+                        includeAsserted: { type: 'boolean', description: '包含原图事实，默认 true' },
+                        includeInferred: { type: 'boolean', description: '包含派生事实，默认 true' },
+                        maxIterations: { type: 'integer', minimum: 0, description: 'reasoner 最大迭代数' },
+                        maxTotalTypes: { type: 'integer', minimum: 0, description: 'reasoner 总类型事实预算' },
+                        maxTotalTriples: { type: 'integer', minimum: 0, description: 'reasoner 总关系事实预算' },
+                        maxElapsedMs: { type: 'integer', minimum: 0, description: 'reasoner 时间预算（毫秒）' },
+                    },
+                    required: ['buildId'],
                 },
             },
         ];

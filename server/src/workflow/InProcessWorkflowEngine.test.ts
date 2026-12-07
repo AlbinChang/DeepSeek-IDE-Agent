@@ -34,10 +34,10 @@ const workflowYaml = (options: { approval?: boolean; requireName?: boolean; name
     const steps = options.approval
         ? [
             '  - approve:\n      call: approval\n      with:\n        message: "确认继续？"',
-            '  - after:\n      call: agent\n      with:\n        prompt: "after ${ .inputs.name }"',
+            '  - after:\n      call: agent\n      output:\n        schema: { type: object }\n      with:\n        prompt: "after ${ .inputs.name }"',
         ]
         : [
-            '  - work:\n      call: agent\n      with:\n        prompt: "hello ${ .inputs.name }"',
+            '  - work:\n      call: agent\n      output:\n        schema: { type: object }\n      with:\n        prompt: "hello ${ .inputs.name }"',
             '  - finish:\n      set:\n        done: true',
         ];
     return [
@@ -149,6 +149,19 @@ describe('InProcessWorkflowEngine', () => {
         expect(provided.run?.inputs).toEqual({ name: 'Ada' });
     });
 
+    it('rejects inputs that violate document.input.schema', async () => {
+        const invalid = await engine.startRun({
+            userId,
+            root,
+            name: 'demo',
+            inputs: { name: 42 },
+        });
+
+        expect(invalid.ok).toBe(false);
+        expect(invalid.error).toContain('/name 应为 string');
+        expect(executor.calls).toHaveLength(0);
+    });
+
     it('pauses for approval and resumes from the next top-level step', async () => {
         await writeFile(path.join(root, '.workflow', 'approval.workflow.yaml'), workflowYaml({ approval: true, name: 'approval' }), 'utf8');
 
@@ -215,6 +228,8 @@ do:
       do:
         - before:
             call: agent
+            output:
+              schema: { type: object }
             with:
               prompt: "before \${ item }"
         - approve:
@@ -223,6 +238,8 @@ do:
               message: "Approve \${ item }"
         - after:
             call: agent
+            output:
+              schema: { type: object }
             with:
               prompt: "after \${ item }"
 `, 'utf8');
@@ -258,12 +275,16 @@ document:
 do:
   - before:
       call: agent
+      output:
+        schema: { type: object }
       with:
         prompt: child before
   - approve:
       call: approval
   - after:
       call: agent
+      output:
+        schema: { type: object }
       with:
         prompt: child after
 `, 'utf8');
@@ -277,6 +298,8 @@ do:
         name: child-approval
   - done:
       call: agent
+      output:
+        schema: { type: object }
       with:
         prompt: parent after
 `, 'utf8');
@@ -310,6 +333,8 @@ do:
           - do:
               - leftBefore:
                   call: agent
+                  output:
+                    schema: { type: object }
                   with:
                     prompt: left before
               - leftApprove:
@@ -319,11 +344,15 @@ do:
                     shared: updated
               - leftAfter:
                   call: agent
+                  output:
+                    schema: { type: object }
                   with:
                     prompt: left after
           - do:
               - rightBefore:
                   call: agent
+                  output:
+                    schema: { type: object }
                   with:
                     prompt: right before
               - rightApprove:
@@ -333,6 +362,8 @@ do:
                     right: done
   - finish:
       call: agent
+      output:
+        schema: { type: object }
       with:
         prompt: "\${ .context.shared } / \${ .context.right }"
 `, 'utf8');
@@ -458,12 +489,16 @@ do:
       try:
         - action:
             call: agent
+            output:
+              schema: { type: object }
             with:
               prompt: run once
       catch:
         do:
           - fallback:
               call: agent
+              output:
+                schema: { type: object }
               with:
                 prompt: should not run
 `, 'utf8');
@@ -548,11 +583,15 @@ document:
 do:
   - first:
       call: agent
+      output:
+        schema: { type: object }
       with: { prompt: first }
   - approve:
       call: approval
   - second:
       call: agent
+      output:
+        schema: { type: object }
       with: { prompt: second }
 `, 'utf8');
         executor.handler = async (kind, _definition, ctx) => {
@@ -597,6 +636,8 @@ do:
           do:
             - before:
                 call: agent
+                output:
+                  schema: { type: object }
                 with:
                   prompt: large
             - approve:
@@ -635,6 +676,8 @@ do:
       call: approval
   - after:
       call: agent
+      output:
+        schema: { type: object }
       with:
         prompt: "value \${ .inputs.token }"
 `, 'utf8');
@@ -692,6 +735,8 @@ do:
       call: approval
   - work:
       call: agent
+      output:
+        schema: { type: object }
       with:
         prompt: original
 `, 'utf8');
@@ -716,6 +761,8 @@ do:
       call: approval
   - work:
       call: agent
+      output:
+        schema: { type: object }
       with:
         prompt: changed
 `, 'utf8');

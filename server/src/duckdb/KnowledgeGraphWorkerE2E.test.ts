@@ -7,6 +7,8 @@ import { DuckDbProcessClient } from '@/duckdb/DuckDbProcessClient.js';
 import { KnowledgeGraphService } from '@/services/KnowledgeGraphService.js';
 
 let root: string;
+const ontologyIt = process.env.KG_ONTOLOGY_E2E === '1' ? it : it.skip;
+
 
 beforeAll(async () => {
     root = await fs.mkdtemp(path.join(os.tmpdir(), 'kg-worker-e2e-'));
@@ -73,5 +75,29 @@ describe('knowledge graph worker end-to-end (multi-type graph)', () => {
         await expect(service.upsert({
             nodes: [{ id: 'p9', type: 'person', props: { name: 'Z', code: '700000' } }],
         })).rejects.toThrow(/属性域/);
+    }, 120_000);
+
+    ontologyIt('runs model/compile/reason through the real worker protocol', async () => {
+        const service = new KnowledgeGraphService(root);
+        const iri = (name: string): string => `https://example.org/e2e/${name}`;
+        await service.model({
+            action: 'put', modelId: 'worker-ontology', confirm: true,
+            document: {
+                ontologyId: iri('ontology'), version: '1',
+                classes: [{ id: iri('Entity') }, { id: iri('Company'), subClassOf: [iri('Entity')] }],
+                properties: [],
+            },
+        });
+        await service.upsert({ nodes: [{ id: 'ontology-company', type: iri('Company') }] });
+        const compiled = await service.compile({ modelId: 'worker-ontology' });
+        expect(compiled.ok).toBe(true);
+        const reasoned = await service.reason({
+            buildId: compiled.buildId, nodeIds: ['ontology-company'], includeAsserted: false,
+        });
+        expect(reasoned.cacheHit).toBe(false);
+        expect(reasoned.types).toEqual(expect.arrayContaining([
+            expect.objectContaining({ nodeId: 'ontology-company', type: iri('Entity'), inferred: true }),
+        ]));
+        expect((await service.reason({ buildId: compiled.buildId })).cacheHit).toBe(true);
     }, 120_000);
 });

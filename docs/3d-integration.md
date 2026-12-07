@@ -198,7 +198,7 @@
 | `list_3d_assets` | manifest 查询，标记 missing | `kind` `tag` `query` `limit` |
 | `register_3d_asset` | 复制进 `.3d` 规范目录、哈希、去重（`-vNN`）、登记 | `path` `name` `copy` `tags` |
 
-只读的 `inspect_3d_asset` / `check_3d_asset` / `list_3d_assets` 已加入 workflow 只读工具默认集。
+Workflow 中用独立的 `call: tool` 节点执行 `inspect_3d_asset` / `check_3d_asset` / `list_3d_assets` 及创建、渲染工具；`call: agent` 不挂载工具，只根据这些节点的输出推理。
 
 ### 3.5.1 编译检查覆盖范围
 

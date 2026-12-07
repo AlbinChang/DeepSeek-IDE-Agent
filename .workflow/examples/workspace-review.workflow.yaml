@@ -4,7 +4,7 @@ document:
   name: workspace-review
   version: 1.0.0
   title: 只读工作区审查
-  summary: Agent 只读检查工作区结构，再由 evaluator 核验总结是否基于真实文件。
+  summary: 显式列出工作区文件，由纯 LLM Agent 总结结构，再由 evaluator 核验总结是否基于真实文件。
   input:
     schema:
       type: object
@@ -14,17 +14,29 @@ document:
           default: 项目整体结构
 
 do:
+  - listWorkspace:
+      call: tool
+      with:
+        tool: list_files
+        args:
+          path: .
+
   - inspect:
       call: agent
       with:
         prompt: |
-          请只读检查当前工作区，围绕「${ .inputs.focus }」输出一份简洁总结：
-          1. 主要目录及职责
-          2. 关键入口文件
-          3. 明显的结构问题或风险
-          不要修改任何文件，不要运行命令。
-        tools: [list_files, read_file]
-        maxTurns: 8
+          只根据以下真实文件列表，围绕「${ .inputs.focus }」分析工作区：
+          ${ .steps.listWorkspace.output | json }
+          输出主要目录及职责、关键入口文件、明显的结构问题或风险。
+          不要编造列表中不存在的文件，不调用工具。
+      output:
+        schema:
+          type: object
+          required: [summary, entryFiles, risks]
+          properties:
+            summary: { type: string }
+            entryFiles: { type: array, items: { type: string } }
+            risks: { type: array, items: { type: string } }
       timeout:
         after:
           minutes: 10

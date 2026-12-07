@@ -9,6 +9,10 @@
  * 模型永远拿不到连接对象或密码，只能通过 pg_* 工具 → IPC → 本类。
  */
 import { Client } from 'pg';
+import { promises as fs } from 'node:fs';
+import * as path from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { CsvStreamWriter, normalizeCsvExportFormat } from './csvExport.js';
 import {
     PG_ERROR_CODES,
     PgToolError,
@@ -143,6 +147,8 @@ export class PgWorkerCore {
                 return await this.connect(payload);
             case 'query':
                 return await this.query(payload);
+            case 'exportCsv':
+                return await this.exportCsv(payload);
             case 'inspect':
                 return await this.inspect(payload);
             case 'status':
@@ -248,7 +254,110 @@ export class PgWorkerCore {
         }
     }
 
+    public async exportCsv(payload: Record<string, unknown>): Promise<unknown> {
+        const { sql } = assertReadOnlySql(payload.sql);
+        const params = normalizeQueryParams(payload.params);
+        this.requireConnection();
+        const batchSize = clampInt(
+            payload.batchSize,
+            1,
+            PG_LIMITS.exportBatchSizeMax,
+            PG_LIMITS.exportBatchSizeDefault,
+        );
+        const maxRows = clampInt(
+            payload.maxRows,
+            1,
+            PG_LIMITS.exportRowsMax,
+            PG_LIMITS.exportRowsMax,
+        );
+        const timeoutMs = clampInt(
+            payload.timeoutMs,
+            1_000,
+            PG_LIMITS.statementTimeoutMaxMs,
+            PG_LIMITS.statementTimeoutDefaultMs,
+        );
+        const format = normalizeCsvExportFormat(payload);
+        const workspaceRoot = typeof payload.workspaceRoot === 'string' ? path.resolve(payload.workspaceRoot) : '';
+        const outputPath = typeof payload.outputPath === 'string' ? path.resolve(payload.outputPath) : '';
+        if (!workspaceRoot || !outputPath || !isPathInside(workspaceRoot, outputPath) || path.extname(outputPath).toLowerCase() !== '.csv') {
+            throw new PgToolError(PG_ERROR_CODES.invalidRequest, 'CSV 输出路径必须是工作区内的 .csv 文件。');
+        }
+        const [realRoot, realParent] = await Promise.all([
+            fs.realpath(workspaceRoot),
+            fs.realpath(path.dirname(outputPath)),
+        ]);
+        if (!isPathInside(realRoot, realParent)) {
+            throw new PgToolError(PG_ERROR_CODES.invalidRequest, 'CSV 输出目录不能通过符号链接跳出工作区。');
+        }
+
+        const exportId = typeof payload.exportId === 'string' && /^[A-Za-z0-9-]{8,64}$/.test(payload.exportId)
+            ? payload.exportId
+            : randomUUID();
+        const temporaryPath = `${outputPath}.tmp-${exportId}`;
+        const writer = new CsvStreamWriter(temporaryPath, format);
+        const cursorName = 'pg_agent_csv_export';
+        const quotedCursor = quoteIdentifier(cursorName);
+        const startedAt = Date.now();
+        let rowCount = 0;
+        let batches = 0;
+        let columns: string[] = [];
+        let rowLimitReached = false;
+
+        try {
+            await this.runInReadOnlyTransaction(timeoutMs, async (client) => {
+                await client.query({
+                    text: `DECLARE ${quotedCursor} NO SCROLL CURSOR FOR ${sql}`,
+                    values: params,
+                });
+                await writer.open();
+                while (rowCount < maxRows) {
+                    const fetchSize = Math.min(batchSize, maxRows - rowCount);
+                    const raw = await client.query({
+                        text: `FETCH FORWARD ${fetchSize} FROM ${quotedCursor}`,
+                        rowMode: 'array',
+                    });
+                    if (batches === 0) {
+                        const fields: PgFieldLike[] = Array.isArray(raw?.fields) ? raw.fields : [];
+                        columns = fields.map((field) => field.name);
+                        await writer.writeHeader(columns);
+                    }
+                    const rows = Array.isArray(raw?.rows) ? raw.rows as unknown[][] : [];
+                    await writer.writeRows(rows);
+                    rowCount += rows.length;
+                    batches += 1;
+                    if (rows.length < fetchSize) break;
+                }
+                rowLimitReached = rowCount >= maxRows;
+                await writer.close();
+            });
+            await publishCsvFile(temporaryPath, outputPath, payload.overwrite === true);
+            this.queryCount += 1;
+            this.lastUsedAt = Date.now();
+            return {
+                columns,
+                columnCount: columns.length,
+                rowCount,
+                bytes: writer.bytes,
+                batches,
+                batchSize,
+                rowLimitReached,
+                elapsedMs: Date.now() - startedAt,
+                readOnly: true,
+            };
+        } catch (error) {
+            await writer.dispose();
+            await fs.rm(temporaryPath, { force: true }).catch(() => undefined);
+            this.errorCount += 1;
+            this.lastUsedAt = Date.now();
+            if ((error as NodeJS.ErrnoException)?.code === 'EEXIST') {
+                throw new PgToolError(PG_ERROR_CODES.invalidRequest, '目标 CSV 已存在；如需覆盖请显式设置 overwrite=true。');
+            }
+            throw this.toPgError(error);
+        }
+    }
+
     public async inspect(payload: Record<string, unknown>): Promise<unknown> {
+
         const action = String(payload.action ?? 'tables').trim().toLowerCase();
         const connection = this.requireConnection();
         const schema = payload.schema === undefined || payload.schema === null
@@ -707,4 +816,50 @@ export class PgWorkerCore {
     private redact(text: string, connection?: PgConnectionConfig): string {
         return redactSecrets(text, [connection?.password ?? this.connection?.password]);
     }
+}
+
+function isPathInside(root: string, candidate: string): boolean {
+    const relative = path.relative(path.resolve(root), path.resolve(candidate));
+    return relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+}
+
+async function publishCsvFile(temporaryPath: string, outputPath: string, overwrite: boolean): Promise<void> {
+    if (overwrite) {
+        // Windows 不允许可靠地 rename 到已存在文件；先备份再发布，失败时恢复旧文件。
+        const backupPath = `${outputPath}.bak-${randomUUID()}`;
+        let backedUp = false;
+        try {
+            await renameWithRetry(outputPath, backupPath);
+            backedUp = true;
+        } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+        }
+        try {
+            await renameWithRetry(temporaryPath, outputPath);
+        } catch (error) {
+            if (backedUp) await renameWithRetry(backupPath, outputPath).catch(() => undefined);
+            throw error;
+        }
+        if (backedUp) await fs.rm(backupPath, { force: true }).catch(() => undefined);
+        return;
+    }
+    // 硬链接能原子创建目标且绝不覆盖；临时文件与目标位于同一目录/卷。
+    await fs.link(temporaryPath, outputPath);
+    await fs.rm(temporaryPath, { force: true }).catch(() => undefined);
+}
+
+async function renameWithRetry(source: string, target: string): Promise<void> {
+    let lastError: unknown;
+    for (let attempt = 0; attempt < 5; attempt++) {
+        try {
+            await fs.rename(source, target);
+            return;
+        } catch (error) {
+            lastError = error;
+            const code = (error as NodeJS.ErrnoException).code;
+            if (!['EPERM', 'EBUSY'].includes(String(code)) || attempt === 4) throw error;
+            await new Promise((resolve) => setTimeout(resolve, 25 * (attempt + 1)));
+        }
+    }
+    throw lastError;
 }

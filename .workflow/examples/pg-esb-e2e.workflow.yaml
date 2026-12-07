@@ -1,0 +1,106 @@
+document:
+  dsl: 1.0.0
+  namespace: bms-test
+  name: pg-esb-e2e
+  version: 1.0.0
+  title: SQL + LLM + ESB + 数据库核验 + CSV 证据端到端模板
+  summary: 从 PG 读取候选数据，由 LLM 生成受 Schema 约束的用例，逐条调用 ESB、核验数据库并流式导出证据。
+  input:
+    schema:
+      type: object
+      required: [connection, acctNo]
+      properties:
+        connection: { type: string, minLength: 1 }
+        acctNo: { type: string, minLength: 1 }
+        target: { type: string, default: cdbp-esb }
+        exportPath: { type: string, default: exports/bms-e2e-evidence.csv }
+
+do:
+  - loadCandidates:
+      call: tool
+      with:
+        tool: pg_query
+        args:
+          connection: ${ .inputs.connection }
+          sql: SELECT id, bill_no, expected_bill_tp FROM app.test_candidates WHERE acct_no = $1 AND enabled = true ORDER BY id
+          params: ["${ .inputs.acctNo }"]
+          resultFormat: json
+          maxRows: 1000
+
+  - planCases:
+      call: agent
+      with:
+        prompt: |-
+          只能使用下列数据库候选行生成测试用例，不得创造新 id/billNo。
+          列顺序为 id, bill_no, expected_bill_tp：
+          ${ .steps.loadCandidates.output.rows | json }
+          原样返回每行的 id/billNo，并把 expected_bill_tp 映射为 expectedBillTp。
+          只返回符合 output.schema 的严格 JSON 对象，不调用工具。
+      output:
+        schema:
+          type: object
+          required: [cases]
+          properties:
+            cases:
+              type: array
+              items:
+                type: object
+                required: [id, billNo, expectedBillTp]
+                properties:
+                  id: { type: integer }
+                  billNo: { type: string, minLength: 1 }
+                  expectedBillTp: { type: string, enum: [AC01, AC02] }
+
+  - runCases:
+      for:
+        each: testCase
+        at: caseIndex
+        in: ${ .steps.planCases.output.cases }
+      do:
+        - send:
+            call: tool
+            timeout: { after: 30s }
+            with:
+              tool: esb_tcp_send
+              args:
+                target: ${ .inputs.target }
+                outputFormat: json
+                request: |-
+                  <BOSFXIII><Head><MsgVerNo>3.0</MsgVerNo><SvcCd>1730001</SvcCd><ScnCd>18</ScnCd><CnsmrSysId>TPB.CSR</CnsmrSysId><CnsmrSrlNo>${ .run.id }-${ caseIndex }</CnsmrSrlNo><GlblSrlNo>${ .run.id }-${ caseIndex }</GlblSrlNo><TxnDt>20261204</TxnDt><TxnTm>104100</TxnTm><InttCnlCd>C01</InttCnlCd><CnlTxnCd>173000118</CnlTxnCd><CnsmrTxnCd>173000118</CnsmrTxnCd><UsrNo>330586</UsrNo><InstId>CN0015102</InstId></Head><Body><IttrInd>03</IttrInd><AcctNo>${ .inputs.acctNo }</AcctNo><BillNo>${ testCase.billNo }</BillNo><BegRcrdNo>1</BegRcrdNo><QryRcrdNo>10</QryRcrdNo></Body></BOSFXIII>
+                assertContains: ["<RetCd>000000</RetCd>"]
+                readTimeoutMs: 15000
+
+        - verifyDb:
+            call: tool
+            with:
+              tool: pg_query
+              args:
+                connection: ${ .inputs.connection }
+                sql: SELECT COUNT(*)::int AS matched FROM app.bill_result WHERE case_id = $1 AND bill_tp = $2
+                params: ["${ testCase.id }", "${ testCase.expectedBillTp }"]
+                resultFormat: json
+
+        - assertDb:
+            when: ${ .steps.verifyDb.output.rows[0][0] != 1 }
+            raise:
+              error:
+                message: "数据库核验失败：case ${ testCase.id }，预期 ${ testCase.expectedBillTp }"
+
+  - exportEvidence:
+      call: tool
+      with:
+        tool: pg_export_csv
+        args:
+          connection: ${ .inputs.connection }
+          sql: SELECT id, acct_no, bill_no, bill_tp, updated_at FROM app.bill_result WHERE acct_no = $1 ORDER BY id
+          params: ["${ .inputs.acctNo }"]
+          path: ${ .inputs.exportPath }
+          batchSize: 1000
+          exportTimeoutMs: 3600000
+          bom: true
+          overwrite: false
+
+  - summary:
+      set:
+        artifact: ${ .steps.exportEvidence.output.path }
+        exportedRows: ${ .steps.exportEvidence.output.rowCount }

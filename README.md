@@ -142,6 +142,7 @@ pnpm run electron:dev
 - **Markdown 预览**：打开 `.md` 文件后点击 `PREVIEW` 按钮实时渲染
 - **PDF/图片预览**：直接打开 `.pdf`、`.png`、`.jpg` 等文件即可预览
 - **3D 预览**：打开 `.glb`、`.gltf`、`.obj`、`.stl` 或 `.scene3d.json` 自动进入 3D 视口，支持轨道旋转、线框、网格、自动旋转、视角重置与 PNG 导出；场景带 `animation` 时提供时间轴播放/拖动/循环
+- **CSV/TSV 表格预览**：虚拟滚动访问大表，完整支持引号内换行；点击或键盘激活单元格可查看/复制完整长文本，不再受省略显示限制
 - **Diff 对比**：在 Git 面板中点击文件查看差异
 - **语法检查**：保存文件后自动检查语法（支持 TS/JS/Python/Java/JSON/YAML/HTML/CSS/XML/SVG/MD），`.svg` 额外做画布越界校验，`.scene3d.json` 额外做场景规范校验
 
@@ -191,8 +192,8 @@ pnpm run electron:dev
 | 📊 Office 文档 | `office_read` / `office_edit` / `office_render` / `office_validate` / `office_help`：docx / xlsx / pptx 的结构读取、原子批量编辑（失败回滚）、`{{key}}` 模板填充、内置 XLSX 公式引擎、PNG/HTML 渲染与 OpenXML 校验；文本工具（`read_file`/`write_file`）对 Office 容器格式主动拦截 |
 | 🔌 MCP 工具 | 用户自定义 MCP 服务器工具动态注入 |
 | 🧩 专项技能 | `read_skill` 按需加载内置技能（PPT 设计、Office 文档、SVG 图表、代码检视、JAR 包分析、文档写作、Markdown→PDF、联网检索、知识图谱、PostgreSQL 查询、ESB TCP 测试、3D 资产） |
-| 🕸️ 知识图谱 | `kg_*`：DuckDB 独立进程（NDJSON IPC），百万级实体/关系/属性建模、RDF 风格词表（domain/range）、语义唯一性（unique/identity）、`kg_lint` 编译式校验、`kg_merge` 实体归一、多跳属性推理、PageRank/社区分析；数据仅存于工作区 `.duckdb/` |
-| 🐘 PostgreSQL 只读查询 | `pg_*`：连接配置文档（`.pg/pg-connections.json`，支持 `${ENV}`/`passwordEnv`/`passwordFile`）→ 每连接一个 Worker 进程（NDJSON IPC）→ 会话级默认只读 + 每条查询 `BEGIN TRANSACTION READ ONLY` + `statement_timeout`；`pg_query` 仅接受单条只读 SQL（写/DDL/写 CTE/`FOR UPDATE`/副作用函数一律拒绝），`pg_inspect` 探查 schema/表/列/索引；密码不进入工具输出、日志或模型上下文 |
+| 🕸️ 知识图谱 | `kg_*`：DuckDB 独立进程（NDJSON IPC），百万级实体/关系/属性建模、RDF 风格词表（domain/range）、语义唯一性（unique/identity）、`kg_lint` 编译式校验、`kg_merge` 实体归一、多跳属性推理、PageRank/社区分析；`kg_model` → `kg_compile` → `kg_reason` 提供稳定 IR、OWL 子集联合物化、按 `buildId` 隔离的缓存及 `graph_revision` 过期保护；原始图与推理事实分离，数据仅存于工作区 `.duckdb/` |
+| 🐘 PostgreSQL 只读查询与导出 | `pg_*`：连接配置文档（`.pg/pg-connections.json`，支持 `${ENV}`/`passwordEnv`/`passwordFile`）→ 每连接一个 Worker 进程（NDJSON IPC）→ 会话级默认只读 + 每条查询 `BEGIN TRANSACTION READ ONLY` + `statement_timeout`；`pg_query` 仅接受单条只读 SQL，`resultFormat:"json"` 可直接供 Workflow 表达式/循环使用；`pg_export_csv` 用服务端游标分批 FETCH + 带背压文件流导出 CSV，原子落盘且默认不覆盖；密码不进入工具输出、日志或模型上下文 |
 | 🔌 企业 ESB TCP 测试 | `esb_tcp_*`：目标配置文档（`.esb-tcp/tcp-targets.json`：host/port/mode/protocol）→ **单 Worker 进程托管多个 TCP 会话**（NDJSON IPC），短连接一请求一连接、收包即关，长连接复用 socket 并自动重连重试；`esb_tcp_send` 按 `msglength`/`strhead`/`ishead`/`encoding` 自动组包解包（支持 UTF-8/GBK、`requestHex` 原始字节、`dryRun` 只组包、`includeHex` 原始字节），`esb_tcp_batch` 批量用例 + 断言 + 跳过统计，执行历史自动落 `.esb-tcp/history.jsonl`（北京时间、脱敏、可裁剪）；可被 workflow `call: tool` 编排（`outputFormat:"json"` 取数、断言失败即步骤失败、`continueOnError` 容忍预期失败） |
 
 > 工具命名统一为「动 + 宾」（verb-object）：`write_file`、`replace_in_file`、`insert_in_file`、`replace_all_in_file`、`kg_define_attr`、`kg_list_attrs`、`kg_delete_attr`。历史「宾 + 动」名字（`file_write`、`file_replace`、`file_insert`、`file_replace_all`、`kg_attr_define`、`kg_attr_list`、`kg_attr_delete`）作为别名仍可调用，`validate_workflow` 会对它们报 `tool_deprecated` 提示迁移。

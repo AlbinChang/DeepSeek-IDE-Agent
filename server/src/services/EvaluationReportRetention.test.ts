@@ -102,6 +102,6 @@ describe('评估报告保留机制', () => {
 
     it('清空会话 IPC 会等待清理完成后再返回成功', async () => {
         const handlers = await readSource('../../electron/src/main/ipc/agent-handlers.ts');
-        expect(handlers).toContain('await agentChatComponent.clearSession(');
+        expect(handlers).toContain('await manager.clearSession(params)');
     });
 });

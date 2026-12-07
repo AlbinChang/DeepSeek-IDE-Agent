@@ -1,0 +1,344 @@
+import { useEffect } from 'react';
+import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+const harness = vi.hoisted(() => {
+  const state = {
+    models: new Map<string, any>(),
+    contentListener: null as null | ((event: { isFlush: boolean }) => void),
+    editorMounts: 0,
+    diffMounts: 0,
+    editorOptions: [] as unknown[],
+    diffSetModel: vi.fn(),
+    diffOptions: [] as any[],
+    modifiedContentListener: null as null | ((event: { isFlush: boolean }) => void),
+    modifiedCommands: [] as Array<() => void>,
+    diagnosticsSchedule: vi.fn(),
+    diagnosticsCancel: vi.fn(),
+  };
+  return state;
+});
+
+vi.mock('@monaco-editor/react', () => ({
+  loader: { config: vi.fn() },
+  Editor: (props: any) => {
+    harness.editorOptions.push(props.options);
+    useEffect(() => {
+      harness.editorMounts++;
+      props.onMount(fakeEditor, monacoMock);
+    }, []);
+    return <div data-testid="monaco-editor" />;
+  },
+  DiffEditor: (props: any) => {
+    harness.diffOptions.push(props.options);
+    useEffect(() => {
+      harness.diffMounts++;
+      props.onMount({
+        setModel: harness.diffSetModel,
+        getModel: vi.fn(() => null),
+        getModifiedEditor: () => fakeDiffModifiedEditor,
+      }, monacoMock);
+    }, []);
+    return <div data-testid="monaco-diff-editor" />;
+  },
+}));
+
+vi.mock('@/providers/AgentContext', () => ({
+  useAgentContext: () => ({ workspaceRoot: '/workspace' }),
+}));
+vi.mock('@/hooks/useInlineCompletions', () => ({ useInlineCompletions: vi.fn() }));
+vi.mock('@/hooks/useEditorDiagnostics', () => ({
+  useEditorDiagnostics: () => ({
+    scheduleDiagnostics: harness.diagnosticsSchedule,
+    cancelFileDiagnostics: harness.diagnosticsCancel,
+  }),
+}));
+vi.mock('@/components/MarkdownPreview', () => ({ MarkdownPreview: () => null }));
+vi.mock('@/components/CsvTableView', () => ({ CsvTableView: () => null }));
+vi.mock('@/services/electron-bridge', () => ({
+  electronBridge: {
+    readFile: vi.fn(async () => ({ success: true, content: 'saved', encoding: 'utf8' })),
+    writeFile: vi.fn(async () => ({ success: true })),
+    gitDiff: vi.fn(async () => ({ original: { content: 'original' } })),
+    fileExists: vi.fn(async () => ({ success: true, exists: false })),
+  },
+}));
+
+function createUri(value: string) {
+  const url = new URL(value);
+  const path = decodeURIComponent(url.pathname);
+  return { scheme: url.protocol.replace(':', ''), path, fsPath: path.replace(/^\/+/, '') };
+}
+
+function createModel(content: string, uri: any) {
+  let value = content;
+  let version = 1;
+  return {
+    uri,
+    getValue: vi.fn(() => value),
+    setValue: vi.fn((next: string) => { value = next; version++; }),
+    getAlternativeVersionId: vi.fn(() => version),
+    setVersionForTest(next: number) { version = next; },
+    dispose: vi.fn(() => harness.models.delete(uri.toString())),
+  };
+}
+
+const monacoMock = {
+  editor: {
+    getModel: (uri: any) => harness.models.get(uri.toString()) ?? null,
+    getModels: () => [...harness.models.values()],
+    createModel: (content: string, _language: string, uri: any) => {
+      const model = createModel(content, uri);
+      harness.models.set(uri.toString(), model);
+      return model;
+    },
+  },
+  Uri: { parse: (value: string) => {
+    const uri = createUri(value);
+    return { ...uri, toString: () => value };
+  } },
+  languages: { registerLinkProvider: vi.fn(() => ({ dispose: vi.fn() })) },
+  KeyMod: { CtrlCmd: 1 },
+  KeyCode: { KeyS: 2, KeyF: 3 },
+  Range: class Range {},
+};
+
+vi.mock('monaco-editor', () => ({
+  editor: {
+    getModel: (uri: any) => harness.models.get(uri.toString()) ?? null,
+    getModels: () => [...harness.models.values()],
+    createModel: (content: string, _language: string, uri: any) => {
+      let value = content;
+      let version = 1;
+      const model = {
+        uri,
+        getValue: vi.fn(() => value),
+        setValue: vi.fn((next: string) => { value = next; version++; }),
+        getAlternativeVersionId: vi.fn(() => version),
+        setVersionForTest(next: number) { version = next; },
+        dispose: vi.fn(() => harness.models.delete(uri.toString())),
+      };
+      harness.models.set(uri.toString(), model);
+      return model;
+    },
+  },
+  Uri: { parse: (value: string) => {
+    const url = new URL(value);
+    const path = decodeURIComponent(url.pathname);
+    return {
+      scheme: url.protocol.replace(':', ''),
+      path,
+      fsPath: path.replace(/^\/+/, ''),
+      toString: () => value,
+    };
+  } },
+  languages: { registerLinkProvider: vi.fn(() => ({ dispose: vi.fn() })) },
+  KeyMod: { CtrlCmd: 1 },
+  KeyCode: { KeyS: 2, KeyF: 3 },
+  Range: class Range {},
+}));
+
+const fakeEditor = {
+  getModel: vi.fn(() => null),
+  setModel: vi.fn((model: any) => fakeEditor.getModel.mockReturnValue(model)),
+  getValue: vi.fn(() => ''),
+  addCommand: vi.fn(),
+  onDidChangeModelContent: vi.fn((listener: (event: { isFlush: boolean }) => void) => {
+    harness.contentListener = listener;
+  }),
+  onDidChangeCursorSelection: vi.fn(),
+  onDidFocusEditorText: vi.fn(),
+  saveViewState: vi.fn(() => null),
+  restoreViewState: vi.fn(),
+  focus: vi.fn(),
+  hasTextFocus: vi.fn(() => false),
+  getDomNode: vi.fn(() => document.createElement('div')),
+};
+
+const fakeDiffModifiedEditor = {
+  getModel: vi.fn(() => null as any),
+  getValue: vi.fn(() => ''),
+  addCommand: vi.fn((_key: number, command: () => void) => { harness.modifiedCommands.push(command); }),
+  onDidChangeModelContent: vi.fn((listener: (event: { isFlush: boolean }) => void) => {
+    harness.modifiedContentListener = listener;
+  }),
+  hasTextFocus: vi.fn(() => false),
+  focus: vi.fn(),
+};
+
+import { FileEditor } from './FileEditor';
+import { electronBridge } from '@/services/electron-bridge';
+
+describe('FileEditor performance regressions', () => {
+  afterEach(() => cleanup());
+  beforeEach(() => {
+    harness.models.clear();
+    harness.contentListener = null;
+    harness.editorMounts = 0;
+    harness.diffMounts = 0;
+    harness.editorOptions.length = 0;
+    harness.diffSetModel.mockClear();
+    harness.diffSetModel.mockImplementation((binding: any) => {
+      fakeDiffModifiedEditor.getModel.mockReturnValue(binding?.modified || null);
+    });
+    harness.diffOptions.length = 0;
+    harness.modifiedContentListener = null;
+    harness.modifiedCommands.length = 0;
+    harness.diagnosticsSchedule.mockClear();
+    harness.diagnosticsCancel.mockClear();
+    fakeEditor.getModel.mockReturnValue(null);
+    fakeDiffModifiedEditor.getModel.mockReturnValue(null);
+    vi.mocked(electronBridge.readFile).mockResolvedValue({ success: true, content: 'saved', encoding: 'utf8' } as any);
+    vi.mocked(electronBridge.writeFile).mockResolvedValue({ success: true } as any);
+    vi.mocked(electronBridge.gitDiff).mockResolvedValue({
+      scope: 'worktree', path: 'file.txt', original: { content: 'original', truncated: false },
+      modified: { content: 'saved', truncated: false }, binary: false, revision: 'r1',
+    });
+  });
+
+  it('普通输入不读取全文、不创建隐藏 DiffEditor，无关 render 复用 options', async () => {
+    render(<FileEditor activeFile="ordinary.txt" isLocked={false} />);
+
+    await waitFor(() => expect(harness.contentListener).not.toBeNull());
+    const model = await waitFor(() => {
+      const found = harness.models.get('file:///ordinary.txt');
+      expect(found).toBeDefined();
+      expect(found.getValue()).toBe('saved');
+      return found;
+    });
+    expect(harness.diffMounts).toBe(0);
+    const optionsBeforeEdit = harness.editorOptions.at(-1);
+    const readsBeforeEdit = model.getValue.mock.calls.length;
+
+    act(() => {
+      model.setVersionForTest(100);
+      harness.contentListener!({ isFlush: false });
+    });
+
+    expect(model.getValue).toHaveBeenCalledTimes(readsBeforeEdit);
+    expect(screen.getByTestId('editor-unsaved-indicator')).toBeInTheDocument();
+    expect(harness.editorOptions.at(-1)).toBe(optionsBeforeEdit);
+    expect(harness.diffMounts).toBe(0);
+  });
+
+  it('首次进入 diff 时挂载 DiffEditor 并绑定 original/modified 模型', async () => {
+    render(<FileEditor activeFile="first-diff.txt" isLocked={false} mode="diff" />);
+
+    await waitFor(() => expect(harness.diffMounts).toBe(1));
+    await waitFor(() => expect(harness.diffSetModel).toHaveBeenCalled());
+    const binding = harness.diffSetModel.mock.calls.at(-1)?.[0];
+    expect(binding.original.getValue()).toBe('original');
+    expect(binding.modified.getValue()).toBe('saved');
+    expect(screen.getByTestId('monaco-diff-editor')).toBeInTheDocument();
+  });
+
+  it('commit diff 传递 scope/hash/revision，使用只读副本且禁止保存', async () => {
+    vi.mocked(electronBridge.gitDiff).mockResolvedValue({
+      scope: 'commit', path: 'history.ts', original: { content: 'parent', truncated: false },
+      modified: { content: 'committed', truncated: false }, binary: false, revision: 'rev-7',
+    });
+    render(<FileEditor activeFile="history.ts" isLocked={false} mode="diff" diffScope="commit" commitHash="abc123def" />);
+    act(() => {
+      window.dispatchEvent(new CustomEvent('ui:git:revision', { detail: { revision: 'rev-7' } }));
+    });
+
+    await waitFor(() => expect(electronBridge.gitDiff).toHaveBeenLastCalledWith({
+      root: '/workspace', path: 'history.ts', scope: 'commit', commitHash: 'abc123def', revision: 'rev-7',
+    }));
+    await waitFor(() => expect(harness.diffSetModel.mock.calls.at(-1)?.[0].modified.getValue()).toBe('committed'));
+    const binding = harness.diffSetModel.mock.calls.at(-1)?.[0];
+    expect(binding.original.getValue()).toBe('parent');
+    expect(binding.modified.uri.scheme).toBe('git-modified');
+    expect(binding.modified).not.toBe(harness.models.get('file:///history.ts'));
+    expect(harness.diffOptions.at(-1).readOnly).toBe(true);
+    expect(screen.getByTestId('diff-editable-status')).toHaveTextContent('只读');
+    await waitFor(() => expect(harness.modifiedCommands.length).toBeGreaterThan(0));
+    await act(async () => { harness.modifiedCommands[0](); });
+    expect(electronBridge.writeFile).not.toHaveBeenCalled();
+  });
+
+  it.each(['worktree', 'untracked', 'conflict'] as const)('%s modified 绑定 mainModel，可编辑、撤销并保存', async (scope) => {
+    vi.mocked(electronBridge.gitDiff).mockResolvedValue({
+      scope, path: `${scope}.ts`, original: { content: scope === 'conflict' ? 'ours' : 'original', truncated: false },
+      modified: { content: 'disk-copy-must-not-win', truncated: false }, binary: false, revision: 'r1',
+    });
+    render(<FileEditor activeFile={`${scope}.ts`} isLocked={false} mode="diff" diffScope={scope} />);
+    await waitFor(() => expect(harness.modifiedCommands.length).toBeGreaterThan(0));
+    await waitFor(() => expect(harness.diffSetModel).toHaveBeenCalled());
+    const binding = harness.diffSetModel.mock.calls.at(-1)?.[0];
+    const mainModel = harness.models.get(`file:///${scope}.ts`);
+    expect(binding.modified).toBe(mainModel);
+    const savedVersion = mainModel.getAlternativeVersionId();
+    expect(binding.original.getValue()).toBe(scope === 'conflict' ? 'ours' : 'original');
+    expect(harness.diffOptions.at(-1).readOnly).toBe(false);
+
+    act(() => {
+      mainModel.setValue('manual resolution');
+      harness.modifiedContentListener!({ isFlush: false });
+    });
+    expect(screen.getByTestId('editor-unsaved-indicator')).toBeInTheDocument();
+
+    act(() => {
+      window.dispatchEvent(new CustomEvent('ui:git:revision', { detail: { revision: 'r2' } }));
+    });
+    await waitFor(() => expect(electronBridge.gitDiff).toHaveBeenCalledTimes(2));
+    expect(mainModel.getValue()).toBe('manual resolution');
+
+    act(() => {
+      mainModel.setVersionForTest(savedVersion);
+      harness.modifiedContentListener!({ isFlush: false });
+    });
+    expect(screen.queryByTestId('editor-unsaved-indicator')).not.toBeInTheDocument();
+    act(() => {
+      mainModel.setValue('resolved and saved');
+      harness.modifiedContentListener!({ isFlush: false });
+    });
+    await act(async () => { harness.modifiedCommands[0](); });
+    expect(electronBridge.writeFile).toHaveBeenCalledWith(expect.objectContaining({
+      filePath: `${scope}.ts`, content: 'resolved and saved',
+    }));
+    await waitFor(() => expect(electronBridge.gitDiff).toHaveBeenCalledTimes(3));
+  });
+
+  it.each([
+    { scope: 'staged' as const, binary: false, truncated: true },
+    { scope: 'worktree' as const, binary: true, truncated: false },
+  ])('binary/truncated/staged 规则禁止保存 ($scope)', async ({ scope, binary, truncated }) => {
+    vi.mocked(electronBridge.gitDiff).mockResolvedValue({
+      scope, path: `blocked-${scope}.ts`, original: { content: 'old', truncated },
+      modified: { content: 'snapshot', truncated }, binary, revision: 'r1',
+    });
+    render(<FileEditor activeFile={`blocked-${scope}.ts`} isLocked={false} mode="diff" diffScope={scope} />);
+    await waitFor(() => expect(harness.modifiedCommands.length).toBeGreaterThan(0));
+    await waitFor(() => expect(screen.getByTestId('diff-editable-status')).toHaveTextContent('禁止保存'));
+    await act(async () => { harness.modifiedCommands[0](); });
+    expect(electronBridge.writeFile).not.toHaveBeenCalled();
+    expect(harness.diffOptions.at(-1).readOnly).toBe(true);
+  });
+
+  it('旧文件/scope 请求不会覆盖新选择', async () => {
+    const pending = new Map<string, (result: any) => void>();
+    vi.mocked(electronBridge.gitDiff).mockImplementation(({ path }: any) => new Promise((resolve) => {
+      pending.set(path, resolve);
+    }));
+    const { rerender } = render(<FileEditor activeFile="old.ts" isLocked={false} mode="diff" diffScope="worktree" />);
+    await waitFor(() => expect(pending.has('old.ts')).toBe(true));
+    rerender(<FileEditor activeFile="new.ts" isLocked={false} mode="diff" diffScope="staged" />);
+    await waitFor(() => expect(pending.has('new.ts')).toBe(true));
+
+    await act(async () => {
+      pending.get('new.ts')!({
+        scope: 'staged', path: 'new.ts', original: { content: 'new-original', truncated: false },
+        modified: { content: 'new-snapshot', truncated: false }, binary: false, revision: 'r2',
+      });
+    });
+    await waitFor(() => expect(harness.diffSetModel.mock.calls.at(-1)?.[0].original.getValue()).toBe('new-original'));
+    await act(async () => {
+      pending.get('old.ts')!({
+        scope: 'worktree', path: 'old.ts', original: { content: 'stale-original', truncated: false },
+        modified: { content: 'stale', truncated: false }, binary: false, revision: 'r1',
+      });
+    });
+    expect(harness.diffSetModel.mock.calls.at(-1)?.[0].original.getValue()).toBe('new-original');
+  });
+});

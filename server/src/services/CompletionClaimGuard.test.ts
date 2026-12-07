@@ -158,12 +158,16 @@ describe('toToolEvidence', () => {
 describe('claim guard messages', () => {
     const issues = evaluateCompletionClaims('已修改 `a.ts`。', []);
 
-    it('tells the model to read back and how to phrase unfinished work', () => {
+    it('gives a short target-specific correction without replaying internal verification language', () => {
         const directive = buildClaimCorrectionDirective(issues);
 
-        expect(directive).toContain('read_file');
+        expect(directive.length).toBeLessThan(400);
+        expect(directive).toContain('读取一次');
         expect(directive).toContain('未完成');
+        expect(directive).toContain('未确认');
         expect(directive).toContain('a.ts');
+        expect(directive).toContain('无需重述整篇');
+        expect(directive).not.toMatch(/系统核验|凭证核验|执行凭证|重新输出完整|文件变更清单/);
     });
 
     it('marks unverified claims in the user-visible disclosure', () => {

@@ -6,6 +6,7 @@
  */
 import { promises as fs } from 'node:fs';
 import * as path from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { PgProcessClient } from './PgProcessClient.js';
 import {
     PG_ERROR_CODES,
@@ -218,7 +219,12 @@ export class PgSessionService {
             : `[pg_close_session] 会话 ${connection.id} 原本未打开。`;
     }
 
-    public async query(params: Record<string, unknown>, context?: ToolContextLike): Promise<string> {
+    public async query(params: Record<string, unknown>, context?: ToolContextLike): Promise<string | (PgQueryResult & { connection: string })> {
+        const resultFormat = params.resultFormat ?? 'text';
+        if (resultFormat !== 'text' && resultFormat !== 'json') {
+            throw new PgToolError(PG_ERROR_CODES.invalidRequest, 'resultFormat 只支持 text 或 json。');
+        }
+
         const sql = typeof params.sql === 'string' ? params.sql : '';
         if (!sql.trim()) {
             throw new PgToolError(PG_ERROR_CODES.invalidRequest, 'pg_query 需要 sql 参数。');
@@ -252,6 +258,10 @@ export class PgSessionService {
             throw this.enrichError(error, connection);
         }
 
+        if (resultFormat === 'json') {
+            return { ...result, connection: connection.id };
+        }
+
         const header = `[pg_query] ${connection.id} · ${result.rowCount} 行`
             + `${result.truncated ? '（已达到 maxRows 上限，结果被截断）' : ''}`
             + ` · ${result.elapsedMs}ms · 只读事务`;
@@ -271,7 +281,68 @@ export class PgSessionService {
         return await this.finalize('pg_query', text, result);
     }
 
+    public async exportCsv(params: Record<string, unknown>, context?: ToolContextLike): Promise<Record<string, unknown>> {
+        const sql = typeof params.sql === 'string' ? params.sql : '';
+        if (!sql.trim()) {
+            throw new PgToolError(PG_ERROR_CODES.invalidRequest, 'pg_export_csv 需要 sql 参数。');
+        }
+        const connection = await this.resolveConnection(params.connection);
+        const statementTimeoutMs = clampInt(
+            params.timeoutMs,
+            1_000,
+            PG_LIMITS.statementTimeoutMaxMs,
+            connection.statementTimeoutMs ?? PG_LIMITS.statementTimeoutDefaultMs,
+        );
+        const exportTimeoutMs = clampInt(
+            params.exportTimeoutMs,
+            1_000,
+            PG_LIMITS.exportTimeoutMaxMs,
+            PG_LIMITS.exportTimeoutDefaultMs,
+        );
+        const batchSize = clampInt(
+            params.batchSize,
+            1,
+            PG_LIMITS.exportBatchSizeMax,
+            PG_LIMITS.exportBatchSizeDefault,
+        );
+        const maxRows = clampInt(params.maxRows, 1, PG_LIMITS.exportRowsMax, PG_LIMITS.exportRowsMax);
+        const outputPath = await this.resolveCsvOutputPath(params.path, params.overwrite === true);
+        const exportId = randomUUID();
+
+        try {
+            const result = await this.client.run(this.root, connection, 'exportCsv', {
+                sql,
+                params: params.params,
+                outputPath,
+                exportId,
+                workspaceRoot: this.root,
+                batchSize,
+                maxRows,
+                timeoutMs: statementTimeoutMs,
+                delimiter: params.delimiter,
+                includeHeader: params.includeHeader,
+                bom: params.bom,
+                nullValue: params.nullValue,
+                quoteAll: params.quoteAll,
+                lineEnding: params.lineEnding,
+                overwrite: params.overwrite === true,
+            }, {
+                signal: context?.abortSignal,
+                timeoutMs: exportTimeoutMs,
+            }) as Record<string, unknown>;
+            return {
+                ...result,
+                connection: connection.id,
+                path: this.toWorkspaceRelative(outputPath),
+            };
+        } catch (error) {
+            await fs.rm(`${outputPath}.tmp-${exportId}`, { force: true, maxRetries: 3, retryDelay: 50 }).catch(() => undefined);
+            throw this.enrichError(error, connection);
+        }
+    }
+
     public async inspect(params: Record<string, unknown>, context?: ToolContextLike): Promise<string> {
+
         const action = String(params.action ?? 'tables').trim().toLowerCase();
         const connection = await this.resolveConnection(params.connection);
         const statementTimeoutMs = clampInt(
@@ -403,6 +474,44 @@ export class PgSessionService {
             `完整结果已写入：${this.toWorkspaceRelative(filePath)}`,
             '提示：用 pg_query 加 WHERE/LIMIT 精确取数，或配合 read_file 分段查看该 JSON。',
         ].join('\n');
+    }
+
+    private async resolveCsvOutputPath(reference: unknown, overwrite: boolean): Promise<string> {
+        const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+        const requested = typeof reference === 'string' && reference.trim()
+            ? reference.trim()
+            : `exports/pg-export-${stamp}-${randomUUID().slice(0, 8)}.csv`;
+        let outputPath: string;
+        try {
+            outputPath = PathUtils.resolveWritePath(requested, this.root);
+        } catch (error) {
+            throw new PgToolError(PG_ERROR_CODES.invalidRequest, (error as Error).message);
+        }
+        if (path.extname(outputPath).toLowerCase() !== '.csv') {
+            throw new PgToolError(PG_ERROR_CODES.invalidRequest, 'pg_export_csv 的 path 必须以 .csv 结尾。');
+        }
+        await fs.mkdir(path.dirname(outputPath), { recursive: true });
+        const [realRoot, realParent] = await Promise.all([
+            fs.realpath(this.root),
+            fs.realpath(path.dirname(outputPath)),
+        ]);
+        const relativeParent = path.relative(realRoot, realParent);
+        if (relativeParent === '..' || relativeParent.startsWith(`..${path.sep}`) || path.isAbsolute(relativeParent)) {
+            throw new PgToolError(PG_ERROR_CODES.invalidRequest, 'CSV 输出目录不能通过符号链接跳出工作区。');
+        }
+        try {
+            const stat = await fs.lstat(outputPath);
+            if (stat.isDirectory()) {
+                throw new PgToolError(PG_ERROR_CODES.invalidRequest, 'CSV 输出路径不能是目录。');
+            }
+            if (!overwrite) {
+                throw new PgToolError(PG_ERROR_CODES.invalidRequest, '目标 CSV 已存在；如需覆盖请显式设置 overwrite=true。');
+            }
+        } catch (error) {
+            if (error instanceof PgToolError) throw error;
+            if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+        }
+        return outputPath;
     }
 
     private toWorkspaceRelative(filePath: string): string {

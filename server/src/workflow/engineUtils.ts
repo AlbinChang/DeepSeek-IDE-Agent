@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 
 import { sanitizeForStore } from '@/workflow/WorkflowRunStore.js';
+import { validateJsonSchema } from '@/workflow/schema.js';
 import type {
     WorkflowCheckpoint,
     WorkflowDefinition,
@@ -103,6 +104,15 @@ export function prepareWorkflowInputs(
         } else if (input.required) {
             return { ok: false, error: `Missing required input: ${input.name}` };
         }
+    }
+
+    const schema = (definition.document as any)?.document?.input?.schema;
+    const issues = validateJsonSchema(inputs, schema);
+    if (issues.length > 0) {
+        return {
+            ok: false,
+            error: `Workflow inputs do not match document.input.schema: ${issues.map((issue) => `${issue.path} ${issue.message}`).join('; ')}`,
+        };
     }
     return { ok: true, inputs };
 }

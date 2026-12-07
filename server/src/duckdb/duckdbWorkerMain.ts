@@ -7,6 +7,7 @@
 import { createInterface } from 'node:readline';
 import {
     DUCKDB_ERROR_CODES,
+    DUCKDB_MAX_MESSAGE_BYTES,
     DUCKDB_PROTOCOL_VERSION,
     DuckDbToolError,
     isDuckDbClientMessage,
@@ -38,12 +39,16 @@ console.debug = console.log;
 console.warn = console.log;
 
 const core = new DuckDbWorkerCore({ log: sendLog });
-const inFlight = new Map<number, { timer: NodeJS.Timeout }>();
+const inFlight = new Map<number, { timer?: NodeJS.Timeout }>();
 let closing = false;
 
 async function handleLine(line: string): Promise<void> {
     const text = line.trim();
     if (!text) return;
+    if (Buffer.byteLength(line, 'utf8') > DUCKDB_MAX_MESSAGE_BYTES) {
+        sendLog('warn', `dropped IPC message exceeding ${DUCKDB_MAX_MESSAGE_BYTES} bytes`);
+        return;
+    }
 
     let parsed: unknown;
     try {
@@ -75,7 +80,8 @@ async function handleLine(line: string): Promise<void> {
         }, timeoutMs)
         : undefined;
     if (timer) timer.unref?.();
-    if (timer) inFlight.set(request.id, { timer });
+    // 即使未设置 timeout 也必须登记，否则 cancel 无法 interrupt 长查询。
+    inFlight.set(request.id, { timer });
 
     let response: DuckDbResponse;
     try {

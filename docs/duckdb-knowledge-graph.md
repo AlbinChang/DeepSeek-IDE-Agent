@@ -45,7 +45,9 @@ flowchart LR
 - **一个工作区一个 Worker 进程**：DuckDB 单文件单写者，串行执行所有请求。
 - **进程隔离**：原生 `duckdb.node` 只在 Worker 内加载，主进程不加载原生模块；Worker 崩溃不影响 IDE。
 - **内存隔离**：`memory_limit`（默认 2048MB）与 V8 堆上限（默认 2048MB）独立配置，超限溢写到 `.duckdb/tmp`。
-- **生命周期**：首次调用拉起；空闲 5 分钟回收（`DUCKDB_IDLE_TIMEOUT_MS`）；最多同时 3 个工作区实例（LRU 淘汰空闲）；60 秒内崩溃 5 次熔断并提示查 stderr。
+- **生命周期**：首次调用拉起；空闲 5 分钟回收（`DUCKDB_IDLE_TIMEOUT_MS`）；最多同时 3 个工作区实例（starting/running/stopping 均计入硬上限，优先 LRU 淘汰未 pinned 的空闲实例，全部忙碌时排队）；60 秒内崩溃 5 次熔断并提示查 stderr。
+- **有界队列**：同一工作区按 FIFO 串行执行；排队请求默认最多 100 条、最长等待 30 秒（包含全局 Worker 容量等待），可通过 `DUCKDB_MAX_QUEUE_SIZE` / `DUCKDB_QUEUE_TIMEOUT_MS` 调整。排队 abort 会立即移除；执行 timeout/abort 会回收 Worker，下一请求等待旧进程实际退出后再启动。
+- **停止 deadline**：停止先关闭 stdin，再升级为 kill；默认 5 秒内未观察到真实 exit 会返回明确错误，且继续占用 Worker slot，绝不在旧进程仍存活时启动替代进程。
 - **长任务保活（重要）**：任意工具调用、以及每次 workflow 运行（`WorkflowRunner.run`）执行期间都会持有保活租约，期间**不会被空闲回收**——所以 `run_workflow { wait:true, timeoutSeconds:2400 }` 中途不会出现 "idle timeout, stopping worker"。只有真正空闲（等模型、等用户）才回收；回收日志形如「空闲 5 分钟，回收 Worker（…）；下次 kg_* 调用会自动重启（冷启动约 1 秒）」，**不是错误**。
 - **回收不算崩溃**：空闲回收/主动关闭退出不进入崩溃计数，避免反复回收后误触发「暂停重启」熔断。
 - **诊断**：`kg_admin status` 末行显示空闲回收时长、是否处于长任务保活；`DuckDbProcessClient.describeIdlePolicy(root)` 可编程查询。
@@ -95,10 +97,15 @@ kg_attr_defs(scope, key, value_type, description,
 kg_node_props(node_id, key, val_text, val_num)                         -- 索引属性（可选）
 kg_edge_props(src, dst, type, key, val_text, val_num)                  -- 索引属性（可选）
 
--- 语义层（schema v3）
+-- 语义层（schema v4）
 kg_vocab_defs(kind, name, parent, domain_types JSON, range_types JSON,
               is_symmetric, is_transitive, description)                -- class / property 词表
 kg_identity(key_hash VARCHAR PRIMARY KEY, node_id, keys_json, updated_at)  -- 身份键（md5）
+kg_ontology_models(model_id PK, source_json, content_hash, created_at, updated_at)
+kg_ontology_builds(build_id PK, model_id, ontology_hash, compiled_json,
+                   diagnostics_json, graph_revision, status, stats_json, ...)
+kg_reason_types(build_id, node_id, type, is_inferred, rule_id)         -- 按 build 隔离
+kg_reason_triples(build_id, src, dst, type, is_inferred, rule_id)      -- 按 build 隔离
 ```
 
 索引：`kg_edges(src)`、`kg_edges(dst)`、`kg_edges(type)`、`kg_nodes(type)`、`kg_metrics(metric)`；
@@ -268,6 +275,9 @@ kg_query { sql: "SELECT p.val_text AS risk, count(*) c
 | `kg_vocab` | 类型词表（RDFS/OWL 子集） | `action`(`define`/`list`/`delete`), `kind`(`class`/`property`), `name`, `parent`, `domain`, `range`, `symmetric`, `transitive` |
 | `kg_lint` | 语义编译校验 | `strict`, `deep`, `maxIssues`(≤200), `sampleLimit`, `codes` |
 | `kg_merge` | 合并重复实体 | `source`, `target`, `keepProps`(`merge`/`target`/`source`), `confirm` |
+| `kg_model` | 管理 Ontology JSON 模型 | `action`(`put`/`get`/`list`/`delete`), `modelId`, `document`, `confirm` |
+| `kg_compile` | 编译为稳定 IR | `modelId`（必填）, `strict` |
+| `kg_reason` | 物化/筛选推理事实 | `buildId`（必填）, 过滤、`maxRows`、事实与资源预算 |
 
 > 命名规范：工具名统一「动 + 宾」。`kg_attr_define` / `kg_attr_list` / `kg_attr_delete` 是历史「宾 + 动」写法，已更名为 `kg_define_attr` / `kg_list_attrs` / `kg_delete_attr`；旧名仍被解析为别名（`validate_workflow` 会报 `tool_deprecated`）。
 
@@ -379,7 +389,113 @@ kg_merge { source:"p_dup", target:"p1", keepProps:"merge", confirm:true }
 - `kg_merge`：`keepProps` 默认 `merge`（target 覆盖同名 key）；源→目标自环会被丢弃并计入 `droppedSelfLoops`；目标已有的同键关系保留（冲突跳过）。合并后自动重建相关属性索引与身份键。
 - 写入侧强校验：`kg_upsert` 会拒绝违反 `domain/range`/属性域、`unique` 冲突、`identity` 冲突；`strictSchema:true` 还会拒绝未声明的节点/关系类型。
 
-### 4.7 导入
+### 4.7 本体模型、稳定 IR 与联合推理
+
+本体工具与 `kg_vocab`/`kg_lint` 是两套互补入口：前者保存可版本化的 Ontology JSON、编译并物化推理；后者继续负责原属性图的约束与体检，不改变旧语义。
+
+#### 模型管理：`kg_model`
+
+```text
+kg_model { action:"put", modelId:"org", document:{ ... } }                 # 新模型
+kg_model { action:"put", modelId:"org", document:{ ... }, confirm:true }   # 覆盖
+kg_model { action:"get", modelId:"org" }
+kg_model { action:"list" }
+kg_model { action:"delete", modelId:"org", confirm:true }
+```
+
+- `document` 必须是 JSON 对象且序列化后 ≤2MB；`put` 只保存源模型，不编译、不推理。覆盖已有模型或删除必须 `confirm:true`。
+- `list` 不需要 `modelId`，返回 `models/count`；`get` 返回源 `document/contentHash/createdAt/updatedAt`；`put` 返回 `modelId/contentHash/bytes/overwritten`。
+- `delete` 同时删除该模型的 builds 与对应物化事实，返回各项删除计数；原始节点和边不受影响。
+
+模型结构为 `{ ontologyId, version, classes, properties, options? }`。类支持 `id/label/description/subClassOf/equivalentTo`；对象属性支持 `id/kind:"object"/label/description/subPropertyOf/equivalentTo/domain/range/inverseOf/symmetric/transitive/chain`；`chain` 至少包含两个属性，按数组顺序推理。IRI 必须是绝对 IRI；`rdf:type`、`owl:sameAs` 为保留项，不能在 classes/properties 中重复声明。未声明引用默认产生 warning，`options.allowExternalTerms:true` 可显式允许外部项。
+
+#### 编译：`kg_compile`
+
+```text
+kg_compile { modelId:"org", strict:true }
+```
+
+- 编译器产出确定性的 `dumate-ontology-stable-ir-v1`：展开类/属性祖先、等价类/等价属性、domain/range、inverse、对称、传递与属性链规则。IR 和诊断持久化在 `kg_ontology_builds`；工具返回 `profile/capabilities/diagnostics`，不把完整 IR 大对象塞回上下文。
+- `diagnostics[]` 含 `code/severity/phase/path/termIri/message/hint`，阶段覆盖 `syntax/unsupported/references/semantics`；同时返回 `errorCount/warningCount`。
+- 默认只有 error 使 `ok:false`；`strict:true` 时 warning 也使 `ok:false`。失败也会留下 `status:"failed"` 的 build 和诊断，**其 buildId 不能用于 reason**；成功为 `status:"compiled"`。
+- `ontologyHash`（别名 `hash`）是规范化语义 IR 的 SHA-256：声明顺序和重复公理不影响 hash；`sourceHash` 是保存的源 JSON 哈希。每次 compile 都生成新的 `buildId`，即使 hash 相同。
+- `graphRevision` 固定编译时的原始图版本。修改模型后必须重新 compile；不要复用旧 build 代表新模型。
+
+#### 物化、过滤与缓存：`kg_reason`
+
+```text
+kg_reason {
+  buildId:"<compile 返回的 buildId>", nodeIds:["c1"], types:["https://example.org/Entity"],
+  srcIds:["c1"], dstIds:["c2"], edgeTypes:["https://example.org/related"],
+  includeAsserted:false, includeInferred:true, maxRows:200,
+  maxIterations:100, maxTotalTypes:5000000, maxTotalTriples:5000000, maxElapsedMs:60000
+}
+```
+
+- 首次调用对原始 `kg_nodes/kg_edges` 做联合半朴素不动点物化，成功后写入 `kg_reason_types/kg_reason_triples`，build 状态改为 `materialized`；输出表以 `build_id` 隔离。只有完整到达不动点才事务性发布。
+- 同一 build 再调用时 `cacheHit:true`，复用 stats 和物化事实，但仍按本次过滤参数查询；首次成功物化为 `cacheHit:false`。过滤不限制物化范围，只限制返回。
+- `nodeIds` 过滤类型事实的 `nodeId`，并过滤关系的 `src` 或 `dst`；`types`、`srcIds`、`dstIds`、`edgeTypes` 分别过滤对应字段。`includeAsserted/includeInferred` 默认都为 true，不能同时为 false。
+- `types/triples` 分别最多返回 `maxRows`（默认 200，上限 2000）；`filtered` 是过滤后的总数，`truncated` 标明各自是否截断。stats 同时提供 `base/derived/total` 及 `baseTypes/baseTriples/derivedTypes/derivedTriples/totalTypes/totalTriples/iterations/rounds/elapsedMs`。
+- 预算默认 `maxIterations=100`、`maxTotalTypes=5000000`、`maxTotalTriples=5000000`、`maxElapsedMs=60000`，允许非负安全整数。超限分别报 `ITERATION_LIMIT_EXCEEDED`、`TYPE_BUDGET_EXCEEDED`、`TRIPLE_BUDGET_EXCEEDED`、`ELAPSED_TIME_EXCEEDED`；取消报 `ABORTED`。
+- 只允许编译成功或已物化的 build，否则报 `BUILD_NOT_OK`；build 不存在报 `BUILD_NOT_FOUND`。原始图变更会推进 `graph_revision`，与 build 固定版本不一致时 reason 报 `STALE_BUILD`，必须重新 compile，不静默混用新旧事实。
+
+#### OWL 子集与隔离边界
+
+支持类/属性层级、类/属性等价、domain/range、逆属性、对称属性、传递属性、任意长度 ≥2 的属性链、内建 `owl:sameAs` 及可选外部项。**不支持**不相交性、类表达式（union/intersection/complement/oneOf/约束基数等）、否定/负属性断言，以及 datatype/annotation property；这些构造编译为 `UNSUPPORTED_CONSTRUCT`，不会静默忽略。该实现不是完整 OWL DL 推理器，不做开放世界一致性或可满足性判定。
+
+`owl:sameAs` 参与对称、传递以及类型/关系传播；自反在逻辑上成立，但 **`sameAs(x,x)` 不自反物化**，传播规则将缺失的自环视为恒等情形。图中的 sameAs 边使用完整 IRI `http://www.w3.org/2002/07/owl#sameAs`。
+
+**原始图隔离**：reason 只读 `kg_nodes/kg_edges`，派生事实写入独立表，不回写原始节点、边或旧 `kg_vocab` 词表；`includeAsserted:true` 只是在结果中包含原图快照。`kg_query` 查询原始表不会看到派生事实，查询物化表必须带 `build_id`；原始图变化不会就地修改旧物化结果，而是通过 `STALE_BUILD` 阻止继续消费。
+
+#### Workflow：model → compile → reason
+
+```yaml
+document:
+  name: kg-ontology-example
+do:
+  - model:
+      call: tool
+      with:
+        tool: kg_model
+        args:
+          action: put
+          modelId: org
+          confirm: true
+          document:
+            ontologyId: https://example.org/ontology
+            version: "1"
+            classes:
+              - { id: https://example.org/Entity }
+              - { id: https://example.org/Company, subClassOf: [https://example.org/Entity] }
+            properties: []
+  - compile:
+      call: tool
+      with:
+        tool: kg_compile
+        args:
+          modelId: "${ .steps.model.output.modelId }"
+          strict: true
+  - reason:
+      when: "${ .steps.compile.output.ok == true }"
+      call: tool
+      with:
+        tool: kg_reason
+        args:
+          buildId: "${ .steps.compile.output.buildId }"
+          nodeIds: [company-1]
+          includeAsserted: false
+          maxRows: 100
+  - summarize:
+      set:
+        buildId: "${ .steps.reason.output.buildId }"
+        derivedTypes: "${ .steps.reason.output.stats.derivedTypes }"
+        inferredTypes: "${ .steps.reason.output.types }"
+```
+
+编译结果是带 `ok:false` 的正常工具输出，不会自动抛错，因此 reason 必须像示例一样用 `when` 做门禁；模型参数 Schema 错误则由 ToolManager 直接使步骤失败，后续步骤不会执行。结构化表达式保留字符串、数值、数组和对象类型，不要拼接后再 JSON.parse。
+
+### 4.8 导入
+
 
 ```text
 kg_import { target: "nodes", path: "data/nodes.ndjson" }
@@ -419,7 +535,27 @@ kg_import { target: "nodes", path: "data/nodes.parquet", mode: "replace", confir
 
 ## 7. 百万级性能指南
 
-本机（Windows / Node 24 / DuckDB 2.0.1 / 4 threads / 4GB）实测：
+### 7.1 可复现本体联合推理基准
+
+运行 `KG_ONTOLOGY_BENCH=1 pnpm --filter deepseek-ide-agent-server exec vitest run src/duckdb/OntologyReasoner.benchmark.test.ts`。测试使用 DuckDB SQL `range` 直接生成数据，不在 JavaScript 中创建百万对象；规则组合包含多级类闭包、子属性、domain/range、inverse 和两段 property chain。
+
+2026-12-05 本机 Windows 实测两轮均通过精确事实分布、首末关系、事实唯一性、原始表 MD5 不变和重复物化幂等校验：
+
+| 指标 | 第 1 次 | 第 2 次 |
+| --- | ---: | ---: |
+| 个体 / 基础关系 | 1,000,000 / 2,000,000 | 1,000,000 / 2,000,000 |
+| 最终类型事实（基础 + 派生） | 10,000,000（1,000,000 + 9,000,000） | 10,000,000（1,000,000 + 9,000,000） |
+| 最终关系事实（基础 + 派生） | 7,000,000（2,000,000 + 5,000,000） | 7,000,000（2,000,000 + 5,000,000） |
+| 不动点迭代 | 2 | 2 |
+| 物化耗时 | 16.469s | 48.804s |
+| 单次物化调用 wall elapsed | 17.843s | 51.001s |
+| 进程 RSS | 3492.98 MiB | 2908.36 MiB |
+
+这些数字只代表上述规则组合和当前机器，不是所有百万级本体的固定 SLA。该场景未达到默认 500 万类型/关系预算，因此测试显式提高预算；第二次是直接重复物化，不是生产同 build 的缓存命中路径，其退化说明已有结果、系统缓存和资源争用会显著影响重算。长传递链或大 sameAs 分量会产生平方级闭包，预算超限应失败并保留旧结果，不能把部分闭包当作完整答案。
+
+### 7.2 既有属性图基准
+
+本机（Windows / Node 24 / DuckDB 2.0.1 / 4 threads / 4GB）历史实测：
 
 | 场景 | 数据量 | 耗时 |
 | --- | --- | --- |
@@ -462,7 +598,10 @@ kg_import { target: "nodes", path: "data/nodes.parquet", mode: "replace", confir
 | `DUCKDB_THREADS` | `min(4, CPU-1)` | DuckDB `threads` |
 | `DUCKDB_QUERY_TIMEOUT_MS` | 120000 | 单请求超时（上限 600000） |
 | `DUCKDB_IDLE_TIMEOUT_MS` | 300000 | 空闲回收（长任务/工具调用期间自动保活） |
-| `DUCKDB_MAX_WORKERS` | 3 | 同时存活的工作区 Worker 数 |
+| `DUCKDB_MAX_WORKERS` | 3 | starting/running/stopping Worker 硬上限；忙碌时排队 |
+| `DUCKDB_MAX_QUEUE_SIZE` | 100 | 每个工作区等待执行的请求上限（不含 running） |
+| `DUCKDB_QUEUE_TIMEOUT_MS` | 30000 | 同工作区排队及全局容量等待的总超时；执行超时仍由 `DUCKDB_QUERY_TIMEOUT_MS` 控制 |
+| `DUCKDB_STOP_TIMEOUT_MS` | 5000 | 停止等待真实 exit 的总 deadline；超时保留 slot 并返回错误 |
 | `DUCKDB_WORKER_HEAP_MB` | 2048 | Worker V8 堆上限 |
 | `DUCKDB_DISABLED` | — | `1` 时关闭知识图谱能力 |
 

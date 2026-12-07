@@ -15,6 +15,7 @@ export type PgOperation =
     | 'ping'
     | 'connect'
     | 'query'
+    | 'exportCsv'
     | 'inspect'
     | 'status'
     | 'close';

@@ -8,13 +8,22 @@ loader.config({ monaco });
 (window as any).monaco = monaco;
 
 import { Lock, FileCode, Eye, Code, ChevronRight, Search } from 'lucide-react';
+import { useEditorDiagnostics } from '@/hooks/useEditorDiagnostics';
 import { useInlineCompletions } from '@/hooks/useInlineCompletions';
 import { GATEWAY_EVENT } from '@/config';
 import { useAgentContext } from '@/providers/AgentContext';
 import { MarkdownPreview } from '@/components/MarkdownPreview';
 import { electronBridge } from '@/services/electron-bridge';
 import { isSameFilePath } from '@/utils/path';
+import { getMonacoModelFilePath, normalizeEditorCacheKey } from '@/utils/editorFileCache';
+
 import { resolveMarkdownLinkCandidates } from '@/utils/markdownLinks';
+import { CsvParseWorkerClient, StaleCsvParseError } from '@/utils/csvParserClient';
+import type { CsvPage } from '@/utils/csvParserClient';
+import { readContentAfterModelChange, isModelDirtyAtSavedVersion } from '@/utils/monacoContent';
+import { CsvTableView } from '@/components/CsvTableView';
+import type { GitDiffResult, GitDiffScope } from '@/types/git';
+
 
 // PDF 预览组件按需懒加载（避免为所有用户增加 ~200KB bundle）
 const PdfPreview = lazy(() => import('@/components/PdfPreview'));
@@ -39,8 +48,12 @@ const fileContentCache = new Map<string, string>();
  */
 const fileSavedContentCache = new Map<string, string>();
 
+/** Monaco alternative version at the last clean load/save point. */
+const fileSavedVersionCache = new Map<string, number>();
+
 /**
  * 文件编码缓存
+
  */
 const fileEncodingCache = new Map<string, string>();
 
@@ -51,6 +64,31 @@ const fileEncodingCache = new Map<string, string>();
 const fileViewModeCache = new Map<string, 'editor' | 'preview' | 'table' | 'pdf' | 'image' | 'diff' | '3d'>();
 
 const MODEL_3D_EXTENSIONS = new Set(['glb', 'gltf', 'obj', 'stl']);
+
+const DIFF_SCOPE_LABELS: Record<GitDiffScope, string> = {
+  worktree: '工作区',
+  staged: '已暂存',
+  untracked: '未跟踪',
+  conflict: '合并冲突',
+  commit: '历史提交',
+};
+
+const DIFF_EDITOR_OPTIONS: monaco.editor.IDiffEditorConstructionOptions = {
+  minimap: { enabled: false },
+  fontSize: 12,
+  scrollBeyondLastLine: false,
+  automaticLayout: true,
+  readOnly: true,
+  renderSideBySide: true,
+  // Monaco 0.52's hunk gutter can retain stale line ranges after a large deletion.
+  // The editor already provides line numbers and diff coloring; this menu is optional.
+  renderGutterMenu: false,
+  wordWrap: 'on',
+  wrappingStrategy: 'advanced',
+  wrappingIndent: 'same',
+  originalEditable: false,
+  padding: { top: 8, bottom: 8 },
+};
 
 function is3dFilePath(filePath: string): boolean {
   const lower = filePath.toLowerCase();
@@ -109,6 +147,8 @@ interface FileEditorProps {
   activeFile: string;
   isLocked: boolean;
   mode?: 'editor' | 'diff';
+  diffScope?: GitDiffScope;
+  commitHash?: string;
   onClose?: () => void;
 }
 
@@ -116,8 +156,15 @@ interface FileEditorProps {
  * 对应技术规范 3.1 & 26.0 节：前端文件编辑器组件
  * 封装 Monaco Editor，包含补全、Shadow Editor 与物理写入感知
  */
-export const FileEditor: React.FC<FileEditorProps> = ({ activeFile, isLocked, mode = 'editor' }) => {
+export const FileEditor: React.FC<FileEditorProps> = ({
+  activeFile,
+  isLocked,
+  mode = 'editor',
+  diffScope = 'worktree',
+  commitHash,
+}) => {
   const { workspaceRoot } = useAgentContext();
+  const { scheduleDiagnostics, cancelFileDiagnostics } = useEditorDiagnostics(workspaceRoot);
   const LOCKED_PROVIDER = 'deepseek';
   const LOCKED_MODEL = 'deepseek-reasoner';
   const editorRef = useRef<monaco.editor.IStandaloneCodeEditor | null>(null);
@@ -134,11 +181,13 @@ export const FileEditor: React.FC<FileEditorProps> = ({ activeFile, isLocked, mo
     const mainUri = getFixedUri(activeFile, 'file');
     const existingModel = monaco.editor.getModel(mainUri);
     if (existingModel) return existingModel.getValue();
-    return fileContentCache.get(activeFile) || '';
+    return fileContentCache.get(normalizeEditorCacheKey(activeFile, workspaceRoot)) || '';
+
   });
   const [savedContent, setSavedContent] = useState<string>(() => {
     if (!activeFile) return '';
-    return fileSavedContentCache.get(activeFile) || '';
+    return fileSavedContentCache.get(normalizeEditorCacheKey(activeFile, workspaceRoot)) || '';
+
   });
   const [fileEncoding, setFileEncoding] = useState<string>(() => {
     if (!activeFile) return 'utf8';
@@ -147,6 +196,12 @@ export const FileEditor: React.FC<FileEditorProps> = ({ activeFile, isLocked, mo
   const [isDirty, setIsDirty] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [originalContent, setOriginalContent] = useState<string>('');
+  const [readonlyDiffContent, setReadonlyDiffContent] = useState<string>('');
+  const [diffBinary, setDiffBinary] = useState(false);
+  const [diffTruncated, setDiffTruncated] = useState(false);
+  const [diffRefreshToken, setDiffRefreshToken] = useState(0);
+  const latestGitRevisionRef = useRef<string | undefined>(undefined);
+  const diffRequestSequenceRef = useRef(0);
   const [viewMode, setViewMode] = useState<'editor' | 'diff' | 'preview' | 'pdf' | 'image' | 'table' | '3d'>(() =>
     resolveTargetViewMode(activeFile, mode)
   );
@@ -167,8 +222,8 @@ export const FileEditor: React.FC<FileEditorProps> = ({ activeFile, isLocked, mo
     } else {
       const mainUri = getFixedUri(activeFile, 'file');
       const existingModel = monaco.editor.getModel(mainUri);
-      const cachedContent = existingModel ? existingModel.getValue() : fileContentCache.get(activeFile);
-      const cachedSaved = fileSavedContentCache.get(activeFile);
+      const cachedContent = existingModel ? existingModel.getValue() : fileContentCache.get(normalizeEditorCacheKey(activeFile, workspaceRoot));
+      const cachedSaved = fileSavedContentCache.get(normalizeEditorCacheKey(activeFile, workspaceRoot));
       const cachedEncoding = fileEncodingCache.get(activeFile) || 'utf8';
 
       if (cachedContent !== undefined) {
@@ -221,8 +276,45 @@ export const FileEditor: React.FC<FileEditorProps> = ({ activeFile, isLocked, mo
     return { jarPath, entryPath };
   }, [activeFile, isJarEntry]);
 
+  const isWorkspaceDiff = diffScope === 'worktree' || diffScope === 'untracked' || diffScope === 'conflict';
+  const isDiffReadOnly = !isWorkspaceDiff || isLocked || isJarEntry || diffBinary || diffTruncated;
+  const isDiffSaveBlocked = viewMode === 'diff' && isDiffReadOnly;
+
   // JAR 内部文件为只读（无法直接保存回归档）
   const isEffectivelyReadOnly = isLocked || isJarEntry;
+  const editorOptions = useMemo<monaco.editor.IStandaloneEditorConstructionOptions>(() => ({
+    minimap: { enabled: false },
+    fontSize: 12,
+    lineNumbers: 'on',
+    lineDecorationsWidth: 4,
+    lineNumbersMinChars: 3,
+    automaticLayout: true,
+    readOnly: isEffectivelyReadOnly,
+    renderLineHighlight: 'all',
+    inlineSuggest: { enabled: true, showToolbar: 'always' },
+    quickSuggestions: { other: true, comments: true, strings: true },
+    cursorSmoothCaretAnimation: 'on',
+    scrollBeyondLastLine: false,
+    wordWrap: 'on',
+    wrappingStrategy: 'advanced',
+    wrappingIndent: 'same',
+    padding: { top: 8, bottom: 8 },
+    find: {
+      addExtraSpaceOnTop: false,
+      autoFindInSelection: 'multiline',
+      seedSearchStringFromSelection: 'selection',
+    },
+    fixedOverflowWidgets: true,
+    glyphMargin: false,
+    folding: true,
+    links: true,
+  }), [isEffectivelyReadOnly]);
+  const diffEditorOptions = useMemo<monaco.editor.IDiffEditorConstructionOptions>(() => ({
+    ...DIFF_EDITOR_OPTIONS,
+    readOnly: isDiffReadOnly,
+    originalEditable: false,
+  }), [isDiffReadOnly]);
+
 
   // PDF 预览状态
   const [pdfBase64, setPdfBase64] = useState<string | null>(null);
@@ -235,15 +327,70 @@ export const FileEditor: React.FC<FileEditorProps> = ({ activeFile, isLocked, mo
   const [imageError, setImageError] = useState<string | null>(null);
   const [imageMimeType, setImageMimeType] = useState<string>('');
 
-  // ── CSV 解析 ──
-  const csvData = useMemo(() => {
-    if (!isCsv || !fileContent || fileContent.includes('[LOADING]') || fileContent.includes('[CRITICAL_ERROR]')) {
-      return null;
+  // ── CSV Worker 解析：仅保留最新文件/内容任务，避免旧结果覆盖新结果 ──
+  const csvParserRef = useRef<CsvParseWorkerClient | null>(null);
+  const csvSessionRef = useRef<number | null>(null);
+  const [csvData, setCsvData] = useState<CsvPage | null>(null);
+  const [csvLoading, setCsvLoading] = useState(false);
+  const [csvError, setCsvError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const canParse = viewMode === 'table' && isCsv && !!fileContent &&
+      !fileContent.includes('[LOADING]') && !fileContent.includes('[CRITICAL_ERROR]');
+    if (!canParse) {
+      csvSessionRef.current = null;
+      setCsvData(null);
+      setCsvLoading(false);
+      setCsvError(null);
+      return;
     }
-    return parseCsvContent(fileContent, activeFile.toLowerCase().endsWith('.tsv'));
-  }, [isCsv, fileContent, activeFile]);
+
+    let active = true;
+    const client = csvParserRef.current ?? new CsvParseWorkerClient();
+    csvParserRef.current = client;
+    csvSessionRef.current = null;
+    setCsvData(null);
+    setCsvLoading(true);
+    setCsvError(null);
+
+    void client.parse(fileContent, activeFile.toLowerCase().endsWith('.tsv'))
+      .then((result) => {
+        if (!active) return;
+        csvSessionRef.current = result?.sessionId ?? null;
+        setCsvData(result);
+        if (!result) setCsvError('文件中没有可显示的 CSV 记录');
+      })
+      .catch((error: unknown) => {
+        if (!active || error instanceof StaleCsvParseError) return;
+        csvSessionRef.current = null;
+        setCsvData(null);
+        setCsvError(error instanceof Error ? error.message : 'CSV 解析失败');
+      })
+      .finally(() => {
+        if (active) setCsvLoading(false);
+      });
+
+    return () => {
+      active = false;
+      csvSessionRef.current = null;
+      client.cancel();
+    };
+  }, [viewMode, isCsv, fileContent, activeFile]);
+
+  useEffect(() => () => {
+    csvParserRef.current?.dispose();
+    csvParserRef.current = null;
+  }, []);
+
+  const handleCsvPageChange = (rowOffset: number, columnOffset: number): Promise<CsvPage> => {
+    const client = csvParserRef.current;
+    const sessionId = csvSessionRef.current;
+    if (!client || sessionId === null) return Promise.reject(new StaleCsvParseError());
+    return client.getPage(sessionId, rowOffset, columnOffset);
+  };
 
   // 方案七：利用 Ref 维护原子性操作锁，强力干预 Monaco 内部异步 Canceled 链路
+
   const modelLockRef = useRef<boolean>(false);
   
   // 方案八：引入 AbortController，强制中止过期的网络请求，防止多路更新竞态
@@ -267,9 +414,8 @@ export const FileEditor: React.FC<FileEditorProps> = ({ activeFile, isLocked, mo
   const lastModeRef = useRef<'editor' | 'diff' | 'preview' | 'pdf' | 'image' | 'table' | '3d'>(mode);
 
   const getCurrentEditorContent = () => {
-    if (viewMode === 'editor' && editorRef.current) {
-      return editorRef.current.getValue();
-    }
+    const liveModel = monaco.editor.getModel(getFixedUri(activeFile, 'file'));
+    if (liveModel) return liveModel.getValue();
     if (viewMode === 'diff' && diffEditorRef.current?.getModifiedEditor) {
       return diffEditorRef.current.getModifiedEditor().getValue();
     }
@@ -290,13 +436,17 @@ export const FileEditor: React.FC<FileEditorProps> = ({ activeFile, isLocked, mo
 
   const handleSaveFile = async () => {
     const filePath = activeFile;
-    if (!filePath || isLocked || isJarEntry || viewMode === 'preview' || viewMode === 'pdf' || viewMode === 'image' || viewMode === 'table' || viewMode === '3d' || isPdf || isImage || isSaving) return;
+    if (!filePath || isLocked || isJarEntry || isDiffSaveBlocked || viewMode === 'preview' || viewMode === 'pdf' || viewMode === 'image' || viewMode === 'table' || viewMode === '3d' || isPdf || isImage || isSaving) return;
 
     const contentToSave = getCurrentEditorContent();
+    const modelAtSave = monaco.editor.getModel(getFixedUri(filePath, 'file'));
+    const versionAtSave = modelAtSave?.getAlternativeVersionId();
     if (contentToSave === savedContent) {
+      if (versionAtSave !== undefined) fileSavedVersionCache.set(normalizeEditorCacheKey(filePath, workspaceRoot), versionAtSave);
       setIsDirty(false);
       return;
     }
+
 
     const effectiveRoot = workspaceRoot || new URLSearchParams(window.location.search).get('root');
     if (!effectiveRoot) {
@@ -316,13 +466,18 @@ export const FileEditor: React.FC<FileEditorProps> = ({ activeFile, isLocked, mo
       if (!result.success) throw new Error(result.error || 'File write failed');
 
       if (!isMountedRef.current) return;
-      fileSavedContentCache.set(filePath, contentToSave);
-      fileContentCache.set(filePath, contentToSave);
+      fileSavedContentCache.set(normalizeEditorCacheKey(filePath, workspaceRoot), contentToSave);
+      if (versionAtSave !== undefined) fileSavedVersionCache.set(normalizeEditorCacheKey(filePath, workspaceRoot), versionAtSave);
+      // Do not write the save snapshot back into the cache/state: the user may
+      // have continued typing while the asynchronous file write was in flight.
       if (activeFileRef.current === filePath) {
         setSavedContent(contentToSave);
-        setFileContent(contentToSave);
-        setIsDirty(false);
+        setIsDirty(modelAtSave && versionAtSave !== undefined
+          ? isModelDirtyAtSavedVersion(modelAtSave.getAlternativeVersionId(), versionAtSave)
+          : getCurrentEditorContent() !== contentToSave);
+        if (viewMode === 'diff') setDiffRefreshToken((token) => token + 1);
       }
+
     } catch (err: any) {
       console.error('[Editor] Save failed:', err?.response?.data || err?.message || err);
     } finally {
@@ -367,7 +522,78 @@ export const FileEditor: React.FC<FileEditorProps> = ({ activeFile, isLocked, mo
     }
   }, [activeFile, mode, viewMode]);
 
+  // Git original/history snapshots are loaded independently from the editable main model.
+  // A sequence guard prevents an older scope/file response from replacing the current selection.
+  useEffect(() => {
+    if (!activeFile || viewMode !== 'diff') return;
+    const effectiveRoot = workspaceRoot || new URLSearchParams(window.location.search).get('root');
+    if (!effectiveRoot) return;
+    const sequence = ++diffRequestSequenceRef.current;
+    const requestedFile = activeFile;
+    setOriginalContent('');
+    setReadonlyDiffContent('');
+    setDiffBinary(false);
+    setDiffTruncated(false);
+    void electronBridge.gitDiff({
+      root: effectiveRoot,
+      path: requestedFile,
+      scope: diffScope,
+      ...(diffScope === 'commit' && commitHash ? { commitHash } : {}),
+      ...(latestGitRevisionRef.current ? { revision: latestGitRevisionRef.current } : {}),
+    }).then((result: GitDiffResult) => {
+      if (sequence !== diffRequestSequenceRef.current || activeFileRef.current !== requestedFile) return;
+      setOriginalContent(result.original?.content || '');
+      setReadonlyDiffContent(result.modified?.content || '');
+      setDiffBinary(Boolean(result.binary));
+      setDiffTruncated(Boolean(result.original?.truncated || result.modified?.truncated));
+    }).catch((error: unknown) => {
+      if (sequence !== diffRequestSequenceRef.current || activeFileRef.current !== requestedFile) return;
+      console.warn('[Editor] Git diff load failed:', error);
+      setOriginalContent('');
+      setReadonlyDiffContent('');
+    });
+    return () => {
+      if (sequence === diffRequestSequenceRef.current) diffRequestSequenceRef.current += 1;
+    };
+  }, [activeFile, viewMode, diffScope, commitHash, workspaceRoot, diffRefreshToken]);
+
+  useEffect(() => {
+    const handleRevision = (event: Event) => {
+      const detail = (event as CustomEvent).detail || {};
+      if (detail.path && activeFileRef.current && !isSameFilePath(detail.path, activeFileRef.current, workspaceRoot)) return;
+      if (typeof detail.revision === 'string') latestGitRevisionRef.current = detail.revision;
+      if (viewMode === 'diff') setDiffRefreshToken((token) => token + 1);
+    };
+    window.addEventListener('ui:git:revision', handleRevision);
+    return () => window.removeEventListener('ui:git:revision', handleRevision);
+  }, [viewMode, workspaceRoot]);
+
+  // Ordinary edits only invalidate the cache. Read the live model once when a
+  // full-text consumer becomes visible; useLayoutEffect prevents a stale preview frame.
+  useLayoutEffect(() => {
+    if (!activeFile || !['preview', 'table', '3d', 'diff'].includes(viewMode)) return;
+    const model = monaco.editor.getModel(getFixedUri(activeFile, 'file'));
+    if (!model) return;
+    const latestContent = model.getValue();
+    fileContentCache.set(normalizeEditorCacheKey(activeFile, workspaceRoot), latestContent);
+    setFileContent((current) => current === latestContent ? current : latestContent);
+  }, [activeFile, viewMode]);
+
+  useLayoutEffect(() => {
+    // @monaco-editor/react disposes the view when the conditional layer unmounts.
+    // Clear stale refs before passive file-loading effects run; TextModels stay alive.
+    if (viewMode !== 'editor' && editorRef.current) {
+      try {
+        const state = editorRef.current.saveViewState();
+        if (state && activeFileRef.current) editorViewStateCache.set(activeFileRef.current, state);
+      } catch { /* the view may already be disposed */ }
+      editorRef.current = null;
+    }
+    if (viewMode !== 'diff') diffEditorRef.current = null;
+  }, [viewMode]);
+
   const handleToggleMarkdownView = () => {
+
     const nextMode = viewMode === 'preview' ? 'editor' : 'preview';
     if (activeFile) {
       fileViewModeCache.set(activeFile, nextMode);
@@ -507,13 +733,17 @@ export const FileEditor: React.FC<FileEditorProps> = ({ activeFile, isLocked, mo
 
   const disposeModelsForPath = (targetPath: string) => {
     if (!targetPath) return;
+    // Alternative version ids are scoped to a model instance, not a file path.
+    fileSavedVersionCache.delete(normalizeEditorCacheKey(targetPath, workspaceRoot));
     monaco.editor.getModel(getFixedUri(targetPath, 'file'))?.dispose();
     monaco.editor.getModel(getFixedUri(targetPath, 'git-original'))?.dispose();
     monaco.editor.getModel(getFixedUri(targetPath, 'git-modified'))?.dispose();
   };
 
   const disposeAllEditorModels = () => {
+    fileSavedVersionCache.clear();
     for (const model of monaco.editor.getModels()) {
+
       try { model.dispose(); } catch (e) { /* silent skip */ }
     }
   };
@@ -547,7 +777,8 @@ export const FileEditor: React.FC<FileEditorProps> = ({ activeFile, isLocked, mo
     const previousFile = activeFileRef.current;
     if (previousFile && previousFile !== activeFile && editorRef.current) {
       const curModel = editorRef.current.getModel();
-      const curModelPath = curModel?.uri.scheme === 'file' ? curModel.uri.path.replace(/^\/+/, '') : previousFile;
+      const curModelPath = curModel?.uri.scheme === 'file' ? getMonacoModelFilePath(curModel.uri) : previousFile;
+
       const state = editorRef.current.saveViewState();
       if (state && curModelPath) {
         editorViewStateCache.set(curModelPath, state);
@@ -555,27 +786,25 @@ export const FileEditor: React.FC<FileEditorProps> = ({ activeFile, isLocked, mo
     }
     const mainUri = getFixedUri(activeFile, 'file');
     const existingModel = monaco.editor.getModel(mainUri);
-    const cachedContent = existingModel ? existingModel.getValue() : fileContentCache.get(activeFile);
+    const cachedContent = existingModel ? existingModel.getValue() : fileContentCache.get(normalizeEditorCacheKey(activeFile, workspaceRoot));
 
     // ── 内存缓存快速恢复（0ms 无感秒切）──
     // 当文件此前已打开过（Model 或 Cache 存在），直接复用内存状态，绝不设置 [LOADING] 占位符，
     // 避免重复从磁盘拉取导致的白屏/黑屏闪烁，同时完整保留未保存的编辑内容与光标/撤销栈。
     if (cachedContent !== undefined) {
-      const saved = fileSavedContentCache.get(activeFile) ?? cachedContent;
+      const saved = fileSavedContentCache.get(normalizeEditorCacheKey(activeFile, workspaceRoot));
       const encoding = fileEncodingCache.get(activeFile) || 'utf8';
-      setFileEncoding(encoding);
-      setSavedContent(saved);
-      setFileContent(cachedContent);
-      setIsDirty(cachedContent !== saved);
-
-      if (viewMode === 'diff') {
-        const effectiveRoot = workspaceRoot || new URLSearchParams(window.location.search).get('root');
-        if (effectiveRoot) {
-          electronBridge.gitDiff({ root: effectiveRoot, file: activeFile })
-            .then((gitResult: any) => setOriginalContent(gitResult?.content || ''))
-            .catch(() => setOriginalContent(''));
-        }
+      const isAtSavedContent = saved !== undefined && cachedContent === saved;
+      if (existingModel && isAtSavedContent && !fileSavedVersionCache.has(normalizeEditorCacheKey(activeFile, workspaceRoot))) {
+        fileSavedVersionCache.set(normalizeEditorCacheKey(activeFile, workspaceRoot), existingModel.getAlternativeVersionId());
       }
+      setFileEncoding(encoding);
+
+      setSavedContent(saved ?? '');
+      setFileContent(cachedContent);
+      setIsDirty(!isAtSavedContent);
+
+
       return;
     }
 
@@ -613,20 +842,24 @@ export const FileEditor: React.FC<FileEditorProps> = ({ activeFile, isLocked, mo
             console.log(`[Editor] JAR entry fetched for ${activeFile}, length: ${jarResult.content?.length || 0}`);
             const content = jarResult.content || '';
             const encoding = jarResult.encoding || 'utf8';
-            fileContentCache.set(activeFile, content);
-            fileSavedContentCache.set(activeFile, content);
+            fileContentCache.set(normalizeEditorCacheKey(activeFile, workspaceRoot), content);
+            fileSavedContentCache.set(normalizeEditorCacheKey(activeFile, workspaceRoot), content);
             fileEncodingCache.set(activeFile, encoding);
 
             // 精准同步/创建对应 activeFile 的 Model
             const targetUri = getFixedUri(activeFile, 'file');
             let model = monaco.editor.getModel(targetUri);
             if (!model) {
+              fileSavedVersionCache.delete(normalizeEditorCacheKey(activeFile, workspaceRoot));
               model = monaco.editor.createModel(content, languageId, targetUri);
             } else if (model.getValue() !== content) {
+
               model.setValue(content);
             }
+            fileSavedVersionCache.set(normalizeEditorCacheKey(activeFile, workspaceRoot), model.getAlternativeVersionId());
 
             if (activeFileRef.current === activeFile) {
+
               setFileEncoding(encoding);
               setSavedContent(content);
               setIsDirty(false);
@@ -657,18 +890,20 @@ export const FileEditor: React.FC<FileEditorProps> = ({ activeFile, isLocked, mo
           console.log(`[Editor] Content fetched (IPC) for ${activeFile}, length: ${result.content.length}`);
           const content = result.content;
           const encoding = result.encoding || 'utf8';
-          fileContentCache.set(activeFile, content);
-          fileSavedContentCache.set(activeFile, content);
+          fileContentCache.set(normalizeEditorCacheKey(activeFile, workspaceRoot), content);
+          fileSavedContentCache.set(normalizeEditorCacheKey(activeFile, workspaceRoot), content);
           fileEncodingCache.set(activeFile, encoding);
 
           // 精准同步/创建对应 activeFile 的 Model
           const targetUri = getFixedUri(activeFile, 'file');
           let model = monaco.editor.getModel(targetUri);
           if (!model) {
+            fileSavedVersionCache.delete(normalizeEditorCacheKey(activeFile, workspaceRoot));
             model = monaco.editor.createModel(content, languageId, targetUri);
           } else if (model.getValue() !== content) {
             model.setValue(content);
           }
+          fileSavedVersionCache.set(normalizeEditorCacheKey(activeFile, workspaceRoot), model.getAlternativeVersionId());
 
           if (activeFileRef.current === activeFile) {
             setFileEncoding(encoding);
@@ -680,19 +915,8 @@ export const FileEditor: React.FC<FileEditorProps> = ({ activeFile, isLocked, mo
             }
           }
 
-          // Diff 模式：通过 IPC 获取 Git 原始版本
-          if (viewMode === 'diff') {
-            try {
-              const gitResult = await electronBridge.gitDiff({
-                root: effectiveRoot,
-                file: activeFile,
-              });
-              setOriginalContent(gitResult?.content || '');
-            } catch {
-              console.warn('[Editor] Git diff failed (likely Untracked), rendering as whole-file addition.');
-              setOriginalContent('');
-            }
-          }
+          // Diff original/modified snapshots are loaded by the scoped Git effect above.
+
       } catch (err: any) {
           console.error('[Editor] Initial load failed:', err);
           if (activeFileRef.current !== activeFile) return;
@@ -724,15 +948,18 @@ export const FileEditor: React.FC<FileEditorProps> = ({ activeFile, isLocked, mo
       const closedPath = detail?.filePath;
       if (!closedPath) return;
       disposeModelsForPath(closedPath);
+      cancelFileDiagnostics(closedPath);
       editorViewStateCache.delete(closedPath);
-      fileContentCache.delete(closedPath);
-      fileSavedContentCache.delete(closedPath);
+      fileContentCache.delete(normalizeEditorCacheKey(closedPath, workspaceRoot));
+      fileSavedContentCache.delete(normalizeEditorCacheKey(closedPath, workspaceRoot));
+      fileSavedVersionCache.delete(normalizeEditorCacheKey(closedPath, workspaceRoot));
       fileEncodingCache.delete(closedPath);
+
       fileViewModeCache.delete(closedPath);
     };
     window.addEventListener('ui:file:close', handleFileClosed);
     return () => window.removeEventListener('ui:file:close', handleFileClosed);
-  }, []);
+  }, [cancelFileDiagnostics]);
 
   // 3. 语义热键与配置同步 (对齐 20.0 节)
   useEffect(() => {
@@ -808,7 +1035,7 @@ export const FileEditor: React.FC<FileEditorProps> = ({ activeFile, isLocked, mo
       modelLockRef.current = true;
 
       // 1. 获取或创建属于当前 targetFile 的 mainModel
-      const cachedContent = fileContentCache.get(targetFile);
+      const cachedContent = fileContentCache.get(normalizeEditorCacheKey(targetFile, workspaceRoot));
       const initialText = cachedContent !== undefined ? cachedContent : fileContent;
       let mainModel = monaco.editor.getModel(mainUri);
       if (!mainModel) {
@@ -825,11 +1052,20 @@ export const FileEditor: React.FC<FileEditorProps> = ({ activeFile, isLocked, mo
           originalModel.setValue(originalContent);
         }
 
-        const modContent = mainModel.getValue();
-        if (!modifiedModel) {
-          modifiedModel = monaco.editor.createModel(modContent, languageId, modifiedUri);
-        } else if (modifiedModel.getValue() !== modContent) {
-          modifiedModel.setValue(modContent);
+        if (isWorkspaceDiff) {
+          // Worktree/untracked/conflict edit the real file model, preserving undo and dirty state.
+          if (modifiedModel && modifiedModel !== mainModel) {
+            modifiedModel.dispose();
+          }
+          modifiedModel = mainModel;
+        } else {
+          // Staged/commit snapshots are immutable copies and never replace the workspace model.
+          const modContent = readonlyDiffContent;
+          if (!modifiedModel || modifiedModel === mainModel) {
+            modifiedModel = monaco.editor.createModel(modContent, languageId, modifiedUri);
+          } else if (modifiedModel.getValue() !== modContent) {
+            modifiedModel.setValue(modContent);
+          }
         }
       }
 
@@ -891,6 +1127,9 @@ export const FileEditor: React.FC<FileEditorProps> = ({ activeFile, isLocked, mo
             }
           }
           lastModeRef.current = viewMode;
+          if (mainModel && (viewMode === 'editor' || isWorkspaceDiff)) {
+            scheduleDiagnostics(mainModel, targetFile);
+          }
         } catch (err: any) {
           // 彻底对冲 Canceled 报错，这是常规的 Monaco 任务取消信号
           const isCancel = err?.message?.includes('Canceled') || err?.name === 'Canceled';
@@ -912,7 +1151,7 @@ export const FileEditor: React.FC<FileEditorProps> = ({ activeFile, isLocked, mo
         modelLockRef.current = false;
       }
     };
-  }, [activeFile, viewMode, originalContent, editorReady, languageId, editorInstanceKey]);
+  }, [activeFile, viewMode, originalContent, readonlyDiffContent, diffScope, editorReady, languageId, editorInstanceKey, scheduleDiagnostics]);
 
   // 1. 内容初始化与同步 (对齐 4.1 节已写入物理感知的原则)
   useEffect(() => {
@@ -958,7 +1197,9 @@ export const FileEditor: React.FC<FileEditorProps> = ({ activeFile, isLocked, mo
               if (isSameFilePath(key, targetPath, effectiveRoot)) {
                 fileContentCache.delete(key);
                 fileSavedContentCache.delete(key);
+                fileSavedVersionCache.delete(key);
                 fileEncodingCache.delete(key);
+
                 editorViewStateCache.delete(key);
               }
             }
@@ -966,7 +1207,7 @@ export const FileEditor: React.FC<FileEditorProps> = ({ activeFile, isLocked, mo
             const allModels = monaco.editor.getModels();
             for (const model of allModels) {
               if (model.uri.scheme === 'file') {
-                const modelPath = model.uri.path.replace(/^\/+/, '');
+                const modelPath = getMonacoModelFilePath(model.uri);
                 if (isSameFilePath(modelPath, targetPath, effectiveRoot)) {
                   model.setValue(`/** [DELETED_FILE] ${targetPath} */`);
                 }
@@ -994,18 +1235,18 @@ export const FileEditor: React.FC<FileEditorProps> = ({ activeFile, isLocked, mo
           }
         }
         if (detail.path) {
-          fileContentCache.set(detail.path, newContent);
-          fileSavedContentCache.set(detail.path, newContent);
+          fileContentCache.set(normalizeEditorCacheKey(detail.path, effectiveRoot), newContent);
+          fileSavedContentCache.set(normalizeEditorCacheKey(detail.path, effectiveRoot), newContent);
           fileEncodingCache.set(detail.path, encoding);
         }
         if (detail.absolutePath) {
-          fileContentCache.set(detail.absolutePath, newContent);
-          fileSavedContentCache.set(detail.absolutePath, newContent);
+          fileContentCache.set(normalizeEditorCacheKey(detail.absolutePath, effectiveRoot), newContent);
+          fileSavedContentCache.set(normalizeEditorCacheKey(detail.absolutePath, effectiveRoot), newContent);
           fileEncodingCache.set(detail.absolutePath, encoding);
         }
         if (activeFileRef.current && isSameFilePath(activeFileRef.current, targetPath, effectiveRoot)) {
-          fileContentCache.set(activeFileRef.current, newContent);
-          fileSavedContentCache.set(activeFileRef.current, newContent);
+          fileContentCache.set(normalizeEditorCacheKey(activeFileRef.current, effectiveRoot), newContent);
+          fileSavedContentCache.set(normalizeEditorCacheKey(activeFileRef.current, effectiveRoot), newContent);
           fileEncodingCache.set(activeFileRef.current, encoding);
         }
 
@@ -1013,11 +1254,13 @@ export const FileEditor: React.FC<FileEditorProps> = ({ activeFile, isLocked, mo
         const allModels = monaco.editor.getModels();
         for (const model of allModels) {
           if (model.uri.scheme === 'file') {
-            const modelPath = model.uri.path.replace(/^\/+/, '');
+            const modelPath = getMonacoModelFilePath(model.uri);
             if (isSameFilePath(modelPath, targetPath, effectiveRoot)) {
               if (model.getValue() !== newContent) {
                 model.setValue(newContent);
               }
+              fileSavedVersionCache.set(normalizeEditorCacheKey(modelPath, effectiveRoot), model.getAlternativeVersionId());
+
             }
           }
         }
@@ -1030,18 +1273,17 @@ export const FileEditor: React.FC<FileEditorProps> = ({ activeFile, isLocked, mo
           if (currentEditorModel && currentEditorModel.getValue() !== newContent) {
             currentEditorModel.setValue(newContent);
           }
+          if (currentEditorModel) {
+            fileSavedVersionCache.set(normalizeEditorCacheKey(currentActive, effectiveRoot), currentEditorModel.getAlternativeVersionId());
+          }
 
           setFileEncoding(encoding);
+
           setSavedContent(newContent);
           setIsDirty(false);
           setFileContent(newContent);
 
-          // Diff 模式下自动刷新 Git 差异对比
-          if (viewMode === 'diff') {
-            electronBridge.gitDiff({ root: effectiveRoot, file: currentActive })
-              .then((gitResult: any) => setOriginalContent(gitResult?.content || ''))
-              .catch(() => setOriginalContent(''));
-          }
+          if (viewMode === 'diff') setDiffRefreshToken((token) => token + 1);
         }
       } catch (err) {
         console.warn('[Editor] Failed to reload file after agent change:', err);
@@ -1073,6 +1315,47 @@ export const FileEditor: React.FC<FileEditorProps> = ({ activeFile, isLocked, mo
     window.addEventListener('ui:file:open', handler);
     return () => window.removeEventListener('ui:file:open', handler);
   }, []);
+
+  const handleMainModelContentChange = (
+    event: { isFlush: boolean },
+    model: monaco.editor.ITextModel,
+  ) => {
+    const modelUriPath = getMonacoModelFilePath(model.uri);
+    if (!modelUriPath) return;
+    scheduleDiagnostics(model, modelUriPath);
+    const cacheKey = normalizeEditorCacheKey(modelUriPath, workspaceRoot);
+    const savedVersion = fileSavedVersionCache.get(cacheKey);
+    const current = readContentAfterModelChange(
+      event,
+      savedVersion !== undefined,
+      () => model.getValue(),
+    );
+    if (current === undefined) fileContentCache.delete(cacheKey);
+    else fileContentCache.set(cacheKey, current);
+
+    if (isSameFilePath(modelUriPath, activeFileRef.current, workspaceRoot)) {
+      if (current !== undefined) setFileContent(current);
+      if (savedVersion !== undefined) {
+        setIsDirty(isModelDirtyAtSavedVersion(model.getAlternativeVersionId(), savedVersion));
+      } else {
+        const saved = fileSavedContentCache.get(cacheKey);
+        setIsDirty(saved === undefined || current !== saved);
+      }
+    }
+  };
+
+  const handleDiffEditorDidMount = (diffEditor: monaco.editor.IStandaloneDiffEditor) => {
+    diffEditorRef.current = diffEditor;
+    const modifiedEditor = diffEditor.getModifiedEditor();
+    modifiedEditor.onDidChangeModelContent((event) => {
+      const model = modifiedEditor.getModel();
+      if (model?.uri.scheme === 'file') handleMainModelContentChange(event, model);
+    });
+    modifiedEditor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => {
+      void saveFileRef.current();
+    });
+    setEditorReady(true);
+  };
 
   const handleEditorDidMount: OnMount = (editor, monaco) => {
     editorRef.current = editor;
@@ -1249,24 +1532,11 @@ export const FileEditor: React.FC<FileEditorProps> = ({ activeFile, isLocked, mo
       // 编辑器聚焦（桌面应用模式无需推送上下文）
     });
 
-    editor.onDidChangeModelContent(() => {
+    editor.onDidChangeModelContent((event) => {
       const model = editor.getModel();
-      if (!model) return;
-      const modelUriPath = model.uri.scheme === 'file'
-        ? model.uri.path.replace(/^\/+/, '')
-        : '';
-      const current = model.getValue();
-
-      if (modelUriPath) {
-        fileContentCache.set(modelUriPath, current);
-      }
-
-      if (modelUriPath && isSameFilePath(modelUriPath, activeFileRef.current, workspaceRoot)) {
-        setFileContent(current);
-        const saved = fileSavedContentCache.get(modelUriPath) ?? current;
-        setIsDirty(current !== saved);
-      }
+      if (model) handleMainModelContentChange(event, model);
     });
+
 
     editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => {
       void saveFileRef.current();
@@ -1288,7 +1558,7 @@ export const FileEditor: React.FC<FileEditorProps> = ({ activeFile, isLocked, mo
       const bindPath = activeFileRef.current;
       if (bindPath) {
         const bindUri = getFixedUri(bindPath, 'file');
-        const cached = fileContentCache.get(bindPath);
+        const cached = fileContentCache.get(normalizeEditorCacheKey(bindPath, workspaceRoot));
         let bindModel = monaco.editor.getModel(bindUri);
         if (!bindModel && cached && !cached.includes('[LOADING]') && !cached.includes('[CRITICAL_ERROR]')) {
           bindModel = monaco.editor.createModel(cached, languageId, bindUri);
@@ -1386,9 +1656,6 @@ export const FileEditor: React.FC<FileEditorProps> = ({ activeFile, isLocked, mo
     savedContentRef.current = savedContent;
   }, [savedContent]);
 
-  useEffect(() => {
-    setIsDirty(fileContent !== savedContent);
-  }, [fileContent, savedContent]);
 
   return (
     <div ref={editorContainerRef} className="flex-1 flex flex-col min-w-0 relative" data-testid="file-editor-container">
@@ -1418,6 +1685,16 @@ export const FileEditor: React.FC<FileEditorProps> = ({ activeFile, isLocked, mo
                 className="ml-1 inline-block h-1.5 w-1.5 shrink-0 rounded-full bg-amber-400"
                 title="当前文件有未保存修改"
               />
+            )}
+            {viewMode === 'diff' && (
+              <>
+                <span className="ml-2 shrink-0 rounded bg-sky-500/15 px-1.5 py-0.5 text-[8px] text-sky-200" data-testid="diff-scope-label">
+                  {DIFF_SCOPE_LABELS[diffScope]}{diffScope === 'commit' && commitHash ? ` · ${commitHash.slice(0, 8)}` : ''}
+                </span>
+                <span className={`shrink-0 text-[8px] ${isDiffReadOnly ? 'text-white/45' : 'text-emerald-300'}`} data-testid="diff-editable-status">
+                  {diffBinary ? '二进制 · 禁止保存' : diffTruncated ? '内容截断 · 禁止保存' : isDiffReadOnly ? '只读' : '可编辑 · Ctrl+S 保存'}
+                </span>
+              </>
             )}
             {isEffectivelyReadOnly && (
               <span title={isJarEntry ? '归档文件内部条目（只读）' : '文件已被 Agent 锁定'}>
@@ -1486,103 +1763,41 @@ export const FileEditor: React.FC<FileEditorProps> = ({ activeFile, isLocked, mo
       </div>
       
       <div className="flex-1 min-h-0 relative bg-[#000000]">
-        {/*
-          双层渲染缓冲架构 (Dual-Layer Buffering):
-          对齐 VS Code 核心渲染逻辑。保持两个编辑器实例物理常驻，
-          通过 CSS 切换可见性。这彻底规避了 Monaco 组件频繁
-          卸载造成的 TextModel 生命周期死锁 (Race Condition)。
-        */}
+        {/* Monaco 视图只在实际编辑时挂载；TextModel 与未保存内容独立保留。
+            隐藏视图仍会对大型 CSV/超长行执行 word-wrap 测量，不能仅靠 display:none。 */}
 
         {/* 1. 普通编辑层 (Editor Layer) */}
-        <div 
-          className="absolute inset-0" 
-          style={{ display: viewMode === 'editor' ? 'block' : 'none' }}
-        >
-          <Editor
-            key={`fixed-editor-instance-${editorInstanceKey}`}
-            height="100%"
-            theme="vs-dark"
-            /* 
-              彻底禁用库的自动同步逻辑 
-            */
-            path={undefined} 
-            value={undefined}
-            defaultValue={undefined}
-            onMount={handleEditorDidMount}
-            options={{
-              minimap: { enabled: false },
-              fontSize: 12,
-              lineNumbers: 'on',
-              lineDecorationsWidth: 4,
-              lineNumbersMinChars: 3,
-              automaticLayout: true,
-              readOnly: isEffectivelyReadOnly,
-              renderLineHighlight: 'all',
-              inlineSuggest: { enabled: true, showToolbar: 'always' },
-              quickSuggestions: { other: true, comments: true, strings: true },
-              cursorSmoothCaretAnimation: 'on',
-              scrollBeyondLastLine: false,
-              wordWrap: 'on',
-              wrappingStrategy: 'advanced',
-              wrappingIndent: 'same',
-              padding: { top: 8, bottom: 8 },
-              // 2026.08: 显式开启/配置查找组件，保证 Ctrl+F 稳定可用：
-              // - autoFindInSelection: 多行选区时 Ctrl+F 自动开启"在选区中查找"
-              // - seedSearchStringFromSelection: 从当前选中/光标处单词预填搜索词
-              // - addExtraSpaceOnTop: 保持顶部空间稳定，避免查找栏弹出时内容跳动
-              find: {
-                addExtraSpaceOnTop: false,
-                autoFindInSelection: 'multiline',
-                seedSearchStringFromSelection: 'selection',
-              },
-              // 方案十四：强制禁用内置的行装饰器/行号克隆。
-              // 在 React/Monaco 混合渲染且带有 model.setValue 更新时，
-              // 某些版本的 Monaco 可能在 VDOM 动画期间错误地保留上一帧的行渲染。
-              // 缩减装饰器宽度，并依赖 fixed-editor-instance 模式下的原生单层渲染。
-              fixedOverflowWidgets: true,
-              glyphMargin: false, 
-              folding: true,
-              // 2026.08: 显式开启链接检测（配合自定义 markdown LinkProvider，
-              // 支持 [text](相对路径) 的 Ctrl+悬停手型光标与 Ctrl+点击打开文件）
-              links: true
-            }}
-          />
-        </div>
+        {viewMode === 'editor' && (
+          <div className="absolute inset-0">
+            <Editor
+              key={`fixed-editor-instance-${editorInstanceKey}`}
+              height="100%"
+              theme="vs-dark"
+              path={undefined}
+              value={undefined}
+              defaultValue={undefined}
+              onMount={handleEditorDidMount}
+              options={editorOptions}
+            />
+          </div>
+        )}
 
-        {/* 2. 差异对比层 (Diff Layer) */}
-        <div 
-          className="absolute inset-0" 
-          style={{ display: viewMode === 'diff' ? 'block' : 'none' }}
-        >
-          <DiffEditor
-            key="fixed-diff-instance"
-            height="100%"
-            theme="vs-dark"
-            /* 同上，通过 useEffect 接管 setModel */
-            original={undefined}
-            modified={undefined}
-            originalModelPath={undefined}
-            modifiedModelPath={undefined}
-            onMount={(editor) => {
-              diffEditorRef.current = editor;
-              // 关键：强制在此确保初始化连接
-              setEditorReady(true);
-            }}
-            options={{
-              minimap: { enabled: false },
-              fontSize: 12,
-              scrollBeyondLastLine: false,
-              automaticLayout: true,
-              readOnly: true, 
-              renderSideBySide: true,
-              wordWrap: 'on',
-              wrappingStrategy: 'advanced',
-              wrappingIndent: 'same',
-              originalEditable: false,
-              padding: { top: 8, bottom: 8 }
-            }}
-          />
-        </div>
+        {/* 2. 差异对比层只在 diff 模式创建，避免普通编辑支付隐藏实例成本。 */}
+        {viewMode === 'diff' && (
+          <div className="absolute inset-0">
+            <DiffEditor
+              height="100%"
+              theme="vs-dark"
+              /* 同上，通过 useEffect 接管 setModel */
+              original={undefined}
+              modified={undefined}
+              originalModelPath={undefined}
+              modifiedModelPath={undefined}
+              onMount={handleDiffEditorDidMount}
+              options={diffEditorOptions}
+            />
+          </div>
+        )}
 
         {/* 3. Markdown 预览层 (Preview Layer) */}
         {viewMode === 'preview' && isMarkdown && (
@@ -1642,21 +1857,22 @@ export const FileEditor: React.FC<FileEditorProps> = ({ activeFile, isLocked, mo
         {/* 6. CSV 表格预览层 */}
         {viewMode === 'table' && isCsv && (
           <div className="absolute inset-0 z-20 flex flex-col bg-[#0d1117] overflow-hidden">
-            {csvData ? (
-              <CsvTableView csvData={csvData} fileName={fileName} />
-            ) : fileContent.includes('[LOADING]') ? (
-              <div className="flex items-center justify-center h-full text-white/40 text-[9pt]">
+            {csvLoading || fileContent.includes('[LOADING]') ? (
+              <div className="flex items-center justify-center h-full text-white/40 text-[9pt]" role="status">
                 <div className="flex flex-col items-center gap-2">
                   <div className="h-4 w-4 animate-spin rounded-full border-2 border-white/20 border-t-white/60" />
-                  <span>正在解析 CSV...</span>
+                  <span>{fileContent.includes('[LOADING]') ? '正在读取 CSV...' : '正在解析 CSV...'}</span>
                 </div>
               </div>
+            ) : csvData ? (
+              <CsvTableView csvData={csvData} fileName={fileName} onLoadPage={handleCsvPageChange} />
             ) : (
-              <div className="flex flex-col items-center justify-center h-full gap-1 px-6 text-center text-[9pt] text-white/30">
-                <span>无法解析 CSV 内容</span>
+              <div className="flex flex-col items-center justify-center h-full gap-1 px-6 text-center text-[9pt] text-white/30" role="alert">
+                <span>{csvError || (fileContent.includes('[CRITICAL_ERROR]') ? 'CSV 文件读取失败' : '无法解析 CSV 内容')}</span>
                 <span className="text-[8pt]">请切换到编辑视图查看原始内容</span>
               </div>
             )}
+
           </div>
         )}
 
@@ -1672,205 +1888,6 @@ export const FileEditor: React.FC<FileEditorProps> = ({ activeFile, isLocked, mo
             </Suspense>
           </div>
         )}
-      </div>
-    </div>
-  );
-};
-
-/**
- * 解析 CSV/TSV 内容为二维数组。
- * 支持：
- * - 逗号、制表符、分号分隔
- * - 双引号包裹的字段（含内嵌逗号、换行、转义引号）
- * - 自动检测分隔符（基于第一行）
- *
- * @param content 原始文件内容
- * @param isTsv 是否为 TSV 文件（强制使用制表符）
- * @returns { headers, rows, delimiter } 或 null
- */
-function parseCsvContent(content: string, isTsv: boolean): {
-  headers: string[];
-  rows: string[][];
-  delimiter: string;
-} | null {
-  if (!content || !content.trim()) return null;
-
-  const text = content.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
-
-  // 自动检测分隔符（基于前几行）
-  let delimiter: string;
-  if (isTsv) {
-    delimiter = '\t';
-  } else {
-    delimiter = detectDelimiter(text);
-  }
-
-  const rows: string[][] = [];
-  const lines = text.split('\n');
-
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (!trimmed) continue; // 跳过空行
-    const fields = parseCsvLine(line, delimiter);
-    if (fields.length > 0) {
-      rows.push(fields);
-    }
-  }
-
-  if (rows.length === 0) return null;
-
-  const headers = rows[0];
-  const dataRows = rows.slice(1);
-
-  // 补齐不足的列（某些行可能字段数不一致）
-  const maxCols = Math.max(headers.length, ...dataRows.map(r => r.length));
-  const paddedHeaders = [...headers];
-  while (paddedHeaders.length < maxCols) paddedHeaders.push(`Column ${paddedHeaders.length + 1}`);
-  const paddedRows = dataRows.map(row => {
-    const padded = [...row];
-    while (padded.length < maxCols) padded.push('');
-    return padded;
-  });
-
-  return { headers: paddedHeaders, rows: paddedRows, delimiter };
-}
-
-/** 自动检测 CSV 分隔符：统计候选取值，选出现次数最多的 */
-function detectDelimiter(text: string): string {
-  const candidates = [',', '\t', ';', '|'];
-  const sample = text.split('\n').slice(0, 10).join('\n'); // 前 10 行采样
-  let best = ',';
-  let bestCount = 0;
-  for (const ch of candidates) {
-    // 简化：统计非引号内的分隔符出现次数
-    const count = countDelimiterOutsideQuotes(sample, ch);
-    if (count > bestCount) {
-      bestCount = count;
-      best = ch;
-    }
-  }
-  return best;
-}
-
-/** 统计非引号内分隔符出现次数 */
-function countDelimiterOutsideQuotes(text: string, delimiter: string): number {
-  let count = 0;
-  let inQuotes = false;
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i];
-    if (ch === '"') {
-      if (inQuotes && text[i + 1] === '"') {
-        i++; // 跳过转义引号
-      } else {
-        inQuotes = !inQuotes;
-      }
-    } else if (ch === delimiter && !inQuotes) {
-      count++;
-    }
-  }
-  return count;
-}
-
-/** 解析单行 CSV，返回字段数组（正确处理引号包裹） */
-function parseCsvLine(line: string, delimiter: string): string[] {
-  const fields: string[] = [];
-  let current = '';
-  let inQuotes = false;
-
-  for (let i = 0; i < line.length; i++) {
-    const ch = line[i];
-    if (ch === '"') {
-      if (inQuotes && line[i + 1] === '"') {
-        // 转义引号 ""
-        current += '"';
-        i++;
-      } else {
-        inQuotes = !inQuotes;
-      }
-    } else if (ch === delimiter && !inQuotes) {
-      fields.push(current.trim());
-      current = '';
-    } else {
-      current += ch;
-    }
-  }
-  fields.push(current.trim()); // 最后一个字段
-  return fields;
-}
-
-// ── CSV 表格渲染组件 ──
-
-interface CsvTableViewProps {
-  csvData: { headers: string[]; rows: string[][]; delimiter: string };
-  fileName: string;
-}
-
-const CsvTableView: React.FC<CsvTableViewProps> = ({ csvData, fileName }) => {
-  const { headers, rows } = csvData;
-  const containerRef = useRef<HTMLDivElement>(null);
-  const [showAllRows, setShowAllRows] = useState(false);
-  const INITIAL_ROWS = 100;
-  const displayRows = showAllRows ? rows : rows.slice(0, INITIAL_ROWS);
-  const hasMore = rows.length > INITIAL_ROWS;
-
-  return (
-    <div className="flex flex-col h-full">
-      {/* 表头信息 */}
-      <div className="flex items-center justify-between px-3 py-1.5 bg-[#161b22] border-b border-white/10 shrink-0">
-        <span className="text-[9pt] text-white/50">
-          {fileName} — {rows.length} 行 × {headers.length} 列
-        </span>
-        {hasMore && (
-          <button
-            onClick={() => setShowAllRows(!showAllRows)}
-            className="text-[8pt] px-2 py-0.5 rounded text-white/40 hover:text-white hover:bg-white/10 transition-colors"
-          >
-            {showAllRows ? `仅显示前 ${INITIAL_ROWS} 行` : `显示全部 ${rows.length} 行`}
-          </button>
-        )}
-      </div>
-
-      {/* 表格主体（横向+纵向滚动） */}
-      <div ref={containerRef} className="flex-1 overflow-auto">
-        <table className="w-full border-collapse text-[9pt] font-mono">
-          <thead className="sticky top-0 z-10">
-            <tr className="bg-[#21262d]">
-              <th className="sticky left-0 z-20 bg-[#21262d] px-3 py-1.5 text-left text-[8pt] font-bold text-white/40 border-b border-r border-white/10 whitespace-nowrap select-none">
-                #
-              </th>
-              {headers.map((header, i) => (
-                <th
-                  key={i}
-                  className="px-3 py-1.5 text-left text-[8pt] font-bold text-white/70 border-b border-white/10 whitespace-nowrap"
-                  title={header}
-                >
-                  {header || `Col ${i + 1}`}
-                </th>
-              ))}
-            </tr>
-          </thead>
-          <tbody>
-            {displayRows.map((row, rowIndex) => (
-              <tr
-                key={rowIndex}
-                className={rowIndex % 2 === 0 ? 'bg-transparent' : 'bg-white/[0.02]'}
-              >
-                <td className="sticky left-0 z-10 px-3 py-1 text-white/25 text-[8pt] border-r border-white/5 whitespace-nowrap select-none bg-inherit">
-                  {rowIndex + 1}
-                </td>
-                {row.map((cell, cellIndex) => (
-                  <td
-                    key={cellIndex}
-                    className="px-3 py-1 text-white/80 border-b border-white/5 max-w-[400px] truncate"
-                    title={cell.length > 80 ? cell : undefined}
-                  >
-                    {cell}
-                  </td>
-                ))}
-              </tr>
-            ))}
-          </tbody>
-        </table>
       </div>
     </div>
   );

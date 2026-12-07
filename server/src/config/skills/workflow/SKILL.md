@@ -67,7 +67,7 @@ do:
 | `when` | bool/number/表达式；为假时步骤 `skipped`，不执行、不消耗步骤预算。 |
 | `continueOnError` | `true` 仅容忍普通步骤错误/超时；取消、审批、预算、持久化错误不被容忍。失败步骤记录 `failed` + `tolerated:true`。 |
 | `timeout.after` | 时长：`30s`、`10m`、`PT30S`、`{ seconds: 30 }`；默认 600s。 |
-| `output.schema` | 仅 agent 步骤使用：对最终输出做 JSON Schema 轻量校验（type/required/properties/items/enum/min/max/pattern/组合器）。 |
+| `output.schema` | agent 步骤必填，根 `type` 必须为 `object`；对严格 JSON 对象输出做轻量校验（type/required/properties/items/enum/min/max/pattern/组合器）。 |
 | `then: exit` | 结束当前序列；后续步骤不再执行。 |
 
 ## 4. 操作类型
@@ -83,28 +83,29 @@ do:
 
 写入 `.context.*`，供后续 `${ .context.greeting }` 使用。
 
-### 4.2 `call: agent`
+### 4.2 `call: agent`（纯 LLM）
 
 ```yaml
 - plan:
     call: agent
     with:
       prompt: |
-        按需求制定计划：${ .inputs.requirement }
-      tools: [read_file, list_files, write_file]
-      maxTurns: 12
+        按需求制定计划，只推理，不调用工具：${ .inputs.requirement }
+      maxTokens: 8192
     output:
       schema:
         type: object
-        required: [files]
+        required: [files, steps]
         properties:
           files: { type: array, items: { type: string } }
+          steps: { type: array, items: { type: string } }
 ```
 
-- `with.prompt`（或 `with.instruction`）必填；`with.tools` 省略时只有只读工具。
-- 写文件/命令/浏览器工具**必须**显式列入 `with.tools`：`write_file`、`replace_in_file`、`insert_in_file`、`replace_all_in_file`、`delete_path`、`run_powershell_command`、`run_cmd_command`、`playwright__browser_*`、`office_edit`、`office_render`、`esb_tcp_send`、`esb_tcp_batch`（只读的 `office_read`/`office_validate`/`office_help`、`esb_tcp_list_*` 可省略）。
-- 默认只读工具：`read_skill`、`read_file`、`read_file_by_byte`、`list_files`、`calculate`、`check_svg`。
-- 禁止在 workflow 内调用 workflow 管理工具（`list_workflows`/`get_workflow`/`validate_workflow`/`run_workflow`/`get_workflow_run`/`cancel_workflow`/`resume_workflow`）和 TODO 写工具。
+- `with.prompt`（或 `with.instruction`）与 `output.schema` 必填，Schema 根必须是 `type: object`。Agent 无工具、单步推理并强制思考；`response_format` 固定为 `json_object`，最终只接受严格 JSON 对象，不要输出代码围栏或解释文字。
+- 默认 `max_tokens=8192`，可用 `with.maxTokens` 调整。旧配置 `with.tools: []` 仅作兼容，不推荐；不要给 Agent 配非空工具。
+- 文件、数据库/ESB、HTTP、浏览器、Office、shell 等操作全部拆成 `call: tool` / `call: http` / `run.shell`（或 `call: shell`）节点；Agent 只根据显式传入的数据推理，复杂工具操作不得塞回 Agent。
+- Schema/JSON 失败采用“初次 + 最多 3 次纠错”，每次纠错携带原始输出和具体错误。每个初始或纠错语义请求各自有“初次 + 最多 10 次”网络、429、临时服务错误重试，并共享该请求的指数退避。
+- `try.catch.retry` 是内部重试耗尽后的第三层整步重试，与上述两层独立。
 
 ### 4.3 `call: tool`
 
@@ -198,10 +199,24 @@ evaluator 永久只读；写工具会被移除。`requirePass: true` 时非 `goa
     switch:
       - when: ${ .inputs.mode == 'fast' }
         do:
-          - fast: { call: agent, with: { prompt: 快速模式 } }
+          - fast:
+              call: agent
+              with: { prompt: 给出快速模式结论 }
+              output:
+                schema:
+                  type: object
+                  required: [summary]
+                  properties: { summary: { type: string } }
       - default:
           do:
-            - full: { call: agent, with: { prompt: 完整模式 } }
+            - full:
+                call: agent
+                with: { prompt: 给出完整模式结论 }
+                output:
+                  schema:
+                    type: object
+                    required: [summary]
+                    properties: { summary: { type: string } }
 ```
 
 ### 4.10 `for`
@@ -217,7 +232,12 @@ evaluator 永久只读；写工具会被移除。`requirePass: true` 时非 `goa
       - work:
           call: agent
           with:
-            prompt: "处理第 ${ index } 项：${ item }"
+            prompt: "分析第 ${ index } 项：${ item }"
+          output:
+            schema:
+              type: object
+              required: [result]
+              properties: { result: { type: string } }
 ```
 
 ### 4.11 `try` / `catch` / `retry`
@@ -227,7 +247,12 @@ evaluator 永久只读；写工具会被移除。`requirePass: true` 时非 `goa
     try:
       - work:
           call: agent
-          with: { prompt: 实现功能 }
+          with: { prompt: 给出实现方案，不执行工具 }
+          output:
+            schema:
+              type: object
+              required: [plan]
+              properties: { plan: { type: string } }
     catch:
       retry:
         delay: 5s
@@ -248,9 +273,23 @@ evaluator 永久只读；写工具会被移除。`requirePass: true` 时非 `goa
     fork:
       branches:
         - do:
-            - a: { call: agent, with: { prompt: A } }
+            - a:
+                call: agent
+                with: { prompt: A }
+                output:
+                  schema:
+                    type: object
+                    required: [result]
+                    properties: { result: { type: string } }
         - do:
-            - b: { call: agent, with: { prompt: B } }
+            - b:
+                call: agent
+                with: { prompt: B }
+                output:
+                  schema:
+                    type: object
+                    required: [result]
+                    properties: { result: { type: string } }
       compete: false      # true 时取最先成功分支并取消其他分支
 ```
 
@@ -276,6 +315,7 @@ evaluator 永久只读；写工具会被移除。`requirePass: true` 时非 `goa
 | --- | --- |
 | `${ .inputs.x }` | 工作流输入 |
 | `${ .context.x }` | `set` 写入的上下文 |
+| `${ .steps.plan.input }` | `with` / `run` / `set` 求值后的脱敏、限长输入快照 |
 | `${ .steps.plan.output }` / `${ .steps.plan.status }` | 步骤输出/状态（也可用 `.tolerated`） |
 | `${ .run.id }` / `${ .run.traceId }` | 运行 ID / Trace ID |
 | `${ .workspace }` | 工作区绝对路径 |
@@ -285,6 +325,7 @@ evaluator 永久只读；写工具会被移除。`requirePass: true` 时非 `goa
 - 过滤器：`default(x)`、`json`、`join(sep)`、`upper`、`lower`、`length`、`keys`、`string`、`number`、`boolean`。
 - 整个字符串只有一个 `${...}` 时保留原始类型；否则按字符串插值。
 - 禁止 `eval`/`new Function`；未声明输入、前向 `steps` 引用会被 validate 警告。
+- `input` 中的敏感值会脱敏，不能用于还原原始密钥；循环和重试读取当前记录。跨 `fork` 分支引用不隐式等待，依赖关系应改为顺序步骤或放到 `fork` 后。
 
 ## 6. 工具面
 
@@ -304,8 +345,8 @@ evaluator 永久只读；写工具会被移除。`requirePass: true` 时非 `goa
 - `step_no_operation`：步骤没有 `call/run/set/switch/for/try/fork/wait/raise` 之一。
 - `with_missing_prompt/tool/command/url/target`：补对应必填字段。
 - `steps_ref_unknown` / `steps_ref_forward`：只能引用前面已执行的步骤；调整顺序或改用 `.context`。
-- `tool_forbidden` / `tool_readonly`：从 `with.tools` 移除禁用工具；evaluator 不能写文件。
-- `output_schema_invalid` 或输出不匹配：agent 必须输出纯 JSON；schema 字段与实际结构逐项对齐。
+- `tool_forbidden` / `tool_readonly`：把操作移到允许的显式 tool 节点；evaluator 不能写文件。
+- `output_schema_invalid` 或输出不匹配：agent 必须有根对象 Schema，且只输出严格 JSON 对象；字段与实际结构逐项对齐。
 - `asset_missing` / `subworkflow_unknown`：`deep:true` 时会检查 `.workflow/**` 资产与子流程是否存在。
 - `secret_literal`：不要把密钥写进 YAML；改用 `${ .env.XXX }`。
 
@@ -326,14 +367,23 @@ do:
   - prepare:
       set:
         greeting: "Hello ${ .inputs.name }"
+  - inventory:
+      call: tool
+      with:
+        tool: list_files
+        args: { path: . }
   - answer:
       call: agent
       with:
         prompt: |
           ${ .context.greeting }
-          用一句话说明当前工作区有哪些文件。
-        tools: [list_files]
-        maxTurns: 6
+          根据文件列表用一句话总结工作区：${ .steps.inventory.output | json }
+      output:
+        schema:
+          type: object
+          required: [summary]
+          properties:
+            summary: { type: string }
   - done:
       set:
         finished: true

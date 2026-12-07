@@ -32,6 +32,9 @@ export class RemoteWorkflowRunSession implements WorkflowRunChannel {
     private readonly config: WorkflowWorkerRunConfig;
     private readonly maxOutputChars: number;
     private readonly send: (message: WorkerToMainMessage) => void;
+    private readonly stepIndexByPath = new Map<string, number>();
+    private indexedSteps: WorkflowStepInfo[];
+    private indexedStepCount: number;
 
     constructor(options: RemoteWorkflowRunSessionOptions) {
         this.config = options.config;
@@ -54,6 +57,9 @@ export class RemoteWorkflowRunSession implements WorkflowRunChannel {
             usage: options.usage,
             lastSeq: options.lastSeq || 0,
         };
+        this.indexedSteps = options.steps;
+        this.indexedStepCount = options.steps.length;
+        this.rebuildStepIndex();
     }
 
     public get runId(): string {
@@ -72,13 +78,32 @@ export class RemoteWorkflowRunSession implements WorkflowRunChannel {
     }
 
     public async upsertStep(step: WorkflowStepInfo): Promise<void> {
-        const index = this.snapshot.steps.findIndex((entry) => entry.path === step.path);
-        if (index >= 0) {
+        if (this.indexedSteps !== this.snapshot.steps
+            || this.indexedStepCount !== this.snapshot.steps.length) {
+            this.rebuildStepIndex();
+        }
+        let index = this.stepIndexByPath.get(step.path);
+        if (index !== undefined && this.snapshot.steps[index]?.path !== step.path) {
+            this.rebuildStepIndex();
+            index = this.stepIndexByPath.get(step.path);
+        }
+        if (index !== undefined) {
             this.snapshot.steps[index] = step;
         } else {
+            this.stepIndexByPath.set(step.path, this.snapshot.steps.length);
             this.snapshot.steps.push(step);
+            this.indexedStepCount = this.snapshot.steps.length;
         }
         this.send({ type: 'run.step', runId: this.runId, step });
+    }
+
+    private rebuildStepIndex(): void {
+        this.stepIndexByPath.clear();
+        this.indexedSteps = this.snapshot.steps;
+        this.indexedStepCount = this.snapshot.steps.length;
+        for (let index = 0; index < this.snapshot.steps.length; index++) {
+            this.stepIndexByPath.set(this.snapshot.steps[index].path, index);
+        }
     }
 
     public async addUsage(usage: WorkflowUsage): Promise<void> {

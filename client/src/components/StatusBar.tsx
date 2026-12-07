@@ -73,39 +73,45 @@ export const StatusBar: React.FC = () => {
 
     useEffect(() => {
         let isMounted = true;
+        let cachedUsername: string | null = null;
+        let inFlight = false;
+        let pendingRefresh = false;
+        let debounceTimer: number | null = null;
+        let lastWarnedRoot: string | null = null;
 
-        // 1. 系统与 Git 状态更新
+        // 1. 系统与 Git 状态更新（单飞合并 + 可见性暂停 + 轻量摘要查询）
         const fetchStatus = async () => {
+            if (!isMounted) return;
+            if (inFlight) {
+                pendingRefresh = true;
+                return;
+            }
+            inFlight = true;
             try {
-                let username = 'Electron';
-                try {
-                    const appInfo = await electronBridge.getAppInfo();
-                    if (appInfo?.username) {
-                        username = appInfo.username;
+                if (cachedUsername === null) {
+                    try {
+                        const appInfo = await electronBridge.getAppInfo();
+                        cachedUsername = appInfo?.username || 'Electron';
+                    } catch {
+                        cachedUsername = 'Electron';
                     }
-                } catch {
-                    // 获取失败时回退到默认值
                 }
 
                 let gitInfo = { initialized: false, branch: '', isDirty: false };
                 if (workspaceRoot) {
                     try {
-                        const gitRes = await electronBridge.gitStatus({ root: workspaceRoot });
-                        if (gitRes && gitRes.success) {
-                            gitInfo = {
-                                initialized: true,
-                                branch: (gitRes.current || '').trim() || 'HEAD',
-                                isDirty: Array.isArray(gitRes.files) && gitRes.files.length > 0,
-                            };
-                        } else {
-                            gitInfo = {
-                                initialized: false,
-                                branch: '',
-                                isDirty: false,
-                            };
-                        }
+                        const gitRes = await electronBridge.gitStatus({ root: workspaceRoot, summaryOnly: true });
+                        lastWarnedRoot = null;
+                        gitInfo = {
+                            initialized: true,
+                            branch: (gitRes.branch || '').trim() || 'HEAD',
+                            isDirty: gitRes.changes.length > 0,
+                        };
                     } catch (gitErr) {
-                        console.warn('[StatusBar] gitStatus error:', gitErr);
+                        if (lastWarnedRoot !== workspaceRoot) {
+                            lastWarnedRoot = workspaceRoot;
+                            console.warn('[StatusBar] gitStatus error:', gitErr);
+                        }
                         gitInfo = {
                             initialized: false,
                             branch: '',
@@ -118,21 +124,38 @@ export const StatusBar: React.FC = () => {
 
                 setStatus(prev => ({
                     ...prev,
-                    user: { id: username, name: username },
+                    user: { id: cachedUsername || 'Electron', name: cachedUsername || 'Electron' },
                     model: {
                         provider: provider || prev?.model?.provider || 'local',
                         id: model || prev?.model?.id || 'electron',
                     },
                     git: gitInfo,
                 }));
-            } catch (err) {
+            } catch {
                 // 忽略错误
+            } finally {
+                inFlight = false;
+                if (pendingRefresh && isMounted) {
+                    pendingRefresh = false;
+                    void fetchStatus();
+                }
             }
         };
 
-        // 立即执行一次并开启定时器
-        fetchStatus();
-        const pollInterval = setInterval(fetchStatus, 2000);
+        const scheduleRefresh = () => {
+            if (debounceTimer !== null) return;
+            debounceTimer = window.setTimeout(() => {
+                debounceTimer = null;
+                if (isMounted) void fetchStatus();
+            }, 400);
+        };
+
+        // 立即执行一次并开启定时器（页面隐藏时暂停轮询，避免后台堆积）
+        void fetchStatus();
+        const pollInterval = window.setInterval(() => {
+            if (document.visibilityState === 'hidden') return;
+            void fetchStatus();
+        }, 5000);
 
         // 2. 订阅系统指标广播 (Websocket / IPC 用于高频应急推送)
         const handleWsMessage = (e: any) => {
@@ -140,16 +163,23 @@ export const StatusBar: React.FC = () => {
             if (msg.type === 'system:status_bar' && msg.payload) {
                 if (isMounted) setStatus(msg.payload);
             } else if (msg.type === 'fs:changed' || msg.type === 'fs:change') {
-                fetchStatus();
+                scheduleRefresh();
             }
         };
 
         const handleTreeRefresh = () => {
-            fetchStatus();
+            scheduleRefresh();
+        };
+
+        const handleVisibilityChange = () => {
+            if (document.visibilityState === 'visible') {
+                void fetchStatus();
+            }
         };
 
         window.addEventListener(GATEWAY_EVENT, handleWsMessage);
         window.addEventListener('ui:file-tree:refresh', handleTreeRefresh);
+        document.addEventListener('visibilitychange', handleVisibilityChange);
 
         // 3. 订阅光标位置变更 (Section 36.1)
         const handleCursor = (e: any) => setCursor(e.detail);
@@ -174,9 +204,14 @@ export const StatusBar: React.FC = () => {
 
         return () => {
             isMounted = false;
-            clearInterval(pollInterval);
+            window.clearInterval(pollInterval);
+            if (debounceTimer !== null) {
+                window.clearTimeout(debounceTimer);
+                debounceTimer = null;
+            }
             window.removeEventListener(GATEWAY_EVENT, handleWsMessage);
             window.removeEventListener('ui:file-tree:refresh', handleTreeRefresh);
+            document.removeEventListener('visibilitychange', handleVisibilityChange);
             window.removeEventListener('ui:cursor:update', handleCursor);
             window.removeEventListener('ui:editor:lang_change', handleLangChange);
             window.removeEventListener('ui:file:active', handleActiveFile);

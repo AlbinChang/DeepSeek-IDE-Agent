@@ -7,14 +7,14 @@ describe('AgentService session history guard', () => {
     const userId = 'history-guard-user';
     const root = 'D:/history-guard-workspace';
 
-    afterEach(() => {
-        service.clearSessionHistory(userId, root);
+    afterEach(async () => {
+        await service.clearSessionHistory(userId, root);
         vi.restoreAllMocks();
     });
 
-    it('drops assistant turns whose body is control-token garbage and their tool results', () => {
+    it('drops assistant turns whose body is control-token garbage and their tool results', async () => {
         vi.spyOn(console, 'warn').mockImplementation(() => {});
-        service.updateSessionHistory(userId, [
+        await service.updateSessionHistory(userId, [
             { role: 'system', content: 'system prompt' },
             { role: 'user', content: '检查代码' },
             {
@@ -32,9 +32,9 @@ describe('AgentService session history guard', () => {
         expect(service.getSessionHistory(userId, root)).toHaveLength(3);
     });
 
-    it('drops assistant turns whose tool-call arguments carry control tokens', () => {
+    it('drops assistant turns whose tool-call arguments carry control tokens', async () => {
         vi.spyOn(console, 'warn').mockImplementation(() => {});
-        service.updateSessionHistory(userId, [
+        await service.updateSessionHistory(userId, [
             { role: 'system', content: 'system prompt' },
             { role: 'user', content: '读取项目文件' },
             {
@@ -59,13 +59,13 @@ describe('AgentService session history guard', () => {
         expect(history[2].content).toBe('正常回答');
     });
 
-    it('keeps normal conversations and quoted control tokens untouched', () => {
+    it('keeps normal conversations and quoted control tokens untouched', async () => {
         const original = [
             { role: 'user', content: '解释 BOS' },
             { role: 'assistant', content: '"`<|begin_of_sentence|>` 是 ERNIE 的 BOS 标记。"' },
             { role: 'assistant', content: '普通说明：模型工作正常。' },
         ];
-        service.updateSessionHistory(userId, original, root);
+        await service.updateSessionHistory(userId, original, root);
         expect(service.getSessionHistory(userId, root)).toEqual(original);
     });
 });

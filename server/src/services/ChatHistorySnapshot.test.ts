@@ -39,11 +39,15 @@ const options = (signatures = new Map<string, string>()) => ({
 });
 
 describe('聊天消息落库决策', () => {
-    it('内容未变化时重复调用不会重复落库', () => {
+    it('内容未变化且已成功提交后，重复调用不会重复落库', () => {
         const signatures = new Map<string, string>();
         const message = assistant({ content: '第一段' });
 
         const first = selectMessagesToPersist([message], options(signatures));
+        // 新契约：select 只返回待提交指纹；只有 IndexedDB 提交成功后才推进。
+        // 若直接第二次 select 仍未提交，重复返回是正确的重试行为。
+        expect(signatures.size).toBe(0);
+        for (const row of first.rows) signatures.set(row.id, first.rowSignatures.get(row.id)!);
         const second = selectMessagesToPersist([message], options(signatures));
 
         expect(first.rows).toHaveLength(1);
@@ -76,6 +80,8 @@ describe('聊天消息落库决策', () => {
 
         const first = selectMessagesToPersist(messages, options(signatures));
         expect(first.rows.map((row) => row.id)).toEqual(['a1', 'a2']);
+        // 模拟两条消息均已成功写入 IndexedDB；未提交前重复返回是预期重试行为。
+        for (const row of first.rows) signatures.set(row.id, first.rowSignatures.get(row.id)!);
 
         messages[2] = assistant({ id: 'a2', content: '新回复（流式追加）', timestamp: 2001 });
         const second = selectMessagesToPersist(messages, options(signatures));
@@ -112,9 +118,11 @@ describe('聊天消息落库决策', () => {
         expect(result.rows[0].isFinal).toBe(true);
     });
 
-    it('已移出列表的消息不再占用指纹', () => {
+    it('已移出列表且已提交的消息不再占用指纹', () => {
         const signatures = new Map<string, string>();
-        selectMessagesToPersist([assistant({ id: 'gone' }), assistant({ id: 'live' })], options(signatures));
+        const first = selectMessagesToPersist([assistant({ id: 'gone' }), assistant({ id: 'live' })], options(signatures));
+        // 模拟提交成功后推进指纹；清理只作用于已提交记录，不影响未提交重试。
+        for (const row of first.rows) signatures.set(row.id, first.rowSignatures.get(row.id)!);
         selectMessagesToPersist([assistant({ id: 'live' })], options(signatures));
 
         expect(signatures.has('gone')).toBe(false);

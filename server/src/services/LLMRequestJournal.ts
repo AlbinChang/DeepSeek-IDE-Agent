@@ -2,9 +2,10 @@ import { randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import type { FileHandle } from "node:fs/promises";
 import path from "node:path";
+import { getAgentSessionStateDir } from "@/utils/AgentSessionState.js";
 
 export type AgentStage = "主Agent" | "评估Agent" | "工作流步骤";
-export type LLMRequestStatus = "pending" | "completed" | "discarded";
+export type LLMRequestStatus = "pending" | "completed" | "discarded" | "cancelled";
 
 export interface LLMRequestRecoveryContext {
     userInstruction?: string;
@@ -50,7 +51,7 @@ interface StoredLLMRequestRecord extends LLMRequestRecord {
 const MAX_REQUEST_FILES = 100;
 const REQUEST_FILE_PATTERN = /^request-(\d+)\.json$/;
 const VALID_STAGES = new Set<AgentStage>(["主Agent", "评估Agent", "工作流步骤"]);
-const VALID_STATUSES = new Set<LLMRequestStatus>(["pending", "completed", "discarded"]);
+const VALID_STATUSES = new Set<LLMRequestStatus>(["pending", "completed", "discarded", "cancelled"]);
 const CRC_CHUNK_SIZE = 64 * 1024;
 const crc32Table = new Uint32Array(256);
 
@@ -306,7 +307,21 @@ export class LLMRequestJournal {
         });
     }
 
+    public async cancelTrace(root: string, userId: string, traceId: string): Promise<void> {
+        if (!traceId) return;
+        const directory = this.getDirectory(root);
+        this.trackedDirectories.add(directory);
+        await this.runExclusive(directory, async () => {
+            await this.updateRequestStatuses(
+                directory,
+                (record) => record.metadata.userId === userId && record.metadata.traceId === traceId,
+                "cancelled",
+            );
+        });
+    }
+
     public async discardPendingForUser(root: string, userId: string): Promise<void> {
+
         const directory = this.getDirectory(root);
         this.trackedDirectories.add(directory);
 
@@ -346,6 +361,8 @@ export class LLMRequestJournal {
     }
 
     private getDirectory(root: string): string {
+        const sessionDir = getAgentSessionStateDir('journal');
+        if (sessionDir) return sessionDir;
         if (typeof root !== "string" || !root.trim() || !path.isAbsolute(root)) {
             throw new Error("A valid absolute workspace path is required for LLM request recovery");
         }
@@ -556,7 +573,7 @@ export class LLMRequestJournal {
             const buffer = Buffer.alloc(16 * 1024);
             const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
             if (bytesRead <= 0) return null;
-            const match = /"status"\s*:\s*"(pending|completed|discarded)"/.exec(buffer.subarray(0, bytesRead).toString("utf8"));
+            const match = /"status"\s*:\s*"(pending|completed|discarded|cancelled)"/.exec(buffer.subarray(0, bytesRead).toString("utf8"));
             return match ? match[1] as LLMRequestStatus : null;
         } catch (error) {
             if (!isNodeError(error) || error.code !== "ENOENT") {

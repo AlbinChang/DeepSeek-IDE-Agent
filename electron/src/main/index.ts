@@ -101,6 +101,7 @@ async function registerIpcHandlers() {
     const { registerWorkflowIpc } = await import('./ipc/workflow-handlers.js');
     const { WorkflowRuntime } = await import('./workflow/workflow-runtime.js');
     const { configurePlaywrightWorkerRuntime } = await import('./browser/playwright-runtime.js');
+    const { configureDesktopWorkerRuntime } = await import('./browser/desktop-runtime.js');
 
     registerAgentIpc(ipcMain, mainWindow!);
     registerFileIpc(ipcMain);
@@ -119,6 +120,9 @@ async function registerIpcHandlers() {
 
     // Playwright MCP：把浏览器自动化托管到独立 worker 进程
     configurePlaywrightWorkerRuntime();
+
+    // agent-desktop：把桌面自动化（无障碍树，无需截图）托管到独立 worker 进程
+    configureDesktopWorkerRuntime();
 
     console.log('[Electron] All IPC handlers registered.');
 }
@@ -146,7 +150,11 @@ function createMainWindow(): BrowserWindow {
     console.log(`[Electron] Preload path: ${PRELOAD_PATH} (exists: ${fs.existsSync(PRELOAD_PATH)})`);
 
     // 加载页面
-    if (isDev) {
+    const e2eUrl = process.env.ELECTRON_E2E_URL;
+    if (e2eUrl) {
+        console.log(`[Electron] E2E mode: loading ${e2eUrl}`);
+        win.loadURL(e2eUrl);
+    } else if (isDev) {
         const devPort = process.env.VITE_DEV_PORT || '5174';
         const devUrl = `http://localhost:${devPort}`;
         console.log(`[Electron] Dev mode: loading ${devUrl}`);
@@ -223,10 +231,31 @@ app.on('before-quit', (event) => {
     normalShutdownStarted = true;
     void (async () => {
         try {
+            const { shutdownDiagnosticsWorker } = await import('./diagnostics/diagnostics-runtime.js');
+            await shutdownDiagnosticsWorker();
+        } catch (error) {
+            console.error('[Electron] Failed to shutdown diagnostics worker:', error);
+        }
+
+        try {
+            const { shutdownTerminalWorker } = await import('./terminal/terminal-runtime.js');
+            await shutdownTerminalWorker();
+        } catch (error) {
+            console.error('[Electron] Failed to shutdown terminal worker:', error);
+        }
+
+        try {
             const { shutdownPlaywrightWorkers } = await import('./browser/playwright-runtime.js');
             await shutdownPlaywrightWorkers();
         } catch (error) {
             console.error('[Electron] Failed to shutdown Playwright workers:', error);
+        }
+
+        try {
+            const { shutdownDesktopWorkers } = await import('./browser/desktop-runtime.js');
+            await shutdownDesktopWorkers();
+        } catch (error) {
+            console.error('[Electron] Failed to shutdown agent-desktop workers:', error);
         }
 
         try {
@@ -237,10 +266,10 @@ app.on('before-quit', (event) => {
         }
 
         try {
-            const { LLMRequestJournal } = await import('@/services/LLMRequestJournal.js');
-            await LLMRequestJournal.getInstance().markNormalShutdown();
+            const { shutdownAgentSessionRuntime } = await import('./agent/agent-runtime.js');
+            await shutdownAgentSessionRuntime();
         } catch (error) {
-            console.error('[Electron] Failed to persist normal-shutdown recovery markers:', error);
+            console.error('[Electron] Failed to shutdown Agent session workers:', error);
         } finally {
             normalShutdownMarked = true;
             app.quit();
@@ -256,7 +285,7 @@ app.on('window-all-closed', () => {
 });
 
 // 防止多实例
-if (!app.requestSingleInstanceLock()) {
+if (!process.env.ELECTRON_E2E_URL && !app.requestSingleInstanceLock()) {
     app.quit();
 } else {
     app.on('second-instance', () => {

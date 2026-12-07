@@ -90,9 +90,59 @@ function parseZipEntries(zipBuffer: Buffer): ZipEntry[] {
     return entries;
 }
 
+const MAX_UI_READ_SIZE = 2.5 * 1024 * 1024;
+const MAX_BINARY_SIZE = 50 * 1024 * 1024;
+const MAX_JAR_ENTRY_SIZE = MAX_BINARY_SIZE;
+
+function formatMiB(bytes: number): string {
+    return (bytes / 1024 / 1024).toFixed(1);
+}
+
+function jarEntrySizeError(entryName: string, size: number, limit: number, kind = 'binary'): Error {
+    return new Error(
+        `JAR entry too large: ${entryName} (${formatMiB(size)}MB ${kind} content > ${formatMiB(limit)}MB limit)`,
+    );
+}
+
+// 所有 IPC 调用共享一个许可，避免多个 50MiB 解压结果同时驻留内存。
+let activeJarEntryReads = 0;
+const jarEntryReadWaiters: Array<() => void> = [];
+
+async function acquireJarEntryRead(): Promise<void> {
+    if (activeJarEntryReads >= 1) {
+        await new Promise<void>(resolve => jarEntryReadWaiters.push(resolve));
+    } else {
+        activeJarEntryReads++;
+    }
+}
+
+function releaseJarEntryRead(): void {
+    const next = jarEntryReadWaiters.shift();
+    if (next) {
+        // 许可直接移交给队首，防止新请求越过已排队请求。
+        next();
+    } else {
+        activeJarEntryReads--;
+    }
+}
+
+async function readZipEntryContent(zipBuffer: Buffer, entry: ZipEntry): Promise<Buffer> {
+    await acquireJarEntryRead();
+    try {
+        return await readZipEntryContentUnbounded(zipBuffer, entry);
+    } finally {
+        releaseJarEntryRead();
+    }
+}
+
 /** 从 ZIP buffer 中读取并解压单个条目的内容 */
-function readZipEntryContent(zipBuffer: Buffer, entry: ZipEntry): Buffer {
-    let localOffset = entry.localHeaderOffset;
+async function readZipEntryContentUnbounded(zipBuffer: Buffer, entry: ZipEntry): Promise<Buffer> {
+    // 先拒绝中央目录已声明超限的条目，避免不必要的解压。
+    if (entry.uncompressedSize > MAX_JAR_ENTRY_SIZE) {
+        throw jarEntrySizeError(entry.name, entry.uncompressedSize, MAX_JAR_ENTRY_SIZE);
+    }
+
+    const localOffset = entry.localHeaderOffset;
 
     if (localOffset + 30 > zipBuffer.length) {
         throw new Error('Local file header out of bounds');
@@ -109,15 +159,35 @@ function readZipEntryContent(zipBuffer: Buffer, entry: ZipEntry): Buffer {
     const dataOffset = localOffset + 30 + fileNameLength + extraFieldLength;
     const compressedData = zipBuffer.subarray(dataOffset, dataOffset + entry.compressedSize);
 
+    let content: Buffer;
     if (entry.compressionMethod === 0) {
         // STORE（无压缩）
-        return Buffer.from(compressedData);
+        content = Buffer.from(compressedData);
     } else if (entry.compressionMethod === 8) {
-        // DEFLATE 压缩
-        return zlib.inflateRawSync(compressedData);
+        // DEFLATE 压缩。限制输出缓冲区，防止伪造 uncompressedSize 的 ZIP bomb。
+        try {
+            content = await new Promise<Buffer>((resolve, reject) => {
+                zlib.inflateRaw(
+                    compressedData,
+                    { maxOutputLength: MAX_JAR_ENTRY_SIZE + 1 },
+                    (error, result) => error ? reject(error) : resolve(result),
+                );
+            });
+        } catch (error: any) {
+            if (error?.code === 'ERR_BUFFER_TOO_LARGE') {
+                throw jarEntrySizeError(entry.name, MAX_JAR_ENTRY_SIZE + 1, MAX_JAR_ENTRY_SIZE);
+            }
+            throw error;
+        }
     } else {
         throw new Error(`Unsupported compression method: ${entry.compressionMethod}`);
     }
+
+    // 中央目录大小可能被篡改，必须校验真实解压结果。
+    if (content.length > MAX_JAR_ENTRY_SIZE) {
+        throw jarEntrySizeError(entry.name, content.length, MAX_JAR_ENTRY_SIZE);
+    }
+    return content;
 }
 
 // 简单路径校验（对齐 PathUtils 的沙箱逻辑）
@@ -378,34 +448,52 @@ export function registerFileIpc(ipcMain: IpcMain) {
         try {
             const resolvedPath = resolveSafePath(params.filePath, params.root);
             
-            if (!fs.existsSync(resolvedPath)) {
-                return { success: false, error: `File not found: ${params.filePath}` };
+            let stat: fs.Stats;
+            try {
+                stat = await fs.promises.stat(resolvedPath);
+            } catch (err: any) {
+                if (err?.code === 'ENOENT') {
+                    return { success: false, error: `File not found: ${params.filePath}` };
+                }
+                throw err;
             }
-
-            const stat = fs.statSync(resolvedPath);
             if (stat.isDirectory()) {
                 return { success: false, error: `Path is a directory: ${params.filePath}` };
             }
 
-            const buffer = fs.readFileSync(resolvedPath);
+            // 与 FileIO.readFile 的 2.5MB 上限保持一致，避免解码大文件阻塞主进程。
+            if (stat.size > MAX_UI_READ_SIZE) {
+                return {
+                    success: false,
+                    error: `File is too large for system processing (${(stat.size / 1024 / 1024).toFixed(1)}MB). Limit is 2.5MB.`,
+                };
+            }
+
+            const buffer = await fs.promises.readFile(resolvedPath);
             const decoded = FileIO.decodeBuffer(buffer, params.encoding);
             const detectedEncoding = decoded.encoding;
             let content = decoded.content;
+            let lineCount: number;
 
-            const lines = content.split('\n');
-            
-            // 行号裁剪
+            // 行号裁剪：仅在范围读取时分行，完整读取只线性计数换行符。
             if (params.startLine !== undefined || params.endLine !== undefined) {
+                const lines = content.split('\n');
+                lineCount = lines.length;
                 const start = Math.max(1, params.startLine || 1) - 1;
                 const end = Math.min(lines.length, params.endLine || lines.length);
                 content = lines.slice(start, end).join('\n');
+            } else {
+                lineCount = 1;
+                for (let i = 0; i < content.length; i++) {
+                    if (content.charCodeAt(i) === 10) lineCount++;
+                }
             }
 
             return {
                 success: true,
                 content,
                 encoding: detectedEncoding,
-                lineCount: lines.length,
+                lineCount,
                 filePath: resolvedPath,
             };
         } catch (err: any) {
@@ -425,12 +513,10 @@ export function registerFileIpc(ipcMain: IpcMain) {
             
             // 确保目录存在
             const dir = path.dirname(resolvedPath);
-            if (!fs.existsSync(dir)) {
-                fs.mkdirSync(dir, { recursive: true });
-            }
+            await fs.promises.mkdir(dir, { recursive: true });
 
             const encoding = params.encoding || 'utf-8';
-            fs.writeFileSync(resolvedPath, FileIO.encodeString(params.content, encoding));
+            await fs.promises.writeFile(resolvedPath, FileIO.encodeString(params.content, encoding));
 
             return {
                 success: true,
@@ -454,20 +540,21 @@ export function registerFileIpc(ipcMain: IpcMain) {
                 return { success: false, error: `Invalid file name: ${name}` };
             }
 
-            if (fs.existsSync(resolvedPath)) {
+            try {
+                await fs.promises.access(resolvedPath);
                 return { success: false, error: `Path already exists: ${params.filePath}` };
+            } catch (error: any) {
+                if (error?.code !== 'ENOENT') throw error;
             }
 
             const isDirectory = params.type === 'directory' || params.type === 'folder';
             const dir = path.dirname(resolvedPath);
-            if (!fs.existsSync(dir)) {
-                fs.mkdirSync(dir, { recursive: true });
-            }
+            await fs.promises.mkdir(dir, { recursive: true });
 
             if (isDirectory) {
-                fs.mkdirSync(resolvedPath, { recursive: true });
+                await fs.promises.mkdir(resolvedPath, { recursive: true });
             } else {
-                fs.writeFileSync(resolvedPath, '');
+                await fs.promises.writeFile(resolvedPath, '', { flag: 'wx' });
             }
 
             return { success: true, filePath: resolvedPath, type: isDirectory ? 'directory' : 'file' };
@@ -709,9 +796,11 @@ export function registerFileIpc(ipcMain: IpcMain) {
         try {
             const resolvedPath = resolveSafePath(params.filePath);
             const crypto = await import('node:crypto');
-            const content = fs.readFileSync(resolvedPath);
-            const md5 = crypto.createHash('md5').update(content).digest('hex');
-            return { success: true, md5 };
+            const hash = crypto.createHash('md5');
+            for await (const chunk of fs.createReadStream(resolvedPath)) {
+                hash.update(chunk);
+            }
+            return { success: true, md5: hash.digest('hex') };
         } catch (err: any) {
             return { success: false, error: err?.message || String(err) };
         }
@@ -724,7 +813,13 @@ export function registerFileIpc(ipcMain: IpcMain) {
     }) => {
         try {
             const resolvedPath = resolveSafePath(params.filePath, params.root);
-            return { success: true, exists: fs.existsSync(resolvedPath), resolvedPath };
+            try {
+                await fs.promises.access(resolvedPath);
+                return { success: true, exists: true, resolvedPath };
+            } catch {
+                // 与原 existsSync 契约一致：权限等任何访问失败都视为不存在。
+                return { success: true, exists: false, resolvedPath };
+            }
         } catch (err: any) {
             return { success: false, error: err?.message || String(err) };
         }
@@ -738,22 +833,25 @@ export function registerFileIpc(ipcMain: IpcMain) {
         try {
             const resolvedPath = resolveSafePath(params.filePath, params.root);
 
-            if (!fs.existsSync(resolvedPath)) {
-                return { success: false, error: `File not found: ${params.filePath}` };
+            let stat: fs.Stats;
+            try {
+                stat = await fs.promises.stat(resolvedPath);
+            } catch (error: any) {
+                if (error?.code === 'ENOENT') {
+                    return { success: false, error: `File not found: ${params.filePath}` };
+                }
+                throw error;
             }
-
-            const stat = fs.statSync(resolvedPath);
             if (stat.isDirectory()) {
                 return { success: false, error: `Path is a directory: ${params.filePath}` };
             }
 
             // 50MB 上限，防止主进程 OOM
-            const MAX_BINARY_SIZE = 50 * 1024 * 1024;
             if (stat.size > MAX_BINARY_SIZE) {
-                return { success: false, error: `File too large (${(stat.size / 1024 / 1024).toFixed(1)}MB > 50MB)` };
+                return { success: false, error: `File too large (${formatMiB(stat.size)}MB > 50MB)` };
             }
 
-            const buffer = fs.readFileSync(resolvedPath);
+            const buffer = await fs.promises.readFile(resolvedPath);
             const base64 = buffer.toString('base64');
 
             return {
@@ -824,17 +922,21 @@ export function registerFileIpc(ipcMain: IpcMain) {
         try {
             const resolvedJarPath = resolveSafePath(params.jarPath, params.root);
 
-            if (!fs.existsSync(resolvedJarPath)) {
-                return { success: false, error: `JAR file not found: ${params.jarPath}` };
+            let stat: fs.Stats;
+            try {
+                stat = await fs.promises.stat(resolvedJarPath);
+            } catch (error: any) {
+                if (error?.code === 'ENOENT') {
+                    return { success: false, error: `JAR file not found: ${params.jarPath}` };
+                }
+                throw error;
             }
-
-            const stat = fs.statSync(resolvedJarPath);
             // 50MB 上限保护主进程内存
-            if (stat.size > 50 * 1024 * 1024) {
-                return { success: false, error: `JAR file too large (${(stat.size / 1024 / 1024).toFixed(1)}MB > 50MB)` };
+            if (stat.size > MAX_BINARY_SIZE) {
+                return { success: false, error: `JAR file too large (${formatMiB(stat.size)}MB > 50MB)` };
             }
 
-            const jarBuffer = fs.readFileSync(resolvedJarPath);
+            const jarBuffer = await fs.promises.readFile(resolvedJarPath);
             const allEntries = parseZipEntries(jarBuffer);
 
             const innerPath = params.innerPath || '';
@@ -892,16 +994,20 @@ export function registerFileIpc(ipcMain: IpcMain) {
         try {
             const resolvedJarPath = resolveSafePath(params.jarPath, params.root);
 
-            if (!fs.existsSync(resolvedJarPath)) {
-                return { success: false, error: `JAR file not found: ${params.jarPath}` };
+            let stat: fs.Stats;
+            try {
+                stat = await fs.promises.stat(resolvedJarPath);
+            } catch (error: any) {
+                if (error?.code === 'ENOENT') {
+                    return { success: false, error: `JAR file not found: ${params.jarPath}` };
+                }
+                throw error;
             }
-
-            const stat = fs.statSync(resolvedJarPath);
-            if (stat.size > 50 * 1024 * 1024) {
+            if (stat.size > MAX_BINARY_SIZE) {
                 return { success: false, error: 'JAR file too large (>50MB)' };
             }
 
-            const jarBuffer = fs.readFileSync(resolvedJarPath);
+            const jarBuffer = await fs.promises.readFile(resolvedJarPath);
             const allEntries = parseZipEntries(jarBuffer);
 
             const targetName = params.entryPath.replace(/\\/g, '/');
@@ -915,11 +1021,16 @@ export function registerFileIpc(ipcMain: IpcMain) {
                 return { success: false, error: `Entry is a directory: ${targetName}` };
             }
 
-            const contentBuffer = readZipEntryContent(jarBuffer, entry);
+            const contentBuffer = await readZipEntryContent(jarBuffer, entry);
 
             // 检测是否为文本内容（简单启发式：前 512 字节不含 NULL 字节）
             const sample = contentBuffer.subarray(0, Math.min(512, contentBuffer.length));
             const isBinary = sample.includes(0);
+
+            // 文本与普通文件读取一致限 2.5MB；二进制沿用 50MB 上限。
+            if (!isBinary && contentBuffer.length > MAX_UI_READ_SIZE) {
+                throw jarEntrySizeError(targetName, contentBuffer.length, MAX_UI_READ_SIZE, 'text');
+            }
 
             if (isBinary) {
                 const base64 = contentBuffer.toString('base64');

@@ -53,6 +53,8 @@ export interface WorkflowActiveRun {
     readonly workflowName: string;
     readonly concurrencyKey: string;
     readonly session: WorkflowRunSession;
+    /** 已到达的结果优先于本次取消，取消流程不得再回退为持久化 cancelled。 */
+    cancelSupersededByResult?: boolean;
 }
 
 /** 队列/并发/预算限额，两个引擎的构造参数子集。 */
@@ -444,7 +446,9 @@ implements WorkflowEngine {
         if (active) {
             if (active.userId !== request.userId || !samePath(active.root, request.root)) return false;
             if (await this.cancelActiveRun(active)) return true;
+            if (active.cancelSupersededByResult) return false;
         }
+
 
         const store = new WorkflowRunStore(request.root);
         const run = await store.read(request.runId);

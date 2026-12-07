@@ -55,6 +55,11 @@ import {
     type ModelOutputDiagnostics,
 } from "@/services/ModelOutputGuard.js";
 import {
+    detectNaturalLanguageRepetition,
+    ModelOutputQualityError,
+    ModelOutputTruncatedToolCallError,
+} from "@/services/ModelOutputQuality.js";
+import {
     buildClaimCorrectionDirective,
     buildClaimDisclosure,
     evaluateCompletionClaims,
@@ -158,13 +163,14 @@ const RATE_LIMIT_COMPACT_THRESHOLD = globalConfig.agent.rateLimitCompactThreshol
 const RETRY_MAX_ELAPSED_MS = globalConfig.agent.apiRetryMaxElapsedMs;
 /** 单轮内允许的总重试次数上限（三类预算中最大者），具体次数在 catch 分支内按分类决定 */
 const MAX_ALLOWED_RETRIES = Math.max(RETRY_LIMIT, SERVICE_BUSY_RETRY_LIMIT, RATE_LIMIT_RETRY_LIMIT);
-/** turn 事件 ID 的步长：必须大于单轮最大重试次数，否则相邻轮次的 ID 会重叠导致前端串流。 */
-const TURN_ID_STRIDE = MAX_ALLOWED_RETRIES + 1;
+
 const CLIENT_INLINE_STRING_LIMIT = 1200;
 const CLIENT_MAX_ARRAY_ITEMS = 80;
 const CLIENT_MAX_OBJECT_KEYS = 80;
 const CLIENT_VISIBLE_REASONING_LIMIT = 60_000;
 const CLIENT_VISIBLE_CONTENT_LIMIT = 120_000;
+/** 跨 runTurns 调用也不重复，供 UI 精确撤销一次真实模型请求。 */
+let nextAgentAttemptId = 0;
 
 type ClientRedactionMeta = {
     redacted: boolean;
@@ -312,7 +318,7 @@ function streamTruncationNotice(label: string, totalChars: number) {
  */
 export interface AgentTurnHost {
     toolManager: Pick<ToolManager, "executeTool">;
-    updateSessionHistory?(userId: string, history: any[], workspaceRoot?: string): void;
+    updateSessionHistory?(userId: string, history: any[], workspaceRoot?: string): void | Promise<void>;
 }
 
 export interface PrepareMessagesOptions {
@@ -422,6 +428,16 @@ export interface AgentTurnEngineOptions {
     claimEvidence?: ToolEvidence[];
     /** 关闭完成声明凭证校验（默认开启）。 */
     disableClaimGuard?: boolean;
+    /**
+     * Workflow call:agent 的固定单语义响应模式。
+     * 不进入工具、多轮、输出 guard、claim guard、TODO 或正文回填逻辑。
+     */
+    singleResponse?: {
+        responseFormat: { type: 'json_object' };
+        maxTokens: number;
+        /** 测试可注入极短延迟；生产默认复用 computeRetryDelayMs。 */
+        retryDelayMs?: (attempt: number, category: 'rate_limited' | 'service_busy' | 'network') => number;
+    };
 }
 
 export interface AgentTurnEngineResult {
@@ -474,7 +490,172 @@ export function buildToolArgumentErrorMessage(
     return { message, looksTruncated };
 }
 
+function abortError(): Error {
+    const error = new Error('The operation was aborted');
+    error.name = 'AbortError';
+    return error;
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+    if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : abortError();
+}
+
+/** Replay only changes the KV identity. Messages/tools/model and all other wire fields stay intact. */
+export function migrateReplayModelIdentity(
+    payload: Record<string, any>,
+    thinkingOptions: Record<string, any>,
+): Record<string, any> {
+    const currentUserId = thinkingOptions?.extra_body?.user_id;
+    const hadIdentity = Object.prototype.hasOwnProperty.call(payload.extra_body || {}, 'user_id');
+    if (!hadIdentity && typeof currentUserId !== 'string') return payload;
+    const extraBody = { ...(payload.extra_body || {}) };
+    if (typeof currentUserId === 'string') extraBody.user_id = currentUserId;
+    else delete extraBody.user_id; // Qwen must not inherit a DeepSeek identity from an old journal.
+    const migrated = { ...payload };
+    if (Object.keys(extraBody).length > 0) migrated.extra_body = extraBody;
+    else delete migrated.extra_body;
+    return migrated;
+}
+
+async function sleepWithAbort(delayMs: number, signal?: AbortSignal): Promise<void> {
+    throwIfAborted(signal);
+    if (delayMs <= 0) return;
+    await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => {
+            signal?.removeEventListener('abort', onAbort);
+            resolve();
+        }, delayMs);
+        const onAbort = () => {
+            clearTimeout(timer);
+            signal?.removeEventListener('abort', onAbort);
+            reject(signal?.reason instanceof Error ? signal.reason : abortError());
+        };
+        signal?.addEventListener('abort', onAbort, { once: true });
+    });
+}
+
 export class AgentTurnEngine {
+    /** Workflow 专用：一次语义响应，网络/限流/过载共享最多 10 次通信重试。 */
+    private static async runSingleResponse(options: AgentTurnEngineOptions): Promise<AgentTurnEngineResult> {
+        const single = options.singleResponse!;
+        let retries = 0;
+        let qualityRetries = 0;
+        let usage: TokenUsage | null = null;
+        let retryStartedAt: number | null = null;
+
+        for (;;) {
+            throwIfAborted(options.abortSignal);
+            await options.beforeApiRequest?.();
+            throwIfAborted(options.abortSignal);
+            const payload = sanitizeJsonStrings({
+                model: options.finalModelId,
+                messages: AIProviderFactory.buildProviderSafeMessages(options.activeHistory, options.provider),
+                response_format: single.responseFormat,
+                max_tokens: single.maxTokens,
+                stream: true,
+                stream_options: { include_usage: true },
+                ...options.thinkingOptions,
+            }).value;
+
+            let content = '';
+            let reasoning = '';
+            let finishReason: string | null = null;
+            let localUsage: TokenUsage | null = null;
+            let responseCompleted = false;
+            try {
+                const response = await options.client.chat.completions.create(payload, { signal: options.abortSignal });
+                for await (const chunk of response as any) {
+                    throwIfAborted(options.abortSignal);
+                    if (chunk.usage) localUsage = normalizeTokenUsage(chunk.usage) || localUsage;
+                    const choice = chunk.choices?.[0];
+                    if (typeof choice?.finish_reason === 'string' && choice.finish_reason) {
+                        finishReason = choice.finish_reason;
+                    }
+                    const delta = choice?.delta;
+                    if (typeof delta?.content === 'string') content += delta.content;
+                    if (typeof delta?.reasoning_content === 'string') reasoning += delta.reasoning_content;
+                }
+
+                responseCompleted = true;
+                const repetition = detectNaturalLanguageRepetition({ content, reasoning });
+                if (repetition) throw new ModelOutputQualityError(repetition);
+                options.afterApiRequest?.(localUsage);
+                usage = accumulateTokenUsage(usage, localUsage);
+                if (localUsage) {
+                    options.telemetrySink?.(localUsage, options.finalModelId);
+                    options.emit({ type: 'usage', usage: localUsage });
+                    if (!options.skipTelemetry) {
+                        TelemetryService.recordRequest(
+                            true,
+                            Date.now() - options.startTimeStamp,
+                            localUsage.totalTokens,
+                            'chat',
+                            options.finalModelId,
+                            options.userId,
+                        );
+                    }
+                }
+                return {
+                    activeHistory: [
+                        ...options.activeHistory,
+                        { role: 'assistant', content, reasoning_content: reasoning },
+                    ],
+                    usage,
+                    totalSteps: (options.totalSteps ?? 0) + 1,
+                    finalAssistantContent: content,
+                    finalAssistantReasoning: reasoning,
+                    finishReason,
+                };
+            } catch (error: any) {
+                throwIfAborted(options.abortSignal);
+                if (responseCompleted) {
+                    if (error instanceof ModelOutputQualityError) {
+                        if (localUsage) {
+                            usage = accumulateTokenUsage(usage, localUsage);
+                            options.telemetrySink?.(localUsage, options.finalModelId);
+                            localUsage = null;
+                        }
+                    }
+                    if (error instanceof ModelOutputQualityError && qualityRetries < 1) {
+                        qualityRetries++;
+                        options.emit({
+                            type: 'stage',
+                            content: '检测到单响应重复退化，已丢弃该响应并进行 1 次独立质量重试...',
+                        });
+                        await sleepWithAbort(CORRUPTION_RETRY_BASE_DELAY_MS, options.abortSignal);
+                        continue;
+                    }
+                    throw error;
+                }
+                const classified = classifyRetryableError(error);
+                // Workflow 契约覆盖所有 5xx，而不只通用聊天分类器列出的常见状态码。
+                const verdict = classified.status >= 500 && classified.status <= 599
+                    ? { ...classified, retryable: true, category: 'service_busy' as const }
+                    : classified;
+                const category = verdict.category === 'non_retryable' ? null : verdict.category;
+                if (!verdict.retryable || !category || retries >= 10) throw error;
+
+                if (retryStartedAt === null) retryStartedAt = Date.now();
+                const elapsedMs = Date.now() - retryStartedAt;
+                if (RETRY_MAX_ELAPSED_MS > 0 && elapsedMs >= RETRY_MAX_ELAPSED_MS) {
+                    throw Object.assign(new Error(
+                        `单响应通信重试预算已耗尽（${formatDurationMs(elapsedMs)}），最近错误：${verdict.reason}`,
+                    ), { cause: error });
+                }
+
+                const delayMs = single.retryDelayMs
+                    ? single.retryDelayMs(retries, category)
+                    : computeRetryDelayMs(retries, category);
+                retries++;
+                options.emit({
+                    type: 'stage',
+                    content: `单响应请求失败（${verdict.reason}），正在重试 ${retries}/10...`,
+                });
+                await sleepWithAbort(delayMs, options.abortSignal);
+            }
+        }
+    }
+
     /**
      * 执行 Agent 内层轮次循环：
      *   AI 流式调用 → 收集 response → 执行工具调用 → 循环
@@ -483,6 +664,7 @@ export class AgentTurnEngine {
      * @returns 更新后的 activeHistory、最终 usage 以及累计步骤数
      */
     static async runTurns(options: AgentTurnEngineOptions): Promise<AgentTurnEngineResult> {
+        if (options.singleResponse) return this.runSingleResponse(options);
         const {
             client,
             finalModelId,
@@ -544,8 +726,9 @@ export class AgentTurnEngine {
         /** 连续重试窗口的起点（首次失败时刻）；成功一次即清零重新计时。 */
         let retryBudgetStartedAt: number | null = null;
         /** 恢复请求的原始 payload 只在首轮重放；限流压缩后必须停用重放，否则压缩后的历史不会生效。 */
-        let resumeReplayPayload = options.resumeRequest?.payload;
-
+        let resumeReplayPayload = options.resumeRequest
+            ? migrateReplayModelIdentity(options.resumeRequest.payload, options.thinkingOptions)
+            : undefined;
         /**
          * 限流/过载后的自救：把 activeHistory 强制裁剪到低水位，降低请求体积。
          * @returns 是否真正压缩掉了内容（用于决定要不要重置限流计数）。
@@ -730,9 +913,14 @@ export class AgentTurnEngine {
             let toolCalls: any[] = [];
             let localUsage: TokenUsage | null = null;
             let finishReason: string | null = null;
+            let responseTurnId = 0;
+            let semanticAttemptCount = 0;
             // 本轮的“模型输出异常 → 丢弃响应并重试”计数；与网络/服务过载/模型替换的重试预算相互独立
             let corruptionRetries = 0;
             let corruptionRecoveryRounds = 0;
+            // 自然语言重复/截断工具调用：一次直接重试 + 一次中性纠正重试。
+            let qualityRetries = 0;
+            let qualityCorrectionUsed = false;
             // 本轮的“模型被替换 → 丢弃回复并重试”计数；与网络错误重试预算相互独立
             let substitutionRetries = 0;
             // 重试预算耗尽或已有内容送到前端时，接受该次回复，仅在结束时提示
@@ -761,7 +949,9 @@ export class AgentTurnEngine {
                 let reasoningPrefixConfirmed = false;
                 let pendingReasoningPrefix = "";
 
-                const currentTurnId = turns * TURN_ID_STRIDE + retryCount;
+                const currentTurnId = ++nextAgentAttemptId;
+                semanticAttemptCount++;
+                responseTurnId = currentTurnId;
                 let toolArgumentChars = 0;
                 let emittedClientReasoningChars = 0;
                 let emittedClientContentChars = 0;
@@ -769,6 +959,12 @@ export class AgentTurnEngine {
                 let contentTruncationNotified = false;
                 let lastProgressEmitAt = 0;
                 let lastProgressChars = 0;
+                let attemptResetEmitted = false;
+                const resetEmittedAttempt = () => {
+                    if (attemptResetEmitted || (emittedClientContentChars <= 0 && emittedClientReasoningChars <= 0)) return;
+                    attemptResetEmitted = true;
+                    emit({ type: 'attempt_reset', turn: currentTurnId });
+                };
                 const emitStreamProgress = (
                     channel: "content" | "reasoning" | "tool_arguments" | "complete",
                     deltaChars: number = 0,
@@ -920,7 +1116,7 @@ export class AgentTurnEngine {
                                 request: {
                                     model: finalModelId,
                                     turn: turns,
-                                    attempt: retryCount + 1,
+                                    attempt: semanticAttemptCount,
                                     messages: payloadMessages.length,
                                     messageBytes: estimateMessagesJsonBytes(payloadMessages),
                                     tools: Array.isArray((requestPayload as any).tools)
@@ -984,8 +1180,8 @@ export class AgentTurnEngine {
 
                             // 模型替换检测：必须在任何增量送出之前判定，
                             // 这样“丢弃本次回复”才不会留下半截内容。
-                            if (outputGuardEnabled && !substitutionAccepted
-                                && isModelMismatch(finalModelId, Array.from(servedModels))) {
+if (outputGuardEnabled && !substitutionAccepted
+                                && isModelMismatch(finalModelId, Array.from(attemptServedModels))) {
                                 const nothingEmitted = !contentPrefixConfirmed
                                     && emittedClientReasoningChars === 0
                                     && emittedClientContentChars === 0
@@ -1126,7 +1322,15 @@ export class AgentTurnEngine {
                         const bodyHit = detectRepeatedControlToken(fullContent);
                         if (bodyHit) throw buildCorruptionError(bodyHit, 'body');
                     }
-                    if (isModelMismatch(finalModelId, Array.from(servedModels))) {
+                    const repetition = detectNaturalLanguageRepetition({
+                        content: fullContent,
+                        reasoning: fullReasoning,
+                    });
+                    if (repetition) throw new ModelOutputQualityError(repetition);
+                    if (finishReason === 'length' && toolCalls.some(Boolean)) {
+                        throw new ModelOutputTruncatedToolCallError();
+                    }
+                    if (isModelMismatch(finalModelId, Array.from(attemptServedModels))) {
                         notifyModelSubstitution({ retries: substitutionRetries, resolved: false });
                     } else if (substitutionRetries > 0) {
                         notifyModelSubstitution({ retries: substitutionRetries, resolved: true });
@@ -1175,7 +1379,69 @@ export class AgentTurnEngine {
                         throw error;
                     }
 
+                    if (error instanceof ModelOutputQualityError || error instanceof ModelOutputTruncatedToolCallError) {
+                        console.warn(`${getTS()} [AgentTurnEngine] 模型输出质量检查未通过：${error.message}`);
+                        if (localUsage) {
+                            usage = accumulateTokenUsage(usage, localUsage);
+                            telemetrySink?.(localUsage, finalModelId);
+                            // 失败 attempt 的 token 也已真实消耗；立即发送增量，避免前端只持久化成功 attempt。
+                            emit({ type: 'usage', usage: localUsage });
+                            localUsage = null;
+                        }
+                        resetEmittedAttempt();
+
+                        const canDirectRetry = qualityRetries < 1;
+                        const canCorrectiveRetry = !canDirectRetry && !qualityCorrectionUsed;
+                        if (canDirectRetry || canCorrectiveRetry) {
+                            qualityRetries++;
+                            if (canCorrectiveRetry) {
+                                qualityCorrectionUsed = true;
+                                activeHistory.push(AIProviderFactory.buildMidConversationDirective(
+                                    options.provider,
+                                    '上一次模型响应因输出质量不合格被系统丢弃。请直接重新作答，避免重复短语或循环；'
+                                    + '如需调用工具，请输出完整且合法的工具调用，不要复述或解释被丢弃的内容。',
+                                ));
+                            }
+                            const delayMs = CORRUPTION_RETRY_BASE_DELAY_MS * qualityRetries;
+                            recordAttempt({
+                                success: false,
+                                error,
+                                retry: {
+                                    willRetry: true,
+                                    category: 'model_output_quality',
+                                    attempt: qualityRetries,
+                                    limit: 2,
+                                    mode: canDirectRetry ? 'direct' : 'neutral_correction',
+                                    delayMs,
+                                },
+                            });
+                            emit({
+                                type: 'stage',
+                                content: canDirectRetry
+                                    ? '检测到模型输出重复或工具调用截断，已撤销本次响应并重新请求...'
+                                    : '模型输出质量仍未恢复，已追加简短纠正指令并进行最后一次重试...',
+                            });
+                            retryStageVisible = true;
+                            await sleepWithAbort(delayMs, abortSignal);
+                            continue;
+                        }
+
+                        recordAttempt({
+                            success: false,
+                            error,
+                            retry: {
+                                willRetry: false,
+                                category: 'model_output_quality',
+                                reason: 'quality_retries_exhausted',
+                                attempt: qualityRetries,
+                                limit: 2,
+                            },
+                        });
+                        throw error;
+                    }
+
                     if (error instanceof ModelSubstitutionError) {
+
                         // 被替换的回复一字未出，可以安全丢弃并立即重新请求；
                         // 这次重试不占用网络/服务过载的重试预算（retryCount 保持不变）。
                         console.warn(
@@ -1205,7 +1471,8 @@ export class AgentTurnEngine {
                                 delayMs: SUBSTITUTION_RETRY_DELAY_MS,
                             },
                         });
-                        await new Promise((resolve) => setTimeout(resolve, SUBSTITUTION_RETRY_DELAY_MS));
+                        resetEmittedAttempt();
+                        await sleepWithAbort(SUBSTITUTION_RETRY_DELAY_MS, abortSignal);
                         continue;
                     }
 
@@ -1234,13 +1501,7 @@ export class AgentTurnEngine {
                                 content: `检测到模型输出异常（${phaseLabel}），已丢弃本次响应并重新请求`
                                     + `（第 ${corruptionRetries}/${corruptionRetryLimit} 次）...`,
                             });
-                            if (emittedClientContentChars > 0 || emittedClientReasoningChars > 0) {
-                                emit({
-                                    type: "text",
-                                    content: `\n\n_[模型输出异常，已丢弃本次回复并重新请求（第 ${corruptionRetries} 次）...]_ \n\n`,
-                                    turn: currentTurnId,
-                                });
-                            }
+                            resetEmittedAttempt();
                             retryStageVisible = true;
                             recordAttempt({
                                 success: false,
@@ -1254,7 +1515,7 @@ export class AgentTurnEngine {
                                     delayMs: CORRUPTION_RETRY_BASE_DELAY_MS * corruptionRetries,
                                 },
                             });
-                            await new Promise((resolve) => setTimeout(resolve, CORRUPTION_RETRY_BASE_DELAY_MS * corruptionRetries));
+                            await sleepWithAbort(CORRUPTION_RETRY_BASE_DELAY_MS * corruptionRetries, abortSignal);
                             continue;
                         }
 
@@ -1296,11 +1557,13 @@ export class AgentTurnEngine {
                                     limit: CORRUPTION_RECOVERY_ROUNDS,
                                 },
                             });
-                            await new Promise((resolve) => setTimeout(resolve, CORRUPTION_RETRY_BASE_DELAY_MS * 2));
+                            resetEmittedAttempt();
+                            await sleepWithAbort(CORRUPTION_RETRY_BASE_DELAY_MS * 2, abortSignal);
                             continue;
                         }
 
                         // 重试手段用尽仍然异常：先给出“模型被替换”的明确提示，再上抛
+                        resetEmittedAttempt();
                         recordAttempt({
                             success: false,
                             error,
@@ -1379,6 +1642,7 @@ export class AgentTurnEngine {
                                 });
                                 emit({ type: "stage", content: "" });
                                 retryStageVisible = false;
+                                resetEmittedAttempt();
                                 throw budgetError;
                             }
 
@@ -1424,14 +1688,10 @@ export class AgentTurnEngine {
                                     + `（已重试 ${formatDurationMs(retryElapsedMs)}，上限 ${formatDurationMs(RETRY_MAX_ELAPSED_MS)}）...`,
                             });
                             retryStageVisible = true;
-                            // 制造视觉断层补偿
-                            emit({
-                                type: "text",
-                                content: `\n\n_[${label}，自动重新请求生成中（第 ${retryCount} 次）...]_ \n\n`,
-                                turn: turns * TURN_ID_STRIDE + retryCount - 1,
-                            });
+                            // 同一 attempt 的半截内容必须撤销，不能把重试提示混入业务正文。
+                            resetEmittedAttempt();
                             // 指数退避 + 抖动（服务过载/限流类退避更激进，避免惊群）
-                            await new Promise((resolve) => setTimeout(resolve, delayMs));
+                            await sleepWithAbort(delayMs, abortSignal);
                         } else {
                             recordAttempt({
                                 success: false,
@@ -1447,6 +1707,7 @@ export class AgentTurnEngine {
                                     retriesDisabled: !verdict.retryable,
                                 },
                             });
+                            resetEmittedAttempt();
                             throw error; // 不可重试错误，或超过对应分类的重试上限，向上抛出
                         }
                     }
@@ -1705,45 +1966,16 @@ export class AgentTurnEngine {
                     });
                 }
 
-                // 工具调用结束后 content 可能为空（纯推理模型），将 reasoning_content 复制过来供前端展示
-                if (!fullContent && fullReasoning) {
-                    assistantMsg.content = sanitizeLoneSurrogates(fullReasoning);
-                    const visibleReasoning = fullReasoning.length > CLIENT_VISIBLE_CONTENT_LIMIT
-                        ? `${fullReasoning.slice(0, CLIENT_VISIBLE_CONTENT_LIMIT)}${streamTruncationNotice("推理文本", fullReasoning.length)}`
-                        : fullReasoning;
-                    emit({ type: "text", content: visibleReasoning, turn: turns });
-                }
-
-                // 防御：若当前轮 assistant content 仍为空（例如模型在前轮已随工具调用输出了正文，本轮仅返回 stop 标志），
-                // 优先回退到本轮对话中最近一次非空的 assistant 回复，避免被空回复覆盖导致前端丢失答复
-                if (!assistantMsg.content || !assistantMsg.content.trim()) {
-                    if (lastNonEmptyAssistantContent) {
-                        assistantMsg.content = sanitizeLoneSurrogates(lastNonEmptyAssistantContent);
-                        // 若当前轮尚未向客户端输出该正文，进行补发确保前端能收到
-                        if (!fullContent) {
-                            emit({ type: "text", content: lastNonEmptyAssistantContent, turn: turns });
-                        }
-                    } else if (lastAssistantReasoning) {
-                        assistantMsg.content = sanitizeLoneSurrogates(lastAssistantReasoning);
-                        const visibleReasoning = lastAssistantReasoning.length > CLIENT_VISIBLE_CONTENT_LIMIT
-                            ? `${lastAssistantReasoning.slice(0, CLIENT_VISIBLE_CONTENT_LIMIT)}${streamTruncationNotice("推理文本", lastAssistantReasoning.length)}`
-                            : lastAssistantReasoning;
-                        emit({ type: "text", content: visibleReasoning, turn: turns });
-                    } else {
-                        // 终极兜底：若此前完全没有正文和推理，检查 TODO 状态生成明确结论，杜绝空白消息
-                        const currentTodos = await TodoService.getTodos(root, userId).catch(() => []);
-                        if (currentTodos.length > 0) {
-                            const completedCount = currentTodos.filter(t => String(t.status).toLowerCase() === 'completed').length;
-                            const fallbackReply = [
-                                `已完成全部任务规划（${completedCount}/${currentTodos.length} 项达到终态）：`,
-                                ...currentTodos.map((t, idx) => `${idx + 1}. [${t.status === 'completed' ? '已完成' : '失败'}] ${t.title || '未命名任务'}${t.description ? ` - ${t.description}` : ''}`),
-                                '',
-                                '所有任务已执行完毕。'
-                            ].join('\n');
-                            assistantMsg.content = fallbackReply;
-                            emit({ type: "text", content: fallbackReply, turn: turns });
-                        }
+                // 只有前序工具轮已经产出过正文时才允许回填；推理内容不是业务答复，
+                // 不能复制到 content，更不能根据 TODO 状态伪造“全部完成”。
+                if (!assistantMsg.content?.trim() && lastNonEmptyAssistantContent) {
+                    assistantMsg.content = sanitizeLoneSurrogates(lastNonEmptyAssistantContent);
+                    if (!fullContent) {
+                        emit({ type: "text", content: lastNonEmptyAssistantContent, turn: responseTurnId });
                     }
+                } else if (!assistantMsg.content?.trim() && fullReasoning.trim()) {
+                    assistantMsg.content = '未获得有效答复。';
+                    emit({ type: 'notice', code: 'EMPTY_ASSISTANT_CONTENT', level: 'warning', content: assistantMsg.content });
                 }
 
                 // 交付前确定性核验：完成声明必须对得上本轮真实的工具凭证。
@@ -1757,20 +1989,17 @@ export class AgentTurnEngine {
                                 `${getTS()} [AgentTurnEngine] 完成声明缺少工具凭证，注入纠正指令后重新作答：`,
                                 claimIssues.map((issue) => issue.message).join(' | '),
                             );
+                            // 未通过验收的草稿既不能留在 UI，也不能作为 assistant 历史回放。
+                            // 纠正指令已经包含具体目标与不一致原因，足以局部重做而无需复述坏草稿。
+                            emit({ type: 'attempt_reset', turn: responseTurnId });
                             emit({
                                 type: "notice",
                                 code: "COMPLETION_CLAIM_UNVERIFIED",
                                 level: "warning",
-                                content: '检测到完成声明缺少工具执行凭证，已要求回读核实后再作答。',
+                                content: '检测到完成声明缺少工具执行凭证，已撤销该答复并要求重新核实。',
                                 params: { issues: claimIssues },
                             });
-                            emit({
-                                type: "text",
-                                content: '\n\n_[系统核验：上一条答复的完成声明缺少工具凭证，正在回读核实并重新作答...]_ \n\n',
-                                turn: turns,
-                            });
-                            // 模型必须看到自己刚才的草稿，才能在纠正轮里针对性核实
-                            activeHistory.push(assistantMsg);
+                            emit({ type: 'stage', content: '正在仅针对未核实的声明重新作答...' });
                             activeHistory.push(
                                 AIProviderFactory.buildMidConversationDirective(
                                     options.provider,
@@ -1784,7 +2013,7 @@ export class AgentTurnEngine {
                         // 纠正轮仍未通过：不静默放行，把核验结论附在答复末尾供用户判断
                         const disclosure = buildClaimDisclosure(claimIssues);
                         assistantMsg.content = `${assistantMsg.content}${disclosure}`;
-                        emit({ type: "text", content: disclosure, turn: turns });
+                        emit({ type: "text", content: disclosure, turn: responseTurnId });
                         console.warn(
                             `${getTS()} [AgentTurnEngine] 完成声明核验未通过且纠正轮无改善，已附加系统核验提示：`,
                             claimIssues.map((issue) => issue.message).join(' | '),
@@ -1796,7 +2025,7 @@ export class AgentTurnEngine {
                 const assistantMsgToSave = { ...assistantMsg };
                 if (!options.skipPersist) {
                     const historyToSave = [...optimizedMessages, lastUserMsgRecord, assistantMsgToSave];
-                    agentService.updateSessionHistory?.(userId, historyToSave, root);
+                    await agentService.updateSessionHistory?.(userId, historyToSave, root);
                 }
 
                 finalAssistantContent = assistantMsg.content || "";

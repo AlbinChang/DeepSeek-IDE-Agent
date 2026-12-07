@@ -9,7 +9,19 @@ import { AgentTurnEngine } from '@/services/AgentTurnEngine.js';
 import { AIProviderFactory } from '@/services/AIProviderFactory.js';
 import { EvaluationAgentService } from '@/services/EvaluationAgentService.js';
 import { SettingsService } from '@/services/SettingsService.js';
-import { DefaultWorkflowStepExecutor, type WorkflowStepExecutionContext } from '@/workflow/WorkflowStepExecutor.js';
+import {
+    buildWorkflowAgentName,
+    DefaultWorkflowStepExecutor,
+    type WorkflowStepExecutionContext,
+} from '@/workflow/WorkflowStepExecutor.js';
+
+const agentOutput = {
+    schema: {
+        type: 'object',
+        properties: { text: { type: 'string' } },
+        required: ['text'],
+    },
+};
 
 const createContext = (root: string): WorkflowStepExecutionContext => ({
     runId: 'wf-test-run',
@@ -23,6 +35,38 @@ const createContext = (root: string): WorkflowStepExecutionContext => ({
     inputs: {},
     context: {},
     log: async () => {},
+});
+
+describe('buildWorkflowAgentName', () => {
+    it('is stable across runs and separates workflow, node, kind, loop, parallel and subflow paths', () => {
+        const original = buildWorkflowAgentName('agent', 'demo', '/do/0/work');
+        const sameNodeNextRun = buildWorkflowAgentName('agent', 'demo', '/do/0/work');
+
+        expect(sameNodeNextRun).toBe(original);
+        expect(new Set([
+            original,
+            buildWorkflowAgentName('agent', 'other-workflow', '/do/0/work'),
+            buildWorkflowAgentName('agent', 'demo', '/do/1/other'),
+            buildWorkflowAgentName('evaluator', 'demo', '/do/0/work'),
+            buildWorkflowAgentName('agent', 'demo', '/do/0/loop/iter-0/do/0/work'),
+            buildWorkflowAgentName('agent', 'demo', '/do/0/loop/iter-1/do/0/work'),
+            buildWorkflowAgentName('agent', 'demo', '/do/0/parallel/fork/branch-0/do/0/work'),
+            buildWorkflowAgentName('agent', 'demo', '/do/0/parallel/fork/branch-1/do/0/work'),
+            buildWorkflowAgentName('agent', 'demo', '/do/0/child/workflow/do/0/work'),
+        ]).size).toBe(9);
+        expect(original).toMatch(/^workflow_agent_[a-f0-9]{64}$/);
+    });
+
+    it('keeps long workflow names and paths collision-resistant and the final user_id within 512 chars', () => {
+        const longWorkflow = `workflow-${'名'.repeat(2000)}`;
+        const first = buildWorkflowAgentName('agent', longWorkflow, `/do/${'a'.repeat(4000)}`);
+        const second = buildWorkflowAgentName('agent', longWorkflow, `/do/${'a'.repeat(3999)}b`);
+
+        expect(first).not.toBe(second);
+        expect(first).toHaveLength('workflow_agent_'.length + 64);
+        expect(second).toHaveLength(first.length);
+        expect(AIProviderFactory.buildUserId(first, `C:/${'workspace'.repeat(100)}`)).toHaveLength(512);
+    });
 });
 
 describe('DefaultWorkflowStepExecutor', () => {
@@ -135,6 +179,37 @@ describe('DefaultWorkflowStepExecutor', () => {
         });
     });
 
+    it('keeps workflow prompts tool-free while preserving main agent and evaluator capabilities', async () => {
+        const agentService = AgentService.getInstance();
+        const workflowPrompt = await agentService.buildSystemPrompt(
+            'workflow-executor-user', 'zh-CN', 'workflow-step-agent.json', root,
+            undefined, '根据输入归纳结论', { toolsAvailable: false },
+        );
+        const mainPrompt = await agentService.buildSystemPrompt(
+            'workflow-executor-user', 'zh-CN', 'main-agent.json', root,
+        );
+        const evaluatorPrompt = await agentService.buildSystemPrompt(
+            'workflow-executor-user', 'zh-CN', 'evaluator-agent.json', root,
+        );
+
+        expect(workflowPrompt).toContain('本步骤无工具');
+        expect(workflowPrompt).toContain('不足时输出未知/待确认');
+        expect(workflowPrompt).toContain('依据不足时直接说明未知/待确认');
+        expect(workflowPrompt).toContain('工作目录（唯一作业边界）');
+        expect(workflowPrompt).toContain('output.schema');
+        expect(workflowPrompt).not.toMatch(/calculate|read_file|search_in_files|TODO|claim guard|完成声明凭证|凭证核验|主Agent 历史最终回复记忆/i);
+
+        for (const capablePrompt of [mainPrompt, evaluatorPrompt]) {
+            expect(capablePrompt).toContain('read_file');
+            expect(capablePrompt).toContain('search_in_files');
+            expect(capablePrompt).toContain('calculate');
+            expect(capablePrompt).toContain('TODO');
+            expect(capablePrompt).toContain('完成声明凭证');
+            expect(capablePrompt).toContain('依据不足时直接说明未知/待确认');
+        }
+        expect(mainPrompt).toContain('空 TODO 仅表示没有追踪项，不代表用户目标已完成');
+    });
+
     it('applies request gating and usage accounting to agent and evaluator calls', async () => {
         const agentService = AgentService.getInstance();
         const providerConfig = SettingsService.getDefaultSettings().providers[0];
@@ -151,7 +226,7 @@ describe('DefaultWorkflowStepExecutor', () => {
             options.afterApiRequest?.(usage);
             return {
                 activeHistory: [], usage, totalSteps: 1,
-                finalAssistantContent: 'agent output', finalAssistantReasoning: '',
+                finalAssistantContent: '{"text":"agent output"}', finalAssistantReasoning: '',
             };
         });
         vi.spyOn(EvaluationAgentService.getInstance(), 'runEvaluation').mockImplementation(async (options) => {
@@ -168,12 +243,78 @@ describe('DefaultWorkflowStepExecutor', () => {
         const context = {
             ...createContext(root), recordUsage, checkTokenBudget, verifyTokenBudget, requireTokenUsage: true,
         };
-        await executor.execute('agent', { with: { prompt: 'test' } }, context);
+        await executor.execute('agent', { with: { prompt: 'test' }, output: agentOutput }, context);
         await executor.execute('evaluator', { with: { target: 'test' } }, context);
         expect(acquireRequestToken).toHaveBeenCalledTimes(2);
         expect(recordUsage).toHaveBeenCalledTimes(2);
         expect(checkTokenBudget).toHaveBeenCalledTimes(4);
         expect(verifyTokenBudget).toHaveBeenCalledTimes(2);
+    });
+
+    it('passes stable step-scoped identities to both LLM paths without changing business userId', async () => {
+        const agentService = AgentService.getInstance();
+        const providerConfig = {
+            ...SettingsService.getDefaultSettings().providers[0],
+            id: 'deepseek', name: 'DeepSeek', modelId: 'deepseek-reasoner', enableThinking: true,
+        };
+        const resolveProvider = vi.fn(() => ({ providerConfig, provider: 'deepseek', modelId: 'deepseek-reasoner' }));
+        const buildThinkingOptions = vi.spyOn(AIProviderFactory, 'buildThinkingOptions');
+        vi.spyOn(AIProviderFactory, 'getClient').mockReturnValue({} as ReturnType<typeof AIProviderFactory.getClient>);
+        vi.spyOn(agentService, 'buildSystemPrompt').mockResolvedValue('system');
+        const runTurns = vi.spyOn(AgentTurnEngine, 'runTurns').mockResolvedValue({
+            activeHistory: [], usage: null, totalSteps: 1,
+            finalAssistantContent: '{"text":"agent output"}', finalAssistantReasoning: '',
+        });
+        vi.spyOn(EvaluationAgentService.getInstance(), 'runEvaluation').mockResolvedValue({
+            decision: 'goal_achieved', finalReply: 'ok', reportContent: 'ok', usage: null,
+        });
+        executor = new DefaultWorkflowStepExecutor({ agentService, resolveProvider });
+        const firstRun = { ...createContext(root), runId: 'run-1', traceId: 'trace-1' };
+        const secondRun = { ...firstRun, runId: 'run-2', traceId: 'trace-2' };
+
+        await executor.execute('agent', { with: { prompt: 'first run' }, output: agentOutput }, firstRun);
+        await executor.execute('agent', { with: { prompt: 'second run' }, output: agentOutput }, secondRun);
+        await executor.execute('evaluator', { with: { target: 'evaluate me' } }, firstRun);
+
+        const expectedAgentName = buildWorkflowAgentName('agent', 'demo', '/do/0/step');
+        expect(buildThinkingOptions.mock.calls[0].slice(2)).toEqual([expectedAgentName, root]);
+        expect(buildThinkingOptions.mock.calls[1].slice(2)).toEqual([expectedAgentName, root]);
+        expect(buildThinkingOptions.mock.calls[2].slice(2)).toEqual([
+            buildWorkflowAgentName('evaluator', 'demo', '/do/0/step'), root,
+        ]);
+        expect(runTurns.mock.calls[0][0].userId).toBe('workflow-executor-user');
+        expect(firstRun.userId).toBe('workflow-executor-user');
+        expect(secondRun.userId).toBe('workflow-executor-user');
+        expect(resolveProvider).toHaveBeenCalledWith('workflow-executor-user', root, undefined, undefined);
+    });
+
+    it('keeps user_id out of Qwen agent and evaluator thinking options', async () => {
+        const agentService = AgentService.getInstance();
+        const providerConfig = {
+            ...SettingsService.getDefaultSettings().providers[0],
+            id: 'qwen', name: 'Qwen', modelId: 'qwen-max', enableThinking: true,
+        };
+        vi.spyOn(AIProviderFactory, 'getClient').mockReturnValue({} as ReturnType<typeof AIProviderFactory.getClient>);
+        vi.spyOn(agentService, 'buildSystemPrompt').mockResolvedValue('system');
+        const runTurns = vi.spyOn(AgentTurnEngine, 'runTurns').mockResolvedValue({
+            activeHistory: [], usage: null, totalSteps: 1,
+            finalAssistantContent: '{"text":"agent output"}', finalAssistantReasoning: '',
+        });
+        const runEvaluation = vi.spyOn(EvaluationAgentService.getInstance(), 'runEvaluation').mockResolvedValue({
+            decision: 'goal_achieved', finalReply: 'ok', reportContent: 'ok', usage: null,
+        });
+        executor = new DefaultWorkflowStepExecutor({
+            agentService,
+            resolveProvider: () => ({ providerConfig, provider: 'qwen', modelId: 'qwen-max' }),
+        });
+        const context = createContext(root);
+
+        await executor.execute('agent', { with: { prompt: 'qwen agent' }, output: agentOutput }, context);
+        await executor.execute('evaluator', { with: { target: 'qwen evaluator' } }, context);
+
+        expect(runTurns.mock.calls[0][0].thinkingOptions.extra_body?.user_id).toBeUndefined();
+        expect(runEvaluation.mock.calls[0][0].thinkingOptions.extra_body?.user_id).toBeUndefined();
+        expect(context.userId).toBe('workflow-executor-user');
     });
 
     it('propagates a failed asynchronous workflow log instead of succeeding', async () => {
@@ -185,13 +326,13 @@ describe('DefaultWorkflowStepExecutor', () => {
             options.emit({ type: 'stage', content: 'working' });
             return {
                 activeHistory: [], usage: null, totalSteps: 1,
-                finalAssistantContent: 'agent output', finalAssistantReasoning: '',
+                finalAssistantContent: '{"text":"agent output"}', finalAssistantReasoning: '',
             };
         });
         executor = new DefaultWorkflowStepExecutor({
             agentService, resolveProvider: () => ({ providerConfig, provider: 'provider', modelId: 'model' }),
         });
-        await expect(executor.execute('agent', { with: { prompt: 'test' } }, {
+        await expect(executor.execute('agent', { with: { prompt: 'test' }, output: agentOutput }, {
             ...createContext(root), log: async () => { throw new Error('disk full'); },
         })).rejects.toThrow('disk full');
     });
@@ -209,7 +350,7 @@ describe('DefaultWorkflowStepExecutor', () => {
         executor = new DefaultWorkflowStepExecutor({
             agentService, resolveProvider: () => ({ providerConfig, provider: 'provider', modelId: 'model' }),
         });
-        await expect(executor.execute('agent', { with: { prompt: 'test' } }, {
+        await expect(executor.execute('agent', { with: { prompt: 'test' }, output: agentOutput }, {
             ...createContext(root), log: async () => { throw new Error('disk full'); },
         })).rejects.toThrow('model exploded');
         expect(warn).toHaveBeenCalled();

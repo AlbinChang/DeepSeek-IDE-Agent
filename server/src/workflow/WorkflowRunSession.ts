@@ -35,29 +35,53 @@ export function sanitizeOutputValue(value: unknown, maxOutputChars: number): unk
 
 export function previewOutputValue(value: unknown, maxOutputChars: number): string {
     const sanitized = sanitizeForStore(value, maxOutputChars);
-    if (typeof sanitized === 'string') return sanitized;
-    try {
-        return JSON.stringify(sanitized);
-    } catch {
-        return String(sanitized);
+    let preview: string;
+    if (typeof sanitized === 'string') {
+        preview = sanitized;
+    } else {
+        try {
+            preview = JSON.stringify(sanitized);
+        } catch {
+            preview = String(sanitized);
+        }
     }
+    const limit = Math.max(0, maxOutputChars);
+    if (preview.length <= limit) return preview;
+    return limit > 0 ? `${preview.slice(0, limit - 1)}…` : '';
 }
+
+interface PendingSnapshot {
+    snapshot: WorkflowRunInfo;
+    waiters: Array<{
+        resolve: () => void;
+        reject: (error: WorkflowPersistenceError) => void;
+    }>;
+}
+
 
 /**
  * 单次 run 的内存快照 + 持久化会话。
  * 所有写入串行化，避免 run.json 并发覆盖。
  */
 export class WorkflowRunSession implements WorkflowRunChannel {
-    private writeChain: Promise<void> = Promise.resolve();
+    private pendingSnapshot?: PendingSnapshot;
+    private snapshotWriter?: Promise<void>;
     private eventChain: Promise<void> = Promise.resolve();
     private closed = false;
+    private readonly stepIndexByPath = new Map<string, number>();
+    private indexedSteps: WorkflowStepInfo[];
+    private indexedStepCount: number;
 
     constructor(
         private readonly store: WorkflowRunStore,
         public readonly snapshot: WorkflowRunInfo,
         private readonly publish: (event: WorkflowEvent) => void,
         private readonly maxOutputChars: number,
-    ) {}
+    ) {
+        this.indexedSteps = snapshot.steps;
+        this.indexedStepCount = snapshot.steps.length;
+        this.rebuildStepIndex();
+    }
 
     public get runId(): string {
         return this.snapshot.runId;
@@ -65,17 +89,37 @@ export class WorkflowRunSession implements WorkflowRunChannel {
 
     public async patch(patch: Partial<WorkflowRunInfo>): Promise<void> {
         Object.assign(this.snapshot, patch);
+        if (patch.steps) this.rebuildStepIndex();
         await this.persist();
     }
 
     public async upsertStep(step: WorkflowStepInfo): Promise<void> {
-        const index = this.snapshot.steps.findIndex((entry) => entry.path === step.path);
-        if (index >= 0) {
+        if (this.indexedSteps !== this.snapshot.steps
+            || this.indexedStepCount !== this.snapshot.steps.length) {
+            this.rebuildStepIndex();
+        }
+        let index = this.stepIndexByPath.get(step.path);
+        if (index !== undefined && this.snapshot.steps[index]?.path !== step.path) {
+            this.rebuildStepIndex();
+            index = this.stepIndexByPath.get(step.path);
+        }
+        if (index !== undefined) {
             this.snapshot.steps[index] = step;
         } else {
+            this.stepIndexByPath.set(step.path, this.snapshot.steps.length);
             this.snapshot.steps.push(step);
+            this.indexedStepCount = this.snapshot.steps.length;
         }
         await this.persist();
+    }
+
+    private rebuildStepIndex(): void {
+        this.stepIndexByPath.clear();
+        this.indexedSteps = this.snapshot.steps;
+        this.indexedStepCount = this.snapshot.steps.length;
+        for (let index = 0; index < this.snapshot.steps.length; index++) {
+            this.stepIndexByPath.set(this.snapshot.steps[index].path, index);
+        }
     }
 
     public async addUsage(usage: WorkflowUsage): Promise<void> {
@@ -139,19 +183,42 @@ export class WorkflowRunSession implements WorkflowRunChannel {
     public async persist(): Promise<void> {
         if (this.closed) return;
         const snapshot = JSON.parse(JSON.stringify(this.snapshot)) as WorkflowRunInfo;
-        const operation = this.writeChain.then(() => this.store.save(snapshot));
-        this.writeChain = operation.catch((error) => {
-            console.warn(`[WorkflowRun] Failed to persist run ${this.snapshot.runId}:`, error);
+        return new Promise<void>((resolve, reject) => {
+            const waiter = { resolve, reject };
+            if (this.pendingSnapshot) {
+                // 后到的完整快照包含先前调用者的状态，合并为同一个待写代际。
+                this.pendingSnapshot.snapshot = snapshot;
+                this.pendingSnapshot.waiters.push(waiter);
+            } else {
+                this.pendingSnapshot = { snapshot, waiters: [waiter] };
+            }
+            if (!this.snapshotWriter) this.snapshotWriter = this.writePendingSnapshots();
         });
+    }
+
+    private async writePendingSnapshots(): Promise<void> {
         try {
-            await operation;
-        } catch (error) {
-            throw new WorkflowPersistenceError(
-                `Failed to save workflow run: ${error instanceof Error ? error.message : String(error)}`,
-                error,
-            );
+            while (this.pendingSnapshot) {
+                const generation = this.pendingSnapshot;
+                this.pendingSnapshot = undefined;
+                try {
+                    await this.store.save(generation.snapshot);
+                    for (const waiter of generation.waiters) waiter.resolve();
+                } catch (error) {
+                    console.warn(`[WorkflowRun] Failed to persist run ${this.snapshot.runId}:`, error);
+                    const persistenceError = new WorkflowPersistenceError(
+                        `Failed to save workflow run: ${error instanceof Error ? error.message : String(error)}`,
+                        error,
+                    );
+                    // 只拒绝本次实际保存的代际；等待中的新代际继续写入。
+                    for (const waiter of generation.waiters) waiter.reject(persistenceError);
+                }
+            }
+        } finally {
+            this.snapshotWriter = undefined;
         }
     }
+
 
     public async close(): Promise<void> {
         await this.eventChain;

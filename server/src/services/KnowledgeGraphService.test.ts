@@ -38,6 +38,9 @@ describe('knowledge graph tool surface', () => {
             'kg_vocab',
             'kg_lint',
             'kg_merge',
+            'kg_model',
+            'kg_compile',
+            'kg_reason',
         ]);
         const requiredByTool = new Map<string, string[]>(
             definitions.map((def) => [def.name, ((def.parameters as any).required as string[]) || []]),
@@ -52,6 +55,8 @@ describe('knowledge graph tool surface', () => {
         expect(requiredByTool.get('kg_path')).toEqual(['from', 'to']);
         expect(requiredByTool.get('kg_analyze')).toEqual(['algorithm']);
         expect(requiredByTool.get('kg_import')).toEqual(['target', 'path']);
+        expect(requiredByTool.get('kg_compile')).toEqual(['modelId']);
+        expect(requiredByTool.get('kg_reason')).toEqual(['buildId']);
     });
 
     it('refuses to touch the database file directly', async () => {
@@ -177,6 +182,25 @@ describe('knowledge graph tool surface', () => {
             const text = await service.lint({ strict: true });
             expect(text).toContain('strict 未通过');
             expect(text).not.toContain('0 类 error / 0 行受影响');
+        } finally {
+            spy.mockRestore();
+        }
+    });
+
+    it('returns model, compile and reason as structured objects for workflows', async () => {
+        const responses: Record<string, any> = {
+            model: { ok: true, action: 'list', models: [], count: 0 },
+            compile: { ok: true, buildId: 'b1', diagnostics: [], capabilities: { classHierarchy: true } },
+            reason: { ok: true, buildId: 'b1', cacheHit: true, types: [], triples: [], stats: {} },
+        };
+        const fakeClient = { run: async (_root: string, op: string) => responses[op] };
+        const spy = vi.spyOn(DuckDbProcessClient, 'getInstance')
+            .mockReturnValue(fakeClient as unknown as DuckDbProcessClient);
+        try {
+            const service = new KnowledgeGraphService(tempRoot);
+            expect(await service.model({ action: 'list' })).toEqual(responses.model);
+            expect(await service.compile({ modelId: 'm1' })).toEqual(responses.compile);
+            expect(await service.reason({ buildId: 'b1' })).toEqual(responses.reason);
         } finally {
             spy.mockRestore();
         }

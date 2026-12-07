@@ -17,6 +17,8 @@ import { useAgentContext, useProblemContext } from '@/providers/AgentContext';
 import { GATEWAY_EVENT } from '@/config';
 import { electronBridge } from '@/services/electron-bridge';
 import { getRecentWorkspaces, removeRecentWorkspace, type RecentWorkspaceEntry } from '@/services/RecentWorkspaces';
+import type { GitDiffResult, GitDiffScope } from '@/types/git';
+
 
 // 拖拽分割线组件 (对齐 工业级交互规范)
 const ResizeHandle = ({ className = '', id }: { className?: string; id?: string }) => (
@@ -38,9 +40,10 @@ const HorizontalResizeHandle = ({ className = '', id }: { className?: string; id
 );
 
 const Terminal = lazy(() => import('@/components/Terminal').then((mod) => ({ default: mod.Terminal })));
-const AgentChat = lazy(() => import('@/components/AgentChat').then((mod) => ({ default: mod.AgentChat })));
+const AgentSessionWorkspace = lazy(() => import('@/components/AgentSessionWorkspace').then((mod) => ({ default: mod.AgentSessionWorkspace })));
 const SourceControl = lazy(() => import('@/components/SourceControl').then((mod) => ({ default: mod.SourceControl })));
 const FileEditor = lazy(() => import('@/components/FileEditor').then((mod) => ({ default: mod.FileEditor })));
+const GitDiffViewer = lazy(() => import('@/components/GitDiffViewer').then((mod) => ({ default: mod.GitDiffViewer })));
 const SearchPanel = lazy(() => import('@/components/SearchPanel').then((mod) => ({ default: mod.SearchPanel })));
 const ProblemList = lazy(() => import('@/components/ProblemList').then((mod) => ({ default: mod.ProblemList })));
 const WorkflowPanel = lazy(() => import('@/components/WorkflowPanel').then((mod) => ({ default: mod.WorkflowPanel })));
@@ -50,6 +53,17 @@ const PanelFallback = ({ label }: { label: string }) => (
     {label}
   </div>
 );
+
+interface EditorTabState {
+  mode: 'editor' | 'diff';
+  diffScope: GitDiffScope;
+  commitHash?: string;
+}
+
+interface CommitReviewState {
+  diff: GitDiffResult;
+  selection?: unknown;
+}
 
 function App() {
   // ── 多文件 Tab 管理 ──
@@ -130,6 +144,9 @@ function App() {
   const [bottomPanelTab, setBottomPanelTab] = useState<'terminal' | 'problems'>('terminal');
   const [lockedFiles, setLockedFiles] = useState<Record<string, string>>({}); // path -> toolCallId
   const [editorMode, setEditorMode] = useState<'editor' | 'diff'>('editor');
+  const [tabStates, setTabStates] = useState<Record<string, EditorTabState>>({});
+  const [commitReview, setCommitReview] = useState<CommitReviewState | null>(null);
+  const activeTabState = activeFile ? tabStates[activeFile] : undefined;
   const { workspaceRoot, setWorkspaceRoot } = useAgentContext();
   const { problems } = useProblemContext();
   const workspaceRootRef = useRef<string | null>(workspaceRoot);
@@ -200,13 +217,20 @@ function App() {
   const activeFileRef = useRef(activeFile);
 
   const handleFileSelect = useCallback((file: string) => {
+    setCommitReview(null);
+    setTabStates((current) => ({
+      ...current,
+      [file]: { mode: 'editor', diffScope: current[file]?.diffScope || 'worktree' },
+    }));
+    setEditorMode('editor');
     navigateToFile(file);
   }, [navigateToFile]);
 
   useEffect(() => {
     activeFileRef.current = activeFile;
+    setEditorMode(activeFile ? tabStates[activeFile]?.mode || 'editor' : 'editor');
     window.dispatchEvent(new CustomEvent('ui:file:active', { detail: { activeFile } }));
-  }, [activeFile]);
+  }, [activeFile, tabStates]);
 
   // 监听 Problems 面板的文件跳转请求
   useEffect(() => {
@@ -227,7 +251,7 @@ function App() {
   useEffect(() => {
     const preloadHeavyPanels = () => {
       void import('@/components/FileEditor');
-      void import('@/components/AgentChat');
+      void import('@/components/AgentSessionWorkspace');
       void import('@/components/Terminal');
     };
 
@@ -312,22 +336,42 @@ function App() {
         }
     };
     window.addEventListener('keydown', handleKeyDown);
-    const onFileSelectRequest = (e: any) => {
-        const payload = e.detail;
-        if (typeof payload === 'string') {
+    const onFileSelectRequest = (e: Event) => {
+      const payload = (e as CustomEvent).detail;
+      setCommitReview(null);
+      if (typeof payload === 'string') {
         if (!payload) {
           closeActiveFile();
           return;
         }
-            setEditorMode('editor');
-            navigateToFile(payload);
-        } else if (payload && payload.path) {
-            // 支持带 mode 的复杂选择事件 (对齐 Diff 视图重构)
-            setEditorMode(payload.mode || 'editor');
-            navigateToFile(payload.path);
-        }
+        setTabStates((current) => ({
+          ...current,
+          [payload]: { mode: 'editor', diffScope: current[payload]?.diffScope || 'worktree' },
+        }));
+        setEditorMode('editor');
+        navigateToFile(payload);
+      } else if (payload?.path) {
+        const mode = payload.mode === 'diff' ? 'diff' : 'editor';
+        const diffScope: GitDiffScope = payload.diffScope || 'worktree';
+        setTabStates((current) => ({
+          ...current,
+          [payload.path]: {
+            mode,
+            diffScope,
+            ...(mode === 'diff' && payload.commitHash ? { commitHash: payload.commitHash } : {}),
+          },
+        }));
+        setEditorMode(mode);
+        navigateToFile(payload.path);
+      }
+    };
+    const onCommitReview = (e: Event) => {
+      const detail = (e as CustomEvent).detail;
+      if (!detail?.diff || typeof detail.diff !== 'object') return;
+      setCommitReview({ diff: detail.diff as GitDiffResult, selection: detail.selection });
     };
     window.addEventListener('ui:file:select', onFileSelectRequest);
+    window.addEventListener('ui:git:commit-review', onCommitReview);
     return () => {
       isDisposed = true;
       clearTimeout(connectTimer);
@@ -337,7 +381,8 @@ function App() {
       delete (window as any).__electronSysCleanup;
       window.removeEventListener('keydown', handleKeyDown);
       window.removeEventListener('ui:file:select', onFileSelectRequest);
-    };
+      window.removeEventListener('ui:git:commit-review', onCommitReview);
+    }
   }, [closeActiveFile, navigateToFile, workspaceRoot]);
 
   const isCurrentFileLocked = !!lockedFiles[activeFile];
@@ -382,6 +427,8 @@ function App() {
                 // 切换工作空间时清空所有打开的文件 Tab
                 setOpenFiles([]);
                 setActiveFileIndex(-1);
+                setTabStates({});
+                setCommitReview(null);
                 setEditorMode('editor');
               } catch (e: any) {
                 const errMsg = e?.message || String(e || '未知错误');
@@ -513,7 +560,7 @@ function App() {
                           <button
                             key={filePath}
                             data-tab-index={idx}
-                            onClick={() => { setActiveFileIndex(idx); setEditorMode('editor'); }}
+                            onClick={() => { setCommitReview(null); setActiveFileIndex(idx); }}
                             className={`h-full max-w-[200px] px-3 flex items-center gap-1 text-[9px] font-medium shrink-0 border-r border-white/[0.05] transition-colors cursor-pointer select-none ${
                               isActive
                                 ? 'bg-[#0a0a0a] text-white/90 border-t-[1.5px] border-t-white/25'
@@ -560,8 +607,8 @@ function App() {
                         activeIndex={activeFileIndex}
                         workspaceRoot={workspaceRoot}
                         onSelect={(idx) => {
+                          setCommitReview(null);
                           setActiveFileIndex(idx);
-                          setEditorMode('editor');
                           // 让对应 Tab 滚动到可视区域
                           const tabEl = tabsScrollRef.current?.querySelector(`[data-tab-index="${idx}"]`);
                           tabEl?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
@@ -572,12 +619,24 @@ function App() {
                     )}
                   </div>
                 )}
-                {activeFile ? (
+                {commitReview ? (
+                  <Suspense fallback={<PanelFallback label="Loading Commit Diff" />}>
+                    <GitDiffViewer
+                      diff={commitReview.diff}
+                      isLoading={false}
+                      error={null}
+                      onClose={() => setCommitReview(null)}
+                      central
+                    />
+                  </Suspense>
+                ) : activeFile ? (
                   <Suspense fallback={<PanelFallback label="Loading Editor" />}>
                     <FileEditor 
                       activeFile={activeFile} 
                       isLocked={isCurrentFileLocked} 
                       mode={editorMode}
+                      diffScope={activeTabState?.diffScope || 'worktree'}
+                      commitHash={activeTabState?.commitHash}
                       onClose={closeActiveFile}
                     />
                   </Suspense>
@@ -665,7 +724,7 @@ function App() {
           {/* Right Sidebar Group */}
           <Panel defaultSize={40} minSize={20} className="flex flex-col bg-[#010101] z-20 shadow-[-10px_0_30px_-15px_rgba(0,0,0,0.8)] min-h-0">
             <Suspense fallback={<PanelFallback label="Loading Chat" />}>
-              <AgentChat />
+              <AgentSessionWorkspace />
             </Suspense>
           </Panel>
 

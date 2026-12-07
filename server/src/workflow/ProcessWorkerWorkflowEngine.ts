@@ -48,6 +48,7 @@ interface ActiveRun extends WorkflowActiveRun {
     cpu?: number;
     cancelRequested: boolean;
     timedOut: boolean;
+    resultPending: boolean;
     resultReceived: boolean;
     terminating: boolean;
     finalized: boolean;
@@ -192,6 +193,13 @@ export class ProcessWorkerWorkflowEngine extends AbstractWorkflowEngine<ActiveRu
     }
 
     protected async cancelActiveRun(active: ActiveRun): Promise<boolean> {
+        if (active.resultPending) {
+            // 结果已到达时只等待其收尾，禁止基类再把 waiting_approval 改为 cancelled。
+            active.cancelSupersededByResult = true;
+            await active.messageChain;
+            await active.finalizePromise;
+            return false;
+        }
         if (active.resultReceived || active.finalized) {
             await active.messageChain;
             await active.finalizePromise;
@@ -228,6 +236,7 @@ export class ProcessWorkerWorkflowEngine extends AbstractWorkflowEngine<ActiveRu
             lastHeartbeatAt: Date.now(),
             cancelRequested: false,
             timedOut: false,
+            resultPending: false,
             resultReceived: false,
             terminating: false,
             finalized: false,
@@ -268,7 +277,7 @@ export class ProcessWorkerWorkflowEngine extends AbstractWorkflowEngine<ActiveRu
         active.offExit = handle.onExit((code) => this.onWorkerExit(active, code));
 
         active.durationTimer = setTimeout(() => {
-            if (active.finalized || active.resultReceived) return;
+            if (active.finalized || active.resultPending || active.resultReceived) return;
             active.timedOut = true;
             this.requestCancel(active, 'timeout');
         }, clampTimerDelay(this.maxRunDurationMs));
@@ -398,6 +407,28 @@ export class ProcessWorkerWorkflowEngine extends AbstractWorkflowEngine<ActiveRu
             return;
         }
 
+        // 这些控制消息不读写持久化状态，不应被缓慢的消息链阻塞。
+        switch (message.type) {
+            case 'run.permit':
+                this.handlePermitRequest(active, message);
+                return;
+            case 'run.permit.release':
+                this.handlePermitRelease(active, message);
+                return;
+            case 'run.rate':
+                this.handleRateRequest(active, message);
+                return;
+            case 'run.rate.cancel':
+                this.handleRateCancel(active, message);
+                return;
+            default:
+                break;
+        }
+        if (message.type === 'run.result') {
+            // 到达不等于已应用；后者仍由消息链中的 handleResult 设置。
+            active.resultPending = true;
+        }
+
         active.messageChain = active.messageChain
             .catch(() => undefined)
             .then(() => this.handleWorkerMessage(active, message))
@@ -475,18 +506,25 @@ export class ProcessWorkerWorkflowEngine extends AbstractWorkflowEngine<ActiveRu
 
     private handleRateRequest(active: ActiveRun, message: WorkflowWorkerRateRequestMessage): void {
         if (active.finalized || active.terminating || active.cancelRequested
+            || active.resultPending || active.resultReceived
             || active.rateRequests.has(message.requestId)) return;
         const controller = new AbortController();
         active.rateRequests.set(message.requestId, controller);
         const key = `${message.provider.toLowerCase()}:${message.model}`;
         void this.rateLimiter.acquire(key, controller.signal).then(() => {
             active.rateRequests.delete(message.requestId);
-            if (!active.finalized && !active.terminating && !active.cancelRequested && !controller.signal.aborted) {
+            if (active.finalized || active.terminating || active.cancelRequested
+                || active.resultPending || active.resultReceived || controller.signal.aborted) return;
+            try {
                 active.handle?.postMessage({ type: 'run.rate.granted', requestId: message.requestId });
+            } catch (error) {
+                // 与 permit 一样，发送失败由 Worker 退出/结果路径收尾，不改写运行状态。
+                console.warn(`[WorkflowEngine] Failed to send rate grant for ${active.runId}:`, error);
             }
         }).catch(async (error: unknown) => {
             active.rateRequests.delete(message.requestId);
-            if (controller.signal.aborted || active.finalized) return;
+            if (controller.signal.aborted || active.finalized || active.terminating || active.cancelRequested
+                || active.resultPending || active.resultReceived) return;
             console.error(`[WorkflowEngine] Failed to grant rate request for ${active.runId}:`, error);
             await this.finalizeActive(active, {
                 status: 'interrupted',
@@ -503,7 +541,8 @@ export class ProcessWorkerWorkflowEngine extends AbstractWorkflowEngine<ActiveRu
     }
 
     private handlePermitRequest(active: ActiveRun, message: WorkflowWorkerPermitMessage): void {
-        if (active.finalized || !active.handle) return;
+        if (active.finalized || active.terminating || active.cancelRequested
+            || active.resultPending || active.resultReceived || !active.handle) return;
         if (active.heldPermits.has(message.requestId)) return;
         if (Array.from(this.permitWaiters.values()).some((waiters) =>
             waiters.some((waiter) => waiter.active === active && waiter.requestId === message.requestId))) return;
@@ -548,7 +587,8 @@ export class ProcessWorkerWorkflowEngine extends AbstractWorkflowEngine<ActiveRu
             const waiter = waiters.shift();
             if (!waiter) break;
             if (waiter.active.finalized || waiter.active.cancelRequested || waiter.active.terminating
-                || waiter.active.resultReceived || !this.active.has(waiter.active.runId)) continue;
+                || waiter.active.resultPending || waiter.active.resultReceived
+                || !this.active.has(waiter.active.runId)) continue;
             if (waiter.active.heldPermits.has(waiter.requestId)) continue;
             this.permitActive.set(key, (this.permitActive.get(key) || 0) + 1);
             waiter.active.heldPermits.set(waiter.requestId, key);
@@ -741,7 +781,7 @@ export class ProcessWorkerWorkflowEngine extends AbstractWorkflowEngine<ActiveRu
     }
 
     private requestCancel(active: ActiveRun, reason: 'user' | 'timeout'): void {
-        if (active.finalized || active.resultReceived) return;
+        if (active.finalized || active.resultPending || active.resultReceived) return;
         active.cancelRequested = true;
         if (reason === 'timeout') active.timedOut = true;
         try {
@@ -755,7 +795,7 @@ export class ProcessWorkerWorkflowEngine extends AbstractWorkflowEngine<ActiveRu
         }
         if (active.cancelTimer) clearTimeout(active.cancelTimer);
         active.cancelTimer = setTimeout(() => {
-            if (active.finalized || active.resultReceived) return;
+            if (active.finalized || active.resultPending || active.resultReceived) return;
             active.terminating = true;
             active.handle?.kill();
             void this.finalizeActive(active, {
@@ -773,7 +813,7 @@ export class ProcessWorkerWorkflowEngine extends AbstractWorkflowEngine<ActiveRu
     private monitorWorkers(): void {
         const now = Date.now();
         for (const active of this.active.values()) {
-            if (active.finalized || active.resultReceived || active.cancelRequested) continue;
+            if (active.finalized || active.resultPending || active.resultReceived || active.cancelRequested) continue;
             if (now - active.lastHeartbeatAt <= this.heartbeatTimeoutMs) continue;
             if (!active.handle) continue;
             active.terminating = true;

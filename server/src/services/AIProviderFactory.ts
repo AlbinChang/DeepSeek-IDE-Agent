@@ -113,7 +113,11 @@ export class AIProviderFactory {
      */
     static buildUserId(agentName: string, workspace: string): string {
         const sanitize = (s: string) => s.replace(/[^a-zA-Z0-9\-_]/g, '_');
-        const raw = `${sanitize(agentName)}__${sanitize(workspace)}`;
+        const sessionId = process.env.AGENT_SESSION_ID;
+        const scopedAgent = sessionId && (agentName === 'main-agent' || agentName === 'evaluator-agent')
+            ? `${agentName}-${sessionId}`
+            : agentName;
+        const raw = `${sanitize(scopedAgent)}__${sanitize(workspace)}`;
         return raw.length <= 512 ? raw : raw.slice(0, 512);
     }
 

@@ -1,5 +1,5 @@
 import { createServer, type AddressInfo, type Server } from 'node:net';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { EsbTcpWorkerCore, type EsbTcpSendResult, type EsbTcpSessionInfo } from './EsbTcpWorkerCore.js';
 import { ESB_TCP_ERROR_CODES, EsbTcpError, type EsbTcpSessionConfig } from './esbTcpProtocol.js';
@@ -72,6 +72,60 @@ async function startEchoServer(
     };
     servers.push(handle);
     return handle;
+}
+
+/** 按请求返回一组原始写入；同一数组项中的粘包/分片边界由测试显式控制。 */
+async function startResponseServer(
+    response: (requestIndex: number) => Buffer | Buffer[] | Promise<Buffer | Buffer[]>,
+): Promise<TestServer> {
+    const state = { connections: 0, active: 0 };
+    const sockets = new Set<import('node:net').Socket>();
+    const server = createServer((socket) => {
+        state.connections += 1;
+        state.active += 1;
+        sockets.add(socket);
+        socket.on('close', () => {
+            sockets.delete(socket);
+            state.active -= 1;
+        });
+        let requestIndex = 0;
+        socket.on('data', async () => {
+            requestIndex += 1;
+            const writes = await response(requestIndex);
+            for (const chunk of Array.isArray(writes) ? writes : [writes]) {
+                socket.write(chunk);
+                await new Promise<void>((resolve) => setImmediate(resolve));
+            }
+        });
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const handle: TestServer = {
+        port: (server.address() as AddressInfo).port,
+        get connections() {
+            return state.connections;
+        },
+        get active() {
+            return state.active;
+        },
+        async close() {
+            for (const socket of sockets) socket.destroy();
+            await new Promise<void>((resolve) => server.close(() => resolve()));
+        },
+    };
+    servers.push(handle);
+    return handle;
+}
+
+function responseFrame(body: Buffer): Buffer {
+    return Buffer.concat([buildHead(body.length + 5, 5, true), body]);
+}
+
+function fragment(buffer: Buffer, size: number): Buffer[] {
+    const chunks: Buffer[] = [];
+    for (let offset = 0; offset < buffer.length; offset += size) {
+        chunks.push(buffer.subarray(offset, Math.min(offset + size, buffer.length)));
+    }
+    return chunks;
 }
 
 function sessionConfig(port: number, overrides: Partial<EsbTcpSessionConfig> = {}): EsbTcpSessionConfig {
@@ -312,6 +366,79 @@ describe('EsbTcpWorkerCore 多会话管理', () => {
         } finally {
             await new Promise<void>((resolve) => raw.close(() => resolve()));
         }
+    });
+
+    it('1 字节分片且跨头/体边界时仍读满并保留内容', async () => {
+        const frame = responseFrame(Buffer.from('ONE-BYTE-FRAGMENTS'));
+        const server = await startResponseServer(() => fragment(frame, 1));
+        const core = createCore();
+
+        const result = await send(core, sessionConfig(server.port), { text: 'X' });
+        expect(result.responseText).toBe('ONE-BYTE-FRAGMENTS');
+        expect(result.responseBytes).toBe(frame.length - 5);
+        expect(result.extraBufferedBytes).toBe(0);
+    });
+
+    it('大报文仅在头/体读满时各合并一次，复制量为 O(B)', async () => {
+        const body = Buffer.alloc(64 * 1024);
+        for (let index = 0; index < body.length; index += 1) body[index] = 32 + (index % 95);
+        const frame = responseFrame(body);
+        const writes = [frame.subarray(0, 5), ...fragment(frame.subarray(5), 997)];
+        const server = await startResponseServer(() => writes);
+        const core = createCore();
+        const originalConcat = Buffer.concat;
+        const concat = vi.spyOn(Buffer, 'concat');
+        let copiedBytes = 0;
+        concat.mockImplementation((list, totalLength) => {
+            copiedBytes += list.reduce((sum, chunk) => sum + chunk.length, 0);
+            return originalConcat(list, totalLength);
+        });
+
+        try {
+            const result = await send(core, sessionConfig(server.port, {
+                protocol: { ...sessionConfig(server.port).protocol, maxBodyBytes: body.length },
+            }), { text: 'large' });
+            expect(result.responseBytes).toBe(body.length);
+            expect(result.responseText).toBe(body.toString('utf8'));
+            // 请求编码另有一次 concat；响应头/体各一次。OS 可能合并首两个写入，
+            // 头读取的跨界 remainder 会在体读取再复制一次，但总复制量仍有严格线性上界。
+            expect(concat).toHaveBeenCalledTimes(3);
+            expect(copiedBytes).toBeGreaterThanOrEqual(frame.length + 10);
+            expect(copiedBytes).toBeLessThanOrEqual(2 * frame.length + 10);
+        } finally {
+            concat.mockRestore();
+        }
+    });
+
+    it('长连接粘包的 remainder 供下一报文使用且不丢字节', async () => {
+        const first = responseFrame(Buffer.from('FIRST'));
+        const second = responseFrame(Buffer.from('SECOND'));
+        const third = responseFrame(Buffer.from('THIRD'));
+        const server = await startResponseServer((requestIndex) => requestIndex === 1
+            ? Buffer.concat([first, second])
+            : third);
+        const core = createCore();
+        const config = sessionConfig(server.port, { mode: 'LONG' });
+
+        const firstResult = await send(core, config, { text: '1' });
+        expect(firstResult.responseText).toBe('FIRST');
+        expect(firstResult.extraBufferedBytes).toBe(second.length);
+        const secondResult = await send(core, config, { text: '2' });
+        expect(secondResult.responseText).toBe('SECOND');
+        expect(secondResult.extraBufferedBytes).toBe(0);
+        const thirdResult = await send(core, config, { text: '3' });
+        expect(thirdResult.responseText).toBe('THIRD');
+        expect(server.connections).toBe(1);
+    });
+
+    it('响应体超过 maxBodyBytes 时仍报协议长度错误', async () => {
+        const server = await startResponseServer(() => responseFrame(Buffer.from('LIMIT')));
+        const core = createCore();
+        const config = sessionConfig(server.port, {
+            protocol: { ...sessionConfig(server.port).protocol, maxBodyBytes: 4 },
+        });
+        const error = await expectCode(send(core, config, { text: 'X' }), ESB_TCP_ERROR_CODES.lengthInvalid);
+        expect(error.message).toContain('maxBodyBytes=4');
     });
 
     it('会话数达到上限时回收空闲最久的会话', async () => {

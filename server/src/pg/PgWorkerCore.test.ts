@@ -1,4 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
+import { promises as fs } from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
 
 import {
     PgWorkerCore,
@@ -254,5 +257,100 @@ describe('PgWorkerCore', () => {
         expect(JSON.stringify(status)).not.toContain('secret-pw');
         expect(status.connectionId).toBe('crm-prod');
         expect(status.queryCount).toBe(0);
+    });
+
+    it('exports cursor batches to an atomic CSV without retaining the full result', async () => {
+        const root = await fs.mkdtemp(path.join(os.tmpdir(), 'pg-core-export-'));
+        let offset = 0;
+        const base = defaultHandler();
+        const handler: Handler = (text, values) => {
+            if (text.startsWith('DECLARE')) {
+                offset = 0;
+                expect(values).toEqual(['active']);
+                return { rows: [] };
+            }
+            const fetch = /^FETCH FORWARD (\d+)/.exec(text);
+            if (fetch) {
+                const size = Number(fetch[1]);
+                const rows = Array.from({ length: Math.min(size, 2505 - offset) }, (_, index) => {
+                    const id = offset + index;
+                    return [id, id === 0 ? 'a,"b"\nlast' : `value-${id}`];
+                });
+                offset += rows.length;
+                return { rows, fields: [{ name: 'id' }, { name: 'payload' }] };
+            }
+            return base(text, values);
+        };
+        try {
+            const { core, created } = createCore(handler);
+            await core.handle('connect', { connection });
+            const result = await core.handle('exportCsv', {
+                sql: 'SELECT id, payload FROM app.items WHERE state = $1',
+                params: ['active'], outputPath: path.join(root, 'items.csv'), workspaceRoot: root,
+                batchSize: 1000, bom: false,
+            }) as any;
+
+            expect(result).toMatchObject({ rowCount: 2505, batches: 3, columnCount: 2, rowLimitReached: false });
+            const content = await fs.readFile(path.join(root, 'items.csv'), 'utf8');
+            expect(content.startsWith('id,payload\r\n0,"a,""b""\nlast"\r\n')).toBe(true);
+            expect(content.endsWith('2504,value-2504\r\n')).toBe(true);
+            expect((await fs.readdir(root)).filter((name) => name.includes('.tmp-'))).toEqual([]);
+            expect(created[0].queries.filter((query) => query.text.startsWith('FETCH'))).toHaveLength(3);
+        } finally {
+            await fs.rm(root, { recursive: true, force: true });
+        }
+    });
+
+    it('honors maxRows and never overwrites an existing CSV by default', async () => {
+        const root = await fs.mkdtemp(path.join(os.tmpdir(), 'pg-core-export-limit-'));
+        let offset = 0;
+        const base = defaultHandler();
+        const handler: Handler = (text, values) => {
+            if (text.startsWith('DECLARE')) { offset = 0; return { rows: [] }; }
+            const fetch = /^FETCH FORWARD (\d+)/.exec(text);
+            if (fetch) {
+                const rows = Array.from({ length: Math.min(Number(fetch[1]), 10 - offset) }, () => [offset++]);
+                return { rows, fields: [{ name: 'id' }] };
+            }
+            return base(text, values);
+        };
+        try {
+            const { core } = createCore(handler);
+            await core.handle('connect', { connection });
+            const args = { sql: 'SELECT id FROM app.items', outputPath: path.join(root, 'items.csv'), workspaceRoot: root, batchSize: 2, maxRows: 3 };
+            const result = await core.handle('exportCsv', args) as any;
+            expect(result).toMatchObject({ rowCount: 3, batches: 2, rowLimitReached: true });
+            const original = await fs.readFile(path.join(root, 'items.csv'), 'utf8');
+            await expect(core.handle('exportCsv', args)).rejects.toMatchObject({ code: PG_ERROR_CODES.invalidRequest });
+            expect(await fs.readFile(path.join(root, 'items.csv'), 'utf8')).toBe(original);
+            await expect(core.handle('exportCsv', { ...args, overwrite: true })).resolves.toMatchObject({ rowCount: 3 });
+        } finally {
+            await fs.rm(root, { recursive: true, force: true });
+        }
+    });
+
+    it('removes partial output when a cursor batch fails', async () => {
+        const root = await fs.mkdtemp(path.join(os.tmpdir(), 'pg-core-export-failure-'));
+        let fetches = 0;
+        const base = defaultHandler();
+        const handler: Handler = (text, values) => {
+            if (text.startsWith('DECLARE')) return { rows: [] };
+            if (text.startsWith('FETCH')) {
+                fetches += 1;
+                if (fetches > 1) throw new Error('batch failed');
+                return { rows: [[1, 'partial']], fields: [{ name: 'id' }, { name: 'value' }] };
+            }
+            return base(text, values);
+        };
+        try {
+            const { core } = createCore(handler);
+            await core.handle('connect', { connection });
+            await expect(core.handle('exportCsv', {
+                sql: 'SELECT * FROM app.items', outputPath: path.join(root, 'items.csv'), workspaceRoot: root, batchSize: 1,
+            })).rejects.toThrow('batch failed');
+            expect(await fs.readdir(root)).toEqual([]);
+        } finally {
+            await fs.rm(root, { recursive: true, force: true });
+        }
     });
 });
