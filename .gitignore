@@ -180,3 +180,7 @@ secret/
 .rules/
 
 .electron-store/
+
+# 忽略 jpg、png 图片
+*.jpg
+*.png
