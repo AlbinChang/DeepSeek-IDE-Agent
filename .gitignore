@@ -184,3 +184,6 @@ secret/
 # 忽略 jpg、png 图片
 *.jpg
 *.png
+
+# 忽略 .dumate 目录
+.dumate/
