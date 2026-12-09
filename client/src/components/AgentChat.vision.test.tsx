@@ -402,9 +402,12 @@ describe('AgentChat 视觉理解模式', () => {
         await sendCurrent();
 
         await act(async () => { pasteImage('queued.png'); });
+        // 等待暂存完成；否则发送按钮仍 disabled，点击会被正确丢弃。
+        await screen.findByTestId('vision-attachments');
+        await waitFor(() => expect(screen.getByTitle('加入排队，前一条完成后自动执行')).toBeEnabled());
         fireEvent.change(screen.getByTestId('agent-chat-input'), { target: { value: '原始排队文字' } });
         fireEvent.click(screen.getByTitle('加入排队，前一条完成后自动执行'));
-        let queue = await screen.findByTestId('agent-instruction-queue', {}, { timeout: 5000 });
+        let queue = await screen.findByTestId('agent-instruction-queue', {}, { timeout: 1500 });
         const firstQueuedId = screen.getByTestId('queued-instruction').getAttribute('data-queue-id');
         fireEvent.click(screen.getByRole('button', { name: '修改排队指令 1' }));
         fireEvent.change(screen.getByTestId('queued-instruction-editor'), { target: { value: '  修改后的排队文字  ' } });
@@ -435,6 +438,55 @@ describe('AgentChat 视觉理解模式', () => {
         await waitFor(() => expect(state.starts).toHaveLength(4));
         expect(state.starts.map(start => start.userInstruct)).toEqual(['当前长任务', '修改后的排队文字', '排队二', '排队三']);
         await finishStream();
+    });
+
+    it('h5. 关闭视觉后迟到的 staging 结果被丢弃并释放预览', async () => {
+        let resolveStage!: (value: any) => void;
+        state.stageResult = new Promise(resolve => { resolveStage = resolve; });
+        renderChat();
+        const toggle = await screen.findByTestId('vision-toggle');
+        fireEvent.click(toggle);
+
+        pasteImage('late.png');
+        await waitFor(() => expect(state.stageCalls).toHaveLength(1));
+        fireEvent.click(toggle);
+
+        await act(async () => {
+            resolveStage({
+                success: true,
+                attachments: [{ attachmentId: 'late-1', name: 'late.png', size: 4 }],
+            });
+            await Promise.resolve();
+        });
+
+        await waitFor(() => expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:vision-1'));
+        expect(screen.queryByTestId('vision-attachments')).toBeNull();
+
+        fireEvent.change(screen.getByTestId('agent-chat-input'), { target: { value: '默认模式发送' } });
+        await sendCurrent();
+        expect(state.starts[0].imageAttachments).toBeUndefined();
+        await finishStream();
+    });
+
+    it('h6. 组件卸载后迟到的 staging 结果也会释放预览', async () => {
+        let resolveStage!: (value: any) => void;
+        state.stageResult = new Promise(resolve => { resolveStage = resolve; });
+        const view = renderChat();
+        fireEvent.click(await screen.findByTestId('vision-toggle'));
+
+        pasteImage('unmounted.png');
+        await waitFor(() => expect(state.stageCalls).toHaveLength(1));
+        view.unmount();
+
+        await act(async () => {
+            resolveStage({
+                success: true,
+                attachments: [{ attachmentId: 'late-2', name: 'unmounted.png', size: 4 }],
+            });
+            await Promise.resolve();
+        });
+
+        await waitFor(() => expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:vision-1'));
     });
 
     it('i. 工具条与输入框共用左右边界，模型选择器左对齐，输入框增加一行高度', async () => {

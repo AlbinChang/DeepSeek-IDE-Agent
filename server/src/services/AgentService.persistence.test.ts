@@ -1,7 +1,7 @@
 import { promises as fs } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AgentService } from '@/services/AgentService.js';
 
 let tempDir = '';
@@ -75,6 +75,26 @@ describe('AgentService persisted session history', () => {
         const strictService = freshService();
         await strictService.updateSessionHistory('u', messages, root);
         expect(strictService.getSessionHistory('u', root)).toEqual([]);
+    });
+
+    it('serializes each retained-history candidate at most once during trimming', () => {
+        process.env.AGENT_SESSION_DIR = path.join(tempDir, 'linear-trim');
+        process.env.AGENT_SESSION_HISTORY_KEEP_LAST = '10';
+        process.env.AGENT_SESSION_HISTORY_MAX_CHARS = '200000';
+        const service = freshService();
+        const messages = Array.from({ length: 10 }, (_, index) => ({
+            role: index % 2 === 0 ? 'user' : 'assistant',
+            content: `message-${index}-${'x'.repeat(100)}`,
+        }));
+        const stringify = vi.spyOn(JSON, 'stringify');
+        try {
+            const trimmed = (service as any).trimSessionHistory(messages);
+            expect(trimmed).toEqual(messages);
+            expect(stringify.mock.calls.length).toBeLessThanOrEqual(messages.length);
+            expect(JSON.stringify(trimmed).length).toBeLessThanOrEqual(200000);
+        } finally {
+            stringify.mockRestore();
+        }
     });
 
     it('clears both memory and disk history', async () => {

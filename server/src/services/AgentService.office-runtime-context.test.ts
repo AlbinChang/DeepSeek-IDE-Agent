@@ -17,6 +17,7 @@ vi.mock('@/office/OfficeProcessClient.js', () => ({
 }));
 
 import { AgentService } from '@/services/AgentService.js';
+import { ToolLogger } from '@/utils/ToolLogger.js';
 
 describe('AgentService office tools runtime context', () => {
     afterEach(() => {
@@ -55,6 +56,7 @@ describe('AgentService office tools runtime context', () => {
             else process.env.AGENT_SESSION_ID = previousSessionId;
             if (previousSessionDir === undefined) delete process.env.AGENT_SESSION_DIR;
             else process.env.AGENT_SESSION_DIR = previousSessionDir;
+            await ToolLogger.flush(root);
             await fs.rm(root, { recursive: true, force: true });
         }
     });
@@ -79,6 +81,7 @@ describe('AgentService office tools runtime context', () => {
             else process.env.AGENT_SESSION_ID = previousSessionId;
             if (previousSessionDir === undefined) delete process.env.AGENT_SESSION_DIR;
             else process.env.AGENT_SESSION_DIR = previousSessionDir;
+            await ToolLogger.flush(root);
             await fs.rm(root, { recursive: true, force: true });
         }
     });

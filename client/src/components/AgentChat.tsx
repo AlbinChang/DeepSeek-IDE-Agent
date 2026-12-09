@@ -414,6 +414,8 @@ const AgentChatInner: React.FC<AgentChatProps> = ({ sessionId, controller, onTit
     const [isStagingImages, setIsStagingImages] = useState(false);
     const stagingQueueRef = useRef<Promise<void>>(Promise.resolve());
     const stagingCountRef = useRef(0);
+    // 关闭视觉、清空或卸载时使旧暂存任务失效；迟到结果必须释放预览且不得重新挂载 chips。
+    const visionStagingEpochRef = useRef(0);
     const visionHintTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
     const showVisionHint = useCallback((message: string) => {
@@ -429,6 +431,9 @@ const AgentChatInner: React.FC<AgentChatProps> = ({ sessionId, controller, onTit
     }, []);
 
     useEffect(() => () => {
+        // 卸载后到达的 staging 结果不再属于任何可见会话，必须失效并释放。
+        visionStagingEpochRef.current += 1;
+        stagingCountRef.current = 0;
         const released = new Set<string>();
         for (const attachment of [...visionAttachmentsRef.current, ...tempVisionAttachmentsRef.current]) {
             if (attachment.previewUrl && !released.has(attachment.previewUrl)) {
@@ -444,6 +449,9 @@ const AgentChatInner: React.FC<AgentChatProps> = ({ sessionId, controller, onTit
     }, []);
 
     const clearVisionAttachments = useCallback(() => {
+        visionStagingEpochRef.current += 1;
+        stagingCountRef.current = 0;
+        setIsStagingImages(false);
         const released = new Set<string>();
         for (const attachment of [...visionAttachmentsRef.current, ...tempVisionAttachmentsRef.current]) {
             if (attachment.previewUrl && !released.has(attachment.previewUrl)) {
@@ -485,7 +493,9 @@ const AgentChatInner: React.FC<AgentChatProps> = ({ sessionId, controller, onTit
         }
         // 阻止默认粘贴，避免图片文件名/占位文本落进输入框。
         e.preventDefault();
+        const epoch = visionStagingEpochRef.current;
         const runStaging = async () => {
+            if (visionStagingEpochRef.current !== epoch) return;
             try {
                 const knownHashes = new Set(
                     visionAttachmentsRef.current
@@ -493,12 +503,19 @@ const AgentChatInner: React.FC<AgentChatProps> = ({ sessionId, controller, onTit
                         .filter((hash): hash is string => Boolean(hash)),
                 );
                 const staged = await stageClipboardImages(sessionId, files, knownHashes);
-                if (staged.length > 0) setVisionAttachments(prev => {
-                    const merged = mergeAttachments(prev, staged);
+                if (visionStagingEpochRef.current !== epoch) {
+                    // 关闭视觉/清空/卸载后迟到的结果：释放预览 URL，禁止回填 chips。
+                    for (const attachment of staged) releaseAttachmentPreview(attachment);
+                    return;
+                }
+                if (staged.length > 0) {
+                    // runStaging 串行执行，直接基于 ref 同步合并，避免延迟执行的 updater 在清空后回填。
+                    const merged = mergeAttachments(visionAttachmentsRef.current, staged);
                     visionAttachmentsRef.current = merged;
-                    return merged;
-                });
+                    setVisionAttachments(merged);
+                }
             } catch (error) {
+                if (visionStagingEpochRef.current !== epoch) return;
                 showVisionHint(`图片添加失败：${error instanceof Error ? error.message : String(error)}`);
             }
         };
@@ -510,8 +527,11 @@ const AgentChatInner: React.FC<AgentChatProps> = ({ sessionId, controller, onTit
         try {
             await queued;
         } finally {
-            stagingCountRef.current = Math.max(0, stagingCountRef.current - 1);
-            setIsStagingImages(stagingCountRef.current > 0);
+            // 旧代际任务不得递减新一轮粘贴的计数或错误清除 loading。
+            if (visionStagingEpochRef.current === epoch) {
+                stagingCountRef.current = Math.max(0, stagingCountRef.current - 1);
+                setIsStagingImages(stagingCountRef.current > 0);
+            }
         }
     }, [sessionId, showVisionHint, visionEnabled]);
 

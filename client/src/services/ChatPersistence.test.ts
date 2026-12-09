@@ -22,6 +22,30 @@ describe('chat persistence revisions and retries', () => {
     expect(messagePersistSignature(changed)).not.toBe(messagePersistSignature(original));
   });
 
+  it('reuses cached signatures for unchanged immutable history messages', () => {
+    let partsReads = 0;
+    const unchanged = row('finished');
+    Object.defineProperty(unchanged, 'parts', {
+      enumerable: true,
+      get: () => { partsReads += 1; return [{ id: 'p0', type: 'text', content: 'finished' }]; },
+    });
+    const options = {
+      sessionId: 's', workspaceRoot: 'D:/WS', workspaceKey: 'd:/ws', signatures: new Map<string, string>(),
+    };
+    const first = selectMessagesToPersist([unchanged], options);
+    expect(first.rows).toHaveLength(1);
+    const readsAfterFirst = partsReads;
+    expect(readsAfterFirst).toBeGreaterThan(0);
+    options.signatures.set('m', first.rowSignatures.get('m')!);
+    const second = selectMessagesToPersist([unchanged], options);
+    expect(second.rows).toHaveLength(0);
+    expect(partsReads).toBe(readsAfterFirst);
+
+    const replaced = { ...unchanged, content: 'new final', parts: [{ id: 'p0', type: 'text', content: 'new final' }] };
+    const third = selectMessagesToPersist([replaced], options);
+    expect(third.rowSignatures.get('m')).not.toBe(first.rowSignatures.get('m'));
+  });
+
   it('does not drop a newer final snapshot while an older transaction is still in flight', async () => {
     let releaseFirst!: () => void;
     const firstWrite = new Promise<void>(resolve => { releaseFirst = resolve; });

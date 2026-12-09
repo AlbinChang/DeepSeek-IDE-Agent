@@ -76,6 +76,10 @@ export interface SelectMessagesToPersistResult {
     rowSignatures: Map<string, string>;
 }
 
+// React 流式更新按不可变对象替换消息；未变化的历史消息可复用签名，避免每 50ms
+// 对所有已完成消息重复稳定序列化和 FNV 遍历。
+const messageSignatureCache = new WeakMap<PersistableChatMessage, string>();
+
 /**
  * 选出本次需要落库的消息：所有「内容发生变化」的 assistant 消息（不限于最后一条）。
  * 用户消息由 append 的即时写入负责，这里跳过以免重复写。
@@ -93,7 +97,11 @@ export const selectMessagesToPersist = (
         if (!message || message.role !== 'assistant') continue;
         if (skipIds?.has(message.id)) continue;
 
-        const signature = messagePersistSignature(message);
+        let signature = messageSignatureCache.get(message);
+        if (signature === undefined) {
+            signature = messagePersistSignature(message);
+            messageSignatureCache.set(message, signature);
+        }
         if (signatures.get(message.id) === signature) continue;
         rowSignatures.set(message.id, signature);
         if (message.isFinal) finalized = true;

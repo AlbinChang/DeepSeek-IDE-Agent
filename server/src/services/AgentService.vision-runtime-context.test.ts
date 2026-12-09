@@ -10,6 +10,7 @@ vi.mock('@/services/AgentVisionService.js', () => ({
 }));
 
 import { AgentService } from '@/services/AgentService.js';
+import { ToolLogger } from '@/utils/ToolLogger.js';
 
 describe('AgentService view_image runtime context', () => {
     afterEach(() => vi.clearAllMocks());
@@ -46,6 +47,7 @@ describe('AgentService view_image runtime context', () => {
                 paths: ['photo.png'],
             }, 'trace', { workspaceRoot: root })).rejects.toThrow('view_image 仅在视觉理解模式可用');
         } finally {
+            await ToolLogger.flush(root);
             await fs.rm(root, { recursive: true, force: true });
         }
     });

@@ -91,6 +91,62 @@ function refreshDirectory(nodes: FileTreeNode[], parentPath: string, children: F
     return { nodes: result.nodes, changed: result.changed };
 }
 
+function canRefreshManyInOnePass(updates: FileTreeRefreshUpdate[]): boolean {
+    const paths = Array.from(new Set(updates.map(update => normalizePathForCompare(update.path))));
+    if (paths.includes('.')) return false;
+    for (let left = 0; left < paths.length; left++) {
+        for (let right = left + 1; right < paths.length; right++) {
+            const a = paths[left];
+            const b = paths[right];
+            // 父子目录的合并结果依赖先后顺序，退回逐条刷新。
+            if (a.startsWith(`${b}/`) || b.startsWith(`${a}/`)) return false;
+        }
+    }
+    return true;
+}
+
+/** 无父子关系的多个目录可在同一遍遍历中合并，避免每个目录都全树扫描。 */
+function refreshIndependentDirectories(
+    nodes: FileTreeNode[],
+    updates: FileTreeRefreshUpdate[],
+): FileTreeMutationResult {
+    const updatesByPath = new Map<string, FileTreeRefreshUpdate[]>();
+    for (const update of updates) {
+        const bucket = updatesByPath.get(update.path);
+        if (bucket) bucket.push(update);
+        else updatesByPath.set(update.path, [update]);
+    }
+
+    const visit = (currentNodes: FileTreeNode[]): FileTreeMutationResult => {
+        let changed = false;
+        const next = currentNodes.map(node => {
+            let nextNode = node;
+            let nodeChanged = false;
+            const ownUpdates = updatesByPath.get(node.path);
+            if (ownUpdates) {
+                for (const update of ownUpdates) {
+                    const merged = mergeNodes(nextNode.children || [], update.children);
+                    if (!merged.changed) continue;
+                    nextNode = { ...nextNode, children: merged.nodes };
+                    nodeChanged = true;
+                }
+            }
+            if (nextNode.children?.length) {
+                const childResult = visit(nextNode.children);
+                if (childResult.changed) {
+                    nextNode = { ...nextNode, children: childResult.nodes };
+                    nodeChanged = true;
+                }
+            }
+            if (nodeChanged) changed = true;
+            return nextNode;
+        });
+        return changed ? { nodes: next, changed: true } : { nodes: currentNodes, changed: false };
+    };
+
+    return visit(nodes);
+}
+
 function toggleNode(nodes: FileTreeNode[], nodePath: string, isOpen: boolean): FileTreeMutationResult {
     return updateNodeAtPath(nodes, nodePath, node => node.isOpen === isOpen
         ? { node, changed: false }
@@ -166,9 +222,14 @@ export function computeFileTree(operation: FileTreeComputeOperation): FileTreeCo
         case 'refresh':
             return refreshDirectory(operation.nodes, operation.parentPath, operation.children);
         case 'refresh-many': {
+            const updates = operation.updates as FileTreeRefreshUpdate[];
+            if (canRefreshManyInOnePass(updates)) {
+                return refreshIndependentDirectories(operation.nodes, updates);
+            }
+            // 含根目录或父子目录时保持原有顺序语义，避免合并顺序影响展开节点结构。
             let nodes = operation.nodes;
             let changed = false;
-            for (const update of operation.updates as FileTreeRefreshUpdate[]) {
+            for (const update of updates) {
                 const result = refreshDirectory(nodes, update.path, update.children);
                 nodes = result.nodes;
                 changed = changed || result.changed;

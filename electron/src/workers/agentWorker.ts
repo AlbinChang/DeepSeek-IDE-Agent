@@ -592,6 +592,12 @@ async function handleMessage(message: AgentMainToWorkerMessage): Promise<void> {
                 await chatQueue.catch(() => undefined);
                 await Promise.allSettled([...activeToolTasks]);
                 if (agentService) await agentService.flushSessionHistory();
+                try {
+                    const { ToolLogger } = await import('@/utils/ToolLogger.js');
+                    await ToolLogger.flush();
+                } catch (error) {
+                    console.warn('[AgentWorker] Failed to flush tool logs:', error);
+                }
                 if (process.env.AGENT_E2E_FAKE_WORKER !== '1' && session && !clearedSinceLastChat) {
                     try {
                         const journal = await getJournal();

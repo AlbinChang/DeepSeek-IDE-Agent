@@ -9,6 +9,7 @@ import { AgentTurnEngine } from '@/services/AgentTurnEngine.js';
 import { AIProviderFactory } from '@/services/AIProviderFactory.js';
 import { EvaluationAgentService } from '@/services/EvaluationAgentService.js';
 import { SettingsService } from '@/services/SettingsService.js';
+import { ToolLogger } from '@/utils/ToolLogger.js';
 import {
     buildWorkflowAgentName,
     DefaultWorkflowStepExecutor,
@@ -82,6 +83,7 @@ describe('DefaultWorkflowStepExecutor', () => {
 
     afterEach(async () => {
         vi.restoreAllMocks();
+        await ToolLogger.flush(root);
         await rm(root, { recursive: true, force: true });
     });
 

@@ -1268,14 +1268,22 @@ export class AgentService extends EventEmitter {
     }
 
     private trimSessionHistory(history: any[]): any[] {
-        let end = history.length;
-        let start = Math.max(0, end - this.sessionHistoryKeepLast);
-        // The tail is always preferred. An individually oversized tail is dropped as well,
-        // making both limits strict and the result independent of write timing.
-        while (start < end && JSON.stringify(history.slice(start, end)).length > this.sessionHistoryMaxChars) {
-            start++;
+        const end = history.length;
+        const firstCandidate = Math.max(0, end - this.sessionHistoryKeepLast);
+        let selectedStart = end;
+        // JSON.stringify(array) 的长度 = 括号 + 各元素 + 逗号。自尾向前只序列化
+        // 每个候选消息一次，避免 while 中反复 stringify 不断变化的 slice。
+        let totalChars = 2;
+        for (let index = end - 1; index >= firstCandidate; index--) {
+            const serialized = JSON.stringify(history[index]);
+            // JSON 数组会把 undefined/function/symbol 元素写成 null。
+            const itemChars = serialized === undefined ? 4 : serialized.length;
+            const nextTotal = totalChars + itemChars + (selectedStart < end ? 1 : 0);
+            if (nextTotal > this.sessionHistoryMaxChars) break;
+            selectedStart = index;
+            totalChars = nextTotal;
         }
-        return history.slice(start, end);
+        return history.slice(selectedStart);
     }
 
     private getSessionHistoryFile(): string | null {

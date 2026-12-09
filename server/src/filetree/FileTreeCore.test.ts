@@ -51,6 +51,61 @@ describe('FileTreeCore', () => {
         expect(result.nodes[0].children?.map(node => node.name)).toEqual(['a.txt', 'b.txt']);
     });
 
+    it('merges independent directories in one pass and preserves untouched subtree references', () => {
+        const docs = dir('docs', 'docs', [file('a.txt', 'docs/a.txt')]);
+        const src = dir('src', 'src', [file('old.ts', 'src/old.ts')]);
+        const untouched = dir('assets', 'assets', [file('logo.png', 'assets/logo.png')]);
+        const result = computeFileTree({
+            type: 'refresh-many',
+            nodes: [docs, src, untouched],
+            updates: [
+                { path: 'docs', children: [file('b.txt', 'docs/b.txt'), file('a.txt', 'docs/a.txt')] },
+                { path: 'src', children: [file('new.ts', 'src/new.ts')] },
+            ],
+        }) as FileTreeMutationResult;
+
+        expect(result.changed).toBe(true);
+        expect(result.nodes[0].children?.map(node => node.name)).toEqual(['a.txt', 'b.txt']);
+        expect(result.nodes[1].children?.map(node => node.name)).toEqual(['new.ts']);
+        expect(result.nodes[2]).toBe(untouched);
+    });
+
+    it('preserves sequential semantics for parent/child refresh ordering', () => {
+        const nodes = [dir('docs', 'docs')];
+        const childUpdate = { path: 'docs/nested', children: [file('from-child.txt', 'docs/nested/from-child.txt')] };
+        const parentUpdate = { path: 'docs', children: [dir('nested', 'docs/nested')] };
+
+        const childBeforeParent = computeFileTree({
+            type: 'refresh-many', nodes, updates: [childUpdate, parentUpdate],
+        }) as FileTreeMutationResult;
+        expect(childBeforeParent.nodes[0].children?.[0].children).toBeUndefined();
+
+        const parentBeforeChild = computeFileTree({
+            type: 'refresh-many', nodes, updates: [parentUpdate, childUpdate],
+        }) as FileTreeMutationResult;
+        expect(parentBeforeChild.nodes[0].children?.[0].children?.[0].name).toBe('from-child.txt');
+    });
+
+    it('handles 25 independent polling updates over a 20k-node tree within the CPU budget', () => {
+        const directories = Array.from({ length: 25 }, (_, index) =>
+            dir(`dir-${index}`, `dir-${index}`, [file('old.txt', `dir-${index}/old.txt`)]));
+        const nodes = [
+            ...directories,
+            ...Array.from({ length: 20_000 }, (_, index) => file(`file-${index}.txt`, `file-${index}.txt`)),
+        ];
+        const updates = directories.map((directory, index) => ({
+            path: directory.path,
+            children: [file('new.txt', `${directory.path}/new.txt`), file('old.txt', `${directory.path}/old.txt`)],
+        }));
+
+        const startedAt = performance.now();
+        const result = computeFileTree({ type: 'refresh-many', nodes, updates }) as FileTreeMutationResult;
+        expect(result.changed).toBe(true);
+        expect(result.nodes.filter(node => node.isDirectory)).toHaveLength(25);
+        expect(result.nodes[0].children?.map(node => node.name)).toEqual(['new.txt', 'old.txt']);
+        expect(performance.now() - startedAt).toBeLessThan(2_000);
+    });
+
     it('toggles and sets children without losing the open state', () => {
         const docs = dir('docs');
         const toggled = computeFileTree({ type: 'toggle', nodes: [docs], nodePath: 'docs', isOpen: true }) as FileTreeMutationResult;
