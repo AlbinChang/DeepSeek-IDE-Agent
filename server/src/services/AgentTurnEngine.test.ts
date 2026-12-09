@@ -176,6 +176,136 @@ describe("AgentTurnEngine request recovery", () => {
         expect(agentService.updateSessionHistory).toHaveBeenCalledOnce();
     });
 
+    it("repairs a legacy vision payload when replaying, without changing normal payloads", async () => {
+        const journal = new LLMRequestJournal();
+        const imageUser = {
+            role: "user",
+            content: [
+                { type: "text", text: "图片批次 batch-legacy 来自工具调用 call-view（view_image）。" },
+                { type: "image_url", image_url: { url: "data:image/webp;base64,AAAABBBB" } },
+            ],
+        };
+        const savedPayload = {
+            model: "recovery-model",
+            messages: [
+                { role: "system", content: "saved system prompt" },
+                { role: "user", content: "read image and file" },
+                {
+                    role: "assistant",
+                    content: "",
+                    reasoning_content: "",
+                    tool_calls: [
+                        { id: "call-view", type: "function", function: { name: "view_image", arguments: "{}" } },
+                        { id: "call-read", type: "function", function: { name: "read_file", arguments: "{}" } },
+                    ],
+                },
+                { role: "tool", tool_call_id: "call-view", content: "image metadata" },
+                imageUser,
+                { role: "tool", tool_call_id: "call-read", content: "file content" },
+            ],
+            tools: [
+                { type: "function", function: { name: "view_image", parameters: {} } },
+                { type: "function", function: { name: "read_file", parameters: {} } },
+            ],
+            stream: true,
+            stream_options: { include_usage: true },
+            extra_body: { user_id: "main-agent__old", thinking: { type: "enabled" } },
+        };
+        await journal.recordRequest({
+            root,
+            userId: "recovery-user",
+            modelId: "recovery-model",
+            providerId: "saved-provider",
+            agentStage: "主Agent",
+            traceId: "recovery-vision-trace",
+            recoveryContext: {
+                userInstruction: "read image and file",
+                pinnedUserMessage: "read image and file",
+            },
+            payload: savedPayload,
+        });
+        const recoveryRecord = await journal.readPendingRequest(root, "recovery-user", 0);
+
+        vi.spyOn(TodoService, "getTodos").mockResolvedValue([]);
+        const create = vi.fn(async (payload: Record<string, any>) => {
+            const repairedRoles = payload.messages.slice(-4).map((message: any) => message.role);
+            expect(repairedRoles).toEqual(["assistant", "tool", "tool", "user"]);
+            expect(payload.messages.at(-2).tool_call_id).toBe("call-read");
+            expect(payload.messages.at(-1)).toEqual(imageUser);
+            return (async function* () {
+                yield { choices: [{ delta: { content: "任务已继续完成" } }] };
+            })();
+        });
+        const agentService = {
+            updateSessionHistory: vi.fn(),
+        } as unknown as AgentService;
+
+        const result = await AgentTurnEngine.runTurns({
+            client: { chat: { completions: { create } } },
+            finalModelId: "recovery-model",
+            activeHistory: [],
+            toolsMetadata: [],
+            thinkingOptions: {
+                reasoning_effort: "high",
+                extra_body: { user_id: "main-agent-current__workspace", thinking: { type: "enabled" } },
+            },
+            agentService,
+            root,
+            userId: "recovery-user",
+            currentTraceId: "recovery-vision-trace",
+            optimizedMessages: [],
+            lastUserMsgRecord: { role: "user", content: "read image and file" },
+            prepareMessages: async (messages) => messages,
+            emit: vi.fn(),
+            startTimeStamp: Date.now(),
+            provider: { id: "saved-provider" },
+            agentStage: "主Agent",
+            recoveryContext: {
+                userInstruction: "read image and file",
+                pinnedUserMessage: "read image and file",
+            },
+            resumeRequest: recoveryRecord,
+        });
+
+        expect(create).toHaveBeenCalledTimes(1);
+        expect(result.finalAssistantContent).toBe("任务已继续完成");
+    });
+
+    it("drops incomplete legacy tool chains before replay instead of reproducing the 400", () => {
+        const payload = {
+            model: "recovery-model",
+            messages: [
+                { role: "system", content: "saved system" },
+                { role: "user", content: "read image and file" },
+                {
+                    role: "assistant",
+                    content: "先读取已有结果",
+                    reasoning_content: "恢复时第二个工具结果尚未落盘",
+                    tool_calls: [
+                        { id: "call-view", type: "function", function: { name: "view_image", arguments: "{}" } },
+                        { id: "call-read", type: "function", function: { name: "read_file", arguments: "{}" } },
+                    ],
+                },
+                { role: "tool", tool_call_id: "call-view", content: "image metadata" },
+                {
+                    role: "user",
+                    content: [
+                        { type: "text", text: "图片批次 batch-legacy 来自工具调用 call-view（view_image）。" },
+                        { type: "image_url", image_url: { url: "data:image/webp;base64,AAAABBBB" } },
+                    ],
+                },
+            ],
+        };
+        const migrated = migrateReplayModelIdentity(payload, { extra_body: { user_id: "current" } });
+        expect(migrated.messages).toHaveLength(4);
+        expect(migrated.messages.map((message: any) => message.role)).toEqual(["system", "user", "assistant", "user"]);
+        expect(migrated.messages[2].tool_calls).toBeUndefined();
+        expect(migrated.messages[2].content).toBe("先读取已有结果");
+        expect(migrated.messages[2].reasoning_content).toBe("恢复时第二个工具结果尚未落盘");
+        expect(migrated.messages.some((message: any) => message.role === "tool")).toBe(false);
+        expect(migrated.messages.at(-1).content[1].type).toBe("image_url");
+    });
+
     it("continues the restored tool-call loop with the saved context", async () => {
         const journal = new LLMRequestJournal();
         const savedPayload = {

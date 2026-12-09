@@ -22,6 +22,7 @@ const enabled = existsSync(workerEntry);
 
 let workspaceRoot: string;
 let service: EsbTcpService;
+let agentScope: { sessionId: string; sessionDir: string };
 let server: Server;
 let serverPort: number;
 let deadPort: number;
@@ -63,6 +64,7 @@ beforeAll(async () => {
     await new Promise<void>((resolve) => probe.close(() => resolve()));
 
     workspaceRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'esb-tcp-e2e-'));
+    agentScope = { sessionId: 'agent-a', sessionDir: path.join(workspaceRoot, 'agent-a') };
     await fs.mkdir(path.join(workspaceRoot, '.esb-tcp'), { recursive: true });
     await fs.writeFile(
         path.join(workspaceRoot, '.esb-tcp', 'tcp-targets.json'),
@@ -95,7 +97,7 @@ beforeAll(async () => {
         }),
         'utf8',
     );
-    service = new EsbTcpService(workspaceRoot);
+    service = new EsbTcpService(workspaceRoot, agentScope);
 });
 
 afterAll(async () => {
@@ -189,7 +191,7 @@ describe.skipIf(!enabled)('esb-tcp 端到端（真实 Worker 进程）', () => {
         expect(output).toContain('ok-1');
         expect(output).toContain('skip-1');
 
-        const historyFile = esbTcpHistoryPath(workspaceRoot);
+        const historyFile = esbTcpHistoryPath(agentScope.sessionDir);
         const raw = await fs.readFile(historyFile, 'utf8');
         const records = raw.split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line));
         const batchRecords = records.filter((record) => record.kind === 'batch');
@@ -271,6 +273,25 @@ describe.skipIf(!enabled)('esb-tcp 端到端（真实 Worker 进程）', () => {
         expect(history).toContain('FAIL');
     });
 
+    it('isolates history and runtime sessions between Agent scopes', async () => {
+        const otherScope = { sessionId: 'agent-b', sessionDir: path.join(workspaceRoot, 'agent-b') };
+        const other = new EsbTcpService(workspaceRoot, otherScope);
+        await service.send({ target: 'crm-esb', request: 'ONLY-A' });
+        await other.send({ target: 'crm-esb', request: 'ONLY-B' });
+        expect(await service.listHistory({ limit: 20, includeRequest: true })).toContain('ONLY-A');
+        expect(await service.listHistory({ limit: 20, includeRequest: true })).not.toContain('ONLY-B');
+        expect(await other.listHistory({ limit: 20, includeRequest: true })).toContain('ONLY-B');
+        expect(await other.listHistory({ limit: 20, includeRequest: true })).not.toContain('ONLY-A');
+        await service.closeSession({ all: true });
+        expect(await other.listSessions()).toContain('crm-esb');
+    });
+
+    it('rejects a production service call without Agent scope', async () => {
+        const unscoped = new EsbTcpService(workspaceRoot);
+        await expect(unscoped.send({ target: 'crm-esb', request: 'NO-SCOPE' })).rejects.toMatchObject({
+            code: ESB_TCP_ERROR_CODES.agentSessionRequired,
+        });
+    });
     it('支持 host/port 临时探测（无配置文件也可用）', async () => {
         const output = await service.send({
             host: '127.0.0.1',

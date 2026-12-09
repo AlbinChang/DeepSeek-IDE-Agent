@@ -16,6 +16,7 @@ import {
     type PlaywrightWorkerErrorCode,
     type PlaywrightWorkerHandle,
     type PlaywrightWorkerSpawner,
+    type PlaywrightWorkerSpawnRequest,
     type WorkerToMainMessage,
 } from '@/services/playwrightWorkerProtocol.js';
 import { getBeijingLogTimePrefix } from '@/utils/TimeUtils.js';
@@ -33,7 +34,7 @@ const RESTART_BACKOFF_BASE_MS = 500;
 const RESTART_BACKOFF_MAX_MS = 8_000;
 
 export interface PlaywrightWorkerCallError extends Error {
-    code: PlaywrightWorkerErrorCode | 'worker_exited' | 'worker_timeout' | 'worker_not_started';
+    code: PlaywrightWorkerErrorCode | 'worker_exited' | 'worker_timeout' | 'worker_not_started' | 'session_scope_mismatch';
 }
 
 const createCallError = (
@@ -58,6 +59,8 @@ export interface PlaywrightWorkerStatus {
 
 export interface PlaywrightWorkerClientOptions {
     spawner: PlaywrightWorkerSpawner;
+    /** 固定的进程身份；必须显式提供，standalone 由上层单独标记。 */
+    scope: PlaywrightWorkerSpawnRequest;
     readyTimeoutMs?: number;
     watchdogGraceMs?: number;
     maxRestarts?: number;
@@ -67,6 +70,7 @@ export interface PlaywrightWorkerClientOptions {
 
 export class PlaywrightWorkerClient {
     private readonly spawner: PlaywrightWorkerSpawner;
+    private readonly scope: PlaywrightWorkerSpawnRequest;
     private readonly readyTimeoutMs: number;
     private readonly watchdogGraceMs: number;
     private readonly maxRestarts: number;
@@ -87,6 +91,13 @@ export class PlaywrightWorkerClient {
 
     constructor(options: PlaywrightWorkerClientOptions) {
         this.spawner = options.spawner;
+        if (!options.scope?.sessionId?.trim() || !options.scope.userId?.trim() || !options.scope.workspaceRoot?.trim()) {
+            throw createCallError(
+                'session_scope_mismatch',
+                'Playwright Worker 必须显式绑定非空 sessionId、userId 和 workspaceRoot，禁止默认 standalone。',
+            );
+        }
+        this.scope = { ...options.scope, sessionId: options.scope.sessionId.trim() };
         this.readyTimeoutMs = options.readyTimeoutMs ?? DEFAULT_READY_TIMEOUT_MS;
         this.watchdogGraceMs = options.watchdogGraceMs ?? DEFAULT_WATCHDOG_GRACE_MS;
         this.maxRestarts = options.maxRestarts ?? DEFAULT_MAX_RESTARTS;
@@ -110,7 +121,7 @@ export class PlaywrightWorkerClient {
         if (this.starting) return this.starting;
 
         this.starting = (async () => {
-            const handle = this.spawner.spawn();
+            const handle = this.spawner.spawn(this.scope);
             this.handle = handle;
             handle.onMessage((message) => this.handleMessage(message));
             handle.onExit((code) => this.handleExit(handle, code));
@@ -140,6 +151,7 @@ export class PlaywrightWorkerClient {
         const result = await this.request(requestId, {
             type: 'mcp.connect',
             requestId,
+            sessionId: this.scope.sessionId,
             config,
         }, timeoutMs, 'connect') as PlaywrightWorkerConnectResult;
 
@@ -181,21 +193,24 @@ export class PlaywrightWorkerClient {
      * 调用一个 MCP 原生工具。
      * 超时/进程死亡都会让 Worker 自愈：这里额外加上看门狗时间，超时后强杀并重建。
      */
-    async callTool(name: string, args: Record<string, unknown>, timeoutMs: number): Promise<unknown> {
+    async callTool(name: string, args: Record<string, unknown>, timeoutMs: number, abortSignal?: AbortSignal): Promise<unknown> {
         if (this.disposed) throw createCallError('worker_not_started', 'Playwright Worker 已释放');
         if (!this.connected) {
             throw createCallError('mcp_not_connected', 'Playwright MCP 未连接');
         }
+        if (abortSignal?.aborted) throw createCallError('tool_cancelled', 'Playwright 调用已取消');
 
         const requestId = this.nextRequestId('call');
         try {
-            return await this.request(requestId, {
+            const execution = this.request(requestId, {
                 type: 'mcp.call',
                 requestId,
+                sessionId: this.scope.sessionId,
                 name,
                 args,
                 timeoutMs,
             }, timeoutMs + this.watchdogGraceMs, 'call');
+            return await this.withCallAbort(execution, requestId, abortSignal);
         } catch (error) {
             const code = (error as PlaywrightWorkerCallError).code;
             // Worker 侧已判定超时：它正在自杀重建 MCP 子进程，这里等待重连即可
@@ -242,6 +257,49 @@ export class PlaywrightWorkerClient {
         return `${kind}-${this.seq}`;
     }
 
+    private withCallAbort(execution: Promise<unknown>, requestId: string, signal?: AbortSignal): Promise<unknown> {
+        if (!signal) return execution;
+        return new Promise<unknown>((resolve, reject) => {
+            let settled = false;
+            const cleanup = () => signal.removeEventListener('abort', onAbort);
+            const onAbort = () => {
+                if (settled) return;
+                settled = true;
+                cleanup();
+                try {
+                    this.handle?.postMessage({
+                        type: 'mcp.cancel',
+                        requestId: `${requestId}-cancel`,
+                        sessionId: this.scope.sessionId,
+                        targetRequestId: requestId,
+                    });
+                } catch {
+                    // Worker may already be gone; the watchdog still owns cleanup.
+                }
+                reject(createCallError('tool_cancelled', 'Playwright 调用已取消'));
+            };
+            if (signal.aborted) {
+                onAbort();
+                return;
+            }
+            signal.addEventListener('abort', onAbort, { once: true });
+            execution.then(
+                (value) => {
+                    if (settled) return;
+                    settled = true;
+                    cleanup();
+                    resolve(value);
+                },
+                (error) => {
+                    if (settled) return;
+                    settled = true;
+                    cleanup();
+                    reject(error);
+                },
+            );
+        });
+    }
+
     private notifyConnected(): void {
         this.wakeWaiters();
     }
@@ -256,8 +314,8 @@ export class PlaywrightWorkerClient {
 
     private waitForReady(): Promise<void> {
         return new Promise((resolve, reject) => {
-            const handle = this.handle;
-            if (!handle) {
+        const handle = this.handle;
+        if (!handle) {
                 reject(createCallError('worker_not_started', 'Worker 未启动'));
                 return;
             }
@@ -270,7 +328,16 @@ export class PlaywrightWorkerClient {
             const offMessage = handle.onMessage((message) => {
                 if (message.type !== 'worker.ready') return;
                 cleanup();
+                if (message.sessionId !== this.scope.sessionId) {
+                    reject(createCallError(
+                        'session_scope_mismatch',
+                        `Playwright Worker ready session 不匹配（期望 ${this.scope.sessionId}，实际 ${message.sessionId}）`,
+                    ));
+                    this.killHandle();
+                    return;
+                }
                 if (message.protocolVersion !== PLAYWRIGHT_WORKER_PROTOCOL_VERSION) {
+                    this.killHandle();
                     reject(createCallError(
                         'worker_not_started',
                         `Playwright Worker 协议版本不匹配（期望 ${PLAYWRIGHT_WORKER_PROTOCOL_VERSION}，实际 ${message.protocolVersion}）`,
@@ -299,6 +366,9 @@ export class PlaywrightWorkerClient {
         kind: PendingRequest['kind'],
     ): Promise<unknown> {
         const handle = this.handle;
+        if (message.type !== 'worker.ping' && message.sessionId !== this.scope.sessionId) {
+            return Promise.reject(createCallError('session_scope_mismatch', 'Playwright 请求 session 与 Worker scope 不匹配'));
+        }
         if (!handle) {
             return Promise.reject(createCallError('worker_not_started', 'Playwright Worker 未启动'));
         }

@@ -10,6 +10,44 @@ import { isWorkspaceSkillPath } from '@/utils/WorkspaceSkillPaths.js';
 import { assertAgentStatePathWritable } from '@/utils/AgentSystemPaths.js';
 import { sanitizeLoneSurrogates } from '@/utils/UnicodeUtils.js';
 import { AGENT_INTERNAL_DIRS, SEARCH_SKIP_DIRS, WORKSPACE_VISIBLE_DOT_DIRS } from '@/utils/IgnorePaths.js';
+import { resolveAgentStateRoot } from '@/utils/AgentSessionState.js';
+
+/**
+ * `.command/...` 与 `.evaluate/...` 是 Agent 可见的逻辑路径；会话 worker 中分别映射到
+ * 该 session 的 command/evaluation 私有目录。非会话环境仍回落到工作区，保持既有行为。
+ */
+const AGENT_STATE_READ_ALIASES = [
+    { logical: '.command', kind: 'command' },
+    { logical: '.evaluate', kind: 'evaluation' },
+] as const;
+
+function normalizeAgentReadPath(unsafePath: string): string {
+    return String(unsafePath || '').replace(/\\/g, '/').replace(/^\.\//, '');
+}
+
+function resolveAgentReadPath(unsafePath: string, workspaceRoot: string): string {
+    const normalized = normalizeAgentReadPath(unsafePath);
+    const alias = AGENT_STATE_READ_ALIASES.find(
+        (entry) => normalized === entry.logical || normalized.startsWith(`${entry.logical}/`),
+    );
+    if (alias) {
+        return PathUtils.resolveReadPath(normalized, resolveAgentStateRoot(workspaceRoot, alias.kind));
+    }
+    return PathUtils.resolveReadPath(unsafePath, workspaceRoot);
+}
+
+/** 物理路径回写为 Agent 可见的逻辑路径，避免会话目录泄漏为 `../session/...`。 */
+function resolveAgentReadRelativePath(fullPath: string, workspaceRoot: string): string {
+    for (const alias of AGENT_STATE_READ_ALIASES) {
+        const aliasRoot = path.join(resolveAgentStateRoot(workspaceRoot, alias.kind), alias.logical);
+        const relative = PathUtils.getRelativePath(fullPath, aliasRoot);
+        if (relative === '' || relative === '.') return alias.logical;
+        if (!relative.startsWith('../') && relative !== '..' && !path.isAbsolute(relative)) {
+            return path.posix.join(alias.logical, relative);
+        }
+    }
+    return PathUtils.getRelativePath(fullPath, workspaceRoot);
+}
 
 const EDIT_PREVIEW_MAX_CHARS = 480;
 const EDIT_PREVIEW_LINE_MAX_CHARS = 180;
@@ -64,8 +102,9 @@ const isOfficeContainer = (filePath: string): boolean =>
     OFFICE_CONTAINER_EXTENSIONS.has(path.extname(filePath).toLowerCase());
 
 const officeDocumentHint = (target: string): string =>
-    `"${target}" 是 Office 容器文档。读取用 office_read（mode=outline/text/element/issues），`
-    + '新建/修改用 office_edit（create + operations / merge），校验用 office_validate。';
+    `"${target}" 是 Office 容器文档。结构化读取用 office_read（mode=outline/text/element/issues），`
+    + '新建/修改用 office_edit（create + operations / merge），校验用 office_validate；'
+    + '面向大模型阅读或全文转 Markdown 用 document_to_markdown。';
 
 const clipPreviewLine = (line: string): string => (
     line.length > EDIT_PREVIEW_LINE_MAX_CHARS
@@ -205,7 +244,7 @@ export class FileTools {
      */
     static async getFileMd5(workspaceRoot: string, unsafePath: string): Promise<string> {
         try {
-            const fullPath = PathUtils.resolveReadPath(unsafePath, workspaceRoot);
+            const fullPath = resolveAgentReadPath(unsafePath, workspaceRoot);
             const content = await fs.readFile(fullPath);
             return crypto.createHash('md5').update(content).digest('hex');
         } catch (e) {
@@ -236,7 +275,7 @@ export class FileTools {
 
         let fullPath: string;
         try {
-            fullPath = PathUtils.resolveReadPath(unsafePath, workspaceRoot);
+            fullPath = resolveAgentReadPath(unsafePath, workspaceRoot);
         } catch (e: any) {
             return { status: 'error', error: 'PATH_SECURITY_VIOLATION', dirPath: unsafePath,
                 message: `路径 "${unsafePath}" 非法或无法解析。` };
@@ -266,7 +305,7 @@ export class FileTools {
             };
         }
 
-        const baseRelativePath = PathUtils.getRelativePath(fullPath, workspaceRoot);
+        const baseRelativePath = resolveAgentReadRelativePath(fullPath, workspaceRoot);
         if (FileTools.isAgentSystemDirPath(baseRelativePath)) {
             return {
                 status: 'success',
@@ -305,7 +344,7 @@ export class FileTools {
                 if (truncated) break;
 
                 const entryPath = path.join(currentPath, entry.name);
-                const relativePath = PathUtils.getRelativePath(entryPath, workspaceRoot);
+                const relativePath = resolveAgentReadRelativePath(entryPath, workspaceRoot);
 
                 if (entry.isDirectory() && FileTools.isAgentSystemDirPath(relativePath)) {
                     ignoredSystemDirs.add(relativePath);
@@ -444,7 +483,7 @@ export class FileTools {
     ) {
         let fullPath: string;
         try {
-            fullPath = PathUtils.resolveReadPath(unsafePath, workspaceRoot);
+            fullPath = resolveAgentReadPath(unsafePath, workspaceRoot);
         } catch (e: any) {
             return { status: 'error', error: 'PATH_SECURITY_VIOLATION',
                 message: `路径 "${unsafePath}" 非法或无法解析。` };
@@ -587,7 +626,7 @@ export class FileTools {
      * 仅在 readFile 因为单行过长被截断时，或需要精确字节对齐时使用。
      */
     static async readFileByByte(workspaceRoot: string, unsafePath: string, offset: number = 0, length: number = 2500) {
-        const fullPath = PathUtils.resolveReadPath(unsafePath, workspaceRoot);
+        const fullPath = resolveAgentReadPath(unsafePath, workspaceRoot);
         const handle = await fs.open(fullPath, 'r');
         try {
             const { size } = await handle.stat();
@@ -1310,7 +1349,7 @@ export class FileTools {
 
         let fullPath: string;
         try {
-            fullPath = PathUtils.resolveReadPath(options.path && options.path.trim() ? options.path : '.', workspaceRoot);
+            fullPath = resolveAgentReadPath(options.path && options.path.trim() ? options.path : '.', workspaceRoot);
         } catch {
             return { status: 'error', error: 'PATH_SECURITY_VIOLATION', message: `路径 "${options.path}" 非法或无法解析。` };
         }
@@ -1413,7 +1452,7 @@ export class FileTools {
             for (const entry of entries) {
                 if (truncated) return;
                 const entryPath = path.join(dirPath, entry.name);
-                const relativePath = PathUtils.getRelativePath(entryPath, workspaceRoot);
+                const relativePath = resolveAgentReadRelativePath(entryPath, workspaceRoot);
                 if (entry.isDirectory()) {
                     if (SEARCH_SKIP_DIRS.has(entry.name) || FileTools.isAgentSystemDirPath(relativePath)) continue;
                     await walk(entryPath, depth + 1);
@@ -1426,7 +1465,7 @@ export class FileTools {
         };
 
         if (needStat.isFile()) {
-            const relativePath = PathUtils.getRelativePath(fullPath, workspaceRoot);
+            const relativePath = resolveAgentReadRelativePath(fullPath, workspaceRoot);
             if (!globRe || globRe.test(relativePath)) await considerFile(fullPath, relativePath);
         } else {
             await walk(fullPath, 0);

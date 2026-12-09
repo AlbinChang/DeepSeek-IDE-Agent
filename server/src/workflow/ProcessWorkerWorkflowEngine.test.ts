@@ -21,6 +21,7 @@ type StartBehavior = (handle: FakeWorkerHandle, message: WorkflowWorkerRunStartM
 
 class FakeWorkerHandle implements WorkflowWorkerHandle {
     public readonly workerId: string;
+    public readonly sessionId: string;
     public readonly pid = Math.floor(Math.random() * 10000) + 1000;
     public readonly messages: MainToWorkerMessage[] = [];
     public killed = false;
@@ -33,6 +34,7 @@ class FakeWorkerHandle implements WorkflowWorkerHandle {
         private readonly onStart: StartBehavior,
     ) {
         this.workerId = request.workerId;
+        this.sessionId = request.sessionId;
     }
 
     public postMessage(message: MainToWorkerMessage): void {
@@ -43,6 +45,7 @@ class FakeWorkerHandle implements WorkflowWorkerHandle {
                     type: 'worker.ready',
                     workerId: this.workerId,
                     pid: this.pid,
+                    sessionId: this.sessionId,
                     protocolVersion: WORKFLOW_WORKER_PROTOCOL_VERSION,
                 });
             });
@@ -104,24 +107,21 @@ class FakeSpawner implements WorkflowWorkerSpawner {
     }
 
     public spawn(request: WorkflowWorkerSpawnRequest): FakeWorkerHandle {
-        const behavior = this.behaviors.shift() || this.defaultBehavior;
-        let handle!: FakeWorkerHandle;
-        handle = new FakeWorkerHandle(request, (worker, message) => {
-            this.active++;
-            this.maxConcurrent = Math.max(this.maxConcurrent, this.active);
-            const original = behavior;
-            original(worker, message);
+        const handle = new FakeWorkerHandle(request, (worker, message) => {
+            // 会话 worker 可复用：行为队列按 run 消费，而不是按进程消费。
+            const behavior = this.behaviors.shift() || this.defaultBehavior;
+            behavior(worker, message);
         });
-        // 结果/退出时释放并发计数
-        const originalKill = handle.kill.bind(handle);
-        handle.kill = () => {
-            this.active = Math.max(0, this.active - 1);
-            originalKill();
-        };
-        const originalExit = handle.exit.bind(handle);
-        handle.exit = (code: number) => {
-            this.active = Math.max(0, this.active - 1);
-            originalExit(code);
+        const originalPostMessage = handle.postMessage.bind(handle);
+        handle.postMessage = (message) => {
+            if (message.type === 'run.start') {
+                this.active++;
+                this.maxConcurrent = Math.max(this.maxConcurrent, this.active);
+            }
+            originalPostMessage(message);
+            if (message.type === 'run.ack') {
+                this.active = Math.max(0, this.active - 1);
+            }
         };
         this.handles.push(handle);
         return handle;
@@ -220,6 +220,20 @@ async function waitForGrant(handle: FakeWorkerHandle, requestId: string, timeout
     throw new Error(`Timed out waiting for permit ${requestId}`);
 }
 
+async function waitFor(predicate: () => boolean, timeoutMs = 2000): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+        if (predicate()) return;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    throw new Error('Timed out waiting for condition');
+}
+
+async function waitForHandle(spawner: FakeSpawner): Promise<FakeWorkerHandle> {
+    await waitFor(() => spawner.handles.length > 0);
+    return spawner.handles[0];
+}
+
 describe('ProcessWorkerWorkflowEngine', () => {
     it('runs a workflow through a worker and persists events', async () => {
         const root = await createRoot();
@@ -314,14 +328,106 @@ describe('ProcessWorkerWorkflowEngine', () => {
         const engine = new ProcessWorkerWorkflowEngine({ spawner, maxWorkers: 2 });
         try {
             const [first, second] = await Promise.all([
-                engine.startRun({ userId: 'u1', root, name: 'one', wait: true, timeoutSeconds: 5 }),
-                engine.startRun({ userId: 'u1', root, name: 'two', wait: true, timeoutSeconds: 5 }),
+                engine.startRun({ userId: 'u1', root, sessionId: 'session-a', name: 'one', wait: true, timeoutSeconds: 5 }),
+                engine.startRun({ userId: 'u1', root, sessionId: 'session-b', name: 'two', wait: true, timeoutSeconds: 5 }),
             ]);
             expect(first.run?.status).toBe('succeeded');
             expect(second.run?.status).toBe('succeeded');
             expect(spawner.maxConcurrent).toBe(2);
         } finally {
             await engine.shutdown();
+        }
+    });
+
+    it('reuses one worker per session and isolates run access and disposal', async () => {
+        const root = await createRoot();
+        roots.push(root);
+        await writeWorkflow(root, 'session-scope', 'document:\n  name: session-scope\ndo:\n  - a:\n      set:\n        value: 1\n');
+        const spawner = new FakeSpawner();
+        const engine = new ProcessWorkerWorkflowEngine({
+            spawner,
+            maxWorkers: 2,
+            workerIdleTimeoutMs: 10_000,
+        });
+        try {
+            const first = await engine.startRun({
+                userId: 'u1', root, sessionId: 'session-a', name: 'session-scope', wait: true, timeoutSeconds: 5,
+            });
+            const workerA = spawner.handles[0];
+            const second = await engine.startRun({
+                userId: 'u1', root, sessionId: 'session-a', name: 'session-scope', wait: true, timeoutSeconds: 5,
+            });
+            expect(second.run?.status).toBe('succeeded');
+            expect(spawner.handles).toHaveLength(1);
+            expect(workerA.messages.filter((message) => message.type === 'run.start')).toHaveLength(2);
+            expect(workerA.killed).toBe(false);
+
+            expect(await engine.getRun({
+                userId: 'u1', root, sessionId: 'session-b', runId: first.runId!,
+            })).toBeNull();
+            expect(await engine.cancelRun({
+                userId: 'u1', root, sessionId: 'session-b', runId: first.runId!,
+            })).toBe(false);
+            expect(await engine.listRuns({ userId: 'u1', root, sessionId: 'session-b' })).toHaveLength(0);
+
+            const third = await engine.startRun({
+                userId: 'u1', root, sessionId: 'session-b', name: 'session-scope', wait: true, timeoutSeconds: 5,
+            });
+            expect(third.run?.status).toBe('succeeded');
+            expect(spawner.handles).toHaveLength(2);
+            const workerB = spawner.handles[1];
+            expect(workerB.sessionId).toBe('session-b');
+            expect(workerB.pid).not.toBe(workerA.pid);
+
+            await engine.disposeSession('session-a');
+            expect(workerA.killed).toBe(true);
+            expect(workerB.killed).toBe(false);
+
+            const fourth = await engine.startRun({
+                userId: 'u1', root, sessionId: 'session-b', name: 'session-scope', wait: true, timeoutSeconds: 5,
+            });
+            expect(fourth.run?.status).toBe('succeeded');
+            expect(spawner.handles).toHaveLength(2);
+            expect(workerB.messages.filter((message) => message.type === 'run.start')).toHaveLength(2);
+        } finally {
+            await engine.shutdown();
+        }
+    });
+
+    it('does not reconcile another session\'s running workflow as interrupted', async () => {
+        const root = await createRoot();
+        roots.push(root);
+        await writeWorkflow(root, 'owned', 'document:\n  name: owned\ndo:\n  - a:\n      set:\n        value: 1\n');
+        const spawner = new FakeSpawner();
+        spawner.defaultBehavior = () => {};
+        const owner = new ProcessWorkerWorkflowEngine({
+            spawner, maxWorkers: 1, ownerSessionId: 'session-a',
+        });
+        const other = new ProcessWorkerWorkflowEngine({
+            spawner: new FakeSpawner(), maxWorkers: 1, ownerSessionId: 'session-b',
+        });
+        const background = new ProcessWorkerWorkflowEngine({
+            spawner: new FakeSpawner(), maxWorkers: 1,
+        });
+        try {
+            const started = await owner.startRun({
+                userId: 'u1', root, sessionId: 'session-a', name: 'owned',
+            });
+            await waitForStatus(owner, {
+                userId: 'u1', root, sessionId: 'session-a', runId: started.runId!,
+            }, 'running');
+            const store = new WorkflowRunStore(root);
+            await vi.waitFor(async () => {
+                expect((await store.read(started.runId!))?.status).toBe('running');
+            });
+            await other.reconcile(root);
+            await background.reconcile(root);
+            expect((await new WorkflowRunStore(root).read(started.runId!))?.status).toBe('running');
+            expect((await other.getRun({
+                userId: 'u1', root, sessionId: 'session-b', runId: started.runId!,
+            }))).toBeNull();
+        } finally {
+            await Promise.all([owner.shutdown(), other.shutdown(), background.shutdown()]);
         }
     });
 
@@ -618,8 +724,8 @@ describe('ProcessWorkerWorkflowEngine', () => {
         });
         try {
             const [first, second] = await Promise.all([
-                engine.startRun({ userId: 'u1', root, name: 'permit-a', wait: true, timeoutSeconds: 5 }),
-                engine.startRun({ userId: 'u1', root, name: 'permit-b', wait: true, timeoutSeconds: 5 }),
+                engine.startRun({ userId: 'u1', root, sessionId: 'session-a', name: 'permit-a', wait: true, timeoutSeconds: 5 }),
+                engine.startRun({ userId: 'u1', root, sessionId: 'session-b', name: 'permit-b', wait: true, timeoutSeconds: 5 }),
             ]);
             expect(first.run?.status).toBe('succeeded');
             expect(second.run?.status).toBe('succeeded');
@@ -660,12 +766,12 @@ describe('ProcessWorkerWorkflowEngine', () => {
             throw new Error('Worker did not start');
         };
         try {
-            await engine.startRun({ userId: 'u1', root, name: 'holder' });
+            await engine.startRun({ userId: 'u1', root, sessionId: 'session-a', name: 'holder' });
             const holder = await waitForStart(0);
             await waitForGrant(holder.handle, 'permit-1');
-            await engine.startRun({ userId: 'u1', root, name: 'waiter' });
+            await engine.startRun({ userId: 'u1', root, sessionId: 'session-b', name: 'waiter' });
             const waiter = await waitForStart(1);
-            await engine.startRun({ userId: 'u1', root, name: 'cancelled-waiter' });
+            await engine.startRun({ userId: 'u1', root, sessionId: 'session-c', name: 'cancelled-waiter' });
             const cancelled = await waitForStart(2);
             await new Promise((resolve) => setTimeout(resolve, 50));
             cancelled.handle.emit({
@@ -709,11 +815,11 @@ describe('ProcessWorkerWorkflowEngine', () => {
             (message) => message.type === 'run.rate.granted' && message.requestId === 'rate-1',
         );
         try {
-            await engine.startRun({ userId: 'u1', root, name: 'rate' });
+            await engine.startRun({ userId: 'u1', root, sessionId: 'session-a', name: 'rate' });
             await waitUntil(() => started.length === 1 && Boolean(granted(0)));
-            await engine.startRun({ userId: 'u1', root, name: 'rate' });
+            await engine.startRun({ userId: 'u1', root, sessionId: 'session-b', name: 'rate' });
             await waitUntil(() => started.length === 2);
-            await engine.startRun({ userId: 'u1', root, name: 'rate' });
+            await engine.startRun({ userId: 'u1', root, sessionId: 'session-c', name: 'rate' });
             await waitUntil(() => started.length === 3);
             expect(started.every(({ message }) => message.config.requestRateEnabled)).toBe(true);
             await new Promise((resolve) => setTimeout(resolve, 100));
@@ -789,7 +895,7 @@ describe('ProcessWorkerWorkflowEngine', () => {
         });
         const engine = new ProcessWorkerWorkflowEngine({ spawner, maxWorkers: 1 });
         try {
-            const first = await engine.startRun({ userId: 'u1', root, name: 'rate-result' });
+            const first = await engine.startRun({ userId: 'u1', root, sessionId: 'session-a', name: 'rate-result' });
             await vi.waitFor(() => expect(stepSaveStarted).toBe(true));
             releaseAcquire();
             await Promise.resolve();
@@ -803,7 +909,7 @@ describe('ProcessWorkerWorkflowEngine', () => {
                 userId: 'u1', root, runId: first.runId!,
             }, 'succeeded')).error).toBeUndefined();
 
-            const second = await engine.startRun({ userId: 'u1', root, name: 'rate-result' });
+            const second = await engine.startRun({ userId: 'u1', root, sessionId: 'session-b', name: 'rate-result' });
             await vi.waitFor(() => expect(secondGrantAttempts).toBe(1));
             expect((await engine.getRun({ userId: 'u1', root, runId: second.runId! }))?.status).toBe('running');
             expect(engine.getStats().active).toBe(1);
@@ -1033,6 +1139,124 @@ describe('ProcessWorkerWorkflowEngine', () => {
             expect(spawner.handles[0].messages.some((message) => message.type === 'run.cancel')).toBe(false);
         } finally {
             releaseStepSave();
+            await engine.shutdown();
+        }
+    });
+
+    it('delegates call:tool to the same-session host executor', async () => {
+        const root = await createRoot();
+        roots.push(root);
+        await writeWorkflow(root, 'tool-rpc', 'document:\n  name: tool-rpc\ndo:\n  - read:\n      call: tool\n      with:\n        tool: read_file\n        args: {}\n');
+        const spawner = new FakeSpawner();
+        let observed: any;
+        spawner.defaultBehavior = (handle, message) => {
+            handle.emit({
+                type: 'run.tool', requestId: 'tool-1', runId: message.config.runId,
+                toolName: 'read_file', args: { path: 'a.txt' }, traceId: message.config.traceId,
+                userId: message.config.userId, workspaceRoot: message.config.root,
+                sessionId: message.config.sessionId, stepPath: '/do/0/read',
+            });
+        };
+        const engine = new ProcessWorkerWorkflowEngine({
+            spawner,
+            executeTool: async (request) => {
+                observed = request;
+                return { content: 'agent-result' };
+            },
+            workerIdleTimeoutMs: 0,
+        });
+        try {
+            const waiting = engine.startRun({
+                userId: 'u1', root, sessionId: 'session-a', name: 'tool-rpc', wait: true, timeoutSeconds: 5,
+            });
+            const handle = await waitForHandle(spawner);
+            await waitFor(() => handle.messages.some((message) => message.type === 'run.tool.result'));
+            const start = handle.messages.find((message) => message.type === 'run.start') as WorkflowWorkerRunStartMessage;
+            spawner.emitSuccess(handle, start, { content: 'agent-result' }, '/do/0/read');
+            const final = await waiting;
+            expect(final.status).toBe('succeeded');
+            expect(observed).toMatchObject({
+                sessionId: 'session-a', userId: 'u1', workspaceRoot: root,
+                runId: start.config.runId, stepPath: '/do/0/read', toolName: 'read_file',
+            });
+        } finally {
+            await engine.shutdown();
+        }
+    });
+
+    it('rejects background call:tool before any shared executor is invoked', async () => {
+        const root = await createRoot();
+        roots.push(root);
+        await writeWorkflow(root, 'background-tool', 'document:\n  name: background-tool\ndo:\n  - read:\n      call: tool\n      with:\n        tool: read_file\n');
+        const spawner = new FakeSpawner();
+        const executeTool = vi.fn(async () => ({ forbidden: true }));
+        spawner.defaultBehavior = (handle, message) => {
+            handle.emit({
+                type: 'run.tool', requestId: 'tool-background', runId: message.config.runId,
+                toolName: 'read_file', args: {}, traceId: message.config.traceId,
+                userId: message.config.userId, workspaceRoot: message.config.root,
+                sessionId: message.config.sessionId, stepPath: '/do/0/read',
+            });
+        };
+        const engine = new ProcessWorkerWorkflowEngine({ spawner, executeTool, workerIdleTimeoutMs: 0 });
+        try {
+            const waiting = engine.startRun({ userId: 'u1', root, name: 'background-tool', wait: true, timeoutSeconds: 5 });
+            const handle = await waitForHandle(spawner);
+            await waitFor(() => handle.messages.some((message) => message.type === 'run.tool.result'
+                && !message.success && message.error?.includes('real Agent session')));
+            expect(executeTool).not.toHaveBeenCalled();
+            const start = handle.messages.find((message) => message.type === 'run.start') as WorkflowWorkerRunStartMessage;
+            handle.emit({
+                type: 'run.result', runId: start.config.runId, status: 'failed',
+                error: 'background tool rejected',
+            });
+            const final = await waiting;
+            expect(final.status).toBe('failed');
+        } finally {
+            await engine.shutdown();
+        }
+    });
+
+    it('aborts the same-session tool delegate when the child cancels the RPC', async () => {
+        const root = await createRoot();
+        roots.push(root);
+        await writeWorkflow(root, 'tool-abort', 'document:\n  name: tool-abort\ndo:\n  - read:\n      call: tool\n      with:\n        tool: read_file\n');
+        const spawner = new FakeSpawner();
+        let toolSignal: AbortSignal | undefined;
+        spawner.defaultBehavior = (handle, message) => {
+            handle.emit({
+                type: 'run.tool', requestId: 'tool-abort-1', runId: message.config.runId,
+                toolName: 'read_file', args: {}, traceId: message.config.traceId,
+                userId: message.config.userId, workspaceRoot: message.config.root,
+                sessionId: message.config.sessionId, stepPath: '/do/0/read',
+            });
+        };
+        const engine = new ProcessWorkerWorkflowEngine({
+            spawner,
+            executeTool: async (_request, signal) => {
+                toolSignal = signal;
+                return new Promise((_resolve, reject) => {
+                    signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+                });
+            },
+            workerIdleTimeoutMs: 0,
+        });
+        try {
+            const waiting = engine.startRun({
+                userId: 'u1', root, sessionId: 'session-a', name: 'tool-abort', wait: true, timeoutSeconds: 5,
+            });
+            const handle = await waitForHandle(spawner);
+            await waitFor(() => Boolean(toolSignal));
+            const start = handle.messages.find((message) => message.type === 'run.start') as WorkflowWorkerRunStartMessage;
+            handle.emit({ type: 'run.tool.cancel', runId: start.config.runId, requestId: 'tool-abort-1', sessionId: 'session-b' });
+            await new Promise((resolve) => setTimeout(resolve, 20));
+            expect(toolSignal?.aborted).toBe(false);
+            handle.emit({ type: 'run.tool.cancel', runId: start.config.runId, requestId: 'tool-abort-1', sessionId: 'session-a' });
+            await waitFor(() => Boolean(toolSignal?.aborted));
+            handle.emit({ type: 'run.result', runId: start.config.runId, status: 'cancelled' });
+            await waiting;
+            expect(toolSignal?.aborted).toBe(true);
+        } finally {
             await engine.shutdown();
         }
     });

@@ -1,13 +1,16 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import * as monaco from 'monaco-editor';
-import { Columns2, Rows3, X } from 'lucide-react';
+import { Columns2, FileDiff, Rows3, X } from 'lucide-react';
+import { DiffReviewControls } from '@/components/DiffReviewControls';
 import type { GitDiffResult } from '@/hooks/useGitRepository';
+import './GitDiffViewer.css';
 
 interface ManagedDiffEditorProps {
   language: string;
   original: string;
   modified: string;
   sideBySide: boolean;
+  targetChange?: { id: string; line: number };
 }
 
 /** Own exactly two Git-only models and one editor for the component lifetime. */
@@ -16,6 +19,7 @@ const ManagedDiffEditor: React.FC<ManagedDiffEditorProps> = ({
   original,
   modified,
   sideBySide,
+  targetChange,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const diffEditorRef = useRef<monaco.editor.IStandaloneDiffEditor | null>(null);
@@ -69,6 +73,15 @@ const ManagedDiffEditor: React.FC<ManagedDiffEditorProps> = ({
     diffEditorRef.current?.updateOptions({ renderSideBySide: sideBySide });
   }, [sideBySide]);
 
+  useEffect(() => {
+    if (!targetChange) return;
+    const editor = diffEditorRef.current?.getModifiedEditor();
+    const line = Math.max(1, targetChange.line);
+    editor?.revealLineInCenter(line);
+    editor?.setPosition({ lineNumber: line, column: 1 });
+    editor?.focus();
+  }, [targetChange]);
+
   return <div ref={containerRef} className="git-monaco-diff" data-testid="git-monaco-diff" />;
 };
 
@@ -79,6 +92,8 @@ interface GitDiffViewerProps {
   onClose?: () => void;
   /** Central commit review fills the editor pane instead of the narrow Git sidebar. */
   central?: boolean;
+  /** Open one Worker-indexed commit file in the regular per-file diff editor. */
+  onSelectFile?: (path: string) => void;
 }
 
 function languageForPath(path: string): string {
@@ -91,37 +106,46 @@ function languageForPath(path: string): string {
   return languages[extension || ''] || 'plaintext';
 }
 
-function changeStats(diff: GitDiffResult): { additions: number; deletions: number } {
-  if (diff.patch) {
-    let additions = 0;
-    let deletions = 0;
-    for (const line of diff.patch.split('\n')) {
-      if (line.startsWith('+++') || line.startsWith('---')) continue;
-      if (line.startsWith('+')) additions += 1;
-      if (line.startsWith('-')) deletions += 1;
-    }
-    return { additions, deletions };
-  }
-
-  const original = diff.original.content.split('\n');
-  const modified = diff.modified.content.split('\n');
-  let prefix = 0;
-  while (prefix < original.length && prefix < modified.length && original[prefix] === modified[prefix]) prefix += 1;
-  let suffix = 0;
-  while (
-    suffix < original.length - prefix &&
-    suffix < modified.length - prefix &&
-    original[original.length - 1 - suffix] === modified[modified.length - 1 - suffix]
-  ) suffix += 1;
-  return {
-    additions: Math.max(0, modified.length - prefix - suffix),
-    deletions: Math.max(0, original.length - prefix - suffix),
-  };
-}
-
-export const GitDiffViewer: React.FC<GitDiffViewerProps> = ({ diff, isLoading, error, onClose, central = false }) => {
+export const GitDiffViewer: React.FC<GitDiffViewerProps> = ({
+  diff,
+  isLoading,
+  error,
+  onClose,
+  central = false,
+  onSelectFile,
+}) => {
   const [sideBySide, setSideBySide] = useState(true);
-  const stats = useMemo(() => diff ? changeStats(diff) : null, [diff]);
+  const [activeChangeIndex, setActiveChangeIndex] = useState(0);
+  const [activeFileIndex, setActiveFileIndex] = useState(0);
+  const [targetChange, setTargetChange] = useState<{ id: string; line: number }>();
+  const fileRefs = useRef(new Map<string, HTMLElement>());
+  const wholeCommit = diff?.scope === 'commit' && diff.path === '整个提交' && Boolean(diff.patch);
+  const files = wholeCommit ? diff.analysis?.files || [] : [];
+  const hunks = !wholeCommit ? diff?.analysis?.hunks || [] : [];
+  const stats = diff?.analysis;
+
+  useEffect(() => {
+    setActiveChangeIndex(0);
+    setActiveFileIndex(0);
+    setTargetChange(undefined);
+  }, [diff?.path, diff?.revision, diff?.analysis]);
+
+  const navigate = (direction: 'previous' | 'next') => {
+    const delta = direction === 'previous' ? -1 : 1;
+    if (wholeCommit) {
+      if (files.length === 0) return;
+      const nextIndex = (activeFileIndex + delta + files.length) % files.length;
+      const file = files[nextIndex];
+      setActiveFileIndex(nextIndex);
+      fileRefs.current.get(file.path)?.scrollIntoView({ block: 'start', behavior: 'smooth' });
+      return;
+    }
+    if (hunks.length === 0) return;
+    const nextIndex = (activeChangeIndex + delta + hunks.length) % hunks.length;
+    const hunk = hunks[nextIndex];
+    setActiveChangeIndex(nextIndex);
+    setTargetChange({ id: `${hunk.id}:${nextIndex}`, line: hunk.modifiedStart });
+  };
 
   return (
     <section
@@ -135,6 +159,13 @@ export const GitDiffViewer: React.FC<GitDiffViewerProps> = ({ diff, isLoading, e
           <strong>{diff?.path || '选择文件查看差异'}</strong>
           {stats && <span className="git-diff-stats">+{stats.additions} −{stats.deletions}</span>}
         </div>
+        {diff && (wholeCommit || hunks.length > 0) && (
+          <DiffReviewControls
+            index={wholeCommit ? activeFileIndex : activeChangeIndex}
+            total={wholeCommit ? files.length : hunks.length}
+            onNavigate={navigate}
+          />
+        )}
         <div className="git-diff-modes" aria-label="差异布局">
           <button
             type="button"
@@ -176,7 +207,32 @@ export const GitDiffViewer: React.FC<GitDiffViewerProps> = ({ diff, isLoading, e
           )
         ) : diff.binary ? (
           <div className="git-diff-placeholder">二进制文件无法显示文本差异</div>
-        ) : diff.scope === 'commit' && diff.path === '整个提交' && diff.patch ? (
+        ) : wholeCommit && files.length > 0 ? (
+          <div className="git-commit-files" aria-label="提交完整补丁">
+            {files.map((file, index) => (
+              <section
+                key={file.path}
+                ref={element => {
+                  if (element) fileRefs.current.set(file.path, element);
+                  else fileRefs.current.delete(file.path);
+                }}
+                className={`git-commit-file ${index === activeFileIndex ? 'active' : ''}`}
+                data-diff-file={file.path}
+              >
+                <header>
+                  <strong title={file.path}>{file.oldPath ? `${file.oldPath} → ` : ''}{file.path}</strong>
+                  <span>+{file.additions} −{file.deletions} · {file.hunks.length} 块</span>
+                  {onSelectFile && (
+                    <button type="button" onClick={() => onSelectFile(file.path)} aria-label={`逐块检视 ${file.path}`}>
+                      <FileDiff size={12} />逐块检视
+                    </button>
+                  )}
+                </header>
+                <pre className="git-diff-patch">{file.patch}</pre>
+              </section>
+            ))}
+          </div>
+        ) : wholeCommit ? (
           <pre className="git-diff-patch" aria-label="提交完整补丁">{diff.patch}</pre>
         ) : (
           <ManagedDiffEditor
@@ -184,6 +240,7 @@ export const GitDiffViewer: React.FC<GitDiffViewerProps> = ({ diff, isLoading, e
             original={diff.original.content}
             modified={diff.modified.content}
             sideBySide={sideBySide}
+            targetChange={targetChange}
           />
         )}
 
@@ -197,12 +254,12 @@ export const GitDiffViewer: React.FC<GitDiffViewerProps> = ({ diff, isLoading, e
         )}
       </div>
 
-      {diff && (diff.original.truncated || diff.modified.truncated) && (
+      {diff && (diff.original.truncated || diff.modified.truncated || diff.analysis?.truncated) && (
         <div className="git-diff-warning" role="status">
           差异内容过大，{[
             diff.original.truncated ? '原版本' : '',
             diff.modified.truncated ? '新版本' : '',
-          ].filter(Boolean).join('和')}已被截断，统计可能不完整。
+          ].filter(Boolean).join('和') || '补丁'}已被截断，仅显示可确认的变更块。
         </div>
       )}
     </section>

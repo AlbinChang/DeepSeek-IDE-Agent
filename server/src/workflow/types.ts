@@ -156,6 +156,8 @@ export interface WorkflowRunInfo {
     workflowDefinitionHash?: string;
     userId: string;
     root: string;
+    /** 会话作用域；旧记录缺省时归入 background 作用域。 */
+    sessionId?: string;
     status: WorkflowRunStatus;
     inputs: Record<string, unknown>;
     /** 输入未原样持久化时，重启后恢复必须重新提供输入。 */
@@ -200,6 +202,8 @@ export interface WorkflowWorkerStats {
     workerId: string;
     pid?: number;
     runId?: string;
+    sessionId?: string;
+    idle?: boolean;
     memMB?: number;
     cpu?: number;
 }
@@ -213,6 +217,8 @@ export interface WorkflowRuntimeStats {
 export interface WorkflowRunRequest {
     userId: string;
     root: string;
+    /** 会话作用域；旧记录缺省时归入 background 作用域。 */
+    sessionId?: string;
     name: string;
     /** 解析后的工作区相对路径（由 IPC 层补全） */
     path?: string;
@@ -242,6 +248,8 @@ export interface WorkflowRunStartResult {
 export interface WorkflowRunLookup {
     userId: string;
     root: string;
+    /** 会话作用域；旧记录缺省时归入 background 作用域。 */
+    sessionId?: string;
     runId: string;
     includeEvents?: boolean;
 }
@@ -249,12 +257,15 @@ export interface WorkflowRunLookup {
 export interface WorkflowRunQuery {
     userId?: string;
     root?: string;
+    sessionId?: string;
     status?: WorkflowRunStatus;
 }
 
 export interface WorkflowRunCancelRequest {
     userId: string;
     root: string;
+    /** 会话作用域；旧记录缺省时归入 background 作用域。 */
+    sessionId?: string;
     runId: string;
 }
 
@@ -276,6 +287,7 @@ export interface WorkflowEngine {
     cancelRun(request: WorkflowRunCancelRequest): Promise<boolean>;
     resumeRun(request: WorkflowRunResumeRequest): Promise<boolean>;
     cancelUserRuns?(userId: string, root?: string): Promise<void>;
+    disposeSession?(sessionId: string): Promise<void>;
     getStats(): WorkflowRuntimeStats;
     shutdown(): Promise<void>;
 }

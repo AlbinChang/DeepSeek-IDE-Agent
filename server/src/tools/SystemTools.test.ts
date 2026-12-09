@@ -16,6 +16,11 @@ import {
 import { ProcessSafetyGuard } from '@/services/ProcessSafetyGuard.js';
 import { PowerShellSessionManager } from '@/services/PowerShellSessionManager.js';
 
+const TEST_PS_SCOPE = {
+    sessionId: 'systemtools-test-session',
+    sessionDir: `${process.cwd()}/.temp/systemtools-test-session`,
+};
+
 afterAll(() => {
     // 首次 PowerShell 命令会后台预热长驻宿主，测试结束统一释放，避免影响其他用例。
     PowerShellSessionManager.getInstance().disposeAll();
@@ -266,6 +271,8 @@ describe('SystemTools.executePowerShellCommand runtime options', () => {
             null,
             undefined,
             { WORKFLOW_TEST_ENV: 'env-ok' },
+            undefined,
+            TEST_PS_SCOPE,
         );
         expect(result.status).toBe('success');
         expect(result.stdout).toContain('env-ok');
@@ -286,23 +293,23 @@ describe('SystemTools.executePowerShellCommand runtime options', () => {
     });
 
     it.skipIf(process.platform !== 'win32')('reuses one long-lived PowerShell host across regular commands', async () => {
-        const user = 'systemtools-session-reuse';
+        const scope = { ...TEST_PS_SCOPE, sessionId: 'systemtools-session-reuse' };
         const manager = PowerShellSessionManager.getInstance();
         try {
-            expect(await manager.prewarm(user)).toBe(true);
+            expect(await manager.prewarm(scope)).toBe(true);
 
             const first = await SystemTools.executePowerShellCommand(
-                'Write-Output $PID', process.cwd(), user, 30_000, null,
+                'Write-Output $PID', process.cwd(), 'u', 30_000, null, undefined, undefined, undefined, scope,
             );
             const second = await SystemTools.executePowerShellCommand(
-                'Write-Output $PID', process.cwd(), user, 30_000, null,
+                'Write-Output $PID', process.cwd(), 'u', 30_000, null, undefined, undefined, undefined, scope,
             );
 
             expect(first.status).toBe('success');
             expect(second.status).toBe('success');
             expect(first.stdout.trim()).toBe(second.stdout.trim());
         } finally {
-            manager.disposeUser(user);
+            manager.dispose(scope);
         }
     }, 30_000);
 
@@ -318,17 +325,18 @@ describe('SystemTools.executePowerShellCommand runtime options', () => {
     it.skipIf(process.platform !== 'win32')('does not report a pipeline cut by Select-Object -First as a failure', async () => {
         // 真实故障（2026-11-28）：`git status --short | Select-Object -First N` 结束后
         // $LASTEXITCODE 是 -1（原生进程被提前关闭），旧实现据此报 code=-1 假失败。
-        const user = 'systemtools-session-pipeline';
+        const scope = { ...TEST_PS_SCOPE, sessionId: 'systemtools-session-pipeline' };
         const manager = PowerShellSessionManager.getInstance();
         try {
-            expect(await manager.prewarm(user)).toBe(true);
+            expect(await manager.prewarm(scope)).toBe(true);
             const result = await SystemTools.executePowerShellCommand(
-                'git status --short | Select-Object -First 5', process.cwd(), user, 30_000, null,
+                'git status --short | Select-Object -First 5', process.cwd(), 'u', 30_000, null,
+                undefined, undefined, undefined, scope,
             );
             expect(result.status).toBe('success');
             expect(Number(result.code)).toBe(0);
         } finally {
-            manager.disposeUser(user);
+            manager.dispose(scope);
         }
     }, 30_000);
 
@@ -346,6 +354,7 @@ describe('SystemTools.executePowerShellCommand runtime options', () => {
                 undefined,
                 undefined,
                 controller.signal,
+                { ...TEST_PS_SCOPE, sessionId: 'systemtools-abort' },
             );
             setTimeout(() => controller.abort(), 100);
             const result = await pending;

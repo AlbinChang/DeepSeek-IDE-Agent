@@ -42,8 +42,20 @@ export type DesktopNativeTool = DesktopNativeToolDescriptor;
 export type DesktopNativeResource = DesktopNativeResourceDescriptor;
 export type DesktopNativePrompt = DesktopNativePromptDescriptor;
 
+/** 可选调用形式；省略时只读取当前 Agent worker 注入的 session 环境。 */
+export interface DesktopSessionScope {
+    sessionId?: string;
+    sessionDir?: string;
+}
+
+interface ResolvedDesktopSessionScope {
+    sessionId: string;
+    sessionDir: string;
+}
+
 /** 适配器连接状态 */
 interface AdapterState {
+    scope: ResolvedDesktopSessionScope;
     /**
      * Worker 监督器：MCP Client 与 agent-desktop CLI 都跑在独立进程里。
      * 这里只持有句柄，不再直接持有 transport/client。
@@ -155,6 +167,8 @@ export class DesktopMcpAdapter {
 
     /** userId workspaceRoot → AdapterState */
     private connections = new Map<string, AdapterState>();
+    /** key → 连续连接失败状态；不随 AdapterState 重建而清零。 */
+    private connectionFailures = new Map<string, { count: number; retryAfter: number; lastError: string }>();
 
     private constructor() {}
 
@@ -207,9 +221,36 @@ export class DesktopMcpAdapter {
         return DesktopMcpAdapter.workerSpawner;
     }
 
-    /** 构建隔离 key */
-    private static sessionKey(userId: string, workspaceRoot: string): string {
-        return `${userId} ${workspaceRoot}`;
+    private static resolveScope(
+        options: DesktopSessionScope | string = {},
+        sessionDir?: string,
+    ): ResolvedDesktopSessionScope {
+        const clean = (value: string | undefined): string => String(value || '').trim();
+        const explicitId = clean(typeof options === 'string' ? options : options.sessionId);
+        const explicitDir = clean(sessionDir) || clean(typeof options === 'string' ? undefined : options.sessionDir);
+        if (explicitId || explicitDir) {
+            if (!explicitId || !explicitDir) {
+                throw new Error('Desktop MCP explicit sessionId/sessionDir must be provided together');
+            }
+            return { sessionId: explicitId, sessionDir: path.resolve(explicitDir) };
+        }
+        const resolved = {
+            sessionId: clean(process.env.AGENT_SESSION_ID),
+            sessionDir: clean(process.env.AGENT_SESSION_DIR),
+        };
+        if (!resolved.sessionId || !resolved.sessionDir) {
+            throw new Error('Desktop MCP requires non-empty Agent sessionId and sessionDir');
+        }
+        return { sessionId: resolved.sessionId, sessionDir: path.resolve(resolved.sessionDir) };
+    }
+
+    /** sessionId/sessionDir 是连接键的必需部分，不允许 user/default 合并。 */
+    private static sessionKey(
+        scope: ResolvedDesktopSessionScope,
+        userId: string,
+        workspaceRoot: string,
+    ): string {
+        return `${scope.sessionId}\u0000${scope.sessionDir}\u0000${userId}\u0000${workspaceRoot}`;
     }
 
     // ============================================================
@@ -220,8 +261,22 @@ export class DesktopMcpAdapter {
      * 为指定用户+workspace 连接 agent-desktop MCP 服务器
      * 应在 workspace 初始化时调用（与 McpService.connectAll / BrowserMcpAdapter.connect 同级）
      */
-    async connect(userId: string, workspaceRoot: string): Promise<void> {
-        const key = DesktopMcpAdapter.sessionKey(userId, workspaceRoot);
+    async connect(
+        userId: string,
+        workspaceRoot: string,
+        options: DesktopSessionScope | string = {},
+        sessionDir?: string,
+    ): Promise<void> {
+        const scope = DesktopMcpAdapter.resolveScope(options, sessionDir);
+        const key = DesktopMcpAdapter.sessionKey(scope, userId, workspaceRoot);
+        const failure = this.connectionFailures.get(key);
+        if (failure && failure.count >= CIRCUIT_BREAKER_THRESHOLD && failure.retryAfter > Date.now()) {
+            console.warn(
+                `${getTS()} [DesktopMcpAdapter] Circuit open; skip reconnect for ${Math.ceil((failure.retryAfter - Date.now()) / 1000)}s`
+                + ` (${failure.lastError})`,
+            );
+            return;
+        }
 
         // 已有连接则跳过
         if (this.connections.has(key)) {
@@ -231,7 +286,7 @@ export class DesktopMcpAdapter {
                 return;
             }
             // 连接断开则清理重建
-            await this.disconnect(userId, workspaceRoot);
+            await this.disconnect(userId, workspaceRoot, scope);
         }
 
         const startedAt = Date.now();
@@ -247,8 +302,10 @@ export class DesktopMcpAdapter {
         }
 
         const state: AdapterState = {
+            scope,
             worker: new DesktopWorkerClient({
                 spawner,
+                scope: { ...scope, userId, workspaceRoot },
                 onStateChange: (connected, reason) => {
                     const current = this.connections.get(key);
                     if (!current || current !== state) return;
@@ -273,7 +330,7 @@ export class DesktopMcpAdapter {
         };
 
         try {
-            const launchConfig = await this.buildLaunchConfig(workspaceRoot);
+            const launchConfig = await this.buildLaunchConfig(workspaceRoot, scope);
             const result = await state.worker.connect(launchConfig, true);
 
             state.connected = true;
@@ -283,6 +340,7 @@ export class DesktopMcpAdapter {
             state.lastConnectedAt = startedAt;
             state.errorCount = 0;
             state.lastError = undefined;
+            this.connectionFailures.delete(key);
 
             this.connections.set(key, state);
 
@@ -293,9 +351,13 @@ export class DesktopMcpAdapter {
                 + `${result.prompts.length} prompts, ${duration}ms, worker pid=${result.pid ?? 'n/a'})`,
             );
         } catch (err: any) {
+            const previous = this.connectionFailures.get(key)?.count || 0;
+            const count = previous + 1;
+            const retryAfter = count >= CIRCUIT_BREAKER_THRESHOLD ? Date.now() + 60_000 : 0;
             state.connected = false;
-            state.errorCount = 1;
+            state.errorCount = count;
             state.lastError = String(err?.message || err);
+            this.connectionFailures.set(key, { count, retryAfter, lastError: state.lastError });
             this.connections.set(key, state);
             console.error(`${getTS()} [DesktopMcpAdapter] ❌ Failed to connect: ${state.lastError}`);
 
@@ -313,12 +375,27 @@ export class DesktopMcpAdapter {
      *
      * 注意：不经过 Node 启动器时 command 就是 .exe 本身，args 为 ['mcp', ...]。
      */
-    private async buildLaunchConfig(workspaceRoot: string): Promise<DesktopMcpLaunchConfig> {
-        const outputRoot = path.join(workspaceRoot, '.temp', 'agent-desktop', 'adapter');
-        await fs.mkdir(outputRoot, { recursive: true });
+    private async buildLaunchConfig(
+        workspaceRoot: string,
+        scope: ResolvedDesktopSessionScope,
+    ): Promise<DesktopMcpLaunchConfig> {
+        const sessionRoot = path.join(scope.sessionDir, 'tools', 'desktop');
+        const outputRoot = path.join(sessionRoot, 'output');
+        const tempRoot = path.join(sessionRoot, 'temp');
+        await Promise.all([
+            fs.mkdir(outputRoot, { recursive: true }),
+            fs.mkdir(tempRoot, { recursive: true }),
+        ]);
 
         const env: Record<string, string> = {
             ...(process.env as Record<string, string>),
+            AGENT_SESSION_ID: scope.sessionId,
+            AGENT_SESSION_DIR: scope.sessionDir,
+            DESKTOP_SESSION_ID: scope.sessionId,
+            DESKTOP_SESSION_DIR: scope.sessionDir,
+            AGENT_DESKTOP_OUTPUT_DIR: outputRoot,
+            TEMP: tempRoot,
+            TMP: tempRoot,
         };
 
         // 允许显式 headed（物理移动鼠标/抢占焦点）；默认无头，操作在后台进行
@@ -378,8 +455,14 @@ export class DesktopMcpAdapter {
     /**
      * 断开指定用户+workspace 的 agent-desktop MCP 连接
      */
-    async disconnect(userId: string, workspaceRoot: string): Promise<void> {
-        const key = DesktopMcpAdapter.sessionKey(userId, workspaceRoot);
+    async disconnect(
+        userId: string,
+        workspaceRoot: string,
+        options: DesktopSessionScope | string = {},
+        sessionDir?: string,
+    ): Promise<void> {
+        const scope = DesktopMcpAdapter.resolveScope(options, sessionDir);
+        const key = DesktopMcpAdapter.sessionKey(scope, userId, workspaceRoot);
         const state = this.connections.get(key);
         if (!state) return;
 
@@ -394,17 +477,29 @@ export class DesktopMcpAdapter {
     async shutdown(): Promise<void> {
         const states = Array.from(this.connections.values());
         this.connections.clear();
+        this.connectionFailures.clear();
         await Promise.allSettled(states.map((state) => state.worker.dispose()));
     }
 
     /** 获取连接状态 */
-    getConnectionState(userId: string, workspaceRoot: string): AdapterState | undefined {
-        return this.connections.get(DesktopMcpAdapter.sessionKey(userId, workspaceRoot));
+    getConnectionState(
+        userId: string,
+        workspaceRoot: string,
+        options: DesktopSessionScope | string = {},
+        sessionDir?: string,
+    ): AdapterState | undefined {
+        const scope = DesktopMcpAdapter.resolveScope(options, sessionDir);
+        return this.connections.get(DesktopMcpAdapter.sessionKey(scope, userId, workspaceRoot));
     }
 
     /** 判断是否已连接 */
-    isConnected(userId: string, workspaceRoot: string): boolean {
-        return this.getConnectionState(userId, workspaceRoot)?.connected ?? false;
+    isConnected(
+        userId: string,
+        workspaceRoot: string,
+        options: DesktopSessionScope | string = {},
+        sessionDir?: string,
+    ): boolean {
+        return this.getConnectionState(userId, workspaceRoot, options, sessionDir)?.connected ?? false;
     }
 
     // ============================================================
@@ -415,8 +510,14 @@ export class DesktopMcpAdapter {
      * 生成所有 agent-desktop MCP 桥接工具的 ToolDefinition
      * 在 Agent 初始化阶段调用，注册到 ToolManager
      */
-    getBridgeToolDefinitions(userId: string, workspaceRoot: string): ToolDefinition[] {
-        const state = this.getConnectionState(userId, workspaceRoot);
+    getBridgeToolDefinitions(
+        userId: string,
+        workspaceRoot: string,
+        options: DesktopSessionScope | string = {},
+        sessionDir?: string,
+    ): ToolDefinition[] {
+        const scope = DesktopMcpAdapter.resolveScope(options, sessionDir);
+        const state = this.getConnectionState(userId, workspaceRoot, scope);
         if (!state || !state.connected) {
             console.warn(`${getTS()} [DesktopMcpAdapter] Not connected, returning 0 bridge tools`);
             return [];
@@ -439,7 +540,13 @@ export class DesktopMcpAdapter {
                 execute: async (params: any, context?: any) => {
                     const resolvedUserId = context?.userId || userId;
                     const wsRoot = context?.workspaceRoot || workspaceRoot;
-                    return await this.executeTool(agentName, params, resolvedUserId, wsRoot);
+                    // context 显式 scope 优先；字段缺省时继续使用定义绑定的完整 scope，绝不拆散或丢失。
+                    const executionScope = context?.sessionId || context?.sessionDir
+                        ? { sessionId: context?.sessionId, sessionDir: context?.sessionDir }
+                        : scope;
+                    return await this.executeTool(
+                        agentName, params, resolvedUserId, wsRoot, executionScope, undefined, context?.abortSignal,
+                    );
                 },
             });
         }
@@ -463,6 +570,9 @@ export class DesktopMcpAdapter {
         params: Record<string, unknown>,
         userId: string,
         workspaceRoot: string,
+        options: DesktopSessionScope | string = {},
+        sessionDir?: string,
+        abortSignal?: AbortSignal,
     ): Promise<unknown> {
         const parsed = parseDesktopToolName(agentToolName);
         if (!parsed) {
@@ -470,11 +580,15 @@ export class DesktopMcpAdapter {
         }
 
         const { nativeToolName } = parsed;
-        const key = DesktopMcpAdapter.sessionKey(userId, workspaceRoot);
+        const scope = DesktopMcpAdapter.resolveScope(options, sessionDir);
+        const key = DesktopMcpAdapter.sessionKey(scope, userId, workspaceRoot);
         const state = this.connections.get(key);
 
         if (!state) {
             return { status: 'error', message: 'agent-desktop MCP 适配器未初始化，请先初始化工作区' };
+        }
+        if (abortSignal?.aborted) {
+            return { status: 'error', code: 'tool_cancelled', message: '桌面操作已取消，未执行' };
         }
 
         if (!state.connected) {
@@ -484,12 +598,12 @@ export class DesktopMcpAdapter {
                 console.log(`${getTS()} [DesktopMcpAdapter] Worker recovered automatically, retrying ${nativeToolName}`);
             } else if (state.errorCount < CIRCUIT_BREAKER_THRESHOLD) {
                 console.log(`${getTS()} [DesktopMcpAdapter] Attempting reconnect...`);
-                await this.connect(userId, workspaceRoot);
+                await this.connect(userId, workspaceRoot, scope);
             }
 
             const newState = this.connections.get(key);
             if (newState?.connected) {
-                return await this.executeTool(agentToolName, params, userId, workspaceRoot);
+                return await this.executeTool(agentToolName, params, userId, workspaceRoot, scope, undefined, abortSignal);
             }
             return {
                 status: 'error',
@@ -501,7 +615,7 @@ export class DesktopMcpAdapter {
         const startedAt = Date.now();
 
         try {
-            const result = await state.worker.callTool(nativeToolName, params || {}, timeout);
+            const result = await state.worker.callTool(nativeToolName, params || {}, timeout, abortSignal);
 
             const duration = Date.now() - startedAt;
             console.log(`${getTS()} [DesktopMcpAdapter] ✅ ${agentToolName} (${duration}ms)`);
@@ -517,9 +631,14 @@ export class DesktopMcpAdapter {
             // 这里只需读取最新状态，避免把已自动恢复的连接误标为断开。
             state.connected = state.worker.getStatus().connected;
 
+            const code = String(err?.code || 'tool_error');
             return {
                 status: 'error',
-                message: `桌面自动化工具 "${nativeToolName}" 执行失败: ${state.lastError}`,
+                code,
+                message: `桌面自动化工具 "${nativeToolName}" 执行失败: ${state.lastError}`
+                    + (code === 'tool_timeout' || code === 'worker_timeout' || code === 'worker_exited'
+                        ? '（桌面通道已重启；若动作可能已部分执行，请重新快照确认当前界面再继续）'
+                        : ''),
                 toolName: agentToolName,
                 durationMs: duration,
             };
@@ -536,8 +655,12 @@ export class DesktopMcpAdapter {
         nativeToolName: string,
         args: Record<string, unknown>,
         timeoutMs: number = DEFAULT_TOOL_TIMEOUT,
+        options: DesktopSessionScope | string = {},
+        sessionDir?: string,
+        abortSignal?: AbortSignal,
     ): Promise<{ text: string; isError: boolean }> {
-        const key = DesktopMcpAdapter.sessionKey(userId, workspaceRoot);
+        const scope = DesktopMcpAdapter.resolveScope(options, sessionDir);
+        const key = DesktopMcpAdapter.sessionKey(scope, userId, workspaceRoot);
         let state = this.connections.get(key);
 
         if (!state) {
@@ -547,7 +670,7 @@ export class DesktopMcpAdapter {
         if (!state.connected) {
             const recovered = await state.worker.waitForConnected(RECOVERY_WAIT_MS);
             if (!recovered && state.errorCount < CIRCUIT_BREAKER_THRESHOLD) {
-                await this.connect(userId, workspaceRoot);
+                await this.connect(userId, workspaceRoot, scope);
                 state = this.connections.get(key);
             }
             if (!state || !state.connected) {
@@ -555,8 +678,9 @@ export class DesktopMcpAdapter {
             }
         }
 
+        if (abortSignal?.aborted) throw abortSignal.reason || new Error('Desktop tool call cancelled');
         try {
-            const result = await state.worker.callTool(nativeToolName, args || {}, timeoutMs);
+            const result = await state.worker.callTool(nativeToolName, args || {}, timeoutMs, abortSignal);
 
             const res = result as Record<string, unknown>;
             const textParts: string[] = [];
@@ -600,7 +724,11 @@ export class DesktopMcpAdapter {
             }
             const text = textParts.join('\n');
             if (isError) {
-                return `[MCP Error] ${text || 'Unknown error'}`;
+                return {
+                    status: 'error',
+                    message: text || 'Unknown agent-desktop MCP error',
+                    isError: true,
+                };
             }
             return text;
         }
@@ -617,8 +745,13 @@ export class DesktopMcpAdapter {
      * 生成 agent-desktop 工具的系统提示词片段
      * 动态注入到 buildSystemPrompt 的 DYNAMIC SUFFIX 区域
      */
-    buildSystemPrompt(userId: string, workspaceRoot: string): string {
-        const state = this.getConnectionState(userId, workspaceRoot);
+    buildSystemPrompt(
+        userId: string,
+        workspaceRoot: string,
+        options: DesktopSessionScope | string = {},
+        sessionDir?: string,
+    ): string {
+        const state = this.getConnectionState(userId, workspaceRoot, options, sessionDir);
 
         if (!state) {
             return [
@@ -649,6 +782,9 @@ export class DesktopMcpAdapter {
             '- 操作默认无头：通过无障碍 API 执行，不移动物理鼠标、不抢键盘焦点；确需物理输入时才用 `--headed`（DESKTOP_MCP_HEADED=true）。',
             '- 失败重试仅当 `error.disposition.retry` 为 `safe`。',
             '- 用 `desktop__desktop_list_apps` / `desktop__desktop_list_windows` 发现可操作的窗口；`desktop__desktop_launch` 启动应用。',
+            '- 多窗口同名时若返回 `AMBIGUOUS_TARGET`，先用 `desktop__desktop_list_windows` 获取 window id，再用带 `--window-id`/对应参数的调用消歧；操作后重新快照确认落在正确窗口。',
+            '- 何时从浏览器切到桌面：文件选择器、HTTP Basic 认证、证书/打印/另存为等 Chromium 原生 UI 可能需要桌面工具；JS alert/confirm/prompt 仍优先用 Playwright 的 `browser_handle_dialog`，不要盲试桌面快照。',
+            '- Playwright 点击触发系统文件选择器时，不要继续重复点击浏览器元素；先确认对话框已出现，再用桌面快照定位并填写路径。',
             '',
             '**⚠️ 高影响操作**：桌面自动化直接驱动真实应用，涉及删除/发送/提交等不可逆动作前必须先取得用户明确确认。快照、剪贴板、截图可能含私密内容，禁止写入公共日志或上传。',
         ];
@@ -657,8 +793,13 @@ export class DesktopMcpAdapter {
     }
 
     /** 获取 agent-desktop 工具摘要列表 */
-    getToolSummaries(userId: string, workspaceRoot: string): Array<{ name: string; description: string }> {
-        const state = this.getConnectionState(userId, workspaceRoot);
+    getToolSummaries(
+        userId: string,
+        workspaceRoot: string,
+        options: DesktopSessionScope | string = {},
+        sessionDir?: string,
+    ): Array<{ name: string; description: string }> {
+        const state = this.getConnectionState(userId, workspaceRoot, options, sessionDir);
         if (!state || !state.connected) return [];
 
         return state.tools.map((t) => ({

@@ -19,6 +19,11 @@ import { ProcessSafetyGuard } from '@/services/ProcessSafetyGuard.js';
  *  - 空闲释放只杀宿主本身，不误伤命令用 Start-Process 拉起的后台服务。
  */
 
+export interface PowerShellSessionScope {
+    sessionId: string;
+    sessionDir: string;
+}
+
 export interface PowerShellSessionRunOptions {
     command: string;
     cwd: string;
@@ -83,11 +88,13 @@ function readIdleMs(): number {
     return Number.isFinite(raw) && raw >= MIN_IDLE_MS ? Math.floor(raw) : DEFAULT_IDLE_MS;
 }
 
-function buildHostScript(nonce: string): string {
+export function buildHostScript(nonce: string): string {
     return String.raw`
 $ErrorActionPreference = 'Continue'
 $ProgressPreference = 'SilentlyContinue'
 $nonce = '__NONCE__'
+$boundSessionId = [string][Environment]::GetEnvironmentVariable('AGENT_SESSION_ID', 'Process')
+$boundSessionDir = [string][Environment]::GetEnvironmentVariable('AGENT_SESSION_DIR', 'Process')
 $out = [Console]::Out
 function Write-AgentOut([string]$s) { $out.WriteLine($s); $out.Flush() }
 function Write-AgentError([string]$commandId, [string]$text) {
@@ -142,6 +149,20 @@ while ($true) {
         continue
     }
     $id = [string]$payload.id
+    $sessionId = [string]$payload.sessionId
+    $sessionDir = [string]$payload.sessionDir
+    $scopeError = ''
+    if ($boundSessionId -and $sessionId -cne $boundSessionId) {
+        $scopeError = "PowerShell session scope mismatch: expected sessionId '$boundSessionId', received '$sessionId'"
+    } elseif ($boundSessionDir -and $sessionDir -cne $boundSessionDir) {
+        $scopeError = "PowerShell session scope mismatch: expected sessionDir '$boundSessionDir', received '$sessionDir'"
+    }
+    if ($scopeError) {
+        Write-AgentOut ("<<<AGENT_PS_BEGIN:" + $nonce + ":" + $id + ">>>")
+        Write-AgentError $id $scopeError
+        Write-AgentOut ("<<<AGENT_PS_END:" + $nonce + ":" + $id + ":1>>>")
+        continue
+    }
     $cmd = [string]$payload.command
     $cwd = [string]$payload.cwd
     $envMap = $payload.env
@@ -263,6 +284,7 @@ class PowerShellSession {
 
     constructor(
         private readonly key: string,
+        private readonly scope: PowerShellSessionScope,
         private readonly onDispose: (session: PowerShellSession) => void,
     ) {}
 
@@ -415,7 +437,11 @@ class PowerShellSession {
                 cwd: process.cwd(),
                 windowsHide: true,
                 stdio: ['pipe', 'pipe', 'pipe'],
-                env: { ...process.env },
+                env: {
+                    ...process.env,
+                    AGENT_SESSION_ID: this.scope.sessionId,
+                    AGENT_SESSION_DIR: this.scope.sessionDir,
+                },
             },
         );
         this.child = child;
@@ -514,9 +540,15 @@ class PowerShellSession {
 
         const payload = Buffer.from(JSON.stringify({
             id: job.id,
+            sessionId: this.scope.sessionId,
+            sessionDir: this.scope.sessionDir,
             command: job.options.command,
             cwd: job.options.cwd,
-            env: job.options.extraEnv || {},
+            env: {
+                ...(job.options.extraEnv || {}),
+                AGENT_SESSION_ID: this.scope.sessionId,
+                AGENT_SESSION_DIR: this.scope.sessionDir,
+            },
         }), 'utf8').toString('base64');
 
         child.stdin.write(payload + '\n', (error) => {
@@ -778,53 +810,60 @@ export class PowerShellSessionManager {
         return true;
     }
 
-    public run(userId: string | undefined, options: PowerShellSessionRunOptions): Promise<PowerShellSessionRunResult> {
+    public async run(scope: PowerShellSessionScope, options: PowerShellSessionRunOptions): Promise<PowerShellSessionRunResult> {
         if (!PowerShellSessionManager.isEnabled()) {
             return Promise.reject(new PowerShellSessionUnavailableError('PowerShell 长驻会话未启用'));
         }
-        const session = this.getOrCreateSession(this.keyOf(userId));
+        const normalized = this.normalizeScope(scope);
+        const session = this.getOrCreateSession(this.keyOf(normalized), normalized);
         session.touch();
         return session.enqueue(options);
     }
 
-    /** 长驻会话是否已就绪（未就绪时调用方先走一次性 spawn，避免为首条命令承担冷启动）。 */
-    public isReady(userId: string | undefined): boolean {
-        return this.sessions.get(this.keyOf(userId))?.isReady() ?? false;
+    /** 长驻会话是否已就绪；缺 session 明确失败，绝不探测 user/default 键。 */
+    public isReady(scope: PowerShellSessionScope): boolean {
+        return this.sessions.get(this.keyOf(this.normalizeScope(scope)))?.isReady() ?? false;
     }
 
-    /**
-     * 后台预热长驻宿主（不执行命令）。返回 false 表示未启用/被失败退避拦截/启动失败。
-     * 失败后 60 秒内不再重试，避免每条命令都触发一次失败的冷启动。
-     */
-    public async prewarm(userId: string | undefined): Promise<boolean> {
+    /** 后台预热当前 session 的宿主，不执行用户命令。 */
+    public async prewarm(scope: PowerShellSessionScope): Promise<boolean> {
         if (!PowerShellSessionManager.isEnabled()) return false;
-        const key = this.keyOf(userId);
+        const normalized = this.normalizeScope(scope);
+        const key = this.keyOf(normalized);
         if (this.sessions.get(key)?.isReady()) return true;
         if (Date.now() < (this.prewarmBlockedUntil.get(key) ?? 0)) return false;
 
-        const session = this.getOrCreateSession(key);
+        const session = this.getOrCreateSession(key, normalized);
         try {
             await session.prewarm();
             return true;
         } catch (error) {
-            console.warn(
-                '[PowerShellSession] prewarm failed:',
-                (error as Error)?.message || error,
-            );
+            console.warn('[PowerShellSession] prewarm failed:', (error as Error)?.message || error);
             this.prewarmBlockedUntil.set(key, Date.now() + 60_000);
             session.dispose('prewarm-failed');
             return false;
         }
     }
 
-    private keyOf(userId: string | undefined): string {
-        return String(userId || '').trim() || 'default';
+    private normalizeScope(scope: PowerShellSessionScope): PowerShellSessionScope {
+        const sessionId = String(scope?.sessionId || '').trim();
+        const sessionDir = String(scope?.sessionDir || '').trim();
+        if (!sessionId || !sessionDir) {
+            throw new PowerShellSessionUnavailableError(
+                'PowerShell 长驻宿主需要非空 Agent sessionId/sessionDir；禁止 user/default 退化',
+            );
+        }
+        return { sessionId, sessionDir };
     }
 
-    private getOrCreateSession(key: string): PowerShellSession {
+    private keyOf(scope: PowerShellSessionScope): string {
+        return `${scope.sessionId}\u0000${scope.sessionDir}`;
+    }
+
+    private getOrCreateSession(key: string, scope: PowerShellSessionScope): PowerShellSession {
         let session = this.sessions.get(key);
         if (!session) {
-            session = new PowerShellSession(key, (disposed) => {
+            session = new PowerShellSession(key, scope, (disposed) => {
                 if (this.sessions.get(key) === disposed) this.sessions.delete(key);
             });
             this.sessions.set(key, session);
@@ -833,13 +872,22 @@ export class PowerShellSessionManager {
         return session;
     }
 
-    public disposeUser(userId: string | undefined): void {
-        const key = this.keyOf(userId);
+    /** 精确释放一个 session；不会触碰同 user 或同 workspace 的其他宿主。 */
+    public dispose(scope: PowerShellSessionScope): void {
+        const key = this.keyOf(this.normalizeScope(scope));
         this.prewarmBlockedUntil.delete(key);
         const session = this.sessions.get(key);
         if (!session) return;
         this.sessions.delete(key);
-        session.dispose('user-reset');
+        session.dispose('session-reset');
+    }
+
+    /** 既有主 Agent 清理入口：只从该 Agent worker 的环境读取 scope，不使用 userId/default。 */
+    public disposeUser(_userId: string | undefined): void {
+        this.dispose({
+            sessionId: String(process.env.AGENT_SESSION_ID || ''),
+            sessionDir: String(process.env.AGENT_SESSION_DIR || ''),
+        });
     }
 
     public disposeAll(): void {

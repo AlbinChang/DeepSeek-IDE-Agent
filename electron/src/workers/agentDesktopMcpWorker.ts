@@ -69,8 +69,10 @@ let lastConfig: DesktopMcpLaunchConfig | null = null;
  * 把刚恢复的连接又标成断开。
  */
 let connectionGeneration = 0;
-/** 已取消的调用 requestId（工具本身无法中断，但结果会被丢弃） */
+/** 已取消的调用 requestId（兼容不支持 SDK signal 的迟到结果） */
 const cancelledRequests = new Set<string>();
+const activeCalls = new Map<string, AbortController>();
+let connecting: Promise<{ tools: any[]; resources: any[]; prompts: any[]; pid: number | null }> | null = null;
 /** 上一次成功 list 到的资源/提示，供连接复用时返回 */
 let cachedResources: any[] = [];
 let cachedPrompts: any[] = [];
@@ -153,7 +155,15 @@ async function ensureConnected(config: DesktopMcpLaunchConfig): Promise<{ tools:
             pid: transport?.pid ?? null,
         };
     }
+    // 并发 connect 复用同一个连接过程，避免两个 CLI 同时占用桌面通道。
+    if (connecting) return connecting;
+    connecting = connectFresh(config).finally(() => {
+        connecting = null;
+    });
+    return connecting;
+}
 
+async function connectFresh(config: DesktopMcpLaunchConfig): Promise<{ tools: any[]; resources: any[]; prompts: any[]; pid: number | null }> {
     const nextTransport = new StdioClientTransport({
         command: config.command,
         args: config.args,
@@ -189,7 +199,14 @@ async function ensureConnected(config: DesktopMcpLaunchConfig): Promise<{ tools:
         }
     };
 
-    await nextClient.connect(nextTransport);
+    try {
+        await nextClient.connect(nextTransport);
+    } catch (error) {
+        try { killProcessTree(nextTransport.pid ?? null); } catch { }
+        try { await nextClient.close(); } catch { }
+        try { await nextTransport.close(); } catch { }
+        throw error;
+    }
 
     transport = nextTransport;
     client = nextClient;
@@ -286,10 +303,20 @@ async function handleCall(message: Extract<MainToWorkerMessage, { type: 'mcp.cal
     }
 
     const activeClient = client;
+    const controller = new AbortController();
+    activeCalls.set(message.requestId, controller);
     let timedOut = false;
     try {
         const result = await withTimeout(
-            activeClient.callTool({ name: message.name, arguments: message.args || {} }),
+            activeClient.callTool(
+                { name: message.name, arguments: message.args || {} },
+                undefined,
+                {
+                    timeout: message.timeoutMs,
+                    resetTimeoutOnProgress: true,
+                    signal: controller.signal,
+                },
+            ),
             message.timeoutMs,
             () => {
                 timedOut = true;
@@ -306,13 +333,19 @@ async function handleCall(message: Extract<MainToWorkerMessage, { type: 'mcp.cal
         replyOk(message.requestId, result, Date.now() - startedAt);
     } catch (error) {
         const durationMs = Date.now() - startedAt;
-        const code: DesktopWorkerErrorCode = timedOut
-            ? 'tool_timeout'
-            : isConnectionError(error) ? 'mcp_not_connected' : 'tool_error';
+        const cancelled = controller.signal.aborted || cancelledRequests.delete(message.requestId);
+        const code: DesktopWorkerErrorCode = cancelled
+            ? 'tool_cancelled'
+            : timedOut
+                ? 'tool_timeout'
+                : isConnectionError(error) ? 'mcp_not_connected' : 'tool_error';
         if (code === 'mcp_not_connected' && !timedOut) {
             await hardReset(`tool_connection_error:${message.name}`);
         }
         replyError(message.requestId, code, String((error as Error)?.message || error), durationMs);
+    } finally {
+        activeCalls.delete(message.requestId);
+        cancelledRequests.delete(message.requestId);
     }
 }
 
@@ -329,6 +362,7 @@ function handleMessage(message: MainToWorkerMessage): void {
             return;
         case 'mcp.cancel':
             cancelledRequests.add(message.targetRequestId);
+            activeCalls.get(message.targetRequestId)?.abort();
             return;
         case 'mcp.restart':
             void (async () => {
@@ -342,6 +376,7 @@ function handleMessage(message: MainToWorkerMessage): void {
                 await handleConnect({
                     type: 'mcp.connect',
                     requestId: message.requestId,
+                    scope: message.scope,
                     config: lastConfig,
                 });
             })();
@@ -393,4 +428,10 @@ process.on('exit', () => {
     }
 });
 
-send({ type: 'worker.ready', protocolVersion: DESKTOP_WORKER_PROTOCOL_VERSION, pid: process.pid });
+send({
+    type: 'worker.ready',
+    protocolVersion: DESKTOP_WORKER_PROTOCOL_VERSION,
+    pid: process.pid,
+    sessionId: String(process.env.DESKTOP_SESSION_ID || '').trim(),
+    sessionDir: String(process.env.DESKTOP_SESSION_DIR || '').trim(),
+});

@@ -36,11 +36,13 @@ beforeEach(() => {
     getLanguageId() { return this.language; },
     dispose: vi.fn(),
   }));
-  mocks.createDiffEditor.mockImplementation(() => ({
-    setModel: vi.fn(),
-    updateOptions: vi.fn(),
-    dispose: vi.fn(),
-  }));
+  mocks.createDiffEditor.mockImplementation(() => {
+    const modifiedEditor = { revealLineInCenter: vi.fn(), setPosition: vi.fn(), focus: vi.fn() };
+    return {
+      setModel: vi.fn(), updateOptions: vi.fn(), dispose: vi.fn(),
+      getModifiedEditor: () => modifiedEditor,
+    };
+  });
 });
 
 describe('GitDiffViewer Monaco lifecycle', () => {
@@ -107,5 +109,45 @@ describe('GitDiffViewer Monaco lifecycle', () => {
     expect(screen.getByTestId('git-monaco-diff')).toBeInTheDocument();
     expect(screen.getByRole('alert')).toHaveTextContent('加载失败');
     expect(mocks.createDiffEditor).toHaveBeenCalledTimes(1);
+  });
+
+  it('使用 Worker 变更块索引导航 Monaco，不在渲染线程计算统计', () => {
+    const diff = textDiff('a.ts', 'old', 'new');
+    diff.analysis = {
+      files: [], conflicts: [], additions: 7, deletions: 3, truncated: false,
+      hunks: [
+        { id: 'h1', filePath: 'a.ts', header: '', originalStart: 2, originalEnd: 2, modifiedStart: 2, modifiedEnd: 2, originalLines: ['a'], modifiedLines: ['b'] },
+        { id: 'h2', filePath: 'a.ts', header: '', originalStart: 9, originalEnd: 9, modifiedStart: 9, modifiedEnd: 9, originalLines: ['c'], modifiedLines: ['d'] },
+      ],
+    };
+    render(<GitDiffViewer diff={diff} isLoading={false} error={null} />);
+    expect(screen.getByText('+7 −3')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '下一处变更' }));
+    const editor = mocks.createDiffEditor.mock.results[0].value;
+    expect(editor.getModifiedEditor().revealLineInCenter).toHaveBeenCalledWith(9);
+    expect(screen.getByTestId('diff-review-position')).toHaveTextContent('2 / 2');
+  });
+
+  it('整提交按 Worker 文件索引导航，并可进入逐块检视', () => {
+    const scrollIntoView = vi.fn();
+    HTMLElement.prototype.scrollIntoView = scrollIntoView;
+    const onSelectFile = vi.fn();
+    const diff: GitDiffResult = {
+      ...textDiff('整个提交', '', ''), scope: 'commit', patch: 'diff --git a/a.ts b/a.ts\n+new',
+      analysis: {
+        hunks: [], conflicts: [], additions: 2, deletions: 1, truncated: false,
+        files: [
+          { path: 'a.ts', patch: '+a', additions: 1, deletions: 0, hunks: [] },
+          { path: 'b.ts', patch: '-b\n+c', additions: 1, deletions: 1, hunks: [] },
+        ],
+      },
+    };
+    render(<GitDiffViewer diff={diff} isLoading={false} error={null} central onSelectFile={onSelectFile} />);
+    fireEvent.click(screen.getByRole('button', { name: '下一处变更' }));
+    expect(scrollIntoView).toHaveBeenCalled();
+    expect(document.querySelector('[data-diff-file="b.ts"]')).toHaveClass('active');
+    fireEvent.click(screen.getByRole('button', { name: '逐块检视 b.ts' }));
+    expect(onSelectFile).toHaveBeenCalledWith('b.ts');
+    expect(mocks.createDiffEditor).not.toHaveBeenCalled();
   });
 });

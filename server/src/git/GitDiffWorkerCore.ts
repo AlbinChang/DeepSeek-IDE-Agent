@@ -1,0 +1,209 @@
+import { GitService } from '@/services/GitService.js';
+import type {
+    AnalyzedGitDiffResult, GitDiffAnalysis, GitDiffConflict, GitDiffFileReview,
+    GitDiffHunk, GitDiffWorkerOperation,
+} from './gitDiffWorkerProtocol.js';
+
+export class GitDiffStaleError extends Error {
+    readonly code = 'GIT_DIFF_STALE';
+    constructor(message = 'The diff no longer matches the current content') { super(message); this.name = 'GitDiffStaleError'; }
+}
+
+function splitLines(content: string): string[] { return content.split(/\r\n|\n|\r/); }
+function hunkId(filePath: string, index: number): string { return `${filePath}:hunk:${index}`; }
+
+function parseConflicts(content: string): GitDiffConflict[] {
+    const lines = splitLines(content);
+    const conflicts: GitDiffConflict[] = [];
+    let start = -1;
+    let separator = -1;
+    for (let index = 0; index < lines.length; index++) {
+        if (lines[index].startsWith('<<<<<<<')) { start = index; separator = -1; continue; }
+        if (start >= 0 && separator < 0 && lines[index].startsWith('=======')) { separator = index; continue; }
+        if (start >= 0 && separator >= 0 && lines[index].startsWith('>>>>>>>')) {
+            conflicts.push({
+                id: `conflict:${conflicts.length}`,
+                startLine: start + 1,
+                endLine: index + 1,
+                ours: lines.slice(start + 1, separator),
+                theirs: lines.slice(separator + 1, index),
+            });
+            start = -1;
+            separator = -1;
+        }
+    }
+    return conflicts;
+}
+
+function makeHunk(filePath: string, index: number, originalStart: number, originalLines: string[], modifiedStart: number, modifiedLines: string[], header?: string): GitDiffHunk {
+    return {
+        id: hunkId(filePath, index), filePath,
+        originalStart, originalEnd: originalLines.length ? originalStart + originalLines.length - 1 : Math.max(0, originalStart - 1),
+        modifiedStart, modifiedEnd: modifiedLines.length ? modifiedStart + modifiedLines.length - 1 : Math.max(0, modifiedStart - 1),
+        originalLines, modifiedLines,
+        header: header || `@@ -${originalStart},${originalLines.length} +${modifiedStart},${modifiedLines.length} @@`,
+    };
+}
+
+/** Small middle regions use LCS; large regions degrade to one exact replacement, never an N*M matrix. */
+function diffWithoutPatch(filePath: string, original: string, modified: string): GitDiffHunk[] {
+    const a = splitLines(original);
+    const b = splitLines(modified);
+    let prefix = 0;
+    while (prefix < a.length && prefix < b.length && a[prefix] === b[prefix]) prefix++;
+    let suffix = 0;
+    while (suffix < a.length - prefix && suffix < b.length - prefix && a[a.length - 1 - suffix] === b[b.length - 1 - suffix]) suffix++;
+    const middleA = a.slice(prefix, a.length - suffix);
+    const middleB = b.slice(prefix, b.length - suffix);
+    if (!middleA.length && !middleB.length) return [];
+    const cells = (middleA.length + 1) * (middleB.length + 1);
+    if (cells > 4_000_000) return [makeHunk(filePath, 0, prefix + 1, middleA, prefix + 1, middleB)];
+
+    const width = middleB.length + 1;
+    const table = new Uint32Array(cells);
+    for (let i = middleA.length - 1; i >= 0; i--) {
+        for (let j = middleB.length - 1; j >= 0; j--) {
+            table[i * width + j] = middleA[i] === middleB[j]
+                ? table[(i + 1) * width + j + 1] + 1
+                : Math.max(table[(i + 1) * width + j], table[i * width + j + 1]);
+        }
+    }
+    const hunks: GitDiffHunk[] = [];
+    let i = 0, j = 0, oldLine = prefix + 1, newLine = prefix + 1;
+    const flush = (oldLines: string[], newLines: string[], oldStart: number, newStart: number) => {
+        if (oldLines.length || newLines.length) hunks.push(makeHunk(filePath, hunks.length, oldStart, oldLines, newStart, newLines));
+    };
+    while (i < middleA.length || j < middleB.length) {
+        if (i < middleA.length && j < middleB.length && middleA[i] === middleB[j]) { i++; j++; oldLine++; newLine++; continue; }
+        const oldStart = oldLine, newStart = newLine;
+        const oldLines: string[] = [], newLines: string[] = [];
+        while (i < middleA.length || j < middleB.length) {
+            if (i < middleA.length && j < middleB.length && middleA[i] === middleB[j]) break;
+            if (j < middleB.length && (i === middleA.length || table[i * width + j + 1] >= table[(i + 1) * width + j])) {
+                newLines.push(middleB[j++]); newLine++;
+            } else if (i < middleA.length) { oldLines.push(middleA[i++]); oldLine++; }
+        }
+        flush(oldLines, newLines, oldStart, newStart);
+    }
+    return hunks;
+}
+
+function cleanPatchPath(value: string): string {
+    const path = value.trim().replace(/^"|"$/g, '');
+    return path.replace(/^[ab]\//, '').replace(/\\"/g, '"');
+}
+
+function parsePatch(patch: string, fallbackPath: string): GitDiffFileReview[] {
+    const lines = splitLines(patch);
+    const files: GitDiffFileReview[] = [];
+    let file: GitDiffFileReview | undefined;
+    let hunk: GitDiffHunk | undefined;
+    let oldCursor = 0, newCursor = 0;
+    const finishHunk = () => { hunk = undefined; };
+    for (const line of lines) {
+        if (line.startsWith('diff --git ') || line.startsWith('diff --cc ') || line.startsWith('diff --combined ')) {
+            finishHunk();
+            const match = line.match(/^diff --git (.*?) (.*)$/);
+            file = { path: match ? cleanPatchPath(match[2]) : fallbackPath, patch: '', hunks: [], additions: 0, deletions: 0 };
+            files.push(file);
+            continue;
+        }
+        if (!file) {
+            if (!line.startsWith('@@')) continue;
+            file = { path: fallbackPath, patch: '', hunks: [], additions: 0, deletions: 0 };
+            files.push(file);
+        }
+        file.patch += (file.patch ? '\n' : '') + line;
+        if (line.startsWith('rename from ')) { file.oldPath = cleanPatchPath(line.slice(12)); continue; }
+        if (line.startsWith('rename to ')) { file.path = cleanPatchPath(line.slice(10)); continue; }
+        if (line.startsWith('--- ')) { if (file.hunks.length === 0 && !line.startsWith('--- /dev/null')) file.oldPath = cleanPatchPath(line.slice(4).split('\t')[0]); continue; }
+        if (line.startsWith('+++ ')) { if (!line.startsWith('+++ /dev/null')) file.path = cleanPatchPath(line.slice(4).split('\t')[0]); continue; }
+        const match = line.match(/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/);
+        if (match) {
+            const oldRaw = Number(match[1]), oldCount = match[2] === undefined ? 1 : Number(match[2]);
+            const newRaw = Number(match[3]), newCount = match[4] === undefined ? 1 : Number(match[4]);
+            oldCursor = oldCount ? oldRaw : oldRaw + 1;
+            newCursor = newCount ? newRaw : newRaw + 1;
+            hunk = { id: hunkId(file.path, file.hunks.length), filePath: file.path,
+                originalStart: oldCursor, originalEnd: oldCount ? oldRaw + oldCount - 1 : oldRaw,
+                modifiedStart: newCursor, modifiedEnd: newCount ? newRaw + newCount - 1 : newRaw,
+                originalLines: [], modifiedLines: [], header: line };
+            file.hunks.push(hunk);
+            continue;
+        }
+        // Combined diff markers (diff --cc) are retained as patch text but not treated as normal +/- lines.
+        if (line.startsWith('@@@')) { finishHunk(); continue; }
+        if (!hunk || line.startsWith('\\ No newline')) continue;
+        if (line.startsWith(' ')) { hunk.originalLines.push(line.slice(1)); hunk.modifiedLines.push(line.slice(1)); oldCursor++; newCursor++; }
+        else if (line.startsWith('-')) { hunk.originalLines.push(line.slice(1)); file.deletions++; oldCursor++; }
+        else if (line.startsWith('+')) { hunk.modifiedLines.push(line.slice(1)); file.additions++; newCursor++; }
+        else finishHunk();
+    }
+    return files;
+}
+
+export function analyzeGitDiff(params: { path: string; original: string; modified: string; patch?: string; truncated?: boolean }): GitDiffAnalysis {
+    const files = params.patch !== undefined && params.patch.length > 0
+        ? parsePatch(params.patch, params.path)
+        : [{ path: params.path, patch: '', hunks: diffWithoutPatch(params.path, params.original, params.modified), additions: 0, deletions: 0 }];
+    if (!params.patch) {
+        for (const file of files) {
+            file.deletions = file.hunks.reduce((sum, hunk) => sum + hunk.originalLines.length, 0);
+            file.additions = file.hunks.reduce((sum, hunk) => sum + hunk.modifiedLines.length, 0);
+        }
+    }
+    return {
+        files, hunks: files.flatMap(file => file.hunks), conflicts: parseConflicts(params.modified),
+        additions: files.reduce((sum, file) => sum + file.additions, 0),
+        deletions: files.reduce((sum, file) => sum + file.deletions, 0),
+        truncated: params.truncated === true,
+    };
+}
+
+function mutateLines(content: string, startLine: number, expected: string[], replacement: string[]): string {
+    const eol = content.includes('\r\n') ? '\r\n' : content.includes('\r') ? '\r' : '\n';
+    const lines = splitLines(content);
+    const start = startLine - 1;
+    if (start < 0 || start > lines.length || lines.slice(start, start + expected.length).join('\n') !== expected.join('\n')
+        || (expected.length > 0 && start + expected.length > lines.length)) throw new GitDiffStaleError();
+    lines.splice(start, expected.length, ...replacement);
+    return lines.join(eol);
+}
+
+export function applyGitDiffHunk(params: { original: string; content: string; hunk: GitDiffHunk }): string {
+    return mutateLines(params.content, params.hunk.modifiedStart, params.hunk.modifiedLines, params.hunk.originalLines);
+}
+
+export function resolveGitDiffConflict(params: { content: string; conflict: GitDiffConflict; choice: 'ours' | 'theirs' | 'both' }): string {
+    const conflict = params.conflict;
+    const lines = splitLines(params.content);
+    const start = conflict.startLine - 1;
+    const end = conflict.endLine;
+    if (start < 0 || end > lines.length || !lines[start]?.startsWith('<<<<<<<') || !lines[end - 1]?.startsWith('>>>>>>>')) throw new GitDiffStaleError();
+    const block = lines.slice(start, end);
+    const separator = block.findIndex(line => line.startsWith('======='));
+    if (separator < 0 || block.slice(1, separator).join('\n') !== conflict.ours.join('\n')
+        || block.slice(separator + 1, -1).join('\n') !== conflict.theirs.join('\n')) throw new GitDiffStaleError();
+    const replacement = params.choice === 'ours' ? conflict.ours : params.choice === 'theirs' ? conflict.theirs : [...conflict.ours, ...conflict.theirs];
+    return mutateLines(params.content, conflict.startLine, block, replacement);
+}
+
+export type GitDiffLoader = typeof GitService.getDiff;
+
+export class GitDiffWorkerCore {
+    constructor(private readonly loadDiff: GitDiffLoader = params => GitService.getDiff(params)) {}
+
+    async execute(workspaceRoot: string, operation: GitDiffWorkerOperation): Promise<AnalyzedGitDiffResult | GitDiffAnalysis | { content: string; analysis: GitDiffAnalysis }> {
+        if (operation.type === 'load') {
+            const result = await this.loadDiff({ root: workspaceRoot, path: operation.path, scope: operation.scope,
+                commitHash: operation.commitHash, revision: operation.revision });
+            const analysis = analyzeGitDiff({ path: result.path, original: result.original.content, modified: result.modified.content,
+                patch: result.patch, truncated: result.original.truncated || result.modified.truncated });
+            return { ...result, analysis };
+        }
+        if (operation.type === 'analyze') return analyzeGitDiff(operation);
+        const content = operation.type === 'apply-hunk' ? applyGitDiffHunk(operation) : resolveGitDiffConflict(operation);
+        const analysis = analyzeGitDiff({ path: operation.path, original: operation.original, modified: content });
+        return { content, analysis };
+    }
+}

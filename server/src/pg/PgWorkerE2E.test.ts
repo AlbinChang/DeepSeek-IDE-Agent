@@ -36,11 +36,13 @@ const config = {
 
 let workspaceRoot: string;
 let service: PgSessionService;
+let agentScope: { sessionId: string; sessionDir: string };
 
 beforeAll(async () => {
     if (!enabled) return;
     process.env.PG_WORKER_ENTRY = workerEntry;
     workspaceRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'pg-e2e-'));
+    agentScope = { sessionId: 'agent-e2e', sessionDir: path.join(workspaceRoot, 'agent-e2e') };
     await fs.mkdir(path.join(workspaceRoot, '.pg'), { recursive: true });
     await fs.writeFile(
         path.join(workspaceRoot, '.pg', 'pg-connections.json'),
@@ -50,7 +52,7 @@ beforeAll(async () => {
         }),
         'utf8',
     );
-    service = new PgSessionService(workspaceRoot);
+    service = new PgSessionService(workspaceRoot, agentScope);
 });
 
 afterAll(async () => {
@@ -241,13 +243,17 @@ describe.skipIf(!enabled)('PgWorker E2E (real PostgreSQL)', () => {
             await fs.writeFile(path.join(wrongRoot, '.pg', 'pg-connections.json'), JSON.stringify({
                 version: 1, connections: [{ id: 'wrong-auth', ...config, password: wrongPassword }],
             }), 'utf8');
-            const wrongService = new PgSessionService(wrongRoot);
+            const wrongService = new PgSessionService(wrongRoot, {
+                sessionId: 'wrong-auth-agent', sessionDir: path.join(wrongRoot, 'wrong-auth-agent'),
+            });
             const error = await expectRejected(
                 wrongService.openSession({ connection: 'wrong-auth' }), /password|authentication|认证/i,
             );
             expect(JSON.stringify(error)).not.toContain(wrongPassword);
         } finally {
-            await PgProcessClient.getInstance().closeSession(wrongRoot);
+            await PgProcessClient.getInstance().closeAgentSession({
+                sessionId: 'wrong-auth-agent', sessionDir: path.join(wrongRoot, 'wrong-auth-agent'),
+            });
             await fs.rm(wrongRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
         }
     });
@@ -268,7 +274,7 @@ describe.skipIf(!enabled)('PgWorker E2E (real PostgreSQL)', () => {
     it('recovers transparently after the database Worker process exits', async () => {
         await service.openSession({ connection: 'crm-prod' });
         const client = PgProcessClient.getInstance();
-        const handle = client.listSessions(workspaceRoot).find((item) => item.connectionId === 'crm-prod');
+        const handle = client.listSessions(agentScope, workspaceRoot).find((item) => item.connectionId === 'crm-prod');
         expect(handle?.pid).toBeGreaterThan(0);
         process.kill(handle!.pid!);
         await new Promise((resolve) => setTimeout(resolve, 100));
@@ -299,20 +305,21 @@ describe.skipIf(!enabled)('PgWorker E2E (real PostgreSQL)', () => {
     it('reclaims idle sessions and transparently reconnects', async () => {
         const client = new PgProcessClient({ entryPath: workerEntry, idleTimeoutMs: 300, maxSessions: 2 });
         try {
-            await client.openSession(workspaceRoot, { id: 'crm-prod', ...config } as any);
+            await client.openSession(agentScope, workspaceRoot, { id: 'crm-prod', ...config } as any);
             await new Promise((resolve) => setTimeout(resolve, 1_200));
 
-            const handle = client.listSessions(workspaceRoot).find((item) => item.connectionId === 'crm-prod');
+            const handle = client.listSessions(agentScope, workspaceRoot).find((item) => item.connectionId === 'crm-prod');
             expect(handle?.running).toBe(false);
 
             const result = await client.run(
+                agentScope,
                 workspaceRoot,
                 { id: 'crm-prod', ...config } as any,
                 'query',
                 { sql: 'SELECT 1 AS ok' },
             ) as any;
             expect(result.rowCount).toBe(1);
-            expect(client.listSessions(workspaceRoot).find((item) => item.connectionId === 'crm-prod')?.running)
+            expect(client.listSessions(agentScope, workspaceRoot).find((item) => item.connectionId === 'crm-prod')?.running)
                 .toBe(true);
         } finally {
             await client.shutdownAll();

@@ -44,13 +44,14 @@ export class UtilityProcessWorkflowSpawner implements WorkflowWorkerSpawner {
     }
 
     public spawn(request: WorkflowWorkerSpawnRequest): WorkflowWorkerHandle {
-        const serviceName = `${this.serviceNamePrefix}-${request.workerId}`;
+        const serviceName = `${this.serviceNamePrefix}-${request.sessionId}-${request.workerId}`;
         const child = utilityProcess.fork(this.entry, [], {
             serviceName,
             stdio: 'pipe',
             env: {
                 ...this.env,
                 WORKFLOW_WORKER_ID: request.workerId,
+                AGENT_SESSION_ID: request.sessionId,
             },
             execArgv: [`--js-flags=--max-old-space-size=${request.heapMB}`],
         });

@@ -30,6 +30,26 @@ interface ParentPortLike {
 
 const parentPort = (process as unknown as { parentPort?: ParentPortLike }).parentPort;
 
+function resolveBoundSessionId(): string {
+    const playwrightSessionId = process.env.PLAYWRIGHT_SESSION_ID?.trim();
+    const agentSessionId = process.env.AGENT_SESSION_ID?.trim();
+    if (playwrightSessionId && agentSessionId && playwrightSessionId !== agentSessionId) {
+        log('error', `Playwright Worker session env 不一致：PLAYWRIGHT_SESSION_ID=${playwrightSessionId}，AGENT_SESSION_ID=${agentSessionId}`);
+        process.exit(1);
+    }
+    const sessionId = playwrightSessionId || agentSessionId;
+    if (!sessionId) {
+        log('error', 'Playwright Worker 启动失败：缺少非空 PLAYWRIGHT_SESSION_ID 或 AGENT_SESSION_ID，禁止 standalone/default 回退');
+        process.exit(1);
+    }
+    return sessionId;
+}
+
+const boundSessionId = resolveBoundSessionId();
+const boundSessionDir = process.env.PLAYWRIGHT_SESSION_DIR?.trim()
+    || process.env.AGENT_SESSION_DIR?.trim()
+    || undefined;
+
 function send(message: WorkerToMainMessage): void {
     if (parentPort) {
         parentPort.postMessage(message);
@@ -68,8 +88,10 @@ let lastConfig: PlaywrightMcpLaunchConfig | null = null;
  * 把刚恢复的连接又标成断开。
  */
 let connectionGeneration = 0;
-/** 已取消的调用 requestId（工具本身无法中断，但结果会被丢弃） */
+/** 已取消的调用 requestId（兼容不支持 SDK signal 的迟到结果） */
 const cancelledRequests = new Set<string>();
+const activeCalls = new Map<string, AbortController>();
+let connecting: Promise<{ tools: any[]; resources: any[]; prompts: any[]; pid: number | null }> | null = null;
 /** 上一次成功 list 到的资源/提示，供连接复用时返回 */
 let cachedResources: any[] = [];
 let cachedPrompts: any[] = [];
@@ -153,7 +175,16 @@ async function ensureConnected(config: PlaywrightMcpLaunchConfig): Promise<{ too
             pid: transport?.pid ?? null,
         };
     }
+    // 并发 connect 必须复用同一个连接过程，否则会各拉一个 CLI/Chrome，
+    // 后赋值者覆盖前一个 transport，前一个进程永久失去引用。
+    if (connecting) return connecting;
+    connecting = connectFresh(config).finally(() => {
+        connecting = null;
+    });
+    return connecting;
+}
 
+async function connectFresh(config: PlaywrightMcpLaunchConfig): Promise<{ tools: any[]; resources: any[]; prompts: any[]; pid: number | null }> {
     const nextTransport = new StdioClientTransport({
         command: config.command,
         args: config.args,
@@ -190,7 +221,16 @@ async function ensureConnected(config: PlaywrightMcpLaunchConfig): Promise<{ too
         }
     };
 
-    await nextClient.connect(nextTransport);
+    try {
+        await nextClient.connect(nextTransport);
+    } catch (error) {
+        // connect 失败时 transport 还没赋给全局变量，hardReset 找不到 pid；
+        // 必须在这里直接回收刚拉起的 CLI/Chrome，避免孤儿进程与 profile 锁。
+        try { killProcessTree(nextTransport.pid ?? null); } catch { }
+        try { await nextClient.close(); } catch { }
+        try { await nextTransport.close(); } catch { }
+        throw error;
+    }
 
     transport = nextTransport;
     client = nextClient;
@@ -287,10 +327,20 @@ async function handleCall(message: Extract<MainToWorkerMessage, { type: 'mcp.cal
     }
 
     const activeClient = client;
+    const controller = new AbortController();
+    activeCalls.set(message.requestId, controller);
     let timedOut = false;
     try {
         const result = await withTimeout(
-            activeClient.callTool({ name: message.name, arguments: message.args || {} }),
+            activeClient.callTool(
+                { name: message.name, arguments: message.args || {} },
+                undefined,
+                {
+                    timeout: message.timeoutMs,
+                    resetTimeoutOnProgress: true,
+                    signal: controller.signal,
+                },
+            ),
             message.timeoutMs,
             () => {
                 timedOut = true;
@@ -307,17 +357,32 @@ async function handleCall(message: Extract<MainToWorkerMessage, { type: 'mcp.cal
         replyOk(message.requestId, result, Date.now() - startedAt);
     } catch (error) {
         const durationMs = Date.now() - startedAt;
-        const code: PlaywrightWorkerErrorCode = timedOut
-            ? 'tool_timeout'
-            : isConnectionError(error) ? 'mcp_not_connected' : 'tool_error';
+        const cancelled = controller.signal.aborted || cancelledRequests.delete(message.requestId);
+        const code: PlaywrightWorkerErrorCode = cancelled
+            ? 'tool_cancelled'
+            : timedOut
+                ? 'tool_timeout'
+                : isConnectionError(error) ? 'mcp_not_connected' : 'tool_error';
         if (code === 'mcp_not_connected' && !timedOut) {
             await hardReset(`tool_connection_error:${message.name}`);
         }
         replyError(message.requestId, code, String((error as Error)?.message || error), durationMs);
+    } finally {
+        activeCalls.delete(message.requestId);
+        cancelledRequests.delete(message.requestId);
     }
 }
 
 function handleMessage(message: MainToWorkerMessage): void {
+    if (message.type !== 'worker.ping' && message.sessionId !== boundSessionId) {
+        replyError(
+            message.requestId,
+            'session_scope_mismatch',
+            `Playwright Worker session 不匹配（绑定 ${boundSessionId}，请求 ${message.sessionId}）；操作未执行`,
+            0,
+        );
+        return;
+    }
     switch (message.type) {
         case 'worker.ping':
             send({ type: 'worker.pong', seq: message.seq });
@@ -330,6 +395,7 @@ function handleMessage(message: MainToWorkerMessage): void {
             return;
         case 'mcp.cancel':
             cancelledRequests.add(message.targetRequestId);
+            activeCalls.get(message.targetRequestId)?.abort();
             return;
         case 'mcp.restart':
             void (async () => {
@@ -343,6 +409,7 @@ function handleMessage(message: MainToWorkerMessage): void {
                 await handleConnect({
                     type: 'mcp.connect',
                     requestId: message.requestId,
+                    sessionId: message.sessionId,
                     config: lastConfig,
                 });
             })();
@@ -394,4 +461,10 @@ process.on('exit', () => {
     }
 });
 
-send({ type: 'worker.ready', protocolVersion: PLAYWRIGHT_WORKER_PROTOCOL_VERSION, pid: process.pid });
+send({
+    type: 'worker.ready',
+    protocolVersion: PLAYWRIGHT_WORKER_PROTOCOL_VERSION,
+    pid: process.pid,
+    sessionId: boundSessionId,
+    ...(boundSessionDir ? { sessionDir: boundSessionDir } : {}),
+});

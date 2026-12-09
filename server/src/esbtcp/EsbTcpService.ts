@@ -12,6 +12,7 @@ import * as path from 'node:path';
 import {
     ESB_TCP_ERROR_CODES,
     EsbTcpError,
+    type EsbTcpAgentSessionScope,
     type EsbTcpSessionConfig,
 } from './esbTcpProtocol.js';
 import {
@@ -47,7 +48,7 @@ import {
 } from './esbTcpUtil.js';
 import { PathUtils } from '@/utils/PathUtils.js';
 
-interface ToolContextLike {
+export interface EsbTcpToolContext extends Partial<EsbTcpAgentSessionScope> {
     abortSignal?: AbortSignal;
     userId?: string;
     traceId?: string;
@@ -102,8 +103,28 @@ async function mtimeOf(filePath: string | undefined): Promise<number> {
     }
 }
 
+function requireAgentScope(context?: EsbTcpToolContext): EsbTcpAgentSessionScope {
+    const sessionId = context?.sessionId?.trim() ?? '';
+    const sessionDir = context?.sessionDir?.trim() ?? '';
+    if (!sessionId || !sessionDir) {
+        throw new EsbTcpError(
+            ESB_TCP_ERROR_CODES.agentSessionRequired,
+            'esb_tcp_* 需要 ToolExecutionContext.sessionId/sessionDir；params.session 是业务 TCP 会话，不能替代 Agent session。',
+        );
+    }
+    return { sessionId, sessionDir: path.resolve(sessionDir) };
+}
+
 export class EsbTcpService {
-    constructor(private readonly workspaceRoot: string) {}
+    constructor(private readonly workspaceRoot: string, private readonly defaultAgentScope?: EsbTcpAgentSessionScope) {}
+
+    private agentScope(context?: EsbTcpToolContext): EsbTcpAgentSessionScope {
+        return requireAgentScope({
+            ...context,
+            sessionId: context?.sessionId ?? this.defaultAgentScope?.sessionId,
+            sessionDir: context?.sessionDir ?? this.defaultAgentScope?.sessionDir,
+        });
+    }
 
     private get client(): EsbTcpProcessClient {
         return EsbTcpProcessClient.getInstance();
@@ -115,9 +136,9 @@ export class EsbTcpService {
 
     // ─── 工具入口 ──────────────────────────────────────────
 
-    public async listTargets(): Promise<string> {
+    public async listTargets(context?: EsbTcpToolContext): Promise<string> {
         const doc = await this.currentConfig();
-        const sessions = await this.safeListSessions();
+        const sessions = await this.safeListSessions(context);
         const byTarget = new Map<string, EsbTcpSessionInfo>();
         for (const session of sessions) {
             if (session.targetId) byTarget.set(session.targetId, session);
@@ -154,9 +175,10 @@ export class EsbTcpService {
         return lines.join('\n');
     }
 
-    public async openSession(params: Record<string, unknown>, context?: ToolContextLike): Promise<string> {
+    public async openSession(params: Record<string, unknown>, context?: EsbTcpToolContext): Promise<string> {
         const { config, limits } = await this.resolveSession(params);
         const status = await this.client.run(
+            this.agentScope(context),
             this.root,
             'session.open',
             { config, force: params.force === true, maxSessions: limits.maxSessions },
@@ -173,15 +195,15 @@ export class EsbTcpService {
         ].join('\n');
     }
 
-    public async listSessions(): Promise<string> {
-        const sessions = await this.safeListSessions();
+    public async listSessions(context?: EsbTcpToolContext): Promise<string> {
+        const sessions = await this.safeListSessions(context);
         if (!sessions.length) {
             return [
                 '[esb_tcp_list_sessions] 当前没有存活的 TCP 会话。',
                 '提示：esb_tcp_send 会自动建会话；也可先 esb_tcp_open_session 显式打开。',
             ].join('\n');
         }
-        const idle = this.client.describeIdlePolicy(this.root);
+        const idle = this.client.describeIdlePolicy(this.agentScope(context), this.root);
         const rows = sessions.map((session) => [
             session.sessionId,
             session.mode,
@@ -201,21 +223,22 @@ export class EsbTcpService {
         ].join('\n');
     }
 
-    public async closeSession(params: Record<string, unknown>): Promise<string> {
+    public async closeSession(params: Record<string, unknown>, context?: EsbTcpToolContext): Promise<string> {
         if (params.all === true) {
-            if (!this.client.hasWorker(this.root)) {
+            if (!this.client.hasWorker(this.agentScope(context), this.root)) {
                 return '[esb_tcp_close_session] 当前没有存活的会话。';
             }
-            const result = await this.client.run(this.root, 'session.close', {}, { timeoutMs: 15_000 }) as { closed: string[] };
+            const result = await this.client.run(this.agentScope(context), this.root, 'session.close', {}, { timeoutMs: 15_000 }) as { closed: string[] };
             return result.closed.length
                 ? `[esb_tcp_close_session] 已关闭全部会话：${result.closed.join(', ')}`
                 : '[esb_tcp_close_session] 当前没有会话。';
         }
-        if (!this.client.hasWorker(this.root)) {
+        if (!this.client.hasWorker(this.agentScope(context), this.root)) {
             return '[esb_tcp_close_session] 当前没有存活的会话。';
         }
         const sessionId = this.resolveSessionId(params);
         const result = await this.client.run(
+            this.agentScope(context),
             this.root,
             'session.close',
             { sessionId },
@@ -226,16 +249,16 @@ export class EsbTcpService {
             : `[esb_tcp_close_session] 会话 ${sessionId} 原本未打开。`;
     }
 
-    public async send(params: Record<string, unknown>, context?: ToolContextLike): Promise<string | Record<string, unknown>> {
+    public async send(params: Record<string, unknown>, context?: EsbTcpToolContext): Promise<string | Record<string, unknown>> {
         const { config, limits } = await this.resolveSession(params);
         const outcome = await this.executeSend(config, limits, params, context);
         if (params.outputFormat === 'json') {
             return buildSendJson(outcome);
         }
-        return await this.finalize(outcome.text, outcome.payload);
+        return await this.finalize(outcome.text, outcome.payload, context);
     }
 
-    public async batch(params: Record<string, unknown>, context?: ToolContextLike): Promise<string | Record<string, unknown>> {
+    public async batch(params: Record<string, unknown>, context?: EsbTcpToolContext): Promise<string | Record<string, unknown>> {
         const { config: baseConfig, limits } = await this.resolveSession(params);
         const cases = await this.loadCases(params);
         const stopOnFailure = params.stopOnFailure === true;
@@ -327,7 +350,7 @@ export class EsbTcpService {
             }
         }
 
-        await this.persistHistory(limits, historyRecords);
+        await this.persistHistory(limits, historyRecords, context);
 
         const success = results.filter((item) => item.status === 'SUCCESS').length;
         const failed = results.filter((item) => item.status === 'FAIL').length;
@@ -393,17 +416,17 @@ export class EsbTcpService {
             );
         }
         if (params.outputFormat === 'json') return summary;
-        return await this.finalize(lines.join('\n'), summary);
+        return await this.finalize(lines.join('\n'), summary, context);
     }
 
-    public async listHistory(params: Record<string, unknown>): Promise<string> {
+    public async listHistory(params: Record<string, unknown>, context?: EsbTcpToolContext): Promise<string> {
         const doc = await this.currentConfig();
         const query = {
             limit: clampInt(params.limit, 1, 50, 10),
             traceId: typeof params.traceId === 'string' && params.traceId.trim() ? params.traceId.trim() : undefined,
             includeRequest: params.includeRequest === true,
         };
-        const result = await readHistory(this.root, query);
+        const result = await readHistory(this.agentScope(context).sessionDir, query);
         if (!result.records.length) {
             if (query.traceId) {
                 return `[esb_tcp_list_history] 没有 traceId=${query.traceId} 的执行记录；`
@@ -457,7 +480,7 @@ export class EsbTcpService {
         config: EsbTcpSessionConfig,
         limits: EsbTcpLimitsConfig,
         params: Record<string, unknown>,
-        context?: ToolContextLike,
+        context?: EsbTcpToolContext,
         options: { collectHistory?: boolean; caseId?: string; caseName?: string } = {},
     ): Promise<EsbTcpSendOutcome> {
         const hasRequest = typeof params.request === 'string';
@@ -488,6 +511,7 @@ export class EsbTcpService {
         let result: EsbTcpSendResult;
         try {
             result = await this.client.run(
+                this.agentScope(context),
                 this.root,
                 'session.send',
                 {
@@ -508,7 +532,7 @@ export class EsbTcpService {
             if (options.collectHistory !== false) {
                 await this.persistHistory(limits, [
                     this.buildFailureHistory(config, limits, 'single', normalized, Date.now() - startedAt),
-                ]);
+                ], context);
             }
             throw normalized;
         }
@@ -547,7 +571,7 @@ export class EsbTcpService {
 
         // dryRun 只是一次组包预检，不算真实执行，不写历史
         if (!dryRun && options.collectHistory !== false) {
-            await this.persistHistory(limits, [history]);
+            await this.persistHistory(limits, [history], context);
         }
 
         // 断言失败默认抛错：workflow 的 tool 步骤要靠它判定用例未通过（continueOnError 可容忍）。
@@ -651,9 +675,9 @@ export class EsbTcpService {
     }
 
     /** 超限结果落盘，返回预览 + 文件指针，保证不撑爆模型上下文。 */
-    private async finalize(text: string, payload: unknown): Promise<string> {
+    private async finalize(text: string, payload: unknown, context?: EsbTcpToolContext): Promise<string> {
         if (Buffer.byteLength(text, 'utf8') <= ESB_TCP_LIMITS.resultBytesDefault) return text;
-        const dir = path.join(this.root, ESB_TCP_EXPORT_DIR);
+        const dir = path.join(this.agentScope(context).sessionDir, ESB_TCP_EXPORT_DIR);
         const stamp = formatBeijingTime().replace(/[:.]/g, '-').replace(' ', 'T');
         const filePath = path.join(dir, `esb-tcp-${stamp}.json`);
         try {
@@ -940,10 +964,11 @@ export class EsbTcpService {
 
     // ─── 内部 ──────────────────────────────────────────────
 
-    private async safeListSessions(): Promise<EsbTcpSessionInfo[]> {
-        if (!this.client.hasWorker(this.root)) return [];
+    private async safeListSessions(context?: EsbTcpToolContext): Promise<EsbTcpSessionInfo[]> {
+        const scope = this.agentScope(context);
+        if (!this.client.hasWorker(scope, this.root)) return [];
         try {
-            return await this.client.run(this.root, 'session.list', {}, { timeoutMs: 10_000 }) as EsbTcpSessionInfo[];
+            return await this.client.run(scope, this.root, 'session.list', {}, { timeoutMs: 10_000 }) as EsbTcpSessionInfo[];
         } catch {
             return [];
         }
@@ -952,10 +977,11 @@ export class EsbTcpService {
     private async persistHistory(
         limits: EsbTcpLimitsConfig,
         records: readonly EsbTcpHistoryRecord[],
+        context?: EsbTcpToolContext,
     ): Promise<void> {
         if (!limits.history.enabled || !records.length) return;
         try {
-            await appendHistory(this.root, limits.history, records);
+            await appendHistory(this.agentScope(context).sessionDir, limits.history, records);
         } catch (error) {
             console.warn(`[EsbTcp] 历史写入失败（不影响本次结果）：${(error as Error).message}`);
         }

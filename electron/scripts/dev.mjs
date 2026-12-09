@@ -127,6 +127,42 @@ function buildAgentWorker() {
     }
 }
 
+// ── 编译独立图像转换 Worker ──
+function buildImageWorker() {
+    log('IMAGE-WORKER', colors.magenta, 'Building image conversion worker...');
+    try {
+        execSync('node scripts/build-image-worker.mjs', { cwd: ELECTRON_ROOT, stdio: 'pipe' });
+        log('IMAGE-WORKER', colors.green, 'Image worker built → dist/workers/imageWorker.cjs');
+    } catch (err) {
+        log('IMAGE-WORKER', colors.red, 'Image worker build failed:', err.message);
+        process.exit(1);
+    }
+}
+
+// ── 编译独立文档 Markdown Worker ──
+function buildDocumentWorker() {
+    log('DOCUMENT-WORKER', colors.magenta, 'Building document Markdown worker...');
+    try {
+        execSync('node scripts/build-document-worker.mjs', { cwd: ELECTRON_ROOT, stdio: 'pipe' });
+        log('DOCUMENT-WORKER', colors.green, 'Document worker built → dist/workers/documentWorker.cjs');
+    } catch (err) {
+        log('DOCUMENT-WORKER', colors.red, 'Document worker build failed:', err.message);
+        process.exit(1);
+    }
+}
+
+// ── 编译会话级 Office Worker ──
+function buildOfficeWorker() {
+    log('OFFICE-WORKER', colors.magenta, 'Building session Office worker...');
+    try {
+        execSync('node scripts/build-office-worker.mjs', { cwd: ELECTRON_ROOT, stdio: 'pipe' });
+        log('OFFICE-WORKER', colors.green, 'Office worker built → dist/workers/officeWorker.cjs');
+    } catch (err) {
+        log('OFFICE-WORKER', colors.red, 'Office worker build failed:', err.message);
+        process.exit(1);
+    }
+}
+
 // ── 步骤 2: 编译 Workflow Worker ──
 function buildWorkflowWorker() {
     log('WORKER', colors.magenta, 'Building workflow worker...');
@@ -225,6 +261,18 @@ function buildDiagnosticsWorker() {
         log('DIAGNOSTICS-WORKER', colors.green, 'Diagnostics worker built → dist/workers/diagnosticsWorker.cjs');
     } catch (err) {
         log('DIAGNOSTICS-WORKER', colors.red, 'Diagnostics worker build failed:', err.message);
+        process.exit(1);
+    }
+}
+
+// ── 编译 Git Diff 检视与合并 Worker ──
+function buildGitDiffWorker() {
+    log('GIT-DIFF-WORKER', colors.magenta, 'Building Git diff worker...');
+    try {
+        execSync('node scripts/build-git-diff-worker.mjs', { cwd: ELECTRON_ROOT, stdio: 'pipe' });
+        log('GIT-DIFF-WORKER', colors.green, 'Git diff worker built → dist/workers/gitDiffWorker.cjs');
+    } catch (err) {
+        log('GIT-DIFF-WORKER', colors.red, 'Git diff worker build failed:', err.message);
         process.exit(1);
     }
 }
@@ -594,6 +642,15 @@ async function main() {
     // 1.5 编译会话级 Agent Worker（独立进程）
     buildAgentWorker();
 
+    // 1.6 编译独立图像转换 Worker（视觉理解开启时按需启动）
+    buildImageWorker();
+
+    // 1.7 编译独立文档 Markdown Worker（按需启动）
+    buildDocumentWorker();
+
+    // 1.8 编译会话级 Office Worker（按需启动）
+    buildOfficeWorker();
+
     // 2. 编译 Workflow Worker（ESM）
     buildWorkflowWorker();
 
@@ -614,6 +671,9 @@ async function main() {
 
     // 2.8 编译诊断 Worker（独立进程，CJS）
     buildDiagnosticsWorker();
+
+    // 2.85 编译 Git Diff 检视与合并 Worker（独立进程，CJS）
+    buildGitDiffWorker();
 
     // 2.9 构建 scene3d 无头渲染运行时
     buildSceneRuntime();

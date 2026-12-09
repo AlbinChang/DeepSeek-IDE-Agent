@@ -104,12 +104,12 @@ describe('tool description deduplication contracts', () => {
         const browserSource = await readSource('services/BrowserMcpAdapter.ts');
         const mcpPrompt = extractBetween(
             mcpSource,
-            'buildMcpSystemPrompt(userId: string, workspaceRoot: string): string {',
+            'buildMcpSystemPrompt(',
             'getToolGroupSummaries(',
         );
         const browserPrompt = extractBetween(
             browserSource,
-            'buildSystemPrompt(userId: string, workspaceRoot: string): string {',
+            'buildSystemPrompt(userId: string, workspaceRoot: string,',
             'getToolSummaries(',
         );
 

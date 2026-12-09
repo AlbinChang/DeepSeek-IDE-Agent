@@ -270,7 +270,7 @@ export class OfficeCliService {
             );
         }
         if (!this.installPromise) {
-            this.installPromise = this.installBinary(onProgress)
+            this.installPromise = this.installBinaryExclusive(onProgress)
                 .catch((error) => {
                     this.installPromise = null;
                     throw error;
@@ -297,7 +297,7 @@ export class OfficeCliService {
         };
 
         if (!options.lockKey) return execute();
-        return this.withFileLock(options.lockKey, execute);
+        return this.withFileLock(options.lockKey, execute, options.signal);
     }
 
     /** 读取二进制版本号（首次调用后缓存；失败返回 null 不影响调用）。 */
@@ -329,7 +329,7 @@ export class OfficeCliService {
 
     // ---------------------------------------------------------------- internal
 
-    private async withFileLock<T>(key: string, task: () => Promise<T>): Promise<T> {
+    private async withFileLock<T>(key: string, task: () => Promise<T>, signal?: AbortSignal): Promise<T> {
         const previous = this.locks.get(key) ?? Promise.resolve();
         let release!: () => void;
         const gate = new Promise<void>((resolve) => { release = resolve; });
@@ -338,12 +338,76 @@ export class OfficeCliService {
 
         await previous.catch(() => undefined);
         try {
-            return await task();
+            return await this.withInterProcessFileLock(
+                key,
+                task,
+                Math.max(config.officeCli.timeoutMs, config.officeCli.renderTimeoutMs) + 5_000,
+                signal,
+            );
         } finally {
             release();
             if (this.locks.get(key) === chained) {
                 this.locks.delete(key);
             }
+        }
+    }
+
+    /** 同一工作区文件/安装资产的跨会话、跨进程锁；只协调共享资源，不共享任务状态。 */
+    private async withInterProcessFileLock<T>(
+        key: string,
+        task: () => Promise<T>,
+        waitMs: number,
+        signal?: AbortSignal,
+    ): Promise<T> {
+        const normalized = process.platform === 'win32' ? path.resolve(key).toLowerCase() : path.resolve(key);
+        const digest = createHash('sha256').update(normalized).digest('hex');
+        const lockPath = path.join(os.tmpdir(), `web-ide-agent-office-${digest}.lock`);
+        const token = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+        const deadline = Date.now() + waitMs;
+        let handle: Awaited<ReturnType<typeof fs.open>> | undefined;
+
+        while (!handle) {
+            if (signal?.aborted) throw new Error('cancelled');
+            try {
+                handle = await fs.open(lockPath, 'wx');
+                await handle.writeFile(token, 'utf8');
+                break;
+            } catch (error: any) {
+                await handle?.close().catch(() => undefined);
+                handle = undefined;
+                if (error?.code !== 'EEXIST') throw error;
+
+                const content = await fs.readFile(lockPath, 'utf8').catch(() => '');
+                const ownerPid = Number(content.split('-')[0]);
+                if (Number.isInteger(ownerPid) && ownerPid > 0) {
+                    let alive = true;
+                    try { process.kill(ownerPid, 0); } catch (killError: any) {
+                        alive = killError?.code === 'EPERM';
+                    }
+                    if (!alive) {
+                        await fs.rm(lockPath, { force: true }).catch(() => undefined);
+                        continue;
+                    }
+                } else {
+                    const stat = await fs.stat(lockPath).catch(() => null);
+                    if (!stat || Date.now() - stat.mtimeMs > 60_000) {
+                        await fs.rm(lockPath, { force: true }).catch(() => undefined);
+                        continue;
+                    }
+                }
+                if (Date.now() >= deadline) {
+                    throw new Error(`Office 共享资源正被其它会话占用，等待锁超时（${waitMs}ms）：${key}`);
+                }
+                await delay(50);
+            }
+        }
+
+        try {
+            return await task();
+        } finally {
+            await handle.close().catch(() => undefined);
+            const current = await fs.readFile(lockPath, 'utf8').catch(() => '');
+            if (current === token) await fs.rm(lockPath, { force: true }).catch(() => undefined);
         }
     }
 
@@ -538,6 +602,15 @@ export class OfficeCliService {
         return spawn(comspec, ['/d', '/s', '/c', command], { windowsHide: true, stdio });
     }
 
+    private async installBinaryExclusive(onProgress?: (message: string) => void): Promise<OfficeCliStatus> {
+        return this.withInterProcessFileLock(path.join(this.homeDir, '.install'), async () => {
+            // 等待其它会话安装期间，可能已经有可用二进制，必须重新探测。
+            const existing = await this.resolveBinary();
+            if (existing.available) return existing;
+            return this.installBinary(onProgress);
+        }, config.officeCli.installTimeoutMs + 5_000);
+    }
+
     private async installBinary(onProgress?: (message: string) => void): Promise<OfficeCliStatus> {
         const version = config.officeCli.version;
         const targetDir = path.join(this.homeDir, version);
@@ -568,7 +641,7 @@ export class OfficeCliService {
                 return this.resolved;
             } catch (error: any) {
                 errors.push(`${new URL(url).host}: ${error?.message ?? error}`);
-                await fs.rm(`${target}.download`, { force: true }).catch(() => undefined);
+                await fs.rm(`${target}.${process.pid}.download`, { force: true }).catch(() => undefined);
             }
         }
 
@@ -632,7 +705,7 @@ export class OfficeCliService {
         if (!response.ok || !response.body) {
             throw new Error(`HTTP ${response.status}`);
         }
-        const tmp = `${dest}.download`;
+        const tmp = `${dest}.${process.pid}.download`;
         await pipeline(Readable.fromWeb(response.body as any), createWriteStream(tmp));
         const size = (await fs.stat(tmp)).size;
         if (size < 1024 * 1024) {

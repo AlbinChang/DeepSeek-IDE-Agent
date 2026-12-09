@@ -8,7 +8,15 @@
 import { contextBridge, ipcRenderer, IpcRendererEvent } from 'electron';
 import * as os from 'node:os';
 import type { GitDiffScope, GitStatusPageParams, GitStatusPageResult } from '@/types/git.js';
-import type { AgentEventStreamEntry, AgentEventStreamInfo } from '@/session/types.js';
+import type { FileTreeComputeRequest, FileTreeComputeResult } from '@/filetree/fileTreeWorkerProtocol.js';
+import type { GitDiffWorkerOperation, GitDiffWorkerResult } from '@/git/gitDiffWorkerProtocol.js';
+import type { LikeC4Snapshot } from '@/likec4/LikeC4Assets.js';
+import type {
+    AgentEventStreamEntry,
+    AgentEventStreamInfo,
+    StageAgentImagesAttachment,
+    StageAgentImagesParams,
+} from '@/session/types.js';
 
 // ── 注入 Electron 环境标记（供 electron-bridge.ts 多重检测兜底） ──
 contextBridge.exposeInMainWorld('__IS_ELECTRON__', true);
@@ -25,6 +33,7 @@ export interface ElectronAPI {
     deleteAgentSession: (params: { sessionId: string }) => Promise<{ success: boolean; error?: string }>;
     startAgentChat: (params: AgentChatParams) => Promise<string>; // 返回 streamId
     cancelAgentChat: (streamId: string) => void;
+    stageAgentImages: (params: StageAgentImagesParams) => Promise<{ success: boolean; attachments?: StageAgentImagesAttachment[]; error?: string }>;
     clearSession: (params: { sessionId: string; userId: string; workspaceRoot?: string }) => Promise<{ success: boolean; error?: string }>;
     getAgentRecovery: (params: { sessionId: string; userId: string; root: string }) => Promise<{ success: boolean; recovery: AgentRecoveryInfo | null; error?: string }>;
     discardAgentRecovery: (params: { sessionId: string; userId: string; root: string; requestIndex: number }) => Promise<{ success: boolean; error?: string }>;
@@ -66,7 +75,8 @@ export interface ElectronAPI {
     gitStatus: (params: GitParams & { summaryOnly?: boolean }) => Promise<any>;
     gitStatusPage: (params: Omit<GitStatusPageParams, 'root'> & GitParams) => Promise<GitIpcResult<GitStatusPageResult>>;
     gitLog: (params: GitParams & { maxCount?: number }) => Promise<any>;
-    gitDiff: (params: GitParams & { path?: string; file?: string; scope?: GitDiffScope; commitHash?: string }) => Promise<any>;
+    gitDiff: (params: GitParams & { path?: string; file?: string; scope?: GitDiffScope; commitHash?: string; revision?: string }) => Promise<any>;
+    gitDiffCompute: (params: { workspaceRoot: string; sessionId?: string; operation: GitDiffWorkerOperation }) => Promise<{ success: boolean; data?: GitDiffWorkerResult; error?: string; code?: string }>;
     gitFileHistory: (params: GitParams & { filePath: string }) => Promise<any>;
     gitStage: (params: GitParams & { paths: string[]; expectedRevision: string }) => Promise<any>;
     gitUnstage: (params: GitParams & { paths: string[]; expectedRevision: string }) => Promise<any>;
@@ -109,6 +119,11 @@ export interface ElectronAPI {
     getDiagnostics: (params: { filePath: string; content?: string; root?: string }) => Promise<DiagnosticsResult>;
     getDiagnosticsBatch: (params: { filePaths: string[]; root?: string }) => Promise<DiagnosticsResult[]>;
 
+    // LikeC4 实时预览
+    getLikeC4Snapshot: (root: string) => Promise<LikeC4Snapshot | null>;
+    refreshLikeC4Preview: (root: string) => Promise<{ success: boolean }>;
+    onLikeC4Snapshot: (callback: (snapshot: LikeC4Snapshot) => void) => () => void;
+
     // Workflow
     workflow: WorkflowApi;
     onWorkflowEvent: (callback: (event: WorkflowEvent) => void) => () => void;
@@ -136,6 +151,8 @@ interface AgentChatParams {
     provider?: string;
     model?: string;
     recoveryRequestIndex?: number;
+    visionEnabled?: boolean;
+    imageAttachments?: { attachmentId: string }[];
 }
 
 interface AgentRecoveryInfo {
@@ -434,6 +451,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
     deleteAgentSession: (params: { sessionId: string }) => ipcRenderer.invoke('agent:session:delete', params),
     startAgentChat: (params: AgentChatParams) => ipcRenderer.invoke('agent:chat', params),
     cancelAgentChat: (streamId: string) => ipcRenderer.send('agent:cancel', streamId),
+    stageAgentImages: (params: StageAgentImagesParams) => ipcRenderer.invoke('agent:images:stage', params),
     clearSession: (params: { sessionId: string; userId: string; workspaceRoot?: string }) => ipcRenderer.invoke('agent:clear', params),
     getAgentRecovery: (params: { sessionId: string; userId: string; root: string }) => ipcRenderer.invoke('agent:recovery:get', params),
     discardAgentRecovery: (params: { sessionId: string; userId: string; root: string; requestIndex: number }) => ipcRenderer.invoke('agent:recovery:discard', params),
@@ -451,6 +469,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
     writeFile: (params: FileWriteParams) => ipcRenderer.invoke('file:write', params),
     createFile: (params: FileCreateParams) => ipcRenderer.invoke('file:create', params),
     listFiles: (params: ListFilesParams) => ipcRenderer.invoke('file:list', params),
+    computeFileTree: (params: FileTreeComputeRequest) => ipcRenderer.invoke('filetree:compute', params),
     searchFiles: (params: SearchFilesParams) => ipcRenderer.invoke('file:search', params),
     getFileMd5: (params: { filePath: string }) => ipcRenderer.invoke('file:md5', params),
     fileExists: (params: { filePath: string; root?: string }) => ipcRenderer.invoke('file:exists', params),
@@ -475,7 +494,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
     gitStatus: (params: GitParams & { summaryOnly?: boolean }) => ipcRenderer.invoke('git:status', params),
     gitStatusPage: (params: Omit<GitStatusPageParams, 'root'> & GitParams) => ipcRenderer.invoke('git:statusPage', params),
     gitLog: (params: GitParams & { maxCount?: number }) => ipcRenderer.invoke('git:log', params),
-    gitDiff: (params: GitParams & { path?: string; file?: string; scope?: GitDiffScope; commitHash?: string }) => ipcRenderer.invoke('git:diff', params),
+    gitDiff: (params: GitParams & { path?: string; file?: string; scope?: GitDiffScope; commitHash?: string; revision?: string }) => ipcRenderer.invoke('git:diff', params),
+    gitDiffCompute: (params: { workspaceRoot: string; sessionId?: string; operation: GitDiffWorkerOperation }) => ipcRenderer.invoke('git:diffCompute', params),
     gitFileHistory: (params: GitParams & { filePath: string }) => ipcRenderer.invoke('git:fileHistory', params),
     gitStage: (params) => ipcRenderer.invoke('git:stage', params),
     gitUnstage: (params) => ipcRenderer.invoke('git:unstage', params),
@@ -529,6 +549,15 @@ contextBridge.exposeInMainWorld('electronAPI', {
     // 诊断
     getDiagnostics: (params: { filePath: string; content?: string; root?: string }) => ipcRenderer.invoke('diagnostics:get', params),
     getDiagnosticsBatch: (params: { filePaths: string[]; root?: string }) => ipcRenderer.invoke('diagnostics:batch', params),
+
+    // LikeC4 实时预览
+    getLikeC4Snapshot: (root: string) => ipcRenderer.invoke('likec4:getSnapshot', root),
+    refreshLikeC4Preview: (root: string) => ipcRenderer.invoke('likec4:refresh', root),
+    onLikeC4Snapshot: (callback: (snapshot: LikeC4Snapshot) => void) => {
+        const handler = (_event: IpcRendererEvent, snapshot: LikeC4Snapshot) => callback(snapshot);
+        ipcRenderer.on('likec4:snapshot', handler);
+        return () => ipcRenderer.removeListener('likec4:snapshot', handler);
+    },
 
     // Workflow
     workflow: {

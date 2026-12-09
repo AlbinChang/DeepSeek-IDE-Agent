@@ -115,7 +115,10 @@ describe('executeWorkflowHttp', () => {
             url: `${baseUrl}/json`,
             allowPrivate: false,
         }))).rejects.toBeInstanceOf(WorkflowError);
-        for (const address of ['[::1]', '[::ffff:127.0.0.1]', '192.0.2.1', '198.51.100.1']) {
+        for (const address of [
+            '[::1]', '[::ffff:127.0.0.1]', '192.0.2.1', '198.51.100.1',
+            '[2002:7f00:1::]', '[2002:a9fe:a9fe::]', '[64:ff9b::7f00:1]',
+        ]) {
             await expect(executeWorkflowHttp(requestOptions({
                 url: `http://${address}/`,
                 allowPrivate: false,

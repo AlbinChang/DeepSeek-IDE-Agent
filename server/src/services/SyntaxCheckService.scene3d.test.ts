@@ -30,7 +30,7 @@ describe('SyntaxCheckService — scene3d 写后门禁', () => {
     });
 
     it('合法的 scene3d 场景通过门禁', async () => {
-        const [result] = await SyntaxCheckService.checkFiles(workspaceRoot, ['ok.scene3d.json']);
+        const [result] = await SyntaxCheckService.checkFiles(workspaceRoot, ['ok.scene3d.json'], { sessionId: 'scene3d-test' });
 
         expect(result.status).toBe('ok');
         expect(result.checker).toBe('scene3d-spec');
@@ -38,7 +38,7 @@ describe('SyntaxCheckService — scene3d 写后门禁', () => {
     });
 
     it('非法场景给出字段路径并判为失败', async () => {
-        const [result] = await SyntaxCheckService.checkFiles(workspaceRoot, ['bad.scene3d.json']);
+        const [result] = await SyntaxCheckService.checkFiles(workspaceRoot, ['bad.scene3d.json'], { sessionId: 'scene3d-test' });
 
         expect(result.status).toBe('error');
         expect(result.message).toContain('scene3d');
@@ -50,7 +50,7 @@ describe('SyntaxCheckService — scene3d 写后门禁', () => {
 
     it('JSON 语法错误也能被捕获', async () => {
         await writeFile(path.join(workspaceRoot, 'broken.scene3d.json'), '{ "objects": [ }');
-        const [result] = await SyntaxCheckService.checkFiles(workspaceRoot, ['broken.scene3d.json']);
+        const [result] = await SyntaxCheckService.checkFiles(workspaceRoot, ['broken.scene3d.json'], { sessionId: 'scene3d-test' });
 
         expect(result.status).toBe('error');
         expect(result.checker).toBe('scene3d-spec');

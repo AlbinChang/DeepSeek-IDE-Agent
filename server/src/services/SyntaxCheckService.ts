@@ -40,6 +40,7 @@ interface CommandRunResult {
 
 interface TsCheckWorkerResult {
     ok: boolean;
+    sessionId?: string;
     hasTsconfig?: boolean;
     tsconfigBasename?: string;
     diagnostics?: SyntaxCheckDiagnostic[];
@@ -48,73 +49,144 @@ interface TsCheckWorkerResult {
     error?: string;
 }
 
-let tsCheckWorker: Worker | null = null;
-let tsCheckReqSeq = 0;
-const tsCheckPending = new Map<number, {
-    resolve: (value: TsCheckWorkerResult) => void;
-    reject: (err: Error) => void;
-    timer: NodeJS.Timeout;
-}>();
+export interface SyntaxCheckSessionScope {
+    sessionId: string;
+}
 
-function failAllPendingTsChecks(err: Error): void {
-    for (const pending of tsCheckPending.values()) {
+export interface SyntaxCheckOptions {
+    signal?: AbortSignal;
+}
+
+interface TsCheckWorkerEntry {
+    sessionId: string;
+    worker: Worker;
+    ready: Promise<void>;
+    pending: Map<number, {
+        resolve: (value: TsCheckWorkerResult) => void;
+        reject: (err: Error) => void;
+        timer: NodeJS.Timeout;
+        signal?: AbortSignal;
+        onAbort?: () => void;
+    }>;
+}
+
+let tsCheckReqSeq = 0;
+const tsCheckWorkers = new Map<string, TsCheckWorkerEntry>();
+
+function resolveSyntaxCheckScope(scope: SyntaxCheckSessionScope): string {
+    const sessionId = scope?.sessionId?.trim() || '';
+    if (!sessionId) {
+        throw new Error('SyntaxCheckService 写文件门禁需要显式非空 sessionId，禁止生产 default worker。');
+    }
+    return sessionId;
+}
+
+function failAllPendingTsChecks(entry: TsCheckWorkerEntry, err: Error): void {
+    for (const pending of entry.pending.values()) {
         clearTimeout(pending.timer);
+        if (pending.signal && pending.onAbort) pending.signal.removeEventListener('abort', pending.onAbort);
         pending.reject(err);
     }
-    tsCheckPending.clear();
+    entry.pending.clear();
 }
 
-function getTsCheckWorker(): Worker {
-    if (tsCheckWorker) return tsCheckWorker;
+function removeTsCheckWorker(entry: TsCheckWorkerEntry, err: Error): void {
+    if (tsCheckWorkers.get(entry.sessionId) === entry) tsCheckWorkers.delete(entry.sessionId);
+    failAllPendingTsChecks(entry, err);
+}
+
+function getTsCheckWorker(sessionId: string): TsCheckWorkerEntry {
+    const existing = tsCheckWorkers.get(sessionId);
+    if (existing) return existing;
 
     const workerUrl = new URL('../workers/typescriptProgramCheck.worker.mjs', import.meta.url);
-    const worker = new Worker(fileURLToPath(workerUrl));
+    const worker = new Worker(fileURLToPath(workerUrl), { workerData: { sessionId } });
+    let markReady: () => void = () => undefined;
+    let failReady: (error: Error) => void = () => undefined;
+    let isReady = false;
+    const entry: TsCheckWorkerEntry = {
+        sessionId,
+        worker,
+        pending: new Map(),
+        ready: new Promise<void>((resolve, reject) => {
+            markReady = () => { isReady = true; resolve(); };
+            failReady = reject;
+        }),
+    };
 
     worker.on('message', (msg: any) => {
-        const pending = tsCheckPending.get(msg?.requestId);
-        if (!pending) return;
-        clearTimeout(pending.timer);
-        tsCheckPending.delete(msg.requestId);
-        pending.resolve(msg);
-    });
-    worker.on('error', (err) => {
-        failAllPendingTsChecks(err instanceof Error ? err : new Error(String(err)));
-        tsCheckWorker = null;
-    });
-    worker.on('exit', () => {
-        failAllPendingTsChecks(new Error('TypeScript 类型检查 worker 已退出'));
-        tsCheckWorker = null;
-    });
-
-    worker.unref(); // 不阻止进程退出
-    tsCheckWorker = worker;
-    return worker;
-}
-
-/**
- * 在独立 worker 线程中执行 TypeScript 项目级类型检查（ts.createProgram），
- * 避免这类 CPU 密集型同步计算阻塞 Electron 主进程 / Node 主事件循环。
- */
-function runTsProgramCheckInWorker(fullPath: string, timeoutMs: number): Promise<TsCheckWorkerResult> {
-    return new Promise((resolve, reject) => {
-        let worker: Worker;
-        try {
-            worker = getTsCheckWorker();
-        } catch (err: any) {
-            reject(err instanceof Error ? err : new Error(String(err)));
+        if (msg?.type === 'ready') {
+            if (msg.sessionId !== sessionId) {
+                const error = new Error(`TypeScript worker ready session 不匹配：${msg.sessionId} != ${sessionId}`);
+                if (!isReady) failReady(error);
+                removeTsCheckWorker(entry, error);
+                void worker.terminate();
+                return;
+            }
+            markReady();
             return;
         }
+        if (msg?.sessionId !== sessionId) return;
+        const pending = entry.pending.get(msg?.requestId);
+        if (!pending) return;
+        clearTimeout(pending.timer);
+        if (pending.signal && pending.onAbort) pending.signal.removeEventListener('abort', pending.onAbort);
+        entry.pending.delete(msg.requestId);
+        pending.resolve(msg);
+    });
+    worker.on('error', (rawError) => {
+        const error = rawError instanceof Error ? rawError : new Error(String(rawError));
+        if (!isReady) failReady(error);
+        removeTsCheckWorker(entry, error);
+    });
+    worker.on('exit', () => {
+        const error = new Error(`TypeScript 类型检查 worker 已退出（session=${sessionId}）`);
+        if (!isReady) failReady(error);
+        removeTsCheckWorker(entry, error);
+    });
 
+    worker.unref();
+    tsCheckWorkers.set(sessionId, entry);
+    return entry;
+}
+
+/** 在 session 专属 worker 中执行项目级检查；取消/崩溃只影响该 session 的 pending。 */
+async function runTsProgramCheckInWorker(
+    fullPath: string,
+    timeoutMs: number,
+    sessionId: string,
+    signal?: AbortSignal,
+): Promise<TsCheckWorkerResult> {
+    if (signal?.aborted) throw new Error('TypeScript 项目级类型检查已取消');
+    const entry = getTsCheckWorker(sessionId);
+    await entry.ready;
+    if (signal?.aborted) throw new Error('TypeScript 项目级类型检查已取消');
+    if (tsCheckWorkers.get(sessionId) !== entry) {
+        throw new Error(`TypeScript worker 在就绪前退出（session=${sessionId}）`);
+    }
+
+    return new Promise<TsCheckWorkerResult>((resolve, reject) => {
         const requestId = ++tsCheckReqSeq;
+        const onAbort = () => {
+            if (!entry.pending.has(requestId)) return;
+            const error = new Error(`TypeScript 项目级类型检查已取消（session=${sessionId}）`);
+            removeTsCheckWorker(entry, error);
+            void entry.worker.terminate();
+        };
         const timer = setTimeout(() => {
-            tsCheckPending.delete(requestId);
-            reject(new Error(`TypeScript 项目级类型检查超时(${timeoutMs}ms)`));
+            const pending = entry.pending.get(requestId);
+            if (!pending) return;
+            entry.pending.delete(requestId);
+            if (signal) signal.removeEventListener('abort', onAbort);
+            reject(new Error(`TypeScript 项目级类型检查超时(${timeoutMs}ms，session=${sessionId})`));
         }, timeoutMs);
 
-        tsCheckPending.set(requestId, { resolve, reject, timer });
-        worker.postMessage({ requestId, fullPath });
+        entry.pending.set(requestId, { resolve, reject, timer, signal, onAbort });
+        if (signal) signal.addEventListener('abort', onAbort, { once: true });
+        entry.worker.postMessage({ requestId, fullPath, sessionId });
     });
 }
+
 
 export class SyntaxCheckService {
     private static readonly MAX_FILES_PER_BATCH = Number(process.env.AGENT_SYNTAX_CHECK_MAX_FILES) || 20;
@@ -181,7 +253,14 @@ export class SyntaxCheckService {
         return { syntax: `${label} - ${where}${clipped}` };
     }
 
-    static async checkFiles(workspaceRoot: string, relativePaths: string[]): Promise<SyntaxCheckResult[]> {
+    static async checkFiles(
+        workspaceRoot: string,
+        relativePaths: string[],
+        scope: SyntaxCheckSessionScope,
+        options: SyntaxCheckOptions = {},
+    ): Promise<SyntaxCheckResult[]> {
+        const sessionId = resolveSyntaxCheckScope(scope);
+        if (options.signal?.aborted) throw new Error(`语法检查已取消（session=${sessionId}）`);
         if (!Array.isArray(relativePaths) || relativePaths.length === 0) return [];
 
         const deduped = [...new Set(relativePaths.filter(Boolean))];
@@ -197,13 +276,18 @@ export class SyntaxCheckService {
 
         const checked: SyntaxCheckResult[] = [];
         for (const relPath of targets) {
-            checked.push(await this.checkOne(workspaceRoot, relPath));
+            checked.push(await this.checkOne(workspaceRoot, relPath, sessionId, options));
         }
 
         return [...checked, ...skipped];
     }
 
-    private static async checkOne(workspaceRoot: string, relativePath: string): Promise<SyntaxCheckResult> {
+    private static async checkOne(
+        workspaceRoot: string,
+        relativePath: string,
+        sessionId: string,
+        options: SyntaxCheckOptions,
+    ): Promise<SyntaxCheckResult> {
         const start = Date.now();
         const ext = path.extname(relativePath).toLowerCase();
 
@@ -260,7 +344,7 @@ export class SyntaxCheckService {
             }
 
             if (['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.mts', '.cts'].includes(ext)) {
-                return await this.checkTypeScriptLike(fullPath, relativePath, ext, start);
+                return await this.checkTypeScriptLike(fullPath, relativePath, ext, start, sessionId, options);
             }
 
             if (ext === '.py') {
@@ -426,7 +510,14 @@ export class SyntaxCheckService {
         }
     }
 
-    private static async checkTypeScriptLike(fullPath: string, relativePath: string, ext: string, start: number): Promise<SyntaxCheckResult> {
+    private static async checkTypeScriptLike(
+        fullPath: string,
+        relativePath: string,
+        ext: string,
+        start: number,
+        sessionId: string,
+        options: SyntaxCheckOptions,
+    ): Promise<SyntaxCheckResult> {
         // JS 文件先尝试 node --check（快速且准确）
         if (['.js', '.mjs', '.cjs'].includes(ext)) {
             const nodeCheck = await this.checkJavaScriptWithNode(fullPath, relativePath, ext, start);
@@ -453,7 +544,7 @@ export class SyntaxCheckService {
             // ── 增强策略：优先搜索 tsconfig.json 做项目级类型检查 ──
             // 🚀 项目级类型检查（ts.createProgram — 等价于 tsc --noEmit）在独立 worker 线程执行，
             // 避免这类 CPU 密集型同步计算阻塞 Electron 主线程 / Node 主事件循环（详见 typescriptProgramCheck.worker.mjs）。
-            const workerResult = await runTsProgramCheckInWorker(fullPath, this.COMMAND_TIMEOUT_MS);
+            const workerResult = await runTsProgramCheckInWorker(fullPath, this.COMMAND_TIMEOUT_MS, sessionId, options.signal);
 
             if (!workerResult.ok) {
                 return {

@@ -12,10 +12,16 @@ import { spawn as spawnProcess } from 'node:child_process';
 import type {
     DesktopWorkerHandle,
     DesktopWorkerSpawner,
+    DesktopWorkerSpawnRequest,
     MainToWorkerMessage,
     WorkerToMainMessage,
 } from '@/services/desktopWorkerProtocol.js';
-import { isWorkerToMainMessage } from '@/services/desktopWorkerProtocol.js';
+import {
+    bindDesktopWorkerReadyScope,
+    buildDesktopWorkerEnv,
+    desktopWorkerServiceName,
+    isWorkerToMainMessage,
+} from '@/services/desktopWorkerProtocol.js';
 
 export interface UtilityProcessDesktopSpawnerOptions {
     /** agentDesktopMcpWorker.cjs 的绝对路径 */
@@ -26,28 +32,25 @@ export interface UtilityProcessDesktopSpawnerOptions {
 
 export class UtilityProcessDesktopSpawner implements DesktopWorkerSpawner {
     private readonly entry: string;
-    private readonly env: Record<string, string>;
+    private readonly env: NodeJS.ProcessEnv;
     private readonly serviceNamePrefix: string;
 
     constructor(options: UtilityProcessDesktopSpawnerOptions) {
         this.entry = options.entry;
         this.serviceNamePrefix = options.serviceNamePrefix || 'agent-desktop-worker';
-        this.env = Object.fromEntries(
-            Object.entries(options.env || process.env)
-                .filter(([, value]) => typeof value === 'string'),
-        ) as Record<string, string>;
+        this.env = options.env || process.env;
     }
 
-    public spawn(): DesktopWorkerHandle {
-        const serviceName = `${this.serviceNamePrefix}-${process.pid}`;
+    public spawn(request: DesktopWorkerSpawnRequest): DesktopWorkerHandle {
+        const serviceName = desktopWorkerServiceName(this.serviceNamePrefix, request.sessionId);
         const child = utilityProcess.fork(this.entry, [], {
             serviceName,
             // 用 'pipe' 并显式消费输出：若管道无人读取，写满缓冲区后
             // Worker（及其内部 CLI）会被阻塞在 stderr 写入上，表现为工具调用卡死。
             stdio: 'pipe',
-            env: this.env,
+            env: buildDesktopWorkerEnv(request, this.env),
         });
-        return new UtilityProcessDesktopHandle(child, serviceName);
+        return new UtilityProcessDesktopHandle(child, request, serviceName);
     }
 }
 
@@ -62,6 +65,7 @@ class UtilityProcessDesktopHandle implements DesktopWorkerHandle {
 
     constructor(
         private readonly child: Electron.UtilityProcess,
+        private readonly scope: DesktopWorkerSpawnRequest,
         private readonly serviceName: string,
     ) {
         this.pid = child.pid;
@@ -70,7 +74,8 @@ class UtilityProcessDesktopHandle implements DesktopWorkerHandle {
         child.on('spawn', () => {
             this.pid = child.pid;
         });
-        child.on('message', (message: unknown) => {
+        child.on('message', (rawMessage: unknown) => {
+            const message = bindDesktopWorkerReadyScope(rawMessage, this.scope);
             if (!isWorkerToMainMessage(message)) {
                 console.warn(`[DesktopWorker] Ignoring invalid message (${this.serviceName})`);
                 return;

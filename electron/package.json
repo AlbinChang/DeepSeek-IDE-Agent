@@ -10,6 +10,10 @@
     "build:preload": "esbuild src/main/preload.ts --bundle --platform=node --target=node20 --outfile=dist/preload.cjs --format=cjs --external:electron",
     "build:workflow-worker": "node scripts/build-workflow-worker.mjs",
     "build:agent-worker": "node scripts/build-agent-worker.mjs",
+    "build:image-worker": "node scripts/build-image-worker.mjs",
+    "build:document-worker": "node scripts/build-document-worker.mjs",
+    "build:office-worker": "node scripts/build-office-worker.mjs",
+    "models:document": "node scripts/install-document-models.mjs",
     "build:duckdb-worker": "node scripts/build-duckdb-worker.mjs",
     "build:pg-worker": "node scripts/build-pg-worker.mjs",
     "build:esb-tcp-worker": "node scripts/build-esb-tcp-worker.mjs",
@@ -17,15 +21,21 @@
     "build:desktop-worker": "node scripts/build-desktop-worker.mjs",
     "build:terminal-worker": "node scripts/build-terminal-worker.mjs",
     "build:diagnostics-worker": "node scripts/build-diagnostics-worker.mjs",
+    "build:filetree-worker": "node scripts/build-filetree-worker.mjs",
+    "build:git-diff-worker": "node scripts/build-git-diff-worker.mjs",
+    "build:typescript-worker": "node scripts/build-typescript-worker.mjs",
     "build:scene-runtime": "node scripts/build-scene-runtime.mjs",
-    "build:main": "esbuild src/main/index.ts --bundle --platform=node --target=node20 --outfile=dist/main/index.js --format=esm --alias:@=../server/src --external:electron --external:node-pty --external:simple-git --external:playwright --external:playwright-core --external:iconv-lite --external:jschardet --external:mathjs --external:js-yaml --external:openai --external:dotenv --external:@modelcontextprotocol/* --external:@playwright/* --external:@duckdb/*",
-    "build:workers": "concurrently --kill-others-on-fail --names preload,agent,workflow,duckdb,pg,esbtcp,playwright,desktop,terminal,diagnostics,scene \"pnpm run build:preload\" \"pnpm run build:agent-worker\" \"pnpm run build:workflow-worker\" \"pnpm run build:duckdb-worker\" \"pnpm run build:pg-worker\" \"pnpm run build:esb-tcp-worker\" \"pnpm run build:playwright-worker\" \"pnpm run build:desktop-worker\" \"pnpm run build:terminal-worker\" \"pnpm run build:diagnostics-worker\" \"pnpm run build:scene-runtime\"",
+    "build:likec4-worker": "node scripts/build-likec4-worker.mjs",
+    "build:main": "esbuild src/main/index.ts --bundle --platform=node --target=node20 --outfile=dist/main/index.js --format=esm --alias:@=../server/src --alias:likec4=../server/node_modules/likec4/dist/index.mjs --external:electron --external:node-pty --external:simple-git --external:playwright --external:playwright-core --external:iconv-lite --external:jschardet --external:mathjs --external:js-yaml --external:openai --external:dotenv --external:@modelcontextprotocol/* --external:@playwright/* --external:@duckdb/*",
+    "build:workers": "concurrently --kill-others-on-fail --names preload,agent,image,document,office,workflow,duckdb,pg,esbtcp,playwright,desktop,terminal,diagnostics,filetree,gitdiff,typescript,scene,likec4 \"pnpm run build:preload\" \"pnpm run build:agent-worker\" \"pnpm run build:image-worker\" \"pnpm run build:document-worker\" \"pnpm run build:office-worker\" \"pnpm run build:workflow-worker\" \"pnpm run build:duckdb-worker\" \"pnpm run build:pg-worker\" \"pnpm run build:esb-tcp-worker\" \"pnpm run build:playwright-worker\" \"pnpm run build:desktop-worker\" \"pnpm run build:terminal-worker\" \"pnpm run build:diagnostics-worker\" \"pnpm run build:filetree-worker\" \"pnpm run build:git-diff-worker\" \"pnpm run build:typescript-worker\" \"pnpm run build:scene-runtime\" \"pnpm run build:likec4-worker\"",
     "build:renderer": "pnpm --filter client run build && node scripts/copy-renderer.mjs",
     "build": "pnpm run clean && pnpm run build:workers && pnpm run build:main && pnpm run build:renderer",
     "verify:package": "node scripts/verify-package.mjs",
     "test:terminal-e2e": "node scripts/test-terminal-worker.mjs",
     "test:desktop-e2e": "node scripts/test-desktop-worker.mjs",
     "test:diagnostics-e2e": "pnpm run build:diagnostics-worker && pnpm run build:preload && pnpm run build:main && pnpm --filter client run build && pnpm --filter client exec playwright test e2e/problems.spec.ts e2e/problems-app.spec.ts",
+    "test:filetree-e2e": "node scripts/test-filetree-worker.mjs",
+    "test:git-diff-e2e": "node scripts/test-git-diff-worker.mjs",
     "start": "electron .",
     "pack": "electron-builder --dir && node scripts/verify-package.mjs",
     "dist": "electron-builder && node scripts/verify-package.mjs",
@@ -37,6 +47,7 @@
     "@duckdb/node-api": "2.0.1-r.1",
     "@modelcontextprotocol/sdk": "^1.29.0",
     "@playwright/mcp": "^0.0.75",
+    "docling.rs": "2.100.1",
     "dotenv": "^16.4.7",
     "electron-store": "^10.0.0",
     "iconv-lite": "^0.7.2",
@@ -46,7 +57,9 @@
     "node-pty": "^1.1.0",
     "openai": "^6.25.0",
     "playwright": "1.58.2",
-    "simple-git": "^3.31.1"
+    "sharp": "^0.35.6",
+    "simple-git": "^3.31.1",
+    "typescript": "^5.9.3"
   },
   "devDependencies": {
     "@types/js-yaml": "^4.0.9",
@@ -55,7 +68,6 @@
     "electron": "^33.4.11",
     "electron-builder": "^25.1.8",
     "esbuild": "^0.24.0",
-    "tsx": "^4.19.2",
-    "typescript": "^5.9.3"
+    "tsx": "^4.19.2"
   }
 }

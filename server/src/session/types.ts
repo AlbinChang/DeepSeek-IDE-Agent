@@ -29,6 +29,22 @@ export interface AgentChatParams {
     model?: string;
     recoveryRequestIndex?: number;
     streamId?: string;
+    /** 视觉理解模式开关；默认模式不传。 */
+    visionEnabled?: boolean;
+    /** 已暂存图片的引用列表（仅 ID，不含字节/base64）。 */
+    imageAttachments?: { attachmentId: string }[];
+}
+
+/** 渲染进程 -> 主进程：图片只在这里以字节形式传递一次。 */
+export interface StageAgentImagesParams {
+    sessionId: string;
+    images: { name?: string; data: Uint8Array | ArrayBuffer }[];
+}
+
+export interface StageAgentImagesAttachment {
+    attachmentId: string;
+    name: string;
+    size: number;
 }
 
 export interface AgentStreamEvent {

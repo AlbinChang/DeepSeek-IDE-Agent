@@ -12,17 +12,20 @@ describe('workflow worker protocol', () => {
             type: 'worker.init',
             protocolVersion: WORKFLOW_WORKER_PROTOCOL_VERSION,
             workerId: 'w1',
+            sessionId: 'session-a',
         })).toBe(true);
         expect(isMainToWorkerMessage({
             type: 'worker.init',
             protocolVersion: 99,
             workerId: 'w1',
+            sessionId: 'session-a',
         })).toBe(false);
         expect(isMainToWorkerMessage({
             type: 'run.start',
             config: {
                 runId: 'wf-1',
                 root: 'D:/ws',
+                sessionId: 'session-a',
                 workflowName: 'demo',
                 traceId: 't',
                 userId: 'u',
@@ -33,6 +36,19 @@ describe('workflow worker protocol', () => {
             steps: [],
         })).toBe(true);
         expect(isMainToWorkerMessage({ type: 'run.cancel' })).toBe(false);
+        expect(isMainToWorkerMessage({ type: 'run.cancel', runId: 'wf-1', sessionId: 'session-a' })).toBe(true);
+        expect(isMainToWorkerMessage({ type: 'run.cancel', runId: 'wf-1' })).toBe(false);
+        expect(isWorkerToMainMessage({
+            type: 'run.tool.cancel', runId: 'wf-1', requestId: 'tool-1', sessionId: 'session-a',
+        })).toBe(true);
+        expect(isWorkerToMainMessage({
+            type: 'run.tool.cancel', runId: 'wf-1', requestId: 'tool-1',
+        })).toBe(false);
+        expect(isMainToWorkerMessage({
+            type: 'worker.init',
+            protocolVersion: WORKFLOW_WORKER_PROTOCOL_VERSION,
+            workerId: 'w1',
+        })).toBe(false);
     });
 
     it('guards worker result/step messages', () => {

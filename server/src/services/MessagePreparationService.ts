@@ -2,6 +2,9 @@ import { config as globalConfig } from "@/config/index.js";
 import { AIProviderFactory } from "@/services/AIProviderFactory.js";
 import type { ModelProviderConfig } from "@/services/SettingsService.js";
 
+/** 与 imageConversion 的 IMAGE_TOKEN_ESTIMATE_BYTES_PER_SLICE 保持一致；此处避免引入 sharp 依赖。 */
+const IMAGE_TOKEN_ESTIMATE_BYTES_PER_SLICE = 2048;
+
 /**
  * 消息 JSON 字节数缓存。
  * 每轮工具调用后都会重建 activeHistory，历史消息对象引用保持稳定；
@@ -10,13 +13,36 @@ import type { ModelProviderConfig } from "@/services/SettingsService.js";
  */
 const messageByteLengthCache = new WeakMap<object, number>();
 
+function isImageBlock(block: any): boolean {
+    return block?.type === "image_url";
+}
+
+/**
+ * 估算消息体积时，image_url 的 base64 不能按原字符串长度计入预算。
+ * 按每片 2048 字节估算；其余字段仍按真实 JSON 字节计算。
+ */
 function getMessageJsonByteLength(message: any): number {
     if (!message || typeof message !== "object") {
         return Buffer.byteLength(JSON.stringify(message), "utf8");
     }
     const cached = messageByteLengthCache.get(message);
     if (cached !== undefined) return cached;
-    const length = Buffer.byteLength(JSON.stringify(message), "utf8");
+
+    let length: number;
+    if (Array.isArray(message.content) && message.content.some(isImageBlock)) {
+        const imageCount = message.content.filter(isImageBlock).length;
+        const sanitizedContent = message.content.map((block: any) => (
+            isImageBlock(block)
+                ? { ...block, image_url: { ...(block.image_url || {}), url: "" } }
+                : block
+        ));
+        length = Buffer.byteLength(
+            JSON.stringify({ ...message, content: sanitizedContent }),
+            "utf8",
+        ) + imageCount * IMAGE_TOKEN_ESTIMATE_BYTES_PER_SLICE;
+    } else {
+        length = Buffer.byteLength(JSON.stringify(message), "utf8");
+    }
     messageByteLengthCache.set(message, length);
     return length;
 }
@@ -84,10 +110,40 @@ export const CURRENT_INSTRUCTION_SECTION_HEADER = "【最新用户指令】";
  *
  * 返回新数组，不修改入参：调用方仍需用原始历史做持久化。
  */
+type MessageContent = string | any[];
+
+function blockText(content: any[]): string {
+    return content
+        .filter((block) => block?.type === "text" && typeof block.text === "string")
+        .map((block) => block.text)
+        .join("\n");
+}
+
+function foldPreviousReplyIntoBlockContent(
+    userIntent: any[],
+    previousReply: string,
+): any[] {
+    const imageBlocks = userIntent.filter((block) => !(block?.type === "text"));
+    const currentText = blockText(userIntent);
+    return [
+        {
+            type: "text",
+            text: [
+                PREVIOUS_ROUND_REPLY_SECTION_HEADER,
+                previousReply,
+                "",
+                CURRENT_INSTRUCTION_SECTION_HEADER,
+                currentText,
+            ].join("\n"),
+        },
+        ...imageBlocks,
+    ];
+}
+
 export function foldPreviousReplyIntoUserIntent(
     history: any[],
-    userIntent: string,
-): { history: any[]; pinnedUserMessage: string } {
+    userIntent: MessageContent,
+): { history: any[]; pinnedUserMessage: MessageContent } {
     const remaining = Array.isArray(history) ? [...history] : [];
     let previousReply = "";
 
@@ -111,6 +167,13 @@ export function foldPreviousReplyIntoUserIntent(
         return { history: remaining, pinnedUserMessage: userIntent };
     }
 
+    if (Array.isArray(userIntent)) {
+        return {
+            history: remaining,
+            pinnedUserMessage: foldPreviousReplyIntoBlockContent(userIntent, previousReply),
+        };
+    }
+
     return {
         history: remaining,
         pinnedUserMessage: [
@@ -123,9 +186,141 @@ export function foldPreviousReplyIntoUserIntent(
     };
 }
 
+function contentComparable(content: unknown): string {
+    if (typeof content === "string") return content;
+    if (Array.isArray(content)) {
+        // 比较 pinned user 时不能对整段 base64 做 JSON.stringify：
+        // 图片块用长度+尾部指纹即可区分，避免每轮重建上下文都复制几十 MB 字符串。
+        return JSON.stringify(content.map((block: any) => {
+            if (block?.type === "image_url") {
+                const url = String(block?.image_url?.url || "");
+                return { type: "image_url", bytes: url.length, tail: url.slice(-24) };
+            }
+            return block;
+        }));
+    }
+    try {
+        return JSON.stringify(content);
+    } catch {
+        return String(content);
+    }
+}
+
+function isVisionToolUserMessage(message: any): boolean {
+    if (message?.role !== "user" || !Array.isArray(message.content)) return false;
+    if (!message.content.some(isImageBlock)) return false;
+    return message.content.some((block: any) => (
+        block?.type === "text"
+        && typeof block.text === "string"
+        && block.text.includes("view_image")
+    ));
+}
+
+/**
+ * 兼容旧版已落盘的视觉工具历史：同一条 assistant 声明多个工具时，图片 user 消息不能
+ * 插在该组 tool 结果之间。只移动 view_image 生成的图片消息，不改变普通用户消息的时序。
+ * 没有需要修复的顺序时返回原数组，保证正常恢复请求仍然“原样重放”。
+ */
+export function repairVisionToolMessageSequence(messages: any[]): any[] {
+    if (!Array.isArray(messages) || messages.length === 0) return messages;
+    let changed = false;
+    const normalized: any[] = [];
+    for (let index = 0; index < messages.length; index++) {
+        const current = messages[index];
+        normalized.push(current);
+        if (current?.role !== "assistant" || !Array.isArray(current.tool_calls) || current.tool_calls.length === 0) {
+            continue;
+        }
+
+        const remainingToolIds = new Set<string>(
+            current.tool_calls
+                .map((call: any) => call?.id)
+                .filter((id: unknown): id is string => typeof id === "string" && id.length > 0),
+        );
+        const segment: any[] = [];
+        const toolResults: any[] = [];
+        const deferredVisionUsers: any[] = [];
+        let cursor = index + 1;
+        while (cursor < messages.length) {
+            const next = messages[cursor];
+            if (next?.role === "tool" && remainingToolIds.has(next.tool_call_id)) {
+                segment.push(next);
+                toolResults.push(next);
+                remainingToolIds.delete(next.tool_call_id);
+                cursor++;
+                continue;
+            }
+            if (remainingToolIds.size > 0 && isVisionToolUserMessage(next)) {
+                segment.push(next);
+                deferredVisionUsers.push(next);
+                cursor++;
+                continue;
+            }
+            break;
+        }
+        if (segment.length > 0) {
+            // Only reorder when every tool call has a matching result. If a crash left an
+            // incomplete chain, preserve the segment for normalizeReplayToolChains() to repair.
+            if (remainingToolIds.size === 0 && deferredVisionUsers.length > 0) {
+                normalized.push(...toolResults, ...deferredVisionUsers);
+                changed = true;
+            } else {
+                normalized.push(...segment);
+            }
+        }
+        index = cursor - 1;
+    }
+    return changed ? normalized : messages;
+}
+
+/**
+ * Recovery replay is different from normal message rebuilding: it preserves unrelated payload
+ * fields verbatim, but must never send an assistant tool_calls chain with a missing result.
+ * Incomplete chains are collapsed to any textual assistant content; their orphan tool results
+ * are dropped. Valid payloads keep their original array reference and incur no extra copies.
+ */
+export function normalizeReplayToolChains(messages: any[]): any[] {
+    if (!Array.isArray(messages) || messages.length === 0) return messages;
+    const respondedCallIds = new Set<string>(
+        messages
+            .filter((message) => message?.role === "tool" && typeof message.tool_call_id === "string")
+            .map((message) => message.tool_call_id),
+    );
+    const survivingCallIds = new Set<string>();
+    let changed = false;
+    const normalized: any[] = [];
+
+    for (const message of messages) {
+        if (message?.role === "assistant" && Array.isArray(message.tool_calls) && message.tool_calls.length > 0) {
+            const complete = message.tool_calls.every((call: any) => (
+                typeof call?.id === "string" && call.id.length > 0 && respondedCallIds.has(call.id)
+            ));
+            if (!complete) {
+                changed = true;
+                const { tool_calls: _incomplete, ...assistant } = message;
+                const hasContent = typeof assistant.content === "string"
+                    ? assistant.content.length > 0
+                    : Boolean(assistant.content);
+                if (hasContent || assistant.reasoning_content) normalized.push(assistant);
+                continue;
+            }
+            for (const call of message.tool_calls) survivingCallIds.add(call.id);
+        }
+        normalized.push(message);
+    }
+
+    const result = normalized.filter((message) => {
+        if (message?.role !== "tool") return true;
+        if (survivingCallIds.has(message.tool_call_id)) return true;
+        changed = true;
+        return false;
+    });
+    return changed ? result : messages;
+}
+
 export interface MessagePreparationOptions {
     systemPrompt: string;
-    pinnedUserMessage: string;
+    pinnedUserMessage: MessageContent;
     incomingMessages: any[];
     pinnedUserPrefix?: string;
     minMessagesBeforeTrim?: number;
@@ -165,13 +360,19 @@ export class MessagePreparationService {
         } = options;
 
         const result: any[] = [{ role: "system", content: systemPrompt }];
-        const pinnedUserMsg = { role: "user", content: `${pinnedUserPrefix}${pinnedUserMessage}` };
+        const pinnedContent: MessageContent = Array.isArray(pinnedUserMessage)
+            ? (pinnedUserPrefix
+                ? [{ type: "text", text: pinnedUserPrefix }, ...pinnedUserMessage]
+                : pinnedUserMessage)
+            : `${pinnedUserPrefix}${pinnedUserMessage}`;
+        const pinnedUserMsg = { role: "user", content: pinnedContent };
+        const pinnedComparable = contentComparable(pinnedContent);
 
         let msgsToProcess = [...incomingMessages];
 
         // 找到 pinnedUserMsg 在 incomingMessages 中的索引
         const pinnedUserIndex = msgsToProcess.findIndex(
-            (m) => m.role === "user" && m.content === pinnedUserMsg.content
+            (m) => m.role === "user" && contentComparable(m.content) === pinnedComparable
         );
 
         // 历史中没有本轮指令（用户刚开始新一轮对话）：先按原序处理历史，
@@ -229,6 +430,10 @@ export class MessagePreparationService {
             msgsToProcess = msgsToProcess.slice(startIdx);
         }
 
+        // 修复旧版视觉工具历史：assistant(tool_calls) → tool → user(image) → tool
+        // 必须整理为 assistant(tool_calls) → tool → tool → user(image)。
+        msgsToProcess = repairVisionToolMessageSequence(msgsToProcess);
+
         // 单次反向扫描构建 tool_call 响应状态表：tool_call_id → 是否存在后续 tool 消息回复
         const toolCallHasResponse = new Map<string, boolean>();
         for (let i = msgsToProcess.length - 1; i >= 0; i--) {
@@ -261,9 +466,10 @@ export class MessagePreparationService {
                 // 去重：与已加入的 pinned user 完全相同的消息跳过（pinnedUserIndex === 0 的场景）；
                 // 其余 user 消息（如 Qwen 模式下降级而来的中途指令、迭代修复指令）必须保留，
                 // 否则 Qwen 的中途系统提示语义会在 prepareMessages 重建后被丢弃。
-                if (m.content === pinnedUserMsg.content) {
+                if (contentComparable(m.content) === pinnedComparable) {
                     continue;
                 }
+                // user 消息支持 OpenAI block array：必须原样透传，禁止 String() 或模板字符串化。
                 result.push({ role: "user", content: m.content ?? "" });
                 continue;
             }

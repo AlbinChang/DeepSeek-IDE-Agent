@@ -22,14 +22,51 @@ import { LLMResponseLog } from "@/services/LLMResponseLog.js";
 import { OfficeCliService } from "@/services/OfficeCliService.js";
 import { mentionsOfficeTask } from "@/tools/OfficeTools.js";
 import { config as globalConfig } from "@/config/index.js";
+import {
+    buildInitialVisionMessageContent,
+    createVisionTurnState,
+    formatVisionErrorMessage,
+    prepareInitialVisionImages,
+    resolveVisionEnabledForChat,
+    selectVisionToolsMetadata,
+    type VisionAttachmentReference,
+} from "@/services/AgentVisionService.js";
 
 const getTS = () => getBeijingLogTimePrefix();
+
+export interface AgentChatVisionOptions {
+    enabled?: boolean;
+    imageAttachments?: VisionAttachmentReference[];
+}
+
+function textContentOf(messageContent: unknown): string {
+    if (typeof messageContent === "string") return messageContent;
+    if (!Array.isArray(messageContent)) return String(messageContent ?? "");
+    return messageContent
+        .filter((block) => block?.type === "text" && typeof block.text === "string")
+        .map((block) => block.text)
+        .join("\n");
+}
+
+function recoveryTextOf(content: string | any[]): string {
+    const text = textContentOf(content);
+    const imageCount = Array.isArray(content)
+        ? content.filter((block) => block?.type === "image_url").length
+        : 0;
+    return imageCount > 0
+        ? `${text}\n[本轮图片 ${imageCount} 片；恢复请求不重复携带图片内容]`
+        : text;
+}
 
 function extractSessionHistory(record: LLMRequestRecord, pinnedUserMessage?: string): any[] {
     const messages = record.payload.messages.filter((message: any) => message?.role !== "system");
     if (typeof pinnedUserMessage === "string") {
         for (let index = messages.length - 1; index >= 0; index--) {
-            if (messages[index]?.role === "user" && messages[index]?.content === pinnedUserMessage) {
+            if (messages[index]?.role !== "user") continue;
+            const content = messages[index]?.content;
+            if (content === pinnedUserMessage
+                || (Array.isArray(content) && content.some((block: any) => block?.type === "image_url"))
+                || (Array.isArray(content) && textContentOf(content) === pinnedUserMessage)) {
                 messages.splice(index, 1);
                 break;
             }
@@ -91,6 +128,8 @@ export class AgentChatComponent {
         workspaceRoot?: string,
         requestId?: string,
         resumeRequest?: LLMRequestRecord,
+        visionOptions?: AgentChatVisionOptions,
+        sessionScope?: { sessionId: string; sessionDir?: string },
     ) {
         // [DAU STATS] 记录日活：每次用户发起对话均计入活跃用户统计
         TelemetryService.recordActiveUser(userId);
@@ -115,6 +154,10 @@ export class AgentChatComponent {
         const currentTraceId = resumeRequest?.metadata.traceId || traceId;
         const recoveryContext = resumeRequest?.metadata.recoveryContext;
         const effectiveUserInstruct = recoveryContext?.userInstruction ?? userInstruct;
+        // Resume uses the visual mode of the original crashed request; fresh chats use the UI snapshot.
+        const visionEnabled = resolveVisionEnabledForChat(visionOptions, resumeRequest);
+        // 仅视觉模式创建任务级状态；默认模式不触碰图片目录、不加载转换 worker。
+        const visionState = visionEnabled ? createVisionTurnState(sessionScope?.sessionDir) : undefined;
 
         const startTimeStamp = Date.now();
         console.log(`${getTS()} [AgentChat] Chat started for user: ${userId}, traceId: ${traceId}, requestId: ${effectiveRequestId}, model: ${finalModelId}`);
@@ -130,7 +173,7 @@ export class AgentChatComponent {
 
         // 初始化 MCP 工具（扫描 workspace .mcp/ 目录，连接 MCP 服务器，注册桥接工具）
         try {
-            await agentService.registerMcpTools(userId, root);
+            await agentService.registerMcpTools(userId, root, sessionScope);
         } catch (mcpErr) {
             console.warn(`${getTS()} [AgentChat] Failed to register MCP tools:`, mcpErr);
             // MCP 工具初始化失败不影响主流程
@@ -138,7 +181,7 @@ export class AgentChatComponent {
 
         // 初始化 Playwright MCP 浏览器自动化适配器
         try {
-            await agentService.registerBrowserMcpAdapter(userId, root);
+            await agentService.registerBrowserMcpAdapter(userId, root, sessionScope);
         } catch (browserErr) {
             console.warn(`${getTS()} [AgentChat] Failed to register Playwright MCP adapter:`, browserErr);
             // Playwright MCP 初始化失败不影响主流程
@@ -146,7 +189,7 @@ export class AgentChatComponent {
 
         // 初始化 agent-desktop 桌面自动化适配器（无障碍树，无需截图）
         try {
-            await agentService.registerDesktopMcpAdapter(userId, root);
+            await agentService.registerDesktopMcpAdapter(userId, root, sessionScope);
         } catch (desktopErr) {
             console.warn(`${getTS()} [AgentChat] Failed to register agent-desktop MCP adapter:`, desktopErr);
             // 桌面自动化初始化失败不影响主流程
@@ -219,11 +262,47 @@ export class AgentChatComponent {
             const userInstructList = Array.isArray(effectiveUserInstruct)
                 ? effectiveUserInstruct
                 : [{ role: 'user', content: effectiveUserInstruct }];
-            const lastUserMsgRecord = [...userInstructList].reverse().find(m => m.role === "user");
+            const rawLastUserMsgRecord = [...userInstructList].reverse().find(m => m.role === "user");
             
-            if (!lastUserMsgRecord) {
+            if (!rawLastUserMsgRecord) {
                 emit({ type: "error", content: "未检测到有效的用户指令" });
                 return;
+            }
+
+            let instructionText = textContentOf(rawLastUserMsgRecord.content);
+            let requestUserMsgRecord = rawLastUserMsgRecord;
+            let lastUserMsgRecord = rawLastUserMsgRecord;
+
+            // 场景1：视觉开启时，模型请求使用 text + image blocks；会话持久化仍用纯文本占位。
+            if (visionEnabled && !resumeRequest) {
+                emit({ type: "stage", content: "正在处理图片附件..." });
+                const initial = await prepareInitialVisionImages({
+                    text: instructionText,
+                    imageAttachments: visionOptions?.imageAttachments,
+                    workspaceRoot: root,
+                    sessionId: sessionScope?.sessionId,
+                    sessionDir: sessionScope?.sessionDir,
+                    signal: abortSignal,
+                    state: visionState,
+                });
+                instructionText = initial.text;
+                if (initial.batch) {
+                    const { buildHistoryImagePlaceholder } = await import('@/image/VisionImageService.js');
+                    requestUserMsgRecord = {
+                        ...rawLastUserMsgRecord,
+                        content: buildInitialVisionMessageContent(initial.text, initial.batch),
+                    };
+                    lastUserMsgRecord = {
+                        ...rawLastUserMsgRecord,
+                        content: [initial.text, buildHistoryImagePlaceholder(initial.batch)]
+                            .filter(Boolean)
+                            .join("\n\n"),
+                    };
+                    emit({
+                        type: "stage",
+                        content: `已处理 ${initial.batch.items.length} 张图片（${initial.batch.totalSlices} 片）`,
+                    });
+                }
             }
 
             if (!resumeRequest) {
@@ -241,7 +320,7 @@ export class AgentChatComponent {
             // 后台对话计数器：新对话 +1；恢复同一对话沿用原编号（不重复计数）
             const dialogIndex = await MemoryService.recordUserInstruction(
                 root,
-                lastUserMsgRecord.content,
+                instructionText,
                 { resume: Boolean(resumeRequest) },
             );
             await MemoryService.ensureMemoryFiles(root);
@@ -287,7 +366,11 @@ export class AgentChatComponent {
                         [
                             ...optimizedMessages,
                             lastUserMsgRecord,
-                            { role: "assistant", content: mainAgentFinalReply },
+                            // 恢复路径回填的主Agent最终回复同样要带非空 reasoning_content：
+                            // 后续请求携带 tools 时，DeepSeek thinking mode 要求每条 assistant
+                            // 消息都有该字段，缺失或空串会直接 400。恢复记录里没有推理内容，
+                            // 显式写 "continue"。
+                            { role: "assistant", content: mainAgentFinalReply, reasoning_content: "continue" },
                         ],
                         root,
                     );
@@ -297,8 +380,20 @@ export class AgentChatComponent {
                 ({ messages: optimizedMessages } = await HistoryOptimizerService.getInstance().optimizeHistory(historyToOptimize, userId, root));
             }
             
+            // 视觉首轮：持久化的是纯文本占位，而本次请求的 pinned user 是 block array。
+            // 移除刚写入的占位副本，避免请求里出现「占位 user + 图片 user」两份相同指令。
+            if (visionEnabled && !resumeRequest && typeof lastUserMsgRecord.content === "string") {
+                const lastIndex = optimizedMessages.length - 1;
+                if (lastIndex >= 0
+                    && optimizedMessages[lastIndex]?.role === "user"
+                    && optimizedMessages[lastIndex]?.content === lastUserMsgRecord.content) {
+                    optimizedMessages = optimizedMessages.slice(0, -1);
+                }
+            }
+
             const finalLocale = locale || "zh-CN";
-            const firstUserIntent = lastUserMsgRecord.content;
+            const firstUserIntent = requestUserMsgRecord.content;
+            const firstUserInstructionText = instructionText;
 
             // 新一轮对话：上一轮 assistant 最终回复并入本轮 pinned user 指令，不再作为独立
             // assistant 消息回传（避免请求以 assistant 结尾被模型当成本轮待续写的输入）。
@@ -306,7 +401,7 @@ export class AgentChatComponent {
             const requestContext = resumeRequest
                 ? {
                     history: optimizedMessages,
-                    pinnedUserMessage: recoveryContext?.pinnedUserMessage || firstUserIntent,
+                    pinnedUserMessage: recoveryContext?.pinnedUserMessage || recoveryTextOf(firstUserIntent),
                 }
                 : foldPreviousReplyIntoUserIntent(optimizedMessages, firstUserIntent);
 
@@ -318,7 +413,15 @@ export class AgentChatComponent {
             const prepareMessages = async (msgs: any[], options?: PrepareMessagesOptions) => {
                 // 技能自动装配仍以用户原始指令为关键词来源：pinned 消息现在含上一轮最终回复，
                 // 用它做关键词会误命中报告正文里的技能词条。
-                const systemPrompt = await agentService.buildSystemPrompt(userId, finalLocale, 'main-agent.json', root, effectiveRequestId, firstUserIntent);
+                const systemPrompt = await agentService.buildSystemPrompt(
+                    userId,
+                    finalLocale,
+                    'main-agent.json',
+                    root,
+                    effectiveRequestId,
+                    firstUserInstructionText,
+                    { visionEnabled },
+                );
                 return MessagePreparationService.buildMessages({
                     systemPrompt,
                     pinnedUserMessage: currentPinnedUserMessage,
@@ -333,7 +436,10 @@ export class AgentChatComponent {
                 : // 历史按原序保留（上一轮 assistant 回复已并入本轮 user 指令），
                 // buildMessages 会把本轮指令追加到历史之后，保证请求以 user 收尾。
                 await prepareMessages(requestContext.history);
-            const toolsMetadata = agentService.getSharedToolsMetadata();
+            const toolsMetadata = selectVisionToolsMetadata(
+                agentService.getSharedToolsMetadata(),
+                visionEnabled,
+            );
 
             const client = AIProviderFactory.getClient(resolvedProvider);
             const thinkingOptions = AIProviderFactory.buildThinkingOptions(resolvedProvider, effectiveReasoningEffort, 'main-agent', root);
@@ -373,9 +479,10 @@ export class AgentChatComponent {
                     providerConfig: resolvedProvider,
                     modelId: finalModelId,
                     thinkingOptions: AIProviderFactory.buildThinkingOptions(resolvedProvider, effectiveReasoningEffort, 'evaluator-agent', root),
-                    userInstruction: String(lastUserMsgRecord?.content || ""),
+                    userInstruction: firstUserInstructionText,
                     mainAgentFinalReply: mainReply,
                     resumeRequest: initialRequest,
+                    visionState,
                 });
                 totalUsage = accumulateTokenUsage(totalUsage, result.usage);
                 return result;
@@ -397,7 +504,15 @@ export class AgentChatComponent {
                     } catch (todoResetErr) {
                         console.warn(`${getTS()} [AgentChat] Failed to clear stale TODOs before re-iteration for user: ${userId}`, todoResetErr);
                     }
-                    const iterSystemPrompt = await agentService.buildSystemPrompt(userId, finalLocale, 'main-agent.json', root, effectiveRequestId, currentPinnedUserMessage);
+                    const iterSystemPrompt = await agentService.buildSystemPrompt(
+                        userId,
+                        finalLocale,
+                        'main-agent.json',
+                        root,
+                        effectiveRequestId,
+                        typeof currentPinnedUserMessage === 'string' ? currentPinnedUserMessage : firstUserInstructionText,
+                        { visionEnabled },
+                    );
                     const evaluatorReport = evaluationResult.finalReply || "(评估结论为空，请基于已有信息推断修复方案)";
                     const iterationUserContent = [
                         "【迭代修复模式 — 评估Agent 已发现问题，请立即在原文件上逐项修复】",
@@ -416,7 +531,7 @@ export class AgentChatComponent {
                         "- 只有缺少外部素材、账号授权或无法定位目标文件时，才可请求用户介入",
                         "",
                         "【原始需求（仅供参考，不要重新执行）】",
-                        firstUserIntent,
+                        firstUserInstructionText,
                         "",
                         "【评估Agent 的评估报告 — 包含可直接修复清单】",
                         evaluatorReport,
@@ -504,6 +619,8 @@ export class AgentChatComponent {
                     agentService,
                     root,
                     userId,
+                    sessionId: sessionScope?.sessionId,
+                    sessionDir: sessionScope?.sessionDir,
                     currentTraceId,
                     optimizedMessages,
                     lastUserMsgRecord,
@@ -515,11 +632,14 @@ export class AgentChatComponent {
                     provider: resolvedProvider,
                     agentStage: "主Agent",
                     recoveryContext: {
-                        userInstruction: String(lastUserMsgRecord?.content || ""),
-                        pinnedUserMessage: currentPinnedUserMessage,
+                        userInstruction: firstUserInstructionText,
+                        pinnedUserMessage: typeof currentPinnedUserMessage === "string"
+                            ? currentPinnedUserMessage
+                            : recoveryTextOf(currentPinnedUserMessage),
                     },
                     resumeRequest: initialResumeRequest,
                     claimEvidence,
+                    visionState,
                 });
 
                 activeHistory = turnResult.activeHistory;
@@ -527,10 +647,19 @@ export class AgentChatComponent {
                 totalSteps = turnResult.totalSteps;
                 mainAgentFinalReply = turnResult.finalAssistantContent || "";
 
+                // 取消不是“正常完成”：必须走 AbortError，避免推送“目标已达成”
+                // 并把 trace 标记为 completed。
+                if (abortSignal?.aborted) {
+                    clearPromptCache();
+                    const abortError = new Error("Operation aborted");
+                    abortError.name = "AbortError";
+                    throw abortError;
+                }
+
                 // 【长期记忆】记录主 Agent 本轮最终回复，编号 = 「对话编号.回复序号」（如 11.2）。
                 // 一次对话内循环多轮会产生多条回复，供主 Agent / 评估 Agent 后续按需检索。
                 await MemoryService.recordMainAgentReply(root, dialogIndex, mainAgentFinalReply, {
-                    instruction: String(lastUserMsgRecord?.content || ""),
+                    instruction: firstUserInstructionText,
                     steps: totalSteps,
                 }).catch((replyMemoryErr) => {
                     console.warn(`${getTS()} [AgentChat] Failed to persist main-agent reply memory for user ${userId}:`, replyMemoryErr);
@@ -599,7 +728,7 @@ export class AgentChatComponent {
                     emit({ type: "text", content: fallbackReply });
                     // 兜底总结同样是本轮最终回复，需一并落记忆
                     await MemoryService.recordMainAgentReply(root, dialogIndex, fallbackReply, {
-                        instruction: String(lastUserMsgRecord?.content || ""),
+                        instruction: firstUserInstructionText,
                         steps: totalSteps,
                     }).catch((replyMemoryErr) => {
                         console.warn(`${getTS()} [AgentChat] Failed to persist fallback reply memory for user ${userId}:`, replyMemoryErr);
@@ -633,8 +762,9 @@ export class AgentChatComponent {
                         providerConfig: resolvedProvider,
                         modelId: finalModelId,
                         thinkingOptions: AIProviderFactory.buildThinkingOptions(resolvedProvider, effectiveReasoningEffort, 'evaluator-agent', root),
-                        userInstruction: String(lastUserMsgRecord?.content || ""),
+                        userInstruction: firstUserInstructionText,
                         mainAgentFinalReply,
+                        visionState,
                     });
                     totalUsage = accumulateTokenUsage(totalUsage, evaluationResult.usage);
 
@@ -658,7 +788,15 @@ export class AgentChatComponent {
                         //
                         // 新方案：不使用 prepareMessages（避免注入原始用户意图），而是构建专用的修复 user 消息，
                         // 将评估报告的修复要求作为本轮 user 指令，让模型以最高优先级执行修复。
-                        const iterSystemPrompt = await agentService.buildSystemPrompt(userId, finalLocale, 'main-agent.json', root, effectiveRequestId, currentPinnedUserMessage);
+                        const iterSystemPrompt = await agentService.buildSystemPrompt(
+                        userId,
+                        finalLocale,
+                        'main-agent.json',
+                        root,
+                        effectiveRequestId,
+                        typeof currentPinnedUserMessage === 'string' ? currentPinnedUserMessage : firstUserInstructionText,
+                        { visionEnabled },
+                    );
                         const evaluatorReport = evaluationResult.finalReply || "(评估结论为空，请基于已有信息推断修复方案)";
                         const iterationUserContent = [
                             "【迭代修复模式 — 评估Agent 已发现问题，请立即在原文件上逐项修复】",
@@ -677,7 +815,7 @@ export class AgentChatComponent {
                             "- 只有缺少外部素材、账号授权或无法定位目标文件时，才可请求用户介入",
                             "",
                             "【原始需求（仅供参考，不要重新执行）】",
-                            firstUserIntent,
+                            firstUserInstructionText,
                             "",
                             "【评估Agent 的评估报告 — 包含可直接修复清单】",
                             evaluatorReport,
@@ -740,7 +878,7 @@ export class AgentChatComponent {
                 return;
             }
             // 注意：error 事件使用 content 字段（与 SSE 契约一致，前端与 IPC 桥均按 content 渲染）
-            emit({ type: "error", content: err.message || "未知错误" });
+            emit({ type: "error", content: visionEnabled ? formatVisionErrorMessage(err) : (err.message || "未知错误") });
             console.log(`${getTS()} [AgentChat] Error for user ${userId}:`, err);
         } finally {
             journal.clearTraceActive(root, currentTraceId);

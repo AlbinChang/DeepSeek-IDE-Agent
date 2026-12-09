@@ -37,6 +37,62 @@ describe("EvaluationAgentService request gate", () => {
     });
 });
 
+describe("EvaluationAgentService vision context", () => {
+    const metadata = [
+        { type: "function" as const, function: { name: "read_file", description: "", parameters: {} } },
+        { type: "function" as const, function: { name: "view_image", description: "", parameters: {} } },
+    ];
+    const complete = {
+        activeHistory: [],
+        usage: null,
+        totalSteps: 1,
+        finalAssistantContent: COMPLETE_GOAL_REPORT,
+        finalAssistantReasoning: "",
+        finishReason: "stop" as const,
+    };
+
+    it("inherits the main turn's vision state and exposes view_image", async () => {
+        const agentService = mockEvaluationDependencies();
+        vi.spyOn(agentService, "getSharedToolsMetadata").mockReturnValue(metadata);
+        const visionState = {
+            outputDir: "session/images/converted",
+            providedImageKeys: new Set<string>(),
+            batchIdByImageKey: new Map<string, string>(),
+        };
+        const runTurns = vi.spyOn(AgentTurnEngine, "runTurns").mockResolvedValue(complete);
+        const input = { ...buildEvaluationInput(agentService), visionState };
+        const result = await new EvaluationAgentService().runEvaluation(input);
+
+        expect(result.decision).toBe("goal_achieved");
+        expect(runTurns).toHaveBeenCalledTimes(1);
+        const options = runTurns.mock.calls[0][0];
+        expect(options.visionState).toBe(visionState);
+        expect(options.toolsMetadata.map((tool: any) => tool.function.name)).toContain("view_image");
+        expect(agentService.buildSystemPrompt).toHaveBeenCalledWith(
+            "evaluation-report-test",
+            "zh-CN",
+            "evaluator-agent.json",
+            process.cwd(),
+            expect.any(String),
+            "完成文档",
+            { visionEnabled: true },
+        );
+    });
+
+    it("keeps the evaluator in default mode and filters view_image without a vision state", async () => {
+        const agentService = mockEvaluationDependencies();
+        vi.spyOn(agentService, "getSharedToolsMetadata").mockReturnValue(metadata);
+        const runTurns = vi.spyOn(AgentTurnEngine, "runTurns").mockResolvedValue(complete);
+
+        await new EvaluationAgentService().runEvaluation(buildEvaluationInput(agentService));
+
+        expect(runTurns).toHaveBeenCalledTimes(1);
+        const options = runTurns.mock.calls[0][0];
+        expect(options.visionState).toBeUndefined();
+        expect(options.toolsMetadata.map((tool: any) => tool.function.name)).toEqual(["read_file"]);
+    });
+});
+
 describe("EvaluationAgentService.parseIssueCount", () => {
     const service = new EvaluationAgentService() as any;
 
@@ -212,6 +268,26 @@ const COMPLETE_GOAL_REPORT = [
     "执行结论：已经达成目标",
 ].join("\n");
 
+/**
+ * 真实生产日志（会话 ea8cd195-7f07-4402-bd31-9065b1783cb5）中的报告尾部：
+ * 固定字段被模型写成 Markdown 二级标题，曾被误判为「缺字段」而触发续写。
+ */
+const HEADING_FIELDS_ITERATE_REPORT = [
+    "# 评估Agent的评估报告",
+    "",
+    "## 核验结论",
+    "主Agent产出已逐项复核，仍存在需要修复的阻塞问题。",
+    "",
+    "## 可直接修复清单",
+    "- (P1) server/src/services/Foo.ts：第 20 行参数需做空值校验，修复后重跑单测。",
+    "",
+    "## 问题个数：10",
+    "",
+    "## P0+P1问题个数：2",
+    "",
+    "## 执行结论：需要主Agent继续迭代",
+].join("\n");
+
 function mockEvaluationDependencies() {
     const agentService = AgentService.getInstance();
     vi.spyOn(agentService, "buildSystemPrompt").mockResolvedValue("system");
@@ -288,7 +364,86 @@ describe("EvaluationAgentService report integrity", () => {
         expect(integrity.complete).toBe(true);
     });
 
-    it("recovers a complete report written into reasoning_content", () => {
+    it("accepts a complete report whose fixed fields are Markdown headings (production shape)", () => {
+        const integrity = service.inspectReport(HEADING_FIELDS_ITERATE_REPORT);
+
+        expect(integrity.hasIssueCount).toBe(true);
+        expect(integrity.hasP0P1Count).toBe(true);
+        expect(integrity.hasDecision).toBe(true);
+        expect(integrity.requiresRepairList).toBe(true);
+        expect(integrity.hasRepairList).toBe(true);
+        expect(integrity.complete).toBe(true);
+        expect(service.parseIssueCount(HEADING_FIELDS_ITERATE_REPORT)).toBe(10);
+        expect(service.parseP0P1IssueCount(HEADING_FIELDS_ITERATE_REPORT, 10)).toBe(2);
+        expect(service.parseDecision(HEADING_FIELDS_ITERATE_REPORT)).toBe("continue_main_agent");
+    });
+
+    it("drives another repair round without continuation when a heading-style complete report has P0+P1 > 0", async () => {
+        const agentService = mockEvaluationDependencies();
+        const runTurns = vi.spyOn(AgentTurnEngine, "runTurns").mockResolvedValue({
+            activeHistory: [],
+            usage: null,
+            totalSteps: 1,
+            finalAssistantContent: HEADING_FIELDS_ITERATE_REPORT,
+            finalAssistantReasoning: "",
+            finishReason: "stop",
+        });
+
+        const result = await new EvaluationAgentService().runEvaluation(buildEvaluationInput(agentService));
+
+        // 报告已完整：不得触发续写（只应发生一次评估请求）
+        expect(runTurns).toHaveBeenCalledTimes(1);
+        expect(result.decision).toBe("continue_main_agent");
+        expect(result.finalReply).toBe(HEADING_FIELDS_ITERATE_REPORT);
+    });
+
+    it("keeps goal_achieved for a heading-style complete report with P0+P1 = 0", async () => {
+        const agentService = mockEvaluationDependencies();
+        const headingGoalReport = [
+            "# 评估Agent的评估报告",
+            "",
+            "## 核验结论",
+            "主Agent产出与用户目标一致，关键文件均已核验。",
+            "",
+            "## 问题个数：2",
+            "",
+            "## P0+P1问题个数：0",
+            "",
+            "## 执行结论：已经达成目标",
+        ].join("\n");
+        const runTurns = vi.spyOn(AgentTurnEngine, "runTurns").mockResolvedValue({
+            activeHistory: [],
+            usage: null,
+            totalSteps: 1,
+            finalAssistantContent: headingGoalReport,
+            finalAssistantReasoning: "",
+            finishReason: "stop",
+        });
+
+        const result = await new EvaluationAgentService().runEvaluation(buildEvaluationInput(agentService));
+
+        expect(runTurns).toHaveBeenCalledTimes(1);
+        expect(result.decision).toBe("goal_achieved");
+    });
+
+    it("keeps evaluation_failed when a genuinely incomplete report lacks the fixed fields", async () => {
+        const agentService = mockEvaluationDependencies();
+        // 只有标题与正文：没有「问题个数」「执行结论」，属于真实缺字段，必须续写并最终失败
+        vi.spyOn(AgentTurnEngine, "runTurns").mockResolvedValue({
+            activeHistory: [],
+            usage: null,
+            totalSteps: 1,
+            finalAssistantContent: "# 评估Agent的评估报告\n\n## 核验结论\n主Agent产出已完成关键核验。",
+            finalAssistantReasoning: "",
+            finishReason: "length",
+        });
+
+        const result = await new EvaluationAgentService().runEvaluation(buildEvaluationInput(agentService));
+
+        expect(result.decision).toBe("evaluation_failed");
+    });
+
+    it("recovers a complete report written into reasoning_content", () => {
         const resolved = service.resolveReport({
             finalAssistantContent: "# 评估Agent的评估报告\n\n只输出了开头。",
             finalAssistantReasoning: COMPLETE_GOAL_REPORT,
@@ -419,8 +574,80 @@ describe("EvaluationAgentService report integrity", () => {
             expect.objectContaining({ role: "assistant", content: expect.stringContaining("只核验了开头") }),
             expect.objectContaining({ content: expect.stringContaining("评估报告续写") }),
         ]));
+
+        // 续写请求带 tools，DeepSeek thinking mode 要求每条 assistant 都回传
+        // 非空 reasoning_content；缺失字段或空串会直接 400。空推理回填 "continue"。
+        const assistantMessages = (payloads[1].messages as any[]).filter((message) => message?.role === "assistant");
+        expect(assistantMessages.length).toBeGreaterThan(0);
+        for (const assistant of assistantMessages) {
+            expect(assistant.reasoning_content).toBe("continue");
+        }
+        const appendedAssistant = assistantMessages.find(
+            (message) => typeof message.content === "string" && message.content.includes("只核验了开头"),
+        );
+        expect(appendedAssistant?.reasoning_content).toBe("continue");
+
         expect(result.decision).toBe("goal_achieved");
         expect(result.finalReply).toBe(COMPLETE_GOAL_REPORT);
+    });
+
+    it("writes a non-empty continue fallback on every continuation assistant, including empty reasoning", () => {
+        const originalHistory = [
+            { role: "system", content: "system" },
+            { role: "user", content: "任务" },
+            // 崩溃恢复取回的旧 payload 可能缺该字段
+            { role: "assistant", content: "中间轮工具调用", tool_calls: [{ id: "call-1" }] },
+            // 旧 payload 也可能存在空串
+            { role: "assistant", content: "只核验了开头。", reasoning_content: "" },
+        ];
+        const result = {
+            activeHistory: originalHistory,
+            usage: null,
+            totalSteps: 1,
+            finalAssistantContent: "只核验了开头。",
+            finalAssistantReasoning: "",
+            finishReason: "length",
+        };
+
+        const continuation = service.buildContinuationHistory(result, "只核验了开头。后续内容", "请续写", {});
+        const assistants = continuation.filter((message: any) => message?.role === "assistant");
+
+        expect(assistants).toHaveLength(3);
+        // 缺字段、空串和新追加的 assistant 全部回填非空的 "continue"
+        for (const assistant of assistants) {
+            expect(assistant.reasoning_content).toBe("continue");
+        }
+        // 新续写片段确实被追加，而不是复用同内容的旧 assistant
+        expect(assistants[2].content).toBe("只核验了开头。后续内容");
+        // 不修改引擎返回的历史对象本身
+        expect(Object.prototype.hasOwnProperty.call(originalHistory[2], "reasoning_content")).toBe(false);
+        expect(originalHistory[3].reasoning_content).toBe("");
+        // 续写指令追加在末尾
+        expect(continuation[continuation.length - 1].content).toContain("请续写");
+    });
+
+    it("carries non-empty final reasoning into the appended continuation assistant", () => {
+        const result = {
+            activeHistory: [
+                { role: "user", content: "任务" },
+                { role: "assistant", content: "旧的完整报告正文", reasoning_content: "旧推理" },
+            ],
+            usage: null,
+            totalSteps: 1,
+            finalAssistantContent: "被截断的开头",
+            finalAssistantReasoning: "本轮推理",
+            finishReason: "length",
+        };
+
+        const continuation = service.buildContinuationHistory(result, "被截断的开头", "请续写", {});
+        const appended = continuation[continuation.length - 2];
+
+        expect(appended).toMatchObject({
+            role: "assistant",
+            content: "被截断的开头",
+            reasoning_content: "本轮推理",
+        });
+        expect(continuation[1].reasoning_content).toBe("旧推理");
     });
 
     it("returns evaluation_failed instead of driving another repair loop when the report stays incomplete", async () => {

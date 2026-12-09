@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { prepareWorkflowInputs } from '@/workflow/engineUtils.js';
+import { buildCheckpoint, prepareWorkflowInputs } from '@/workflow/engineUtils.js';
 import type { WorkflowDefinition } from '@/workflow/types.js';
 
 const createDefinition = (): WorkflowDefinition => ({
@@ -59,5 +59,22 @@ describe('prepareWorkflowInputs', () => {
             ok: false,
             error: 'Missing required input: name',
         });
+    });
+});
+
+describe('buildCheckpoint', () => {
+    it('marks sanitized context unsafe for every resume path, not only nested replay', () => {
+        const checkpoint = buildCheckpoint(1, { password: 'plain-password' }, [], 4096);
+        expect(checkpoint.resumeError).toContain('无法安全恢复');
+        expect(buildCheckpoint(1, { count: 1 }, [], 4096).resumeError).toBeUndefined();
+    });
+
+    it('treats tolerated failures as completed so resume cannot repeat side effects', () => {
+        const checkpoint = buildCheckpoint(2, {}, [
+            { path: '/do/0/sensitive', name: 'sensitive', status: 'failed', attempts: 1, tolerated: true },
+            { path: '/do/1/done', name: 'done', status: 'succeeded', attempts: 1 },
+            { path: '/do/2/pending', name: 'pending', status: 'pending', attempts: 0 },
+        ], 4096);
+        expect(checkpoint.completedPaths).toEqual(['/do/0/sensitive', '/do/1/done']);
     });
 });

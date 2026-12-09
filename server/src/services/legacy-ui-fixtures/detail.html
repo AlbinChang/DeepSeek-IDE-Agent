@@ -1,0 +1,15 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Legacy Detail</title></head>
+<body>
+  <div id="nested-panel">
+    <button id="nested-action" type="button">Approve line</button>
+    <div id="nested-result">pending</div>
+  </div>
+  <script>
+    document.getElementById('nested-action').addEventListener('click', function () {
+      document.getElementById('nested-result').textContent = 'approved';
+    });
+  </script>
+</body>
+</html>

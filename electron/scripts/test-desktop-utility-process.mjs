@@ -53,6 +53,7 @@ const WORKER_ENTRY = ${JSON.stringify(workerEntry)};
 const CLI_COMMAND = ${JSON.stringify(cliCommand)};
 const CLI_ARGS = ${JSON.stringify(cliArgs)};
 const WS_ROOT = ${JSON.stringify(wsRoot)};
+const SCOPE = { sessionId: 'desktop-utility-e2e-session', sessionDir: WS_ROOT + '/session' };
 
 function out(tag, obj) {
     process.stdout.write('E2E_PROBE ' + tag + ' ' + JSON.stringify(obj) + '\\n');
@@ -67,9 +68,9 @@ const watchdog = setTimeout(() => fail('harness watchdog timeout'), 45000);
 
 app.whenReady().then(async () => {
     const child = utilityProcess.fork(WORKER_ENTRY, [], {
-        serviceName: 'desktop-utility-e2e',
+        serviceName: 'desktop-utility-e2e-' + SCOPE.sessionId,
         stdio: 'pipe',
-        env: { ...process.env },
+        env: { ...process.env, AGENT_SESSION_ID: SCOPE.sessionId, AGENT_SESSION_DIR: SCOPE.sessionDir, DESKTOP_SESSION_ID: SCOPE.sessionId, DESKTOP_SESSION_DIR: SCOPE.sessionDir },
     });
     child.stdout?.on('data', () => {});
     child.stderr?.on('data', () => {});
@@ -108,7 +109,7 @@ app.whenReady().then(async () => {
         const requestId = 'u-' + (++seq);
         return new Promise((resolve, reject) => {
             pending.set(requestId, { resolve, reject });
-            child.postMessage({ type, requestId, ...payload });
+            child.postMessage({ type, requestId, scope: SCOPE, ...payload });
             setTimeout(() => {
                 if (pending.has(requestId)) {
                     pending.delete(requestId);
@@ -214,7 +215,7 @@ async function main() {
     report('utilityProcess 进程隔离', `worker pid=${probes.SPAWNED.pid}, main pid=${probes.SPAWNED.hostPid}`);
 
     assert.ok(probes.READY, '未收到 worker.ready（parentPort 通道异常）');
-    assert.equal(probes.READY.protocolVersion, 1, 'protocol version must be 1');
+    assert.equal(probes.READY.protocolVersion, 2, 'protocol version must be 2');
     report('parentPort 通道握手', `protocolVersion=${probes.READY.protocolVersion}`);
 
     assert.ok(probes.CONNECT, '未完成 mcp.connect');

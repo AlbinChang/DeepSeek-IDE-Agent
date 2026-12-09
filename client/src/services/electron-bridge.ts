@@ -34,6 +34,7 @@ async function callIpc(method: string, args: any[]): Promise<any> {
     return fn(...args);
 }
 
+import type { FileTreeComputeRequest, FileTreeComputeResult } from '../../../server/src/filetree/fileTreeWorkerProtocol';
 import type {
     GitCommitMessageResult,
     GitDiffResult,
@@ -71,6 +72,28 @@ export interface AgentSessionInfo {
     createdAt: number;
     updatedAt: number;
     status?: 'idle' | 'running' | 'error';
+}
+
+/** 视觉理解模式：主进程暂存（staging）后的图片附件元数据，字节本身不回传渲染进程。 */
+export interface VisionAttachment {
+    attachmentId: string;
+    name: string;
+    size: number;
+    /** 仅渲染进程使用的字节指纹，用于跨 paste 事件去重，不进入后端协议。 */
+    contentHash?: string;
+    /** 本地 Blob URL，仅用于悬浮预览；发送和持久化时剔除。 */
+    previewUrl?: string;
+}
+
+export interface StageAgentImagesParams {
+    sessionId: string;
+    images: { name: string; data: Uint8Array }[];
+}
+
+export interface StageAgentImagesResult {
+    success: boolean;
+    attachments?: VisionAttachment[];
+    error?: string;
 }
 
 export interface AgentSSEPayload {
@@ -322,6 +345,10 @@ export const electronBridge = {
             provider?: string;
             model?: string;
             recoveryRequestIndex?: number;
+            /** 视觉理解模式开关；默认模式不传，保持既有请求体不变。 */
+            visionEnabled?: boolean;
+            /** 已暂存图片的引用列表（只传 id，不传字节/base64）。 */
+            imageAttachments?: { attachmentId: string }[];
         },
         onEvent: (event: AgentSSEPayload) => void,
         abortSignal?: AbortSignal
@@ -432,6 +459,11 @@ export const electronBridge = {
         });
     },
 
+    /** 视觉理解模式：把粘贴图片字节交给主进程暂存到 session 目录，返回附件引用。 */
+    async stageAgentImages(params: StageAgentImagesParams): Promise<StageAgentImagesResult> {
+        return callIpc('stageAgentImages', [params]);
+    },
+
     async listAgentEventStreams(params: { sessionId: string }): Promise<AgentEventStreamListResult> {
         return callIpc('listAgentEventStreams', [params]);
     },
@@ -498,6 +530,9 @@ export const electronBridge = {
     },
     async listFiles(params: { dirPath: string; depth?: number; root?: string; knownVersion?: string }) {
         return callIpc('listFiles', [params]);
+    },
+    async computeFileTree(params: FileTreeComputeRequest): Promise<{ success: boolean; result?: FileTreeComputeResult; error?: string }> {
+        return callIpc('computeFileTree', [params]);
     },
     /** 轻量存在性检查（Markdown 链接候选路径解析等场景） */
     async fileExists(params: { filePath: string; root?: string }): Promise<{ success: boolean; exists?: boolean; error?: string }> {
@@ -598,6 +633,9 @@ export const electronBridge = {
     },
     async gitDiff(params: { root?: string; path?: string; file?: string; scope?: GitDiffScope; commitHash?: string; revision?: string }): Promise<GitDiffResult> {
         return callGit('gitDiff', params);
+    },
+    async gitDiffCompute(params: { workspaceRoot: string; sessionId?: string; operation: any }): Promise<any> {
+        return callGit('gitDiffCompute', params);
     },
     async gitFileHistory(params: { root?: string; filePath: string }) {
         return callGit('gitFileHistory', params);

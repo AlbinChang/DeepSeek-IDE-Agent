@@ -22,10 +22,12 @@ import {
     type WorkflowStepExecutor,
 } from '@/workflow/WorkflowStepExecutor.js';
 import type { WorkflowRunInfo, WorkflowWorkerStats } from '@/workflow/types.js';
+import type { WorkflowToolExecutor } from '@/workflow/workerProtocol.js';
 
 export interface InProcessWorkflowEngineOptions extends WorkflowEngineLimits {
     agentService?: AgentService;
     executor?: WorkflowStepExecutor;
+    executeTool?: WorkflowToolExecutor;
     agentConcurrencyPerProvider?: number;
     agentRequestsPerMinute?: number;
     agentRequestBurst?: number;
@@ -56,6 +58,7 @@ export class InProcessWorkflowEngine extends AbstractWorkflowEngine<InProcessAct
         );
         this.executor = options.executor || new DefaultWorkflowStepExecutor({
             agentService: options.agentService,
+            executeTool: options.executeTool,
             acquirePermit: (kind, provider, model, signal) => this.limiter.acquire(
                 `${(provider || 'default').toLowerCase()}:${model || 'default'}`,
                 signal,
@@ -128,6 +131,7 @@ export class InProcessWorkflowEngine extends AbstractWorkflowEngine<InProcessAct
             runId: snapshot.runId,
             userId: snapshot.userId,
             root: snapshot.root,
+            sessionId: snapshot.sessionId || `background:${snapshot.userId}:${snapshot.root}`,
             workflowName: snapshot.workflow.name,
             concurrencyKey: item.concurrencyKey,
             session,
@@ -158,6 +162,7 @@ export class InProcessWorkflowEngine extends AbstractWorkflowEngine<InProcessAct
                 traceId: `wf-${snapshot.runId}`,
                 userId: snapshot.userId,
                 root: snapshot.root,
+                sessionId: active.sessionId,
                 provider: item.request.provider,
                 model: item.request.model,
                 reasoningEffort: item.request.reasoningEffort,

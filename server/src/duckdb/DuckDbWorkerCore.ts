@@ -242,6 +242,7 @@ const ID_LIST_PREDICATE = `IN (SELECT json_extract_string(value, '$') FROM json_
 export interface DuckDbOpenOptions {
     dbPath: string;
     workspaceRoot: string;
+    agentSessionDir?: string;
     tempDir: string;
     memoryLimitMb?: number;
     threads?: number;
@@ -347,7 +348,7 @@ export class DuckDbWorkerCore {
     }
 
     public async open(options: DuckDbOpenOptions): Promise<Record<string, unknown>> {
-        const dbPath = this.assertDbPath(options.dbPath, options.workspaceRoot);
+        const dbPath = this.assertDbPath(options.dbPath, options.workspaceRoot, options.agentSessionDir);
         const tempDir = path.resolve(options.tempDir);
         await fs.mkdir(path.dirname(dbPath), { recursive: true });
         await fs.mkdir(tempDir, { recursive: true });
@@ -432,21 +433,23 @@ export class DuckDbWorkerCore {
 
     // ─── 生命周期与元信息 ──────────────────────────────────
 
-    private assertDbPath(dbPath: string, workspaceRoot: string): string {
+    private assertDbPath(dbPath: string, workspaceRoot: string, agentSessionDir?: string): string {
         const abs = path.resolve(String(dbPath || ''));
         const root = path.resolve(String(workspaceRoot || ''));
+        const sessionDir = agentSessionDir ? path.resolve(agentSessionDir) : '';
         const top = path.dirname(abs);
         const inside = abs === root || abs.startsWith(`${root}${path.sep}`);
-        if (!inside) {
+        const insideSession = Boolean(sessionDir) && (abs === sessionDir || abs.startsWith(`${sessionDir}${path.sep}`));
+        if (!inside && !insideSession) {
             throw new DuckDbToolError(
                 DUCKDB_ERROR_CODES.pathRejected,
-                '数据库文件必须位于当前工作区内。',
+                '数据库文件必须位于当前工作区或当前 Agent sessionDir 内。',
             );
         }
         if (path.basename(top) !== '.duckdb') {
             throw new DuckDbToolError(
                 DUCKDB_ERROR_CODES.pathRejected,
-                '数据库文件必须放在工作区 .duckdb 目录下。',
+                '数据库文件必须放在 .duckdb 目录下。',
             );
         }
         if (!/\.duckdb$/i.test(abs)) {

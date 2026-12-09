@@ -1,0 +1,46 @@
+.likec4-preview-shell {
+  height: 100vh;
+  display: flex;
+  flex-direction: column;
+  background: #0b1020;
+  color: #e5e7eb;
+}
+.likec4-preview-toolbar {
+  height: 44px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 0 12px;
+  border-bottom: 1px solid rgb(255 255 255 / 12%);
+  background: #0b1020;
+}
+.likec4-preview-title { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.likec4-preview-title strong { color: #a5b4fc; }
+.likec4-preview-title span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; color: #94a3b8; }
+.likec4-preview-actions { display: flex; align-items: center; gap: 8px; }
+.likec4-preview-actions select, .likec4-preview-actions button {
+  height: 28px;
+  border: 1px solid rgb(255 255 255 / 16%);
+  border-radius: 6px;
+  background: #111827;
+  color: #e5e7eb;
+  padding: 0 8px;
+}
+.likec4-preview-actions select { max-width: 280px; }
+.likec4-preview-actions button { cursor: pointer; }
+.likec4-preview-actions button:disabled { opacity: .5; cursor: default; }
+.likec4-preview-errors {
+  max-height: 120px;
+  overflow: auto;
+  padding: 8px 12px;
+  background: #3f1d24;
+  color: #fecaca;
+  font: 12px/1.5 ui-monospace, SFMono-Regular, Consolas, monospace;
+}
+.likec4-preview-errors strong { display: block; margin-bottom: 4px; }
+.likec4-preview-canvas { flex: 1; min-height: 0; position: relative; }
+.likec4-preview-canvas > div { width: 100%; height: 100%; }
+.likec4-preview-empty { height: 100%; display: grid; place-content: center; text-align: center; padding: 32px; color: #94a3b8; }
+.likec4-preview-empty h2 { color: #e5e7eb; font-size: 18px; margin-bottom: 8px; }
+.likec4-preview-empty code { color: #c4b5fd; }

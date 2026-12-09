@@ -81,6 +81,23 @@ describe('WorkflowRunStore', () => {
         expect((await store.readEvents(runId, 2)).map((event) => event.seq)).toEqual([2, 3]);
     });
 
+    it('reads only the tail of a large event log', async () => {
+        const runId = store.newRunId();
+        await store.create(createRun(runId));
+        const total = 5000;
+        const raw = Array.from({ length: total }, (_, index) =>
+            JSON.stringify({ runId, seq: index + 1, type: 'step.log', timestamp: index + 1 })
+        ).join('\n') + '\n';
+        await fs.writeFile(path.join(store.getRunDirectory(runId), 'events.jsonl'), raw, 'utf8');
+        const fullRead = vi.spyOn(fs, 'readFile');
+
+        const events = await store.readEvents(runId, 3);
+
+        expect(events.map((event) => event.seq)).toEqual([total - 2, total - 1, total]);
+        expect(fullRead).not.toHaveBeenCalled();
+        fullRead.mockRestore();
+    });
+
     it('lists and filters runs by user and root', async () => {
         const first = store.newRunId();
         const second = store.newRunId();

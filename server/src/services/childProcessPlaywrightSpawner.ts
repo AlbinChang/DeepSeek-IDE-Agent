@@ -11,36 +11,43 @@ import type {
     MainToWorkerMessage,
     PlaywrightWorkerHandle,
     PlaywrightWorkerSpawner,
+    PlaywrightWorkerSpawnRequest,
     WorkerToMainMessage,
 } from '@/services/playwrightWorkerProtocol.js';
-import { isWorkerToMainMessage } from '@/services/playwrightWorkerProtocol.js';
+import {
+    buildPlaywrightWorkerEnv,
+    isWorkerToMainMessage,
+    playwrightWorkerServiceName,
+} from '@/services/playwrightWorkerProtocol.js';
 
-export interface ChildProcessPlaywrightSpawnerOptions {    /** playwrightMcpWorker.cjs 的绝对路径 */
+export interface ChildProcessPlaywrightSpawnerOptions {
+    /** playwrightMcpWorker.cjs 的绝对路径 */
     entry: string;
     env?: NodeJS.ProcessEnv;
+    serviceNamePrefix?: string;
 }
 
 export class ChildProcessPlaywrightSpawner implements PlaywrightWorkerSpawner {
     private readonly entry: string;
-    private readonly env: Record<string, string>;
+    private readonly serviceNamePrefix: string;
+    private readonly env: NodeJS.ProcessEnv;
 
     constructor(options: ChildProcessPlaywrightSpawnerOptions) {
         this.entry = options.entry;
-        this.env = Object.fromEntries(
-            Object.entries(options.env || process.env)
-                .filter(([, value]) => typeof value === 'string'),
-        ) as Record<string, string>;
+        this.serviceNamePrefix = options.serviceNamePrefix || 'playwright-mcp-worker';
+        this.env = options.env || process.env;
     }
 
-    public spawn(): PlaywrightWorkerHandle {
+    public spawn(request: PlaywrightWorkerSpawnRequest): PlaywrightWorkerHandle {
+        const serviceName = playwrightWorkerServiceName(this.serviceNamePrefix, request.sessionId);
         const child = fork(this.entry, [], {
             // stdout/stderr 必须被消费：Worker 里 Chrome 的日志量很大，
             // 若用 'pipe' 却不读取，管道缓冲区（~64KB）写满后子进程会被
             // 阻塞在写系统调用上，表现为「工具调用永久无响应」。
             stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
-            env: this.env,
+            env: buildPlaywrightWorkerEnv(request, this.env),
         });
-        return new ChildProcessPlaywrightHandle(child);
+        return new ChildProcessPlaywrightHandle(child, serviceName, request.sessionId, request.sessionDir);
     }
 }
 
@@ -53,11 +60,38 @@ class ChildProcessPlaywrightHandle implements PlaywrightWorkerHandle {
     private readonly stderrTail: string[] = [];
     private exitCode: number | null | undefined;
 
-    constructor(private readonly child: ChildProcess) {
+    constructor(
+        private readonly child: ChildProcess,
+        private readonly serviceName: string,
+        private readonly sessionId: string,
+        private readonly sessionDir?: string,
+    ) {
         this.pid = child.pid ?? undefined;
         drainToRingBuffer(child.stdout, this.stderrTail);
         drainToRingBuffer(child.stderr, this.stderrTail);
-        child.on('message', (message: unknown) => {
+        child.on('message', (rawMessage: unknown) => {
+            // 旧 worker 的 ready 尚未带 sessionId；child_process 传输层按本 handle 的
+            // 固定 spawn scope 补全。若新 worker 已上报，则绝不接受异 session ready。
+            let message = rawMessage;
+            if (rawMessage && typeof rawMessage === 'object'
+                && (rawMessage as Record<string, unknown>).type === 'worker.ready') {
+                const ready = rawMessage as Record<string, unknown>;
+                if (ready.sessionId !== undefined && ready.sessionId !== this.sessionId) {
+                    console.error(`[PlaywrightWorker] ready session 不匹配（期望 ${this.sessionId}，实际 ${String(ready.sessionId)}），终止 Worker`);
+                    this.kill();
+                    return;
+                }
+                if (ready.sessionDir !== undefined && ready.sessionDir !== this.sessionDir) {
+                    console.error(`[PlaywrightWorker] ready sessionDir 不匹配（${this.serviceName}），终止 Worker`);
+                    this.kill();
+                    return;
+                }
+                message = {
+                    ...ready,
+                    sessionId: this.sessionId,
+                    ...(this.sessionDir ? { sessionDir: this.sessionDir } : {}),
+                };
+            }
             if (!isWorkerToMainMessage(message)) return;
             if (this.messageListeners.size === 0) {
                 this.pending.push(message);
@@ -75,7 +109,7 @@ class ChildProcessPlaywrightHandle implements PlaywrightWorkerHandle {
             this.exitCode = code;
             if (code !== 0 && code !== null && this.stderrTail.length > 0) {
                 console.warn(
-                    `[PlaywrightWorker] Worker exited with code ${code}. Recent output:\n`
+                    `[PlaywrightWorker] ${this.serviceName} exited with code ${code}. Recent output:\n`
                     + this.stderrTail.join('\n'),
                 );
             }

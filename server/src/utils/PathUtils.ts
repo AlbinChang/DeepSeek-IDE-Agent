@@ -169,9 +169,12 @@ export class PathUtils {
         }
 
         // 必须以工作区根目录开头，且必须是真正的子目录或文件 (Section 31.0 Strict Abs Path)
-        // 增加结尾斜杠判断，防止 mall-admin 匹配到 mall
+        // 增加结尾斜杠判断，防止 mall-admin 匹配到 mall；Windows 路径比较必须忽略大小写。
         const rootPrefix = normalizedRoot.endsWith('/') ? normalizedRoot : `${normalizedRoot}/`;
-        const isChild = normalizedAbsolute === normalizedRoot || normalizedAbsolute.startsWith(rootPrefix);
+        const compareAbsolute = process.platform === 'win32' ? normalizedAbsolute.toLowerCase() : normalizedAbsolute;
+        const compareRoot = process.platform === 'win32' ? normalizedRoot.toLowerCase() : normalizedRoot;
+        const comparePrefix = process.platform === 'win32' ? rootPrefix.toLowerCase() : rootPrefix;
+        const isChild = compareAbsolute === compareRoot || compareAbsolute.startsWith(comparePrefix);
         
         if (!isChild) {
             throw new Error(`[SECURITY_VIOLATION] Path escapes workspace boundary. \nTarget: ${normalizedAbsolute}\nWorkspace: ${normalizedRoot}`);
@@ -191,7 +194,35 @@ export class PathUtils {
      * 写操作路径解析：严格限制在工作区内。
      */
     static resolveWritePath(unsafePath: string, workspaceRoot: string): string {
-        return this.resolvePath(unsafePath, workspaceRoot, 'write');
+        const resolved = this.resolvePath(unsafePath, workspaceRoot, 'write');
+        // 字符串前缀只能证明“看起来在工作区内”。必须解析真实路径，
+        // 防止工作区内的 symlink/junction 把写入重定向到工作区外。
+        try {
+            const realpath = (target: string) =>
+                fs.realpathSync.native ? fs.realpathSync.native(target) : fs.realpathSync(target);
+            const realRoot = this.normalizePath(realpath(workspaceRoot));
+            let existing = resolved;
+            const missingSegments: string[] = [];
+            while (!fs.existsSync(existing)) {
+                const parent = path.dirname(existing);
+                if (parent === existing) break;
+                missingSegments.unshift(path.basename(existing));
+                existing = parent;
+            }
+            const realExisting = fs.existsSync(existing) ? realpath(existing) : existing;
+            const realTarget = this.normalizePath(path.join(realExisting, ...missingSegments));
+            const rootPrefix = realRoot.endsWith('/') ? realRoot : `${realRoot}/`;
+            const absolute = process.platform === 'win32' ? realTarget.toLowerCase() : realTarget;
+            const root = process.platform === 'win32' ? realRoot.toLowerCase() : realRoot;
+            const prefix = process.platform === 'win32' ? rootPrefix.toLowerCase() : rootPrefix;
+            if (absolute !== root && !absolute.startsWith(prefix)) {
+                throw new Error(`[SECURITY_VIOLATION] Path resolves outside workspace boundary. \nTarget: ${realTarget}\nWorkspace: ${realRoot}`);
+            }
+        } catch (error: any) {
+            if (String(error?.message || '').includes('[SECURITY_VIOLATION]')) throw error;
+            // 路径暂时不存在或平台不支持 realpath 时，保留上面的字符串校验结果。
+        }
+        return resolved;
     }
 
     /**

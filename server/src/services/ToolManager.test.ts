@@ -245,22 +245,28 @@ describe('ToolManager legacy tool-name aliases', () => {
 describe('ToolManager DuckDB keep-alive', () => {
     it('pins the DuckDB worker while a tool call is running', async () => {
         const workspaceRoot = path.join(os.tmpdir(), 'kg-keepalive-tool-test');
+        const sessionDir = path.join(os.tmpdir(), 'kg-keepalive-session');
+        const scope = { sessionId: 'keepalive-session', sessionDir };
         const manager = new ToolManager();
         let seenDuringCall = -1;
         manager.registerTool({
-            name: 'long_task',
+            name: 'kg_query',
             description: 'test long task',
             parameters: { type: 'object', properties: {} },
             execute: async () => {
                 seenDuringCall = DuckDbProcessClient.getInstance()
-                    .describeIdlePolicy(workspaceRoot).keepAlive;
+                    .describeIdlePolicy(scope, workspaceRoot).keepAlive;
                 return { status: 'success' };
             },
         });
 
-        await manager.executeTool('user', 'long_task', {}, 'trace', { workspaceRoot });
+        await manager.executeTool('user', 'kg_query', {}, 'trace', {
+            workspaceRoot,
+            sessionId: scope.sessionId,
+            sessionDir,
+        });
 
         expect(seenDuringCall).toBe(1);
-        expect(DuckDbProcessClient.getInstance().describeIdlePolicy(workspaceRoot).keepAlive).toBe(0);
+        expect(DuckDbProcessClient.getInstance().describeIdlePolicy(scope, workspaceRoot).keepAlive).toBe(0);
     });
 });

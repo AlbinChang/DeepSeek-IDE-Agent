@@ -62,7 +62,7 @@ interface EditorTabState {
 
 interface CommitReviewState {
   diff: GitDiffResult;
-  selection?: unknown;
+  selection?: { path?: string; scope: GitDiffScope; commitHash?: string };
 }
 
 function App() {
@@ -423,6 +423,9 @@ function App() {
                   throw new Error('工作区切换未返回有效结果');
                 }
                 setWorkspaceSwitchModal('hidden');
+                // 缓存键是工作区相对路径；不清空会让新工作区同路径文件误用旧内容。
+                const { clearEditorWorkspaceCaches } = await import('@/components/FileEditor');
+                clearEditorWorkspaceCaches();
                 setWorkspaceRoot(result.workspaceRoot);
                 // 切换工作空间时清空所有打开的文件 Tab
                 setOpenFiles([]);
@@ -626,6 +629,13 @@ function App() {
                       isLoading={false}
                       error={null}
                       onClose={() => setCommitReview(null)}
+                      onSelectFile={(path) => {
+                        const commitHash = commitReview.selection?.commitHash;
+                        if (!commitHash) return;
+                        window.dispatchEvent(new CustomEvent('ui:file:select', {
+                          detail: { path, mode: 'diff', diffScope: 'commit', commitHash },
+                        }));
+                      }}
                       central
                     />
                   </Suspense>

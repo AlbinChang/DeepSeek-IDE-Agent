@@ -31,6 +31,7 @@ import type {
     PlaywrightNativeResourceDescriptor,
     PlaywrightNativeToolDescriptor,
     PlaywrightWorkerSpawner,
+    PlaywrightWorkerSpawnRequest,
 } from '@/services/playwrightWorkerProtocol.js';
 
 const getTS = () => getBeijingLogTimePrefix();
@@ -47,6 +48,17 @@ export type PlaywrightNativeResource = PlaywrightNativeResourceDescriptor;
 
 /** Playwright MCP 原生提示模板 */
 export type PlaywrightNativePrompt = PlaywrightNativePromptDescriptor;
+
+/** Agent 会话必须显式提供；standalone 只能由测试/独立入口明确声明。 */
+export type BrowserSessionScope =
+    | { sessionId: string; sessionDir?: string; standalone?: false }
+    | { standalone: true; sessionId?: string; sessionDir?: string };
+
+interface ResolvedBrowserSessionScope {
+    sessionId: string;
+    sessionDir?: string;
+    scopeKind: 'session' | 'standalone';
+}
 
 /** 适配器连接状态 */
 interface AdapterState {
@@ -97,6 +109,14 @@ const NAVIGATION_TOOL_NAMES = new Set([
     'browser_wait_for',
 ]);
 
+/** 这些工具可能等待导航、上传或执行调用方提供的异步代码，不能固定按 30s 动作预算处理。 */
+const NAVIGATION_CAPABLE_TOOL_NAMES = new Set([
+    'browser_evaluate',
+    'browser_run_code_unsafe',
+    'browser_file_upload',
+    'browser_pdf_save',
+]);
+
 /**
  * 计算单个工具调用的宿主超时。
  * 必须给 MCP CLI 自身的预算留出余量，否则会在 CLI 还正常工作时就把它杀掉。
@@ -104,13 +124,19 @@ const NAVIGATION_TOOL_NAMES = new Set([
 export function resolvePlaywrightToolTimeout(
     nativeToolName: string,
     env: NodeJS.ProcessEnv = process.env,
+    args: Record<string, unknown> = {},
 ): number {
     const readPositive = (value: string | undefined, fallback: number): number => {
         const parsed = Number(value);
         return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
     };
 
-    if (NAVIGATION_TOOL_NAMES.has(nativeToolName)) {
+    const opensNavigableTab = nativeToolName === 'browser_tabs'
+        && (args.action === 'new' || args.action === 'create')
+        && typeof args.url === 'string' && args.url.trim().length > 0;
+    if (NAVIGATION_TOOL_NAMES.has(nativeToolName)
+        || NAVIGATION_CAPABLE_TOOL_NAMES.has(nativeToolName)
+        || opensNavigableTab) {
         const navigationBudget = readPositive(env.BROWSER_MCP_TIMEOUT_NAVIGATION, 120_000);
         return Math.max(DEFAULT_TOOL_TIMEOUT, navigationBudget + 30_000);
     }
@@ -149,8 +175,10 @@ export class BrowserMcpAdapter {
     /** Worker bundle 路径；为空时按约定目录探测 */
     private static workerEntry: string | null = null;
 
-    /** userId\u0000workspaceRoot → AdapterState */
+    /** scopeKind\u0000sessionId\u0000userId\u0000workspaceRoot → AdapterState */
     private connections = new Map<string, AdapterState>();
+    /** key → 连续连接失败状态；不随 AdapterState 重建而清零。 */
+    private connectionFailures = new Map<string, { count: number; retryAfter: number; lastError: string }>();
 
     private constructor() {}
 
@@ -203,9 +231,58 @@ export class BrowserMcpAdapter {
         return BrowserMcpAdapter.workerSpawner;
     }
 
-    /** 构建隔离 key */
-    private static sessionKey(userId: string, workspaceRoot: string): string {
-        return `${userId}\u0000${workspaceRoot}`;
+    /** 显式会话优先；Agent worker 可从注入环境恢复。其余场景必须显式 standalone。 */
+    private static resolveScope(
+        options: BrowserSessionScope | string,
+        sessionDir?: string,
+    ): ResolvedBrowserSessionScope {
+        const clean = (value: string | undefined): string | undefined => value?.trim() || undefined;
+        const explicitSessionId = clean(typeof options === 'string' ? options : options?.sessionId);
+        const explicitSessionDir = clean(sessionDir) || clean(typeof options === 'string' ? undefined : options?.sessionDir);
+        if (explicitSessionId) {
+            return {
+                sessionId: explicitSessionId,
+                sessionDir: explicitSessionDir,
+                scopeKind: 'session',
+            };
+        }
+
+        const environmentSessionId = clean(process.env.AGENT_SESSION_ID);
+        if (environmentSessionId) {
+            return {
+                sessionId: environmentSessionId,
+                sessionDir: explicitSessionDir || clean(process.env.AGENT_SESSION_DIR),
+                scopeKind: 'session',
+            };
+        }
+
+        if (typeof options === 'object' && options?.standalone === true) {
+            return {
+                sessionId: 'standalone',
+                sessionDir: explicitSessionDir,
+                scopeKind: 'standalone',
+            };
+        }
+        throw new Error('Playwright Agent 调用缺少 session scope；仅测试/独立入口可显式传 { standalone: true }。');
+    }
+
+    /** session + user + workspace 三元隔离；standalone 与同名显式会话也不会合并。 */
+    private static sessionKey(scope: ResolvedBrowserSessionScope, userId: string, workspaceRoot: string): string {
+        return `${scope.scopeKind}\u0000${scope.sessionId}\u0000${userId}\u0000${workspaceRoot}`;
+    }
+
+    private static workerScope(
+        scope: ResolvedBrowserSessionScope,
+        userId: string,
+        workspaceRoot: string,
+    ): PlaywrightWorkerSpawnRequest {
+        return {
+            sessionId: scope.sessionId,
+            scopeKind: scope.scopeKind,
+            sessionDir: scope.sessionDir,
+            userId,
+            workspaceRoot,
+        };
     }
 
     // ============================================================
@@ -216,8 +293,17 @@ export class BrowserMcpAdapter {
      * 为指定用户+workspace 连接 Playwright MCP 服务器
      * 应在 workspace 初始化时调用（与 McpService.connectAll 同级）
      */
-    async connect(userId: string, workspaceRoot: string): Promise<void> {
-        const key = BrowserMcpAdapter.sessionKey(userId, workspaceRoot);
+    async connect(userId: string, workspaceRoot: string, options: BrowserSessionScope | string, sessionDir?: string): Promise<void> {
+        const scope = BrowserMcpAdapter.resolveScope(options, sessionDir);
+        const key = BrowserMcpAdapter.sessionKey(scope, userId, workspaceRoot);
+        const failure = this.connectionFailures.get(key);
+        if (failure && failure.count >= CIRCUIT_BREAKER_THRESHOLD && failure.retryAfter > Date.now()) {
+            console.warn(
+                `${getTS()} [BrowserMcpAdapter] Circuit open; skip reconnect for ${Math.ceil((failure.retryAfter - Date.now()) / 1000)}s`
+                + ` (${failure.lastError})`,
+            );
+            return;
+        }
 
         // 已有连接则跳过
         if (this.connections.has(key)) {
@@ -227,7 +313,7 @@ export class BrowserMcpAdapter {
                 return;
             }
             // 连接断开则清理重建
-            await this.disconnect(userId, workspaceRoot);
+            await this.disconnect(userId, workspaceRoot, scope);
         }
 
         const startedAt = Date.now();
@@ -245,6 +331,7 @@ export class BrowserMcpAdapter {
         const state: AdapterState = {
             worker: new PlaywrightWorkerClient({
                 spawner,
+                scope: BrowserMcpAdapter.workerScope(scope, userId, workspaceRoot),
                 onStateChange: (connected, reason) => {
                     const current = this.connections.get(key);
                     if (!current || current !== state) return;
@@ -269,7 +356,7 @@ export class BrowserMcpAdapter {
         };
 
         try {
-            const launchConfig = await this.buildLaunchConfig(workspaceRoot);
+            const launchConfig = await this.buildLaunchConfig(workspaceRoot, scope);
             const result = await state.worker.connect(launchConfig, true);
 
             state.connected = true;
@@ -279,6 +366,7 @@ export class BrowserMcpAdapter {
             state.lastConnectedAt = startedAt;
             state.errorCount = 0;
             state.lastError = undefined;
+            this.connectionFailures.delete(key);
 
             this.connections.set(key, state);
 
@@ -289,9 +377,13 @@ export class BrowserMcpAdapter {
                 + `${result.prompts.length} prompts, ${duration}ms, worker pid=${result.pid ?? 'n/a'})`,
             );
         } catch (err: any) {
+            const previous = this.connectionFailures.get(key)?.count || 0;
+            const count = previous + 1;
+            const retryAfter = count >= CIRCUIT_BREAKER_THRESHOLD ? Date.now() + 60_000 : 0;
             state.connected = false;
-            state.errorCount = 1;
+            state.errorCount = count;
             state.lastError = String(err?.message || err);
+            this.connectionFailures.set(key, { count, retryAfter, lastError: state.lastError });
             this.connections.set(key, state);
             console.error(`${getTS()} [BrowserMcpAdapter] ❌ Failed to connect: ${state.lastError}`);
 
@@ -309,11 +401,31 @@ export class BrowserMcpAdapter {
      * 导致 MCP stdio 握手失败。因此设置 ELECTRON_RUN_AS_NODE=1 强制子进程以纯
      * Node 进程运行；非 Electron 环境下该变量被忽略。
      */
-    private async buildLaunchConfig(workspaceRoot: string): Promise<PlaywrightMcpLaunchConfig> {
-        // 1. 解析 Playwright MCP CLI 路径
+    private static sessionRoot(workspaceRoot: string, scope: ResolvedBrowserSessionScope): string {
+        return scope.sessionDir
+            ? path.join(scope.sessionDir, 'tools', 'playwright')
+            : path.join(
+                workspaceRoot,
+                '.temp',
+                'playwright-mcp',
+                'sessions',
+                Buffer.from(`${scope.scopeKind}:${scope.sessionId}`, 'utf8').toString('base64url'),
+            );
+    }
+
+    private async buildLaunchConfig(
+        workspaceRoot: string,
+        scope: ResolvedBrowserSessionScope,
+    ): Promise<PlaywrightMcpLaunchConfig> {
+        // 1. 解析 Playwright MCP CLI 路径，并为每个会话建立独立输出与浏览器 profile。
         const cliPath = BrowserMcpAdapter.resolveMcpCliPath();
-        const outputRoot = path.join(workspaceRoot, '.temp', 'playwright-mcp', 'adapter');
-        await fs.mkdir(outputRoot, { recursive: true });
+        const sessionRoot = BrowserMcpAdapter.sessionRoot(workspaceRoot, scope);
+        const outputRoot = path.join(sessionRoot, 'output');
+        const userDataDir = path.join(sessionRoot, 'profile');
+        await Promise.all([
+            fs.mkdir(outputRoot, { recursive: true }),
+            fs.mkdir(userDataDir, { recursive: true }),
+        ]);
 
         // 2. 构建启动参数
         // 离线部署时用户配置的 chrome 可能不存在（Playwright MCP 只认已安装浏览器），
@@ -333,6 +445,8 @@ export class BrowserMcpAdapter {
             browserChannel,
             '--output-dir',
             outputRoot,
+            '--user-data-dir',
+            userDataDir,
             '--timeout-navigation',
             String(process.env.BROWSER_MCP_TIMEOUT_NAVIGATION || '120000'),
             '--timeout-action',
@@ -393,7 +507,8 @@ export class BrowserMcpAdapter {
         nativeToolName: string,
         params: Record<string, unknown>,
         workspaceRoot: string,
-    ): Promise<{ params: Record<string, unknown>; rewrittenFrom?: string }> {
+        scope: ResolvedBrowserSessionScope,
+    ): Promise<{ params: Record<string, unknown>; rewrittenFrom?: string; preparedUrl?: string }> {
         if (nativeToolName !== 'browser_navigate') {
             return { params };
         }
@@ -401,7 +516,10 @@ export class BrowserMcpAdapter {
         if (!url) return { params };
 
         try {
-            const prepared = await prepareNavigation(url, { workspaceRoot });
+            const prepared = await prepareNavigation(url, {
+                workspaceRoot,
+                sessionDir: BrowserMcpAdapter.sessionRoot(workspaceRoot, scope),
+            });
             if (!prepared.rewrittenFrom) return { params };
             console.log(
                 `${getTS()} [BrowserMcpAdapter] 🎞  SVG 导航改写为 HTML 包装页: ${prepared.rewrittenFrom} → ${prepared.url}`,
@@ -409,6 +527,7 @@ export class BrowserMcpAdapter {
             return {
                 params: { ...params, url: prepared.url },
                 rewrittenFrom: prepared.rewrittenFrom,
+                preparedUrl: prepared.url,
             };
         } catch (err: any) {
             // 改写失败就按原样交给 MCP（保持既有行为），由上层超时兜底
@@ -418,13 +537,9 @@ export class BrowserMcpAdapter {
     }
 
     /** 把结果文本里出现过的包装页 URL 还原成用户请求的原始 URL */
-    private restoreOriginalUrl(formatted: unknown, originalUrl: string): unknown {
+    private restoreOriginalUrl(formatted: unknown, originalUrl: string, preparedUrl: string): unknown {
         if (typeof formatted !== 'string') return formatted;
-        const viewPath = path.join('.temp', 'playwright-mcp', 'view');
-        if (!formatted.includes(viewPath) && !formatted.includes('.temp/playwright-mcp/view')) {
-            return formatted;
-        }
-        return formatted.replace(/file:\/\/\/[^\s'"`)]*\.temp\/playwright-mcp\/view\/[0-9a-f]+\.html/gi, originalUrl);
+        return formatted.split(preparedUrl).join(originalUrl);
     }
 
     /**
@@ -466,8 +581,9 @@ export class BrowserMcpAdapter {
     /**
      * 断开指定用户+workspace 的 Playwright MCP 连接
      */
-    async disconnect(userId: string, workspaceRoot: string): Promise<void> {
-        const key = BrowserMcpAdapter.sessionKey(userId, workspaceRoot);
+    async disconnect(userId: string, workspaceRoot: string, options: BrowserSessionScope | string, sessionDir?: string): Promise<void> {
+        const scope = BrowserMcpAdapter.resolveScope(options, sessionDir);
+        const key = BrowserMcpAdapter.sessionKey(scope, userId, workspaceRoot);
         const state = this.connections.get(key);
         if (!state) return;
 
@@ -482,21 +598,23 @@ export class BrowserMcpAdapter {
     async shutdown(): Promise<void> {
         const states = Array.from(this.connections.values());
         this.connections.clear();
+        this.connectionFailures.clear();
         await Promise.allSettled(states.map((state) => state.worker.dispose()));
     }
 
     /**
      * 获取连接状态
      */
-    getConnectionState(userId: string, workspaceRoot: string): AdapterState | undefined {
-        return this.connections.get(BrowserMcpAdapter.sessionKey(userId, workspaceRoot));
+    getConnectionState(userId: string, workspaceRoot: string, options: BrowserSessionScope | string, sessionDir?: string): AdapterState | undefined {
+        const scope = BrowserMcpAdapter.resolveScope(options, sessionDir);
+        return this.connections.get(BrowserMcpAdapter.sessionKey(scope, userId, workspaceRoot));
     }
 
     /**
      * 判断是否已连接
      */
-    isConnected(userId: string, workspaceRoot: string): boolean {
-        return this.getConnectionState(userId, workspaceRoot)?.connected ?? false;
+    isConnected(userId: string, workspaceRoot: string, options: BrowserSessionScope | string, sessionDir?: string): boolean {
+        return this.getConnectionState(userId, workspaceRoot, options, sessionDir)?.connected ?? false;
     }
 
     // ============================================================
@@ -507,8 +625,9 @@ export class BrowserMcpAdapter {
      * 生成所有 Playwright MCP 桥接工具的 ToolDefinition
      * 在 Agent 初始化阶段调用，注册到 ToolManager
      */
-    getBridgeToolDefinitions(userId: string, workspaceRoot: string): ToolDefinition[] {
-        const state = this.getConnectionState(userId, workspaceRoot);
+    getBridgeToolDefinitions(userId: string, workspaceRoot: string, options: BrowserSessionScope | string, sessionDir?: string): ToolDefinition[] {
+        const scope = BrowserMcpAdapter.resolveScope(options, sessionDir);
+        const state = this.getConnectionState(userId, workspaceRoot, options, sessionDir);
         if (!state || !state.connected) {
             console.warn(`${getTS()} [BrowserMcpAdapter] Not connected, returning 0 bridge tools`);
             return [];
@@ -531,7 +650,15 @@ export class BrowserMcpAdapter {
                 execute: async (params: any, context?: any) => {
                     const resolvedUserId = context?.userId || userId;
                     const wsRoot = context?.workspaceRoot || workspaceRoot;
-                    return await this.executeTool(agentName, params, resolvedUserId, wsRoot);
+                    // ToolExecutionContext 可切换到另一个显式 Agent 会话；无上下文时保持定义本身的 scope。
+                    const sessionScope: BrowserSessionScope = context?.sessionId
+                        ? { sessionId: context.sessionId, sessionDir: context.sessionDir }
+                        : scope.scopeKind === 'standalone'
+                            ? { standalone: true, sessionDir: scope.sessionDir }
+                            : { sessionId: scope.sessionId, sessionDir: scope.sessionDir };
+                    return await this.executeTool(
+                        agentName, params, resolvedUserId, wsRoot, sessionScope, undefined, context?.abortSignal,
+                    );
                 },
             });
         }
@@ -543,11 +670,11 @@ export class BrowserMcpAdapter {
     /**
      * 生成 Playwright MCP 工具的 OpenAI function-calling 元数据
      */
-    getBridgeToolsMetadata(userId: string, workspaceRoot: string): Array<{
+    getBridgeToolsMetadata(userId: string, workspaceRoot: string, options: BrowserSessionScope | string, sessionDir?: string): Array<{
         type: 'function';
         function: { name: string; description: string; parameters: unknown };
     }> {
-        const state = this.getConnectionState(userId, workspaceRoot);
+        const state = this.getConnectionState(userId, workspaceRoot, options, sessionDir);
         if (!state || !state.connected) return [];
 
         const metadata = state.tools.map((nativeTool) => {
@@ -590,6 +717,7 @@ export class BrowserMcpAdapter {
         params: Record<string, unknown>,
         userId: string,
         workspaceRoot: string,
+        options: BrowserSessionScope | string, sessionDir?: string, abortSignal?: AbortSignal,
     ): Promise<unknown> {
         const parsed = parsePlaywrightToolName(agentToolName);
         if (!parsed) {
@@ -597,11 +725,15 @@ export class BrowserMcpAdapter {
         }
 
         const { nativeToolName } = parsed;
-        const key = BrowserMcpAdapter.sessionKey(userId, workspaceRoot);
+        const scope = BrowserMcpAdapter.resolveScope(options, sessionDir);
+        const key = BrowserMcpAdapter.sessionKey(scope, userId, workspaceRoot);
         const state = this.connections.get(key);
 
         if (!state) {
             return { status: 'error', message: 'Playwright MCP 适配器未初始化，请先初始化工作区' };
+        }
+        if (abortSignal?.aborted) {
+            return { status: 'error', code: 'tool_cancelled', message: 'Playwright 操作已取消，未执行' };
         }
 
         if (!state.connected) {
@@ -613,12 +745,12 @@ export class BrowserMcpAdapter {
             } else if (state.errorCount < CIRCUIT_BREAKER_THRESHOLD) {
                 // 自动恢复没赶上，主动重建一次（熔断阈值内）
                 console.log(`${getTS()} [BrowserMcpAdapter] Attempting reconnect...`);
-                await this.connect(userId, workspaceRoot);
+                await this.connect(userId, workspaceRoot, scope);
             }
 
             const newState = this.connections.get(key);
             if (newState?.connected) {
-                return await this.executeTool(agentToolName, params, userId, workspaceRoot);
+                return await this.executeTool(agentToolName, params, userId, workspaceRoot, scope, undefined, abortSignal);
             }
             return {
                 status: 'error',
@@ -626,23 +758,26 @@ export class BrowserMcpAdapter {
             };
         }
 
-        const timeout = resolvePlaywrightToolTimeout(nativeToolName);
+        const timeout = resolvePlaywrightToolTimeout(nativeToolName, process.env, params || {});
         const startedAt = Date.now();
 
         try {
-            const { params: callParams, rewrittenFrom } = await this.prepareToolParams(
+            const { params: callParams, rewrittenFrom, preparedUrl } = await this.prepareToolParams(
                 nativeToolName,
                 params || {},
                 workspaceRoot,
+                scope,
             );
-            const result = await state.worker.callTool(nativeToolName, callParams, timeout);
+            const result = await state.worker.callTool(nativeToolName, callParams, timeout, abortSignal);
 
             const duration = Date.now() - startedAt;
             console.log(`${getTS()} [BrowserMcpAdapter] ✅ ${agentToolName} (${duration}ms)`);
 
             const formatted = this.formatResult(result);
             this.noteSessionHealth(state, result, nativeToolName);
-            return rewrittenFrom ? this.restoreOriginalUrl(formatted, rewrittenFrom) : formatted;
+            return rewrittenFrom && preparedUrl
+                ? this.restoreOriginalUrl(formatted, rewrittenFrom, preparedUrl)
+                : formatted;
         } catch (err: any) {
             const duration = Date.now() - startedAt;
             state.errorCount += 1;
@@ -653,11 +788,16 @@ export class BrowserMcpAdapter {
             // 这里只需读取最新状态，避免把已自动恢复的连接误标为断开。
             state.connected = state.worker.getStatus().connected;
 
+            const code = String(err?.code || 'tool_error');
+            const browserReset = code === 'tool_timeout' || code === 'worker_timeout' || code === 'worker_exited';
             return {
                 status: 'error',
-                message: `Playwright 工具 "${nativeToolName}" 执行失败: ${state.lastError}`,
+                code,
+                message: `Playwright 工具 "${nativeToolName}" 执行失败: ${state.lastError}`
+                    + (browserReset ? '（浏览器已重启，所有标签页/未提交表单/会话型登录态可能丢失，请重新导航并校验页面）' : ''),
                 toolName: agentToolName,
                 durationMs: duration,
+                browserReset,
             };
         }
     }
@@ -675,8 +815,10 @@ export class BrowserMcpAdapter {
         nativeToolName: string,
         args: Record<string, unknown>,
         timeoutMs: number = DEFAULT_TOOL_TIMEOUT,
+        options: BrowserSessionScope | string, sessionDir?: string, abortSignal?: AbortSignal,
     ): Promise<{ text: string; isError: boolean }> {
-        const key = BrowserMcpAdapter.sessionKey(userId, workspaceRoot);
+        const scope = BrowserMcpAdapter.resolveScope(options, sessionDir);
+        const key = BrowserMcpAdapter.sessionKey(scope, userId, workspaceRoot);
         let state = this.connections.get(key);
 
         if (!state) {
@@ -686,7 +828,7 @@ export class BrowserMcpAdapter {
         if (!state.connected) {
             const recovered = await state.worker.waitForConnected(RECOVERY_WAIT_MS);
             if (!recovered && state.errorCount < CIRCUIT_BREAKER_THRESHOLD) {
-                await this.connect(userId, workspaceRoot);
+                await this.connect(userId, workspaceRoot, scope);
                 state = this.connections.get(key);
             }
             if (!state || !state.connected) {
@@ -694,9 +836,10 @@ export class BrowserMcpAdapter {
             }
         }
 
+        if (abortSignal?.aborted) throw abortSignal.reason || new Error('Playwright tool call cancelled');
         try {
-            const { params: callArgs } = await this.prepareToolParams(nativeToolName, args || {}, workspaceRoot);
-            const result = await state.worker.callTool(nativeToolName, callArgs, timeoutMs);
+            const { params: callArgs } = await this.prepareToolParams(nativeToolName, args || {}, workspaceRoot, scope);
+            const result = await state.worker.callTool(nativeToolName, callArgs, timeoutMs, abortSignal);
 
             const res = result as Record<string, unknown>;
             const textParts: string[] = [];
@@ -742,7 +885,11 @@ export class BrowserMcpAdapter {
             }
             const text = textParts.join('\n');
             if (isError) {
-                return `[MCP Error] ${text || 'Unknown error'}`;
+                return {
+                    status: 'error',
+                    message: text || 'Unknown Playwright MCP error',
+                    isError: true,
+                };
             }
             // 成功路径：纯文本 string → AgentTurnEngine 跳过 JSON.stringify
             return text;
@@ -760,8 +907,8 @@ export class BrowserMcpAdapter {
      * 生成 Playwright MCP 工具的系统提示词片段
      * 动态注入到 buildSystemPrompt 的 DYNAMIC SUFFIX 区域
      */
-    buildSystemPrompt(userId: string, workspaceRoot: string): string {
-        const state = this.getConnectionState(userId, workspaceRoot);
+    buildSystemPrompt(userId: string, workspaceRoot: string, options: BrowserSessionScope | string, sessionDir?: string): string {
+        const state = this.getConnectionState(userId, workspaceRoot, options, sessionDir);
 
         if (!state) {
             return [
@@ -783,10 +930,17 @@ export class BrowserMcpAdapter {
             `✅ 已连接，${state.tools.length} 个工具可用。工具名统一前缀 \`playwright__\`；参数与用途见函数工具定义，此处不重复。调用方式与内置工具相同，Playwright 自动管理会话。`,
             '',
             '**使用策略**：',
-            '- 优先 `playwright__browser_snapshot` 获取可访问性快照了解页面结构。',
-            '- 用 `playwright__browser_evaluate` 做定向数据抽取（返回 JS 表达式结果，不限长度）。',
+            '- 优先 `playwright__browser_snapshot` 获取可访问性快照；超大页面用 `depth` 控制层级，必要时用 `filename` 落盘后读取，避免整页快照撑爆上下文。',
+            '- 交互前先取最新快照，确认元素 ref 仍有效；点击/提交后不要假设成功，必须重新快照并校验业务结果。',
+            '- 用 `playwright__browser_evaluate` 做定向数据抽取；DWR/AJAX 场景可等待页面业务标志、表格行数或 loading 消失，不要用固定 sleep 猜时间。',
             '- `playwright__browser_take_screenshot` 仅用于视觉留存，不用于数据采集。',
-            '- 交互前先取最新快照，确认元素 ref 仍有效。',
+            '',
+            '**旧式企业页面（JSP/DWR/frameset）**：',
+            '- 多层 frameset/iframe：快照会给出 frame 内 ref；若等待的文字或元素不在主文档，先用快照定位所属 frame，再在对应 frame 内操作。`browser_evaluate` 默认只跑主 frame，跨 frame/跨域抽取需在脚本中遍历 `page.frames()`。',
+            '- 多 Tab/弹窗：`window.open`、`target=_blank` 不会自动切换当前 tab。点击后执行 `browser_tabs` 的 `list`，再 `select` 目标 tab；不要继续对旧 tab 的快照操作。',
+            '- alert/confirm/prompt/beforeunload：出现 modal state 时其他工具会被阻塞，必须用 `browser_handle_dialog` 接受或拒绝；处理后再重新快照。',
+            '- 下载：文件保存到会话 output 目录；若返回未给出路径，用 `browser_evaluate` 检查下载入口或改用桌面文件选择器。',
+            '- 慢提交/长轮询：单次操作超时后浏览器可能已重启，所有 tab、未提交表单和 JSESSIONID 等会话型登录态都可能丢失。收到“浏览器已重启”提示后必须重新导航、登录并校验页面，禁止沿用旧 ref。',
             '',
             '**📥 网页内容保存**：正文用 `browser_navigate` + `browser_evaluate` 提取后 `write_file` 写 .md（encoding: "utf-8"）；图片本地化到 `docs/images/` 并用相对路径引用。完整规范见 `read_skill("web-research")`。',
             '',
@@ -794,7 +948,7 @@ export class BrowserMcpAdapter {
             '',
             '**本地文件预览**：支持 `file://` 打开本地 HTML（已启用 `--allow-unrestricted-file-access`），格式 `file:///盘符:/路径/文件.html`（Windows）或 `file:///路径/文件.html`（Unix），页面相对路径资源可正常加载。需由开发服务器加载时先启动服务再用 `http://localhost:端口` 导航。',
             '',
-            '**⚠️ 浏览器清理强制规则**：任务完成、准备输出最终答复前必须 `playwright__browser_close` 关闭浏览器；数据采集/截图/交互结束后不再需要浏览器时立即关闭，禁止保持会话打开。仅需关闭当前标签页时用 `playwright__browser_tabs`（`{ "action": "close" }`）。关闭前确认所需数据已保存，关闭后状态不可恢复。',
+            '**浏览器清理**：长任务/批量测试结束或用户明确要求时用 `playwright__browser_close`；仅关闭当前标签页用 `browser_tabs` 的 `close`。跨轮继续同一业务会话时不要每轮强制关闭，否则会丢失登录态。',
         ];
 
         return lines.join('\n');
@@ -803,8 +957,8 @@ export class BrowserMcpAdapter {
     /**
      * 获取 Playwright MCP 工具摘要列表
      */
-    getToolSummaries(userId: string, workspaceRoot: string): Array<{ name: string; description: string }> {
-        const state = this.getConnectionState(userId, workspaceRoot);
+    getToolSummaries(userId: string, workspaceRoot: string, options: BrowserSessionScope | string, sessionDir?: string): Array<{ name: string; description: string }> {
+        const state = this.getConnectionState(userId, workspaceRoot, options, sessionDir);
         if (!state || !state.connected) return [];
 
         return state.tools.map((t) => ({

@@ -79,6 +79,7 @@ class TestWorkerHandle {
 
 async function main() {
     const wsRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'agent-desktop-e2e-'));
+    const SCOPE = { sessionId: 'desktop-e2e-session', sessionDir: path.join(wsRoot, 'session') };
 
     // ── 前置：worker bundle 必须已构建 ──
     await fs.access(WORKER_ENTRY);
@@ -86,7 +87,7 @@ async function main() {
 
     const child = spawn(process.execPath, [WORKER_ENTRY], {
         stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
-        env: { ...process.env },
+        env: { ...process.env, AGENT_SESSION_ID: SCOPE.sessionId, AGENT_SESSION_DIR: SCOPE.sessionDir, DESKTOP_SESSION_ID: SCOPE.sessionId, DESKTOP_SESSION_DIR: SCOPE.sessionDir },
     });
     const handle = new TestWorkerHandle(child);
 
@@ -106,7 +107,7 @@ async function main() {
         });
     });
     const ready = await readyWait;
-    assert.equal(ready.protocolVersion, 1, 'protocol version');
+    assert.equal(ready.protocolVersion, 2, 'protocol version');
     report('Worker 就绪握手', `protocolVersion=${ready.protocolVersion}`);
 
     // 解析 agent-desktop 原生二进制
@@ -150,7 +151,7 @@ async function main() {
                 resolve: (v) => { clearTimeout(timer); resolve(v); },
                 reject: (e) => { clearTimeout(timer); reject(e); },
             });
-            handle.postMessage({ ...message, requestId });
+            handle.postMessage({ ...message, requestId, scope: SCOPE });
         });
     }
 
@@ -227,7 +228,7 @@ async function main() {
     // 新 worker 重建
     const child2 = spawn(process.execPath, [WORKER_ENTRY], {
         stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
-        env: { ...process.env },
+        env: { ...process.env, AGENT_SESSION_ID: SCOPE.sessionId, AGENT_SESSION_DIR: SCOPE.sessionDir, DESKTOP_SESSION_ID: SCOPE.sessionId, DESKTOP_SESSION_DIR: SCOPE.sessionDir },
     });
     const handle2 = new TestWorkerHandle(child2);
     const ready2 = await new Promise((resolve, reject) => {
@@ -255,7 +256,7 @@ async function main() {
                 resolve: (v) => { clearTimeout(timer); resolve(v); },
                 reject: (e) => { clearTimeout(timer); reject(e); },
             });
-            handle2.postMessage({ ...message, requestId });
+            handle2.postMessage({ ...message, requestId, scope: SCOPE });
         });
     }
     await rpc2({ type: 'mcp.connect', config: { command, args: ['mcp'], cwd: wsRoot, env: { ...process.env } } }, 30_000);

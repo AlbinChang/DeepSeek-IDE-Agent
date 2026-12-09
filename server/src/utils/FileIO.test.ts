@@ -113,6 +113,20 @@ describe('FileIO.createPath', () => {
         await expect(FileIO.createPath('../escape.txt', workspaceRoot, false)).rejects.toThrow(/SECURITY_VIOLATION|escapes workspace/i);
         await expect(FileIO.createPath('../../outside.txt', workspaceRoot, false)).rejects.toThrow(/SECURITY_VIOLATION|escapes workspace/i);
     });
+
+    it('rejects writes that escape through a workspace symlink or junction', async () => {
+        const workspaceRoot = await createWorkspace();
+        const outside = await fs.mkdtemp(path.join(os.tmpdir(), 'deepseek-ide-agent-fileio-outside-'));
+        const link = path.join(workspaceRoot, 'linked');
+        await fs.symlink(outside, link, process.platform === 'win32' ? 'junction' : 'dir');
+        try {
+            await expect(FileIO.writeFile('linked/escape.txt', workspaceRoot, 'escaped'))
+                .rejects.toThrow(/SECURITY_VIOLATION/);
+            await expect(fs.access(path.join(outside, 'escape.txt'))).rejects.toThrow();
+        } finally {
+            await fs.rm(outside, { recursive: true, force: true });
+        }
+    });
 });
 
 describe('FileIO.listFiles ordering', () => {

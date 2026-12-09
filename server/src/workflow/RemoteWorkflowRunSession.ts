@@ -50,6 +50,7 @@ export class RemoteWorkflowRunSession implements WorkflowRunChannel {
             workflowName: options.config.workflowName,
             userId: options.config.userId,
             root: options.config.root,
+            sessionId: options.config.sessionId,
             status: 'running',
             inputs: {},
             createdAt: Date.now(),

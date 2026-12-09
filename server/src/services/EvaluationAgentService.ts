@@ -10,6 +10,7 @@ import { FileIO } from "@/utils/FileIO.js";
 import { getBeijingLogTimePrefix } from "@/utils/TimeUtils.js";
 import { resolveAgentStateRoot } from "@/utils/AgentSessionState.js";
 import type { LLMRequestRecord } from "@/services/LLMRequestJournal.js";
+import { selectVisionToolsMetadata, type VisionTurnState } from "@/services/AgentVisionService.js";
 
 /** 最近一次评估报告落盘路径（工作区相对路径，系统内部上下文补充文件） */
 const EVALUATION_REPORT_RELATIVE_PATH = ".evaluate/evl_result.md";
@@ -80,6 +81,11 @@ export interface EvaluationAgentInput {
     mainAgentFinalReply: string;
     resumeRequest?: LLMRequestRecord;
     /**
+     * 主 Agent 本轮已开启视觉理解时传入同一份 VisionTurnState。
+     * 评估 Agent 不得重新创建状态，否则图片去重会失效，也不得依赖全局开关。
+     */
+    visionState?: VisionTurnState;
+    /**
      * 是否把评估报告落盘到 `.evaluate/evl_result.md`（默认 true）。
      * Workflow evaluator 应传 false，避免覆盖主 Agent 的评估报告。
      */
@@ -139,6 +145,7 @@ export class EvaluationAgentService {
             userInstruction,
             mainAgentFinalReply,
             resumeRequest,
+            visionState,
             persistReport,
             allowedToolNames,
             skipJournal,
@@ -194,6 +201,7 @@ export class EvaluationAgentService {
                 root,
                 effectiveRequestId,
                 userInstruction,
+                { visionEnabled: visionState !== undefined },
             );
             return MessagePreparationService.buildMessages({
                 systemPrompt,
@@ -214,7 +222,10 @@ export class EvaluationAgentService {
         const activeHistory = resumeRequest
             ? resumeRequest.payload.messages
             : await prepareMessages(optimizedMessages);
-        const toolsMetadata = agentService.getSharedToolsMetadata(allowedToolNames);
+        const toolsMetadata = selectVisionToolsMetadata(
+            agentService.getSharedToolsMetadata(allowedToolNames),
+            visionState !== undefined,
+        );
 
         const client = AIProviderFactory.getClient(providerConfig);
 
@@ -259,6 +270,7 @@ export class EvaluationAgentService {
                 provider: providerConfig,
                 agentStage: "评估Agent",
                 allowedToolNames,
+                visionState,
                 skipJournal,
                 skipTelemetry,
                 maxTurns,
@@ -465,7 +477,7 @@ export class EvaluationAgentService {
             .map((line) => this.normalizeDecisionLine(line))
             .join("\n");
 
-        const hasHeading = /(?:^|\n)\s*#{1,3}\s*评估Agent的评估报告/.test(text);
+        const hasHeading = /(?:^|\n)\s*#{1,6}\s*评估Agent的评估报告/.test(text);
         const hasIssueCount = /(?:^|\n)\s*(?:问题个数|问题数量|问题数)\s*[：:]\s*\d+/.test(detectionText);
         const hasP0P1Count = /(?:^|\n)\s*(?:P0\+P1问题个数|P0P1问题个数|P0\+P1问题数|P0P1问题数)\s*[：:]\s*\d+/.test(detectionText);
         const hasDecision = /(?:^|\n)\s*执行结论\s*[：:]/.test(detectionText);
@@ -576,7 +588,19 @@ export class EvaluationAgentService {
         directive: string,
         provider: Partial<ModelProviderConfig>,
     ): any[] {
-        const history = [...(result.activeHistory || [])];
+        const reasoning = typeof result.finalAssistantReasoning === "string"
+            && result.finalAssistantReasoning.trim()
+            ? result.finalAssistantReasoning
+            : "continue";
+        // 续写请求同样携带 tools：DeepSeek thinking mode 要求请求体里「每一条」assistant
+        // 消息都带非空 reasoning_content，缺字段或空串都可能被拒（真实日志 request-583 → response-584）。
+        // 历史中若有 assistant 缺该字段或该字段为空（例如崩溃恢复取回的旧 payload），
+        // 统一回填 "continue"，而不是省略字段或写入空串。
+        const history = (result.activeHistory || []).map((message: any) => {
+            if (message?.role !== "assistant") return message;
+            if (typeof message.reasoning_content === "string" && message.reasoning_content.trim()) return message;
+            return { ...message, reasoning_content: "continue" };
+        });
         const partialText = String(partial || "").trim();
         const last = history[history.length - 1];
         const alreadyPresent = last?.role === "assistant"
@@ -584,12 +608,8 @@ export class EvaluationAgentService {
             && last.content.trim() === partialText;
 
         if (partialText && !alreadyPresent) {
-            const assistantMessage: any = { role: "assistant", content: partialText };
-            // 请求携带 tools 时，DeepSeek thinking mode 要求 assistant 消息逐字回传 reasoning_content。
-            if (result.finalAssistantReasoning) {
-                assistantMessage.reasoning_content = result.finalAssistantReasoning;
-            }
-            history.push(assistantMessage);
+            // 始终显式写入非空 reasoning_content（空推理写 "continue"），绝不省略该字段。
+            history.push({ role: "assistant", content: partialText, reasoning_content: reasoning });
         }
 
         history.push(AIProviderFactory.buildMidConversationDirective(provider, directive));
@@ -668,6 +688,10 @@ export class EvaluationAgentService {
 
     private normalizeDecisionLine(line: string): string {
         let normalized = String(line || "").trim();
+        // 去掉 Markdown ATX 标题前缀（「## 问题个数：10」「### 执行结论：...」）。
+        // 模型经常把固定字段写成小节标题，若只剥离行首的列表/引用标记，
+        // 这些完整字段会被 ^ 锚定匹配判成缺失，进而误触发续写并最终 evaluation_failed。
+        normalized = normalized.replace(/^#{1,6}\s*/, "");
         // Remove common markdown prefixes: quote/list/ordered-list
         normalized = normalized.replace(/^\s*(?:>+\s*)?(?:(?:[-*+]\s+)|(?:\d+\.\s+))?/, "");
         // 去掉行内加粗/斜体/删除线/行内代码标记：

@@ -1,3 +1,4 @@
+import * as path from 'node:path';
 import { ToolLogger } from '@/utils/ToolLogger.js';
 import { AgentService } from "@/services/AgentService.js";
 import { DuckDbProcessClient } from '@/duckdb/DuckDbProcessClient.js';
@@ -5,10 +6,54 @@ import { PgProcessClient } from '@/pg/PgProcessClient.js';
 import { EsbTcpProcessClient } from '@/esbtcp/EsbTcpProcessClient.js';
 import { resolveToolName } from '@/tools/toolNames.js';
 
+function resolveAgentSessionScope(context?: ToolExecutionContext): { sessionId: string; sessionDir: string } {
+    const sessionId = String(context?.sessionId || process.env.AGENT_SESSION_ID || '').trim();
+    const sessionDir = String(context?.sessionDir || process.env.AGENT_SESSION_DIR || '').trim();
+    if (!sessionId || !sessionDir) {
+        throw new Error('工具 worker 需要非空 sessionId/sessionDir，拒绝退化为跨会话共享池');
+    }
+    return { sessionId, sessionDir: path.resolve(sessionDir) };
+}
+
+function normalizeRuntimeSessionValue(value: unknown): string {
+    return typeof value === 'string' ? value.trim() : '';
+}
+
+/**
+ * 工具运行时上下文兜底。
+ *
+ * Agent/workflow worker 的 `AGENT_SESSION_ID` / `AGENT_SESSION_DIR` 是运行时身份，不是模型参数。
+ * 调用链路（主 Agent、评估 Agent、workflow step）漏传字段时，这里用当前 worker 绑定的身份补齐；
+ * 两者都缺失时仍保持失败，绝不退化为共享池。显式 context 始终优先。
+ */
+function buildRuntimeToolContext(
+    userId: string,
+    traceId: string,
+    executionContext: ToolExecutionContext,
+    workspaceRoot?: string,
+): ToolExecutionContext {
+    const sessionId = normalizeRuntimeSessionValue(executionContext.sessionId)
+        || normalizeRuntimeSessionValue(process.env.AGENT_SESSION_ID);
+    const sessionDirRaw = normalizeRuntimeSessionValue(executionContext.sessionDir)
+        || normalizeRuntimeSessionValue(process.env.AGENT_SESSION_DIR);
+    return {
+        ...executionContext,
+        userId: executionContext.userId || userId,
+        traceId: executionContext.traceId || traceId,
+        ...(workspaceRoot ? { workspaceRoot } : {}),
+        ...(sessionId ? { sessionId } : {}),
+        ...(sessionDirRaw ? { sessionDir: path.resolve(sessionDirRaw) } : {}),
+    };
+}
+
 export interface ToolExecutionContext {
     userId?: string;
     traceId?: string;
     workspaceRoot?: string;
+    /** Agent 会话身份；长驻工具 worker 必须以此隔离，不得只按 user+workspace 共享。 */
+    sessionId?: string;
+    /** 会话专属数据目录；工具输出、profile 等优先落在该目录下。 */
+    sessionDir?: string;
     /** 调用方取消信号；长耗时工具应主动检查并尽快退出 */
     abortSignal?: AbortSignal;
     /** 工具进度/事件回传（workflow/worker 场景由调度器注入） */
@@ -323,21 +368,27 @@ export class ToolManager {
         this.validateParams(safeArgs, tool.parameters, resolvedToolName);
 
         const workspaceRoot = executionContext?.workspaceRoot || AgentService.getInstance().getWorkspaceRoot(userId);
-        // 长任务（run_workflow wait:true、长命令、大导入）期间给 DuckDB / PostgreSQL Worker 保活：
-        // 否则空闲回收会在任务中途停掉 Worker，后续步骤全部冷启动，日志也像报错。
-        const releaseDuckDbKeepAlive = workspaceRoot
-            ? DuckDbProcessClient.getInstance().acquireKeepAlive(workspaceRoot)
+        const runtimeContext = buildRuntimeToolContext(userId, traceId, executionContext, workspaceRoot);
+        // 长任务期间给 DuckDB / PostgreSQL / ESB Worker 保活。保活必须绑定会话 scope，
+        // 不能用 workspaceRoot 代替，否则同工作区的两个会话会互相续命。
+        const needsAgentWorker = resolvedToolName === 'run_workflow'
+            || resolvedToolName.startsWith('kg_')
+            || resolvedToolName.startsWith('pg_')
+            || resolvedToolName.startsWith('esb_tcp_');
+        const agentScope = needsAgentWorker ? resolveAgentSessionScope(runtimeContext) : undefined;
+        const releaseDuckDbKeepAlive = workspaceRoot && agentScope
+            ? DuckDbProcessClient.getInstance().acquireKeepAlive(agentScope, workspaceRoot)
             : () => undefined;
-        const releasePgKeepAlive = workspaceRoot
-            ? PgProcessClient.getInstance().acquireKeepAlive(workspaceRoot)
+        const releasePgKeepAlive = workspaceRoot && agentScope
+            ? PgProcessClient.getInstance().acquireKeepAlive(agentScope, workspaceRoot)
             : () => undefined;
-        const releaseEsbTcpKeepAlive = workspaceRoot
-            ? EsbTcpProcessClient.getInstance().acquireKeepAlive(workspaceRoot)
+        const releaseEsbTcpKeepAlive = workspaceRoot && agentScope
+            ? EsbTcpProcessClient.getInstance().acquireKeepAlive(agentScope, workspaceRoot)
             : () => undefined;
 
         const startedAt = Date.now();
         try {
-            const result = await tool.execute(safeArgs, { userId, traceId, ...executionContext });
+            const result = await tool.execute(safeArgs, runtimeContext);
             const durationMs = Date.now() - startedAt;
             
             if (workspaceRoot) {

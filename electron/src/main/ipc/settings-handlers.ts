@@ -68,8 +68,8 @@ function loadUserLlmSettings(userId: string): any | null {
     return null;
 }
 
-function saveUserLlmSettings(userId: string, settings: any): void {
-    const dir = path.join(PROJECT_ROOT, '.llm', 'users', userId);
+function saveUserLlmSettings(userId: string, settings: any, root: string = PROJECT_ROOT): void {
+    const dir = path.join(root, '.llm', 'users', userId);
     if (!fs.existsSync(dir)) {
         fs.mkdirSync(dir, { recursive: true });
     }
@@ -124,7 +124,7 @@ export function registerSettingsIpc(ipcMain: IpcMain) {
             const llmPath = path.join(targetRoot, '.llm', 'users', userId, 'settings.json');
             
             if (fs.existsSync(path.dirname(llmPath)) || root) {
-                saveUserLlmSettings(userId, merged);
+                saveUserLlmSettings(userId, merged, targetRoot);
             }
 
             return { success: true };
@@ -144,7 +144,7 @@ export function registerSettingsIpc(ipcMain: IpcMain) {
             const targetRoot = root || PROJECT_ROOT;
             
             if (root) {
-                saveUserLlmSettings(userId, settings);
+                saveUserLlmSettings(userId, settings, targetRoot);
                 
                 // 也更新本地缓存
                 settingsStore.set(`user:${userId}`, settings);

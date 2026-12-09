@@ -1,26 +1,7 @@
-/**
- * agent-desktop 工具注册链路全栈集成验证（vitest，真实 worker 进程，非 mock）。
- *
- * 与 DesktopWorkerClient.test.ts（mock 传输层，验证监督器逻辑）互补：
- * 本套件走完整真实链路 ——
- *   DesktopMcpAdapter.getBridgeToolDefinitions()
- *     → DesktopWorkerClient（监督器）
- *       → child_process 真实 worker 进程（agentDesktopMcpWorker.cjs）
- *         → 真实 agent-desktop CLI（Windows UI Automation 无障碍树）
- *
- * 验收点：
- * 1. connect 后适配器产出真实桥接工具（desktop__ 前缀，含 desktop_snapshot 等）；
- * 2. 通过 ToolDefinition.execute 实际执行 desktop__desktop_status 返回 Windows 平台信息；
- * 3. 工具 schema 透传（desktop_snapshot 的 app/interactive_only 等参数保留）；
- * 4. 系统提示词片段正确生成（注入「无需截图」「无障碍树」等关键约束）；
- * 5. disconnect 后清理，无半死状态。
- *
- * 运行前置：pnpm --filter deepseek-ide-agent-electron run build:desktop-worker
- * 环境要求：Windows + 已授予辅助功能权限 + npm i -g agent-desktop。
- * 非 Windows 或无 CLI 时整组跳过。
- */
+/** agent-desktop 真实 worker + 真实 CLI 集成验证；只执行只读状态/版本调用。 */
 import { execSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
+import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -54,29 +35,33 @@ function resolveNativeBinary(): string | null {
 const workerEntry = resolveWorkerEntry();
 const nativeBinary = resolveNativeBinary();
 const RUN = process.platform === 'win32' && workerEntry !== null && nativeBinary !== null;
-
 const USER = 'desktop-it-user';
 const WSROOT = os.tmpdir();
+const SCOPE = { sessionId: 'desktop-it-session-a', sessionDir: path.join(WSROOT, 'desktop-it-session-a') };
 
 describe.runIf(RUN)('DesktopMcpAdapter 全栈集成（真实 worker + 真实 CLI）', () => {
     const adapter = DesktopMcpAdapter.getInstance();
 
     beforeAll(async () => {
-        // 注入 child_process spawner（模拟纯 Node 环境的兜底路径）
         DesktopMcpAdapter.configureWorkerRuntime({
             entry: workerEntry,
             spawner: new ChildProcessDesktopSpawner({ entry: workerEntry!, env: process.env }),
         });
-        await adapter.connect(USER, WSROOT);
+        await adapter.connect(USER, WSROOT, SCOPE);
     }, 60_000);
 
     afterAll(async () => {
-        await adapter.disconnect(USER, WSROOT).catch(() => {});
+        await adapter.shutdown().catch(() => {});
+        await Promise.all([
+            fs.rm(SCOPE.sessionDir, { recursive: true, force: true }),
+            fs.rm(path.join(WSROOT, 'desktop-it-session-b'), { recursive: true, force: true }),
+        ]);
     });
 
     it('connect 成功并产出真实桥接工具清单', () => {
-        expect(adapter.isConnected(USER, WSROOT)).toBe(true);
-        const defs = adapter.getBridgeToolDefinitions(USER, WSROOT);
+        expect(adapter.isConnected(USER, WSROOT, SCOPE)).toBe(true);
+        expect(adapter.getConnectionState(USER, WSROOT, SCOPE)?.worker.getStatus().pid).toBeGreaterThan(0);
+        const defs = adapter.getBridgeToolDefinitions(USER, WSROOT, SCOPE);
         expect(defs.length).toBeGreaterThan(50);
         const names = defs.map((d) => d.name);
         expect(names).toContain(buildDesktopToolName('desktop_snapshot'));
@@ -86,50 +71,86 @@ describe.runIf(RUN)('DesktopMcpAdapter 全栈集成（真实 worker + 真实 CLI
     });
 
     it('工具 schema 透传无障碍参数', () => {
-        const defs = adapter.getBridgeToolDefinitions(USER, WSROOT);
+        const defs = adapter.getBridgeToolDefinitions(USER, WSROOT, SCOPE);
         const snapshot = defs.find((d) => d.name === buildDesktopToolName('desktop_snapshot'));
         expect(snapshot).toBeDefined();
         const props = (snapshot!.parameters?.properties || {}) as Record<string, unknown>;
-        // agent-desktop 的 snapshot 必须暴露 app / interactive_only 等无障碍树参数
         expect(props).toHaveProperty('app');
         expect(props).toHaveProperty('interactive_only');
     });
 
     it('通过 ToolDefinition.execute 真实执行 desktop__desktop_status', async () => {
-        const defs = adapter.getBridgeToolDefinitions(USER, WSROOT);
+        const defs = adapter.getBridgeToolDefinitions(USER, WSROOT, SCOPE);
         const status = defs.find((d) => d.name === buildDesktopToolName('desktop_status'));
         expect(status).toBeDefined();
-
-        const result = await status!.execute({}, { userId: USER, workspaceRoot: WSROOT });
+        const result = await status!.execute({}, { userId: USER, workspaceRoot: WSROOT, ...SCOPE });
         const text = typeof result === 'string' ? result : JSON.stringify(result);
         expect(text).toMatch(/"platform"\s*:\s*"windows"/i);
         expect(text).toMatch(/"accessibility"[\s\S]*"granted"/i);
     }, 30_000);
 
     it('通过 ToolDefinition.execute 真实执行 desktop__desktop_version', async () => {
-        const defs = adapter.getBridgeToolDefinitions(USER, WSROOT);
+        const defs = adapter.getBridgeToolDefinitions(USER, WSROOT, SCOPE);
         const version = defs.find((d) => d.name === buildDesktopToolName('desktop_version'));
-        const result = await version!.execute({}, { userId: USER, workspaceRoot: WSROOT });
+        const result = await version!.execute({}, { userId: USER, workspaceRoot: WSROOT, ...SCOPE });
         const text = typeof result === 'string' ? result : JSON.stringify(result);
         expect(text).toMatch(/1\.\d+\.\d+/);
     }, 30_000);
 
     it('系统提示词片段包含关键约束', () => {
-        const prompt = adapter.buildSystemPrompt(USER, WSROOT);
+        const prompt = adapter.buildSystemPrompt(USER, WSROOT, SCOPE);
         expect(prompt).toContain('desktop__');
         expect(prompt).toMatch(/无障碍树|accessibility/i);
         expect(prompt).toMatch(/无需截图|不移动物理鼠标|STALE_REF/i);
         expect(prompt).toMatch(/明确确认|高影响操作/);
     });
 
+    it('同 user/workspace 的双 session 使用不同真实 worker，output/temp 与清理均隔离', async () => {
+        const other = { sessionId: 'desktop-it-session-b', sessionDir: path.join(WSROOT, 'desktop-it-session-b') };
+        await adapter.connect(USER, WSROOT, other);
+        const stateA = adapter.getConnectionState(USER, WSROOT, SCOPE);
+        const stateB = adapter.getConnectionState(USER, WSROOT, other);
+        expect(stateA?.worker.getStatus().pid).toBeGreaterThan(0);
+        expect(stateB?.worker.getStatus().pid).toBeGreaterThan(0);
+        expect(stateB?.worker.getStatus().pid).not.toBe(stateA?.worker.getStatus().pid);
+
+        for (const scope of [SCOPE, other]) {
+            await expect(fs.stat(path.join(scope.sessionDir, 'tools', 'desktop', 'output'))).resolves.toBeDefined();
+            await expect(fs.stat(path.join(scope.sessionDir, 'tools', 'desktop', 'temp'))).resolves.toBeDefined();
+        }
+
+        const defs = adapter.getBridgeToolDefinitions(USER, WSROOT, SCOPE);
+        const status = defs.find((definition) => definition.name === buildDesktopToolName('desktop_status'));
+        await expect(status!.execute({}, { userId: USER, workspaceRoot: WSROOT })).resolves.toContain('windows');
+        await adapter.disconnect(USER, WSROOT, other);
+        expect(adapter.isConnected(USER, WSROOT, other)).toBe(false);
+        expect(adapter.isConnected(USER, WSROOT, SCOPE)).toBe(true);
+    }, 60_000);
+
+    it('主 Agent 未重复传参时从 worker env 解析同一 session', () => {
+        const originalId = process.env.AGENT_SESSION_ID;
+        const originalDir = process.env.AGENT_SESSION_DIR;
+        process.env.AGENT_SESSION_ID = SCOPE.sessionId;
+        process.env.AGENT_SESSION_DIR = SCOPE.sessionDir;
+        try {
+            expect(adapter.isConnected(USER, WSROOT)).toBe(true);
+            expect(adapter.buildSystemPrompt(USER, WSROOT)).toContain('75 个工具');
+        } finally {
+            if (originalId === undefined) delete process.env.AGENT_SESSION_ID;
+            else process.env.AGENT_SESSION_ID = originalId;
+            if (originalDir === undefined) delete process.env.AGENT_SESSION_DIR;
+            else process.env.AGENT_SESSION_DIR = originalDir;
+        }
+    });
+
     it('disconnect 后不再连接且工具清单清空', async () => {
-        await adapter.disconnect(USER, WSROOT);
-        expect(adapter.isConnected(USER, WSROOT)).toBe(false);
-        expect(adapter.getBridgeToolDefinitions(USER, WSROOT)).toHaveLength(0);
+        await adapter.disconnect(USER, WSROOT, SCOPE);
+        expect(adapter.isConnected(USER, WSROOT, SCOPE)).toBe(false);
+        expect(adapter.getBridgeToolDefinitions(USER, WSROOT, SCOPE)).toHaveLength(0);
     });
 });
 
-describe('desktop 工具名解析与超时（纯逻辑，无平台依赖）', () => {
+describe('desktop 工具名解析、scope 与超时（纯逻辑）', () => {
     it('buildDesktopToolName / parseDesktopToolName 互逆', () => {
         const name = buildDesktopToolName('desktop_snapshot');
         expect(name).toBe('desktop__desktop_snapshot');
@@ -140,6 +161,19 @@ describe('desktop 工具名解析与超时（纯逻辑，无平台依赖）', ()
         expect(parseDesktopToolName('playwright__browser_navigate')).toBeNull();
         expect(parseDesktopToolName('read_file')).toBeNull();
         expect(parseDesktopToolName('desktop')).toBeNull();
+    });
+
+    it('缺少 sessionId/sessionDir 时拒绝访问共享连接', () => {
+        const originalId = process.env.AGENT_SESSION_ID;
+        const originalDir = process.env.AGENT_SESSION_DIR;
+        delete process.env.AGENT_SESSION_ID;
+        delete process.env.AGENT_SESSION_DIR;
+        try {
+            expect(() => DesktopMcpAdapter.getInstance().getConnectionState('u', 'ws')).toThrow('non-empty Agent sessionId');
+        } finally {
+            if (originalId !== undefined) process.env.AGENT_SESSION_ID = originalId;
+            if (originalDir !== undefined) process.env.AGENT_SESSION_DIR = originalDir;
+        }
     });
 
     it('慢速工具超时大于普通工具', () => {

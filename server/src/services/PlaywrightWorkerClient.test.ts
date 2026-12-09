@@ -7,6 +7,7 @@ import type {
     PlaywrightWorkerErrorCode,
     PlaywrightWorkerHandle,
     PlaywrightWorkerSpawner,
+    PlaywrightWorkerSpawnRequest,
     WorkerToMainMessage,
 } from '@/services/playwrightWorkerProtocol.js';
 import { PLAYWRIGHT_WORKER_PROTOCOL_VERSION } from '@/services/playwrightWorkerProtocol.js';
@@ -28,7 +29,7 @@ class FakeHandle implements PlaywrightWorkerHandle {
     private readonly exitListeners = new Set<(code: number | null) => void>();
     private exiting = false;
 
-    constructor(private readonly respond: (handle: FakeHandle, message: MainToWorkerMessage) => void) {}
+    constructor(private readonly respond: (handle: FakeHandle, message: MainToWorkerMessage) => void, private readonly sessionId = 'session-A') {}
 
     public postMessage(message: MainToWorkerMessage): void {
         if (this.killed) return;
@@ -66,7 +67,7 @@ class FakeHandle implements PlaywrightWorkerHandle {
     }
 
     public ready(): void {
-        this.emit({ type: 'worker.ready', protocolVersion: PLAYWRIGHT_WORKER_PROTOCOL_VERSION, pid: this.pid });
+        this.emit({ type: 'worker.ready', protocolVersion: PLAYWRIGHT_WORKER_PROTOCOL_VERSION, pid: this.pid, sessionId: this.sessionId });
     }
 
     public ok(requestId: string, data: unknown): void {
@@ -82,11 +83,13 @@ const CONNECT_RESULT = { tools: [], resources: [], prompts: [], pid: 4242, durat
 
 class FakeSpawner implements PlaywrightWorkerSpawner {
     public readonly handles: FakeHandle[] = [];
+    public readonly requests: PlaywrightWorkerSpawnRequest[] = [];
 
-    constructor(private readonly respond: (handle: FakeHandle, message: MainToWorkerMessage) => void) {}
+    constructor(private readonly respond: (handle: FakeHandle, message: MainToWorkerMessage) => void, private readonly sessionId = 'session-A') {}
 
-    public spawn(): PlaywrightWorkerHandle {
-        const handle = new FakeHandle(this.respond);
+    public spawn(request: PlaywrightWorkerSpawnRequest): PlaywrightWorkerHandle {
+        this.requests.push(request);
+        const handle = new FakeHandle(this.respond, request.sessionId);
         this.handles.push(handle);
         queueMicrotask(() => handle.ready());
         return handle;
@@ -104,10 +107,17 @@ const defaultRespond = (handle: FakeHandle, message: MainToWorkerMessage): void 
 };
 
 const createClient = (
-    spawner: FakeSpawner,
+    spawner: PlaywrightWorkerSpawner,
     overrides: Partial<ConstructorParameters<typeof PlaywrightWorkerClient>[0]> = {},
 ) => new PlaywrightWorkerClient({
     spawner,
+    scope: {
+        sessionId: 'session-A',
+        scopeKind: 'session',
+        sessionDir: '/sessions/A',
+        userId: 'user-A',
+        workspaceRoot: '/workspace',
+    },
     readyTimeoutMs: 50,
     watchdogGraceMs: 20,
     maxRestarts: 2,
@@ -115,6 +125,45 @@ const createClient = (
 });
 
 describe('PlaywrightWorkerClient', () => {
+    it('缺少 scope 时拒绝构造，不再创建默认 standalone worker', () => {
+        const spawner = new FakeSpawner(defaultRespond);
+        expect(() => new PlaywrightWorkerClient({ spawner } as any)).toThrow(/禁止默认 standalone/);
+        expect(spawner.handles).toHaveLength(0);
+    });
+
+    it('ready 的 Agent session 不匹配时拒绝连接', async () => {
+        const spawner: PlaywrightWorkerSpawner = {
+            spawn: () => {
+                const handle = new FakeHandle(defaultRespond, 'session-B');
+                queueMicrotask(() => handle.ready());
+                return handle;
+            },
+        };
+        const client = createClient(spawner);
+        await expect(client.connect(LAUNCH_CONFIG, true))
+            .rejects.toMatchObject({ code: 'session_scope_mismatch' });
+        await client.dispose();
+    });
+
+    it('spawn 请求携带完整会话身份，自愈重建不切换作用域', async () => {
+        const spawner = new FakeSpawner(defaultRespond);
+        const scope: PlaywrightWorkerSpawnRequest = {
+            scopeKind: 'session',
+            sessionId: 'session-A',
+            sessionDir: '/sessions/A',
+            userId: 'user-A',
+            workspaceRoot: '/workspace',
+        };
+        const client = createClient(spawner, { scope, maxRestarts: 1 });
+
+        await client.connect(LAUNCH_CONFIG, true);
+        spawner.latest.emitExit(1);
+        await vi.waitFor(() => expect(client.getStatus().connected).toBe(true));
+
+        expect(spawner.requests).toEqual([scope, scope]);
+        await client.dispose();
+    });
+
     it('connect 后工具调用走 worker 进程', async () => {
         const spawner = new FakeSpawner(defaultRespond);
         const client = createClient(spawner);
@@ -124,7 +173,27 @@ describe('PlaywrightWorkerClient', () => {
 
         expect(result).toEqual({ content: [{ type: 'text', text: 'ok' }] });
         expect(spawner.latest.sent.find((message) => message.type === 'mcp.call'))
-            .toMatchObject({ name: 'browser_navigate', args: { url: 'https://example.com' } });
+            .toMatchObject({ sessionId: 'session-A', name: 'browser_navigate', args: { url: 'https://example.com' } });
+        await client.dispose();
+    });
+
+    it('abort 时立即拒绝并向 Worker 下发 mcp.cancel', async () => {
+        const spawner = new FakeSpawner((handle, message) => {
+            if (message.type === 'mcp.connect') handle.ok(message.requestId, CONNECT_RESULT);
+            // mcp.call 故意不返回，模拟仍在执行的浏览器动作
+        });
+        const client = createClient(spawner);
+        await client.connect(LAUNCH_CONFIG, true);
+
+        const controller = new AbortController();
+        const execution = client.callTool('browser_click', { element: '提交' }, 5000, controller.signal);
+        controller.abort();
+
+        await expect(execution).rejects.toMatchObject({ code: 'tool_cancelled' });
+        const call = spawner.latest.sent.find((message) => message.type === 'mcp.call');
+        expect(call).toMatchObject({ name: 'browser_click' });
+        expect(spawner.latest.sent.find((message) => message.type === 'mcp.cancel'))
+            .toMatchObject({ targetRequestId: (call as any).requestId });
         await client.dispose();
     });
 
@@ -303,17 +372,22 @@ describe('PlaywrightWorkerClient', () => {
 
     it('协议版本不匹配时拒绝复用 worker', async () => {
         const spawner: PlaywrightWorkerSpawner = {
-            spawn: () => {
-                const handle = new FakeHandle(defaultRespond);
+            spawn: (request) => {
+                const handle = new FakeHandle(defaultRespond, request.sessionId);
                 queueMicrotask(() => handle.emit({
                     type: 'worker.ready',
                     protocolVersion: PLAYWRIGHT_WORKER_PROTOCOL_VERSION + 1,
                     pid: 1,
+                    sessionId: request.sessionId,
                 }));
                 return handle;
             },
         };
-        const client = new PlaywrightWorkerClient({ spawner, readyTimeoutMs: 50 });
+        const client = new PlaywrightWorkerClient({
+            spawner,
+            scope: { sessionId: 'session-A', scopeKind: 'session', userId: 'u', workspaceRoot: '/workspace' },
+            readyTimeoutMs: 50,
+        });
         await expect(client.connect(LAUNCH_CONFIG, true))
             .rejects.toMatchObject({ code: 'worker_not_started' });
         await client.dispose();

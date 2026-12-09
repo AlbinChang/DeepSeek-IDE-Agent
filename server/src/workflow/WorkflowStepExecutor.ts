@@ -13,7 +13,8 @@ import { executeWorkflowHttp } from '@/workflow/httpStep.js';
 import { parseDurationMs } from '@/workflow/expressions.js';
 import { validateJsonSchema } from '@/workflow/schema.js';
 import {
-    FORBIDDEN_WORKFLOW_TOOLS,
+    isWorkflowToolForbidden,
+    normalizeWorkflowToolName,
     resolveEvaluatorTools,
 } from '@/workflow/workflowToolPolicy.js';
 import type {
@@ -21,6 +22,8 @@ import type {
     WorkflowUsage,
 } from '@/workflow/types.js';
 import type { TokenUsage } from '@/utils/TokenUsage.js';
+import type { WorkflowToolExecutor } from '@/workflow/workerProtocol.js';
+import { toolOkFromStatus } from '@/tools/toolStatus.js';
 
 const WORKFLOW_STEP_CONTRACT = [
     '',
@@ -36,6 +39,8 @@ export interface WorkflowStepExecutionContext {
     traceId: string;
     userId: string;
     root: string;
+    sessionId?: string;
+    sessionDir?: string;
     workflowName: string;
     stepPath: string;
     stepName: string;
@@ -86,6 +91,8 @@ export interface WorkflowStepExecutor {
 
 export interface DefaultWorkflowStepExecutorOptions {
     agentService?: AgentService;
+    /** call:tool 的宿主委托；Worker 中必须提供，禁止回退到本地 AgentService。 */
+    executeTool?: WorkflowToolExecutor;
     resolveProvider?: (
         userId: string,
         root: string,
@@ -282,6 +289,7 @@ export class DefaultWorkflowStepExecutor implements WorkflowStepExecutor {
     private readonly httpTimeoutMs: number;
     private readonly acquirePermit?: DefaultWorkflowStepExecutorOptions['acquirePermit'];
     private readonly acquireRequestToken?: DefaultWorkflowStepExecutorOptions['acquireRequestToken'];
+    private readonly toolExecutor?: WorkflowToolExecutor;
 
     constructor(options: DefaultWorkflowStepExecutorOptions = {}) {
         this.agentService = options.agentService || null;
@@ -293,6 +301,7 @@ export class DefaultWorkflowStepExecutor implements WorkflowStepExecutor {
         this.httpTimeoutMs = options.httpTimeoutMs ?? globalConfig.workflow.httpTimeoutMs;
         this.acquirePermit = options.acquirePermit;
         this.acquireRequestToken = options.acquireRequestToken;
+        this.toolExecutor = options.executeTool;
     }
 
     private getAgentService(): AgentService {
@@ -406,6 +415,7 @@ export class DefaultWorkflowStepExecutor implements WorkflowStepExecutor {
                     agentService,
                     root: ctx.root,
                     userId: ctx.userId,
+                    sessionId: ctx.sessionId,
                     currentTraceId: ctx.traceId,
                     optimizedMessages: [],
                     lastUserMsgRecord: userMessage,
@@ -477,27 +487,55 @@ export class DefaultWorkflowStepExecutor implements WorkflowStepExecutor {
         ctx: WorkflowStepExecutionContext,
     ): Promise<WorkflowStepExecutionResult> {
         const withConfig = (definition.with && typeof definition.with === 'object') ? definition.with : {};
-        const toolName = withConfig.tool ?? withConfig.name;
-        if (typeof toolName !== 'string' || !toolName.trim()) {
+        const requestedToolName = withConfig.tool ?? withConfig.name;
+        const toolName = normalizeWorkflowToolName(requestedToolName);
+        if (!toolName) {
             throw new WorkflowError('tool 步骤缺少 with.tool', 'validation', ctx.stepPath);
         }
-        if (FORBIDDEN_WORKFLOW_TOOLS.has(toolName)) {
+        if (isWorkflowToolForbidden(toolName)) {
             throw new WorkflowError(`workflow 步骤内禁止调用工具: ${toolName}`, 'validation', ctx.stepPath);
         }
         const args = withConfig.args && typeof withConfig.args === 'object' ? withConfig.args : {};
 
-        const output = await this.getAgentService().toolManager.executeTool(
-            ctx.userId,
-            toolName,
-            args,
-            ctx.traceId,
-            {
+        if (!ctx.sessionId) {
+            throw new WorkflowError('tool 步骤缺少真实 Agent sessionId', 'validation', ctx.stepPath);
+        }
+        const output = this.toolExecutor
+            ? await this.toolExecutor({
+                toolName,
+                args,
+                traceId: ctx.traceId,
+                userId: ctx.userId,
                 workspaceRoot: ctx.root,
-                abortSignal: ctx.abortSignal,
+                sessionId: ctx.sessionId,
                 runId: ctx.runId,
                 stepPath: ctx.stepPath,
-            },
-        );
+            }, ctx.abortSignal)
+            : await this.getAgentService().toolManager.executeTool(
+                ctx.userId,
+                toolName,
+                args,
+                ctx.traceId,
+                {
+                    workspaceRoot: ctx.root,
+                    sessionId: ctx.sessionId,
+                    sessionDir: ctx.sessionDir || process.env.AGENT_SESSION_DIR,
+                    abortSignal: ctx.abortSignal,
+                    runId: ctx.runId,
+                    stepPath: ctx.stepPath,
+                },
+            );
+        if (withConfig.allowErrorResult !== true
+            && output && typeof output === 'object' && !Array.isArray(output)
+            && toolOkFromStatus((output as Record<string, unknown>).status) === false) {
+            const result = output as Record<string, unknown>;
+            throw new WorkflowError(
+                `工具 ${toolName} 执行失败: ${String(result.message || result.error || '未知错误')}`,
+                'step',
+                ctx.stepPath,
+                { toolName, output },
+            );
+        }
         return { output };
     }
 
@@ -543,6 +581,8 @@ export class DefaultWorkflowStepExecutor implements WorkflowStepExecutor {
             ctx.traceId,
             {
                 workspaceRoot: ctx.root,
+                sessionId: ctx.sessionId,
+                sessionDir: ctx.sessionDir || process.env.AGENT_SESSION_DIR,
                 abortSignal: ctx.abortSignal,
                 runId: ctx.runId,
                 stepPath: ctx.stepPath,

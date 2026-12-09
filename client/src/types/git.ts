@@ -67,6 +67,45 @@ export interface GitDiffSide {
     truncated: boolean;
 }
 
+export interface GitDiffHunk {
+    id: string;
+    filePath: string;
+    oldPath?: string;
+    header: string;
+    originalStart: number;
+    originalEnd: number;
+    modifiedStart: number;
+    modifiedEnd: number;
+    originalLines: string[];
+    modifiedLines: string[];
+}
+
+export interface GitDiffConflict {
+    id: string;
+    startLine: number;
+    endLine: number;
+    ours: string[];
+    theirs: string[];
+}
+
+export interface GitDiffFileReview {
+    path: string;
+    oldPath?: string;
+    patch: string;
+    hunks: GitDiffHunk[];
+    additions: number;
+    deletions: number;
+}
+
+export interface GitDiffAnalysis {
+    files: GitDiffFileReview[];
+    hunks: GitDiffHunk[];
+    conflicts: GitDiffConflict[];
+    additions: number;
+    deletions: number;
+    truncated: boolean;
+}
+
 export interface GitDiffResult {
     scope: GitDiffScope;
     path: string;
@@ -76,6 +115,8 @@ export interface GitDiffResult {
     binary: boolean;
     revision: string;
     patch?: string;
+    /** 由专用 Git Diff Worker 计算；旧测试/旧快照可缺省。 */
+    analysis?: GitDiffAnalysis;
 }
 
 export interface GitCommitMessageResult {

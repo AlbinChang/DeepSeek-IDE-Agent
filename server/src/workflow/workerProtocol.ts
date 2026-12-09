@@ -14,7 +14,7 @@ import type {
     WorkflowUsage,
 } from '@/workflow/types.js';
 
-export const WORKFLOW_WORKER_PROTOCOL_VERSION = 2;
+export const WORKFLOW_WORKER_PROTOCOL_VERSION = 3;
 
 export type WorkflowWorkerReasoningEffort = 'default' | 'low' | 'high' | 'max';
 
@@ -23,6 +23,7 @@ export interface WorkflowWorkerRunConfig {
     traceId: string;
     userId: string;
     root: string;
+    sessionId: string;
     workflowName: string;
     provider?: string;
     model?: string;
@@ -50,11 +51,13 @@ export interface WorkflowWorkerInitMessage {
     type: 'worker.init';
     protocolVersion: typeof WORKFLOW_WORKER_PROTOCOL_VERSION;
     workerId: string;
+    sessionId: string;
 }
 
 export interface WorkflowWorkerCancelMessage {
     type: 'run.cancel';
     runId: string;
+    sessionId: string;
     reason?: string;
 }
 
@@ -107,6 +110,44 @@ export interface WorkflowWorkerRateGrantedMessage {
     requestId: string;
 }
 
+/** Serializable call:tool invocation. AbortSignal travels as run.tool.cancel. */
+export interface WorkflowToolExecutionRequest {
+    toolName: string;
+    args: Record<string, unknown>;
+    traceId: string;
+    userId: string;
+    workspaceRoot: string;
+    sessionId: string;
+    runId: string;
+    stepPath: string;
+}
+
+export type WorkflowToolExecutor = (
+    request: WorkflowToolExecutionRequest,
+    signal: AbortSignal,
+) => Promise<unknown>;
+
+export interface WorkflowWorkerToolRequestMessage extends WorkflowToolExecutionRequest {
+    type: 'run.tool';
+    requestId: string;
+}
+
+export interface WorkflowWorkerToolCancelMessage {
+    type: 'run.tool.cancel';
+    runId: string;
+    requestId: string;
+    sessionId: string;
+}
+
+export interface WorkflowWorkerToolResultMessage {
+    type: 'run.tool.result';
+    runId: string;
+    requestId: string;
+    success: boolean;
+    result?: unknown;
+    error?: string;
+}
+
 export type MainToWorkerMessage =
     | WorkflowWorkerInitMessage
     | WorkflowWorkerRunStartMessage
@@ -114,12 +155,14 @@ export type MainToWorkerMessage =
     | WorkflowWorkerAckMessage
     | WorkflowWorkerPingMessage
     | WorkflowWorkerPermitGrantedMessage
-    | WorkflowWorkerRateGrantedMessage;
+    | WorkflowWorkerRateGrantedMessage
+    | WorkflowWorkerToolResultMessage;
 
 export interface WorkflowWorkerReadyMessage {
     type: 'worker.ready';
     workerId: string;
     pid: number;
+    sessionId: string;
     protocolVersion: typeof WORKFLOW_WORKER_PROTOCOL_VERSION;
 }
 
@@ -209,6 +252,8 @@ export type WorkerToMainMessage =
     | WorkflowWorkerPermitReleaseMessage
     | WorkflowWorkerRateRequestMessage
     | WorkflowWorkerRateCancelMessage
+    | WorkflowWorkerToolRequestMessage
+    | WorkflowWorkerToolCancelMessage
     | WorkflowWorkerLogMessage
     | WorkflowWorkerPongMessage;
 
@@ -220,6 +265,7 @@ export interface WorkflowWorkerMetrics {
 export interface WorkflowWorkerSpawnRequest {
     workerId: string;
     runId: string;
+    sessionId: string;
     heapMB: number;
     env?: NodeJS.ProcessEnv;
 }
@@ -248,21 +294,35 @@ export function isMainToWorkerMessage(value: unknown): value is MainToWorkerMess
     if (!value || typeof value !== 'object') return false;
     const type = (value as { type?: unknown }).type;
     if (type === 'worker.init') {
-        return (value as WorkflowWorkerInitMessage).protocolVersion === WORKFLOW_WORKER_PROTOCOL_VERSION;
+        return (value as WorkflowWorkerInitMessage).protocolVersion === WORKFLOW_WORKER_PROTOCOL_VERSION
+            && typeof (value as WorkflowWorkerInitMessage).sessionId === 'string'
+            && Boolean((value as WorkflowWorkerInitMessage).sessionId);
     }
     if (type === 'run.start') {
         const message = value as WorkflowWorkerRunStartMessage;
         return Boolean(message.config?.runId)
+            && typeof message.config.sessionId === 'string'
+            && Boolean(message.config.sessionId)
             && typeof message.config.root === 'string'
             && typeof message.config.workflowName === 'string'
             && Array.isArray(message.definition?.steps)
             && Array.isArray(message.steps)
             && Boolean(message.inputs && typeof message.inputs === 'object');
     }
-    if (type === 'run.cancel') return typeof (value as WorkflowWorkerCancelMessage).runId === 'string';
+    if (type === 'run.cancel') {
+        const message = value as WorkflowWorkerCancelMessage;
+        return typeof message.runId === 'string' && Boolean(message.runId)
+            && typeof message.sessionId === 'string' && Boolean(message.sessionId);
+    }
     if (type === 'run.ack') return typeof (value as WorkflowWorkerAckMessage).runId === 'string';
     if (type === 'run.permit.granted') return typeof (value as WorkflowWorkerPermitGrantedMessage).requestId === 'string';
     if (type === 'run.rate.granted') return typeof (value as WorkflowWorkerRateGrantedMessage).requestId === 'string';
+    if (type === 'run.tool.result') {
+        const message = value as WorkflowWorkerToolResultMessage;
+        return typeof message.runId === 'string' && Boolean(message.runId)
+            && typeof message.requestId === 'string' && Boolean(message.requestId)
+            && typeof message.success === 'boolean';
+    }
     if (type === 'ping') return Number.isFinite((value as WorkflowWorkerPingMessage).seq);
     return false;
 }
@@ -271,7 +331,9 @@ export function isWorkerToMainMessage(value: unknown): value is WorkerToMainMess
     if (!value || typeof value !== 'object') return false;
     const type = (value as { type?: unknown }).type;
     if (type === 'worker.ready') {
-        return (value as WorkflowWorkerReadyMessage).protocolVersion === WORKFLOW_WORKER_PROTOCOL_VERSION;
+        return (value as WorkflowWorkerReadyMessage).protocolVersion === WORKFLOW_WORKER_PROTOCOL_VERSION
+            && typeof (value as WorkflowWorkerReadyMessage).sessionId === 'string'
+            && Boolean((value as WorkflowWorkerReadyMessage).sessionId);
     }
     if (type === 'worker.error' || type === 'log') return true;
     if (type === 'pong') return Number.isFinite((value as WorkflowWorkerPongMessage).seq);
@@ -314,6 +376,24 @@ export function isWorkerToMainMessage(value: unknown): value is WorkerToMainMess
     if (type === 'run.rate.cancel') {
         const message = value as WorkflowWorkerRateCancelMessage;
         return typeof message.runId === 'string' && typeof message.requestId === 'string';
+    }
+    if (type === 'run.tool') {
+        const message = value as WorkflowWorkerToolRequestMessage;
+        return typeof message.requestId === 'string' && Boolean(message.requestId)
+            && typeof message.runId === 'string' && Boolean(message.runId)
+            && typeof message.sessionId === 'string' && Boolean(message.sessionId)
+            && typeof message.userId === 'string' && Boolean(message.userId)
+            && typeof message.workspaceRoot === 'string' && Boolean(message.workspaceRoot)
+            && typeof message.toolName === 'string' && Boolean(message.toolName)
+            && typeof message.traceId === 'string' && Boolean(message.traceId)
+            && typeof message.stepPath === 'string' && Boolean(message.stepPath)
+            && Boolean(message.args) && typeof message.args === 'object' && !Array.isArray(message.args);
+    }
+    if (type === 'run.tool.cancel') {
+        const message = value as WorkflowWorkerToolCancelMessage;
+        return typeof message.runId === 'string' && Boolean(message.runId)
+            && typeof message.requestId === 'string' && Boolean(message.requestId)
+            && typeof message.sessionId === 'string' && Boolean(message.sessionId);
     }
     return false;
 }

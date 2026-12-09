@@ -28,6 +28,8 @@ const createContext = (root: string): WorkflowStepExecutionContext => ({
     traceId: 'trace-test',
     userId: 'workflow-executor-user',
     root,
+    sessionId: 'workflow-executor-session',
+    sessionDir: path.join(root, '.agent-session'),
     workflowName: 'demo',
     stepPath: '/do/0/step',
     stepName: 'step',
@@ -89,10 +91,57 @@ describe('DefaultWorkflowStepExecutor', () => {
         const result = await executor.execute(
             'tool',
             { with: { tool: 'read_file', args: { path: 'a.txt' } } },
-            createContext(root),
+            { ...createContext(root), sessionId: 'workflow-executor-session' },
         );
 
         expect(JSON.stringify(result.output)).toContain('hello workflow');
+    });
+
+    it('fails a tool step when the tool returns a structured error status', async () => {
+        vi.spyOn(AgentService.getInstance().toolManager, 'executeTool')
+            .mockResolvedValue({ status: 'error', message: 'selector not found' });
+
+        await expect(executor.execute(
+            'tool',
+            { with: { tool: 'read_file', args: { path: 'a.txt' } } },
+            createContext(root),
+        )).rejects.toThrow('工具 read_file 执行失败: selector not found');
+    });
+
+    it('normalizes tool names before runtime permission checks', async () => {
+        const execute = vi.spyOn(AgentService.getInstance().toolManager, 'executeTool')
+            .mockResolvedValue({ ok: true });
+        await executor.execute(
+            'tool',
+            { with: { tool: ' read_file ', args: { path: 'a.txt' } } },
+            createContext(root),
+        );
+        expect(execute).toHaveBeenCalledWith(
+            expect.anything(), 'read_file', expect.anything(), expect.anything(), expect.anything(),
+        );
+        await expect(executor.execute(
+            'tool',
+            { with: { tool: ' run_workflow ', args: {} } },
+            createContext(root),
+        )).rejects.toThrow('禁止调用工具: run_workflow');
+        await expect(executor.execute(
+            'tool',
+            { with: { tool: ' append_todo ', args: {} } },
+            createContext(root),
+        )).rejects.toThrow('禁止调用工具: append_todo');
+    });
+
+    it('allows structured error output only when allowErrorResult is explicit', async () => {
+        vi.spyOn(AgentService.getInstance().toolManager, 'executeTool')
+            .mockResolvedValue({ status: 'error', message: 'expected negative case' });
+
+        const result = await executor.execute(
+            'tool',
+            { with: { tool: 'read_file', args: { path: 'a.txt' }, allowErrorResult: true } },
+            createContext(root),
+        );
+
+        expect(result.output).toMatchObject({ status: 'error', message: 'expected negative case' });
     });
 
     it('rejects workflow-management tools inside workflow steps', async () => {

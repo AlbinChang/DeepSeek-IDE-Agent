@@ -20,7 +20,30 @@ interface AgentChatParams {
     provider?: string;
     model?: string;
     recoveryRequestIndex?: number;
+    /** 视觉理解模式开关；默认模式不传。 */
+    visionEnabled?: boolean;
+    /** 已暂存图片的引用列表（仅 id，不含字节/base64）。 */
+    imageAttachments?: { attachmentId: string }[];
 }
+
+/** 视觉理解模式：粘贴图片暂存 IPC（与 electron/src/main/preload.ts 的 stageAgentImages 对齐）。 */
+interface StageAgentImagesParams {
+    sessionId: string;
+    images: { name: string; data: Uint8Array }[];
+}
+
+interface StageAgentImagesAttachment {
+    attachmentId: string;
+    name: string;
+    size: number;
+}
+
+interface StageAgentImagesResult {
+    success: boolean;
+    attachments?: StageAgentImagesAttachment[];
+    error?: string;
+}
+
 
 
 
@@ -378,9 +401,17 @@ interface WorkflowApi {
     }>;
 }
 
+interface LikeC4PreviewSnapshot {
+    root: string;
+    updatedAt: number;
+    views: any[];
+    errors: Array<{ message: string; line?: number; sourceFsPath?: string }>;
+}
+
 interface ElectronAPI {
     // Agent
     startAgentChat: (params: AgentChatParams) => Promise<string>;
+    stageAgentImages: (params: StageAgentImagesParams) => Promise<StageAgentImagesResult>;
     createAgentSession: (params: { userId: string; root: string; title?: string; sessionId?: string }) => Promise<{ success: boolean; session?: AgentSessionInfo; evicted?: AgentSessionInfo[]; error?: string }>;
     listAgentSessions: (params: { userId: string }) => Promise<{ success: boolean; sessions?: AgentSessionInfo[]; error?: string }>;
     updateAgentSession: (params: { sessionId: string; title?: string }) => Promise<{ success: boolean; session?: AgentSessionInfo; error?: string }>;
@@ -417,6 +448,7 @@ interface ElectronAPI {
     gitStatusPage?: (params: GitStatusPageParams) => Promise<{ success: boolean; data?: GitStatusPageResult; error?: string; code?: string }>;
     gitLog: (params: GitParams & { maxCount?: number }) => Promise<any>;
     gitDiff: (params: GitParams & { path?: string; file?: string; scope?: GitDiffScope; commitHash?: string; revision?: string }) => Promise<any>;
+    gitDiffCompute: (params: { workspaceRoot: string; sessionId?: string; operation: unknown }) => Promise<any>;
     gitFileHistory: (params: GitParams & { filePath: string }) => Promise<any>;
     gitStage: (params: GitParams & { paths: string[]; expectedRevision: string }) => Promise<any>;
     gitUnstage: (params: GitParams & { paths: string[]; expectedRevision: string }) => Promise<any>;
@@ -458,6 +490,11 @@ interface ElectronAPI {
     // Diagnostics
     getDiagnostics: (params: { filePath: string; content?: string; root?: string }) => Promise<DiagnosticsResult>;
     getDiagnosticsBatch: (params: { filePaths: string[]; root?: string }) => Promise<DiagnosticsResult[]>;
+
+    // LikeC4 实时预览
+    getLikeC4Snapshot: (root: string) => Promise<LikeC4PreviewSnapshot | null>;
+    refreshLikeC4Preview: (root: string) => Promise<{ success: boolean }>;
+    onLikeC4Snapshot: (callback: (snapshot: LikeC4PreviewSnapshot) => void) => () => void;
 
     // Workflow
     workflow: WorkflowApi;

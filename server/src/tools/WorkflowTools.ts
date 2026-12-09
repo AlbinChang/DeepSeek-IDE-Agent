@@ -3,12 +3,13 @@ import { WorkflowService } from '@/workflow/WorkflowService.js';
 import type { WorkflowRunRequest } from '@/workflow/types.js';
 import { toolOkFromStatus } from '@/tools/toolStatus.js';
 
-function resolveScope(context?: ToolExecutionContext): { userId: string; root: string } {
+function resolveScope(context?: ToolExecutionContext): { userId: string; root: string; sessionId?: string } {
     const userId = typeof context?.userId === 'string' ? context.userId : '';
     const root = typeof context?.workspaceRoot === 'string' ? context.workspaceRoot : '';
+    const sessionId = context?.sessionId?.trim() || process.env.AGENT_SESSION_ID?.trim() || undefined;
     if (!userId) throw new Error('Workflow 工具需要 userId');
     if (!root) throw new Error('Workflow 工具需要 workspaceRoot；请先初始化工作区');
-    return { userId, root };
+    return { userId, root, sessionId };
 }
 
 function service(): WorkflowService {
@@ -209,12 +210,13 @@ export class WorkflowTools {
                     additionalProperties: false,
                 },
                 execute: async (params, context) => {
-                    const { userId, root } = resolveScope(context);
+                    const { userId, root, sessionId } = resolveScope(context);
                     const name = String(params?.name || '').trim();
                     if (!name) throw new Error('name 不能为空');
                     const request: WorkflowRunRequest = {
                         userId,
                         root,
+                        sessionId,
                         name,
                         inputs: params?.inputs && typeof params.inputs === 'object' ? params.inputs : {},
                         wait: params?.wait === true,
@@ -251,12 +253,13 @@ export class WorkflowTools {
                     additionalProperties: false,
                 },
                 execute: async (params, context) => {
-                    const { userId, root } = resolveScope(context);
+                    const { userId, root, sessionId } = resolveScope(context);
                     const runId = String(params?.runId || '').trim();
                     if (!runId) throw new Error('runId 不能为空');
                     const run = await service().getRun({
                         userId,
                         root,
+                        sessionId,
                         runId,
                         includeEvents: params?.includeEvents === true,
                     });
@@ -279,7 +282,7 @@ export class WorkflowTools {
                     additionalProperties: false,
                 },
                 execute: async (params, context) => {
-                    const { userId, root } = resolveScope(context);
+                    const { userId, root, sessionId } = resolveScope(context);
                     // 兼容统一词表：模型可能拿 ok 词表里的 success/error 来过滤
                     const rawStatus = typeof params?.status === 'string' ? params.status : undefined;
                     const status = rawStatus === 'success'
@@ -288,6 +291,7 @@ export class WorkflowTools {
                     const runs = await service().listRuns({
                         userId,
                         root,
+                        sessionId,
                         status,
                     });
                     return {
@@ -320,10 +324,10 @@ export class WorkflowTools {
                     additionalProperties: false,
                 },
                 execute: async (params, context) => {
-                    const { userId, root } = resolveScope(context);
+                    const { userId, root, sessionId } = resolveScope(context);
                     const runId = String(params?.runId || '').trim();
                     if (!runId) throw new Error('runId 不能为空');
-                    const cancelled = await service().cancel({ userId, root, runId });
+                    const cancelled = await service().cancel({ userId, root, sessionId, runId });
                     return { cancelled };
                 },
             },
@@ -349,7 +353,7 @@ export class WorkflowTools {
                     additionalProperties: false,
                 },
                 execute: async (params, context) => {
-                    const { userId, root } = resolveScope(context);
+                    const { userId, root, sessionId } = resolveScope(context);
                     const runId = String(params?.runId || '').trim();
                     if (!runId) throw new Error('runId 不能为空');
                     const rawDecision = params?.decision;
@@ -363,9 +367,9 @@ export class WorkflowTools {
                     if (inputs !== undefined && (!inputs || typeof inputs !== 'object' || Array.isArray(inputs))) {
                         throw new Error('inputs 必须是对象');
                     }
-                    const resumed = await service().resume({ userId, root, runId, decision, ...(inputs ? { inputs } : {}) });
+                    const resumed = await service().resume({ userId, root, sessionId, runId, decision, ...(inputs ? { inputs } : {}) });
                     if (!resumed) {
-                        const run = await service().getRun({ userId, root, runId });
+                        const run = await service().getRun({ userId, root, sessionId, runId });
                         throw new Error(run?.error || '工作流当前无法恢复，请检查状态和审批决策');
                     }
                     return { resumed };

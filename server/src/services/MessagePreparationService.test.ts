@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
     MessagePreparationService,
     estimateMessagesJsonBytes,
+    normalizeReplayToolChains,
     markPreviousRoundReply,
     foldPreviousReplyIntoUserIntent,
     PREVIOUS_ROUND_REPLY_MARKER,
@@ -93,6 +94,75 @@ describe("MessagePreparationService.buildMessages — 工具调用链完整性",
         expect(toolMsgs.map((t) => t.tool_call_id)).toEqual(["call-1", "call-2"]);
         // 中间插入的 system 消息必须保留（语义不可丢）
         expect(result.some((m) => m.role === "system" && String(m.content).includes("系统注入指令"))).toBe(true);
+    });
+
+    it("view_image 图片消息夹在多个工具结果之间时，移到整组 tool 结果之后", () => {
+        const imageUser = {
+            role: "user",
+            content: [
+                { type: "text", text: "图片批次 batch-legacy 来自工具调用 call-view（view_image）。" },
+                { type: "image_url", image_url: { url: "data:image/webp;base64,AAAABBBB" } },
+            ],
+        };
+        const messages = [
+            { role: "system", content: SYSTEM_PROMPT },
+            { role: "user", content: PINNED_USER },
+            assistantToolCall([
+                { id: "call-view", name: "view_image" },
+                { id: "call-read", name: "read_file" },
+            ]),
+            toolResult("call-view"),
+            imageUser,
+            toolResult("call-read"),
+        ];
+
+        const result = build(messages);
+
+        expect(result.map((message) => message.role)).toEqual([
+            "system", "user", "assistant", "tool", "tool", "user",
+        ]);
+        expect(result[3].tool_call_id).toBe("call-view");
+        expect(result[4].tool_call_id).toBe("call-read");
+        expect(result[5]).toEqual(imageUser);
+        expect(result.find((message) => message.role === "assistant")?.tool_calls).toHaveLength(2);
+    });
+
+    it("崩溃残留的不完整工具链在重放前被清理，不留下悬空 tool_calls", () => {
+        const imageUser = {
+            role: "user",
+            content: [
+                { type: "text", text: "图片批次 batch-legacy 来自工具调用 call-view（view_image）。" },
+                { type: "image_url", image_url: { url: "data:image/webp;base64,AAAABBBB" } },
+            ],
+        };
+        const messages = [
+            { role: "system", content: SYSTEM_PROMPT },
+            { role: "user", content: PINNED_USER },
+            assistantToolCall([
+                { id: "call-view", name: "view_image" },
+                { id: "call-read", name: "read_file" },
+            ], "先尝试读取"),
+            toolResult("call-view"),
+            imageUser,
+        ];
+
+        const result = normalizeReplayToolChains(messages);
+
+        expect(result).not.toBe(messages);
+        expect(result.filter(message => message.role === "tool")).toEqual([]);
+        expect(result.some(message => Array.isArray(message.tool_calls))).toBe(false);
+        expect(result.find(message => message.role === "assistant")?.content).toBe("先尝试读取");
+        expect(result.at(-1)).toEqual(imageUser);
+    });
+
+    it("完整工具链保持原引用，重放不做额外归一化", () => {
+        const messages = [
+            { role: "system", content: SYSTEM_PROMPT },
+            { role: "user", content: PINNED_USER },
+            assistantToolCall([{ id: "call-a", name: "read_file" }]),
+            toolResult("call-a"),
+        ];
+        expect(normalizeReplayToolChains(messages)).toBe(messages);
     });
 
     it("孤儿 tool 消息（assistant 被裁剪）被丢弃，不产生悬空引用", () => {

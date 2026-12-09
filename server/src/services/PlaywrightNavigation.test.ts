@@ -130,6 +130,18 @@ describe('prepareNavigation', () => {
         expect(html).toContain('width="1080" height="1360"');
     });
 
+    it('sessionDir 存在时包装页只写入该会话目录', async () => {
+        const sessionDir = path.join(workspaceRoot, 'agent-session-A');
+        const prepared = await prepareNavigation('https://example.test/chart.svg', {
+            workspaceRoot,
+            sessionDir: path.join(sessionDir, 'tools', 'playwright'),
+        });
+        const target = path.join(sessionDir, 'tools', 'playwright', 'view', svgViewerFileName('https://example.test/chart.svg'));
+        expect(prepared.url).toContain('/view/');
+        expect(await fs.readFile(target, 'utf8')).toContain('<img');
+        await expect(fs.access(path.join(workspaceRoot, '.temp', 'playwright-mcp', 'view'))).rejects.toBeTruthy();
+    });
+
     it('非 SVG 目标原样返回，且不写任何文件', async () => {
         const url = 'https://data.eastmoney.com/notices/detail/600874/x.html';
         const prepared = await prepareNavigation(url, { workspaceRoot });

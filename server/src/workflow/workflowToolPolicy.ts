@@ -73,6 +73,17 @@ export const FORBIDDEN_WORKFLOW_TOOLS = new Set([
 /** v1 禁止 workflow 内部写全局 TODO SSOT */
 export const FORBIDDEN_TODO_WRITE_TOOLS = new Set(['append_todo', 'update_todo', 'delete_todo']);
 
+/** 统一规范化运行时工具名；空白名返回空串，防止 trim 后绕过禁用检查。 */
+export function normalizeWorkflowToolName(raw: unknown): string {
+    return typeof raw === 'string' && raw.trim() ? resolveToolName(raw.trim()) : '';
+}
+
+/** workflow 运行时唯一的工具权限判定（含 TODO 写工具）。 */
+export function isWorkflowToolForbidden(normalizedToolName: string): boolean {
+    return FORBIDDEN_WORKFLOW_TOOLS.has(normalizedToolName)
+        || FORBIDDEN_TODO_WRITE_TOOLS.has(normalizedToolName);
+}
+
 /** evaluator 永久只读：即使显式声明也不授予写能力 */
 export const EVALUATOR_FORBIDDEN_WRITE_TOOLS = [
     'write_file',

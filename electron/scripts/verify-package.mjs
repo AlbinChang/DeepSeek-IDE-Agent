@@ -55,7 +55,12 @@ function runProbe() {
         let stdout = '';
         let stderr = '';
         const timer = setTimeout(() => {
-            child.kill();
+            if (process.platform === 'win32' && child.pid) {
+                const killer = spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+                killer.on('error', () => { try { child.kill(); } catch { /* already exited */ } });
+            } else {
+                child.kill();
+            }
             resolve({ code: 124, stdout, stderr: `${stderr}\n[Verify] 探针执行超时（120s）` });
         }, 120_000);
 
@@ -100,6 +105,11 @@ for (const item of checks) {
 }
 
 const failed = checks.filter((item) => !item.ok);
+if (code !== 0) {
+    if (stderr.trim()) console.error(`\n[Verify] stderr:\n${stderr.trim().slice(-4000)}`);
+    console.error(`\n[Verify] 探针进程异常退出（exit=${code}），即使结构化检查未报告失败也不能验收。`);
+    process.exit(1);
+}
 if (failed.length) {
     if (stderr.trim()) console.error(`\n[Verify] stderr:\n${stderr.trim().slice(-4000)}`);
     console.error(`\n[Verify] 自检失败: ${failed.map((item) => item.name).join(', ')}`);

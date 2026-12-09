@@ -32,7 +32,11 @@ import { config as globalConfig } from "@/config/index.js";
 import { getBeijingLogTimePrefix } from "@/utils/TimeUtils.js";
 import { classifyRetryableError, computeRetryDelayMs } from "@/utils/ApiRetryUtils.js";
 import { sanitizeJsonStrings, sanitizeLoneSurrogates } from "@/utils/UnicodeUtils.js";
-import { estimateMessagesJsonBytes } from "@/services/MessagePreparationService.js";
+import {
+    estimateMessagesJsonBytes,
+    normalizeReplayToolChains,
+    repairVisionToolMessageSequence,
+} from "@/services/MessagePreparationService.js";
 import { accumulateTokenUsage, normalizeTokenUsage, type TokenUsage } from "@/utils/TokenUsage.js";
 import {
     LLMRequestJournal,
@@ -66,6 +70,7 @@ import {
     toToolEvidence,
     type ToolEvidence,
 } from "@/services/CompletionClaimGuard.js";
+import { VISION_IMAGE_BATCH_MARKER, type ViewImageToolBatchResult, type VisionTurnState } from "@/services/AgentVisionService.js";
 
 const getTS = () => getBeijingLogTimePrefix();
 
@@ -345,6 +350,9 @@ export interface AgentTurnEngineOptions {
     root: string;
     /** 用户标识 */
     userId: string;
+    /** 当前 Agent 会话身份与专属目录（透传给长驻工具 worker）。 */
+    sessionId?: string;
+    sessionDir?: string;
     /** 当前请求的 Trace ID（透传给工具执行） */
     currentTraceId: string;
     /** 经过优化压缩后的历史快照（用于最终回答时更新会话历史） */
@@ -429,6 +437,11 @@ export interface AgentTurnEngineOptions {
     /** 关闭完成声明凭证校验（默认开启）。 */
     disableClaimGuard?: boolean;
     /**
+     * 视觉理解模式任务状态；undefined 表示默认模式。
+     * 仅 view_image 使用，用于同任务内按 path+mtime+size / batchId 去重。
+     */
+    visionState?: VisionTurnState;
+    /**
      * Workflow call:agent 的固定单语义响应模式。
      * 不进入工具、多轮、输出 guard、claim guard、TODO 或正文回填逻辑。
      */
@@ -500,18 +513,26 @@ function throwIfAborted(signal?: AbortSignal): void {
     if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : abortError();
 }
 
-/** Replay only changes the KV identity. Messages/tools/model and all other wire fields stay intact. */
+/**
+ * Replay preserves every unrelated wire field. Messages are only replaced when a legacy
+ * payload contains the known vision tool-result ordering defect; normal payloads stay intact.
+ */
 export function migrateReplayModelIdentity(
     payload: Record<string, any>,
     thinkingOptions: Record<string, any>,
 ): Record<string, any> {
+    const originalMessages = payload.messages;
+    const repairedMessages = repairVisionToolMessageSequence(originalMessages);
+    const normalizedMessages = normalizeReplayToolChains(repairedMessages);
+    const messagesRepaired = normalizedMessages !== originalMessages;
     const currentUserId = thinkingOptions?.extra_body?.user_id;
     const hadIdentity = Object.prototype.hasOwnProperty.call(payload.extra_body || {}, 'user_id');
-    if (!hadIdentity && typeof currentUserId !== 'string') return payload;
+    if (!messagesRepaired && !hadIdentity && typeof currentUserId !== 'string') return payload;
     const extraBody = { ...(payload.extra_body || {}) };
     if (typeof currentUserId === 'string') extraBody.user_id = currentUserId;
-    else delete extraBody.user_id; // Qwen must not inherit a DeepSeek identity from an old journal.
+    else if (hadIdentity) delete extraBody.user_id; // Qwen must not inherit a DeepSeek identity from an old journal.
     const migrated = { ...payload };
+    if (messagesRepaired) migrated.messages = normalizedMessages;
     if (Object.keys(extraBody).length > 0) migrated.extra_body = extraBody;
     else delete migrated.extra_body;
     return migrated;
@@ -798,12 +819,15 @@ export class AgentTurnEngine {
             : toolsMetadata;
         const toolExecutionContext: ToolExecutionContext = {
             workspaceRoot: root,
+            ...(options.sessionId ? { sessionId: options.sessionId } : {}),
+            ...(options.sessionDir ? { sessionDir: options.sessionDir } : {}),
             abortSignal,
             emit,
             ...(runId ? { runId } : {}),
             ...(stepPath ? { stepPath } : {}),
             ...(workerId ? { workerId } : {}),
             ...(allowedToolNames ? { allowedToolNames } : {}),
+            ...(options.visionState ? { visionState: options.visionState } : {}),
         };
         const outputGuardEnabled = globalConfig.agent.modelOutputGuard;
         const substitutionRetryLimit = globalConfig.agent.modelSubstitutionRetries;
@@ -1755,6 +1779,10 @@ if (outputGuardEnabled && !substitutionAccepted
                 assistantMsg.tool_calls = tool_calls_map;
                 activeHistory.push(assistantMsg);
 
+                // 同一 assistant 可并发声明多个工具。DeepSeek 要求这些 tool 结果连续紧跟
+                // assistant；view_image 的 user 图片消息必须等本组工具结果全部写入后再插入。
+                const pendingVisionUserMessages: any[] = [];
+
                 for (const tc of tool_calls_map) {
                     if (!tc.function.name) continue;
                     if (abortSignal?.aborted) break;
@@ -1877,13 +1905,29 @@ if (outputGuardEnabled && !substitutionAccepted
                                 : null;
                         const fileRelPath = argsPath || resultPath;
 
+                        // view_image 的 blocks 只允许进入紧随其后的 user 消息：
+                        // tool 结果、annotation 与持久化历史均只携带紧凑元数据。
+                        const visionBatchResult: ViewImageToolBatchResult | null =
+                            result && typeof result === "object"
+                                && (result as any)[VISION_IMAGE_BATCH_MARKER] === true
+                                ? result as ViewImageToolBatchResult
+                                : null;
+                        const resultForClient = visionBatchResult
+                            ? {
+                                [VISION_IMAGE_BATCH_MARKER]: true,
+                                batchId: visionBatchResult.batchId,
+                                items: visionBatchResult.items,
+                                summary: visionBatchResult.summary,
+                            }
+                            : result;
+
                         emit({
                             type: "annotation",
                             method: "tool/result",
                             params: {
                                 toolCallId: tc.id,
                                 toolName: tc.function.name,
-                                result,
+                                result: resultForClient,
                                 ...(fileRelPath
                                     ? { filePath: fileRelPath, absolutePath: path.resolve(root, fileRelPath) }
                                     : {}),
@@ -1892,7 +1936,9 @@ if (outputGuardEnabled && !substitutionAccepted
 
                         // tool 消息的 content 必须是字符串：工具返回 undefined/函数时
                         // JSON.stringify 会得到 undefined，字段被丢弃后请求体会变成非法结构。
-                        const serializedResult = typeof result === "string" ? result : JSON.stringify(result);
+                        const serializedResult = visionBatchResult
+                            ? visionBatchResult.summary
+                            : typeof result === "string" ? result : JSON.stringify(result);
                         activeHistory.push({
                             role: "tool",
                             tool_call_id: tc.id,
@@ -1903,6 +1949,19 @@ if (outputGuardEnabled && !substitutionAccepted
                                 typeof serializedResult === "string" ? serializedResult : "null",
                             ),
                         });
+
+                        if (visionBatchResult) {
+                            pendingVisionUserMessages.push({
+                                role: "user",
+                                content: [
+                                    {
+                                        type: "text",
+                                        text: `图片批次 ${visionBatchResult.batchId} 来自工具调用 ${tc.id}（view_image）。以下 image blocks 即该批次内容，请直接理解图像。`,
+                                    },
+                                    ...visionBatchResult.blocks,
+                                ],
+                            });
+                        }
 
                         // todo 工具执行后同步 TODO 状态到前端（原子工具集）
                         const todoToolNames = new Set(['manage_todo', 'list_todos', 'append_todo', 'update_todo', 'delete_todo']);
@@ -1932,6 +1991,12 @@ if (outputGuardEnabled && !substitutionAccepted
                             method: "tool/error",
                             params: { toolCallId: tc.id, toolName: tc.function.name, error: errMessage },
                         });
+                        if (tc.function.name === "view_image"
+                            && (toolErr?.name === "ImageToolError" || String(toolErr?.code || "").startsWith("IMAGE_"))) {
+                            // 图片转换失败（尤其 48MB 熔断）不是可修复的参数错误：
+                            // 必须终止任务并让用户看到明确原因，而不是让模型重试空转。
+                            throw toolErr;
+                        }
                         activeHistory.push({
                             role: "tool",
                             tool_call_id: tc.id,
@@ -1939,6 +2004,10 @@ if (outputGuardEnabled && !substitutionAccepted
                         });
                     }
                 }
+
+                // 保持 assistant → tool(call_00) → tool(call_01) → user(image) 顺序，
+                // 避免图片消息插在 tool 结果之间触发 insufficient tool messages 400。
+                activeHistory.push(...pendingVisionUserMessages);
             } else {
                 // ---------------------------------------------------------------
                 // 无工具调用：最终回答，持久化并退出循环

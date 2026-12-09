@@ -54,6 +54,8 @@ export type PgClientFactory = (config: Record<string, unknown>) => PgClientLike;
 export interface PgWorkerCoreOptions {
     log?: (level: 'info' | 'warn' | 'error', message: string) => void;
     /** 单测注入点；生产环境使用 node-postgres。 */
+    /** Worker 启动时绑定的 Agent 会话目录，用于默认导出目标校验。 */
+    agentSessionDir?: string;
     clientFactory?: PgClientFactory;
 }
 
@@ -279,8 +281,11 @@ export class PgWorkerCore {
         const format = normalizeCsvExportFormat(payload);
         const workspaceRoot = typeof payload.workspaceRoot === 'string' ? path.resolve(payload.workspaceRoot) : '';
         const outputPath = typeof payload.outputPath === 'string' ? path.resolve(payload.outputPath) : '';
-        if (!workspaceRoot || !outputPath || !isPathInside(workspaceRoot, outputPath) || path.extname(outputPath).toLowerCase() !== '.csv') {
-            throw new PgToolError(PG_ERROR_CODES.invalidRequest, 'CSV 输出路径必须是工作区内的 .csv 文件。');
+        const agentSessionDir = this.options.agentSessionDir ? path.resolve(this.options.agentSessionDir) : '';
+        const outputAllowed = isPathInside(workspaceRoot, outputPath)
+            || Boolean(agentSessionDir && isPathInside(agentSessionDir, outputPath));
+        if (!workspaceRoot || !outputPath || !outputAllowed || path.extname(outputPath).toLowerCase() !== '.csv') {
+            throw new PgToolError(PG_ERROR_CODES.invalidRequest, 'CSV 输出路径必须是工作区或当前 Agent sessionDir 内的 .csv 文件。');
         }
         const [realRoot, realParent] = await Promise.all([
             fs.realpath(workspaceRoot),

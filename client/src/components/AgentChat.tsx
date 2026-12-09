@@ -3,17 +3,37 @@ import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { Virtuoso } from 'react-virtuoso';
 import { useAgentSSE } from '@/hooks/useAgentSSE';
-import { Send, Loader2, Settings, Box, User, Cpu, Square, Trash2, Brain, Copy, ClipboardCheck, ChevronDown, Bot, AlertCircle } from 'lucide-react';
+import { Send, Loader2, Settings, Box, User, Cpu, Square, Trash2, Brain, Copy, ClipboardCheck, ChevronDown, Bot, AlertCircle, Image as ImageIcon } from 'lucide-react';
 import { TodoList } from './TodoList';
 import { SettingsModal } from '@/components/SettingsModal';
 import { LazySyntaxHighlighter } from './LazySyntaxHighlighter';
 import { MessagePartList } from './chat/MessagePartList';
+import { VisionAttachmentChip } from './chat/VisionAttachmentChip';
 import { useAgentContext } from '@/providers/AgentContext';
 import type { Message, MessagePart, StreamProgress } from '@/hooks/useAgentSSE';
 import { USER_ID } from '@/config';
 import { electronBridge, type AgentRecoveryInfo } from '@/services/electron-bridge';
 import { getLocalSession, putSession, loadAllSessionChatHistory, type ChatMessage } from '@/services/db';
 import { instructHistoryStorageKey, isAgentSessionTombstoned } from '@/services/agentRuntimeLifecycle';
+import {
+    collectClipboardImageFiles,
+    mergeAttachments,
+    normalizeInstructHistory,
+    instructHistoryEntryKey,
+    releaseAttachmentPreview,
+    removeAttachment,
+    restoreHistoryAttachments,
+    stageClipboardImages,
+    toAttachmentRefs,
+    type InstructHistoryEntry,
+    type VisionAttachment,
+    type VisionAttachmentRef,
+} from '@/services/visionAttachments';
+import {
+    ensureSessionPreferences,
+    updateSessionPreferences,
+    type SessionControlPreferences,
+} from '@/services/sessionPreferences';
 
 export type AgentSessionController = ReturnType<typeof useAgentSSE>;
 interface AgentChatProps {
@@ -24,6 +44,14 @@ interface AgentChatProps {
 
 
 const RECOVERY_EXPIRED_MESSAGE = '上次未完成的请求已失效或仍在执行中，本次恢复已跳过。可直接发送新的指令继续任务。';
+
+type ReasoningEffortValue = 'default' | 'low' | 'high' | 'max';
+const REASONING_EFFORT_LABELS: Record<ReasoningEffortValue, string> = {
+    default: 'Default',
+    low: 'Low',
+    high: 'High',
+    max: 'Max',
+};
 
 interface ChatMessageItemProps {
     message: Message;
@@ -151,8 +179,22 @@ const ChatMessageItem: React.FC<ChatMessageItemProps> = React.memo(({
 });
 
 const AgentChatInner: React.FC<AgentChatProps> = ({ sessionId, controller, onTitleChange }) => {
-    const { messages, input, setInput, handleInputChange, handleSubmit, isLoading, stop, data, streamProgress, clearHistory, resume, todos, setTodos } = controller;
-    const { workspaceRoot, provider, model, settings, setProvider } = useAgentContext();
+    const { messages, input, setInput, handleInputChange, handleSubmit, isLoading, stop, data, streamProgress, clearHistory, resume, todos, setTodos, queuedInstructions, queueNotice, clearQueuedInstructions, updateQueuedInstruction, removeQueuedInstruction } = controller;
+    const { workspaceRoot, provider: defaultProvider, model: defaultModel, settings } = useAgentContext();
+    const initialProviderConfig = settings?.providers?.find(item => item.id === defaultProvider) || settings?.providers?.[0];
+    // 当前会话的 provider/model/reasoning/vision 使用同一存储；全局 Context 只提供首次默认值。
+    const [sessionControls, setSessionControls] = useState<SessionControlPreferences>(() => ensureSessionPreferences(sessionId, {
+        provider: defaultProvider,
+        model: defaultModel,
+        reasoningEffort: initialProviderConfig?.defaultReasoningEffort || 'high',
+    }));
+    const { provider, model, reasoningEffort, visionEnabled } = sessionControls;
+    const updateSessionControls = useCallback((patch: Partial<SessionControlPreferences>) => {
+        setSessionControls(updateSessionPreferences(sessionId, patch, {
+            provider: defaultProvider,
+            model: defaultModel,
+        }));
+    }, [sessionId, defaultProvider, defaultModel]);
     const [pendingRecovery, setPendingRecovery] = useState<AgentRecoveryInfo | null>(null);
     const [isRecoveryPromptOpen, setIsRecoveryPromptOpen] = useState(false);
     const [isRecoveryBusy, setIsRecoveryBusy] = useState(false);
@@ -162,9 +204,31 @@ const AgentChatInner: React.FC<AgentChatProps> = ({ sessionId, controller, onTit
     const [isProviderMenuOpen, setIsProviderMenuOpen] = useState(false);
     const [copyState, setCopyState] = useState<'idle' | 'success' | 'error'>('idle');
     const [copyFeedback, setCopyFeedback] = useState('');
+    const [editingQueueId, setEditingQueueId] = useState<string | null>(null);
+    const [editingQueueContent, setEditingQueueContent] = useState('');
     const providerMenuRef = useRef<HTMLDivElement>(null);
     const copyResetTimerRef = useRef<number | null>(null);
     const textareaRef = useRef<HTMLTextAreaElement>(null);
+
+    useEffect(() => {
+        setEditingQueueId(null);
+        setEditingQueueContent('');
+    }, [sessionId]);
+
+    const handleSaveQueuedInstruction = () => {
+        if (!editingQueueId) return;
+        if (updateQueuedInstruction(editingQueueId, editingQueueContent)) {
+            setEditingQueueId(null);
+            setEditingQueueContent('');
+        }
+    };
+
+    const handleRemoveQueuedInstruction = (id: string) => {
+        if (removeQueuedInstruction(id) && editingQueueId === id) {
+            setEditingQueueId(null);
+            setEditingQueueContent('');
+        }
+    };
 
     useEffect(() => {
         if (!workspaceRoot) {
@@ -309,64 +373,226 @@ const AgentChatInner: React.FC<AgentChatProps> = ({ sessionId, controller, onTit
     // 2026.04: 思考强度控制（对齐 DeepSeek 官方 thinking mode：reasoning_effort = low | high | max）
     // default: 不发送思考强度字段，采用模型默认（官方默认 high）；low: 轻量档；
     // high: 平衡档；max: 最强推理（消耗更多 token）。
-    // 持久化到 localStorage，避免刷新丢失。
-    const [reasoningEffort, setReasoningEffortState] = useState<'default' | 'low' | 'high' | 'max'>(() => {
-        const saved = typeof window !== 'undefined' ? window.localStorage.getItem('reasoning_effort') : null;
-        return saved === 'default' || saved === 'low' || saved === 'max' ? saved : 'high';
-    });
-    const setReasoningEffort = (v: 'default' | 'low' | 'high' | 'max') => {
-        setReasoningEffortState(v);
-        try { window.localStorage.setItem('reasoning_effort', v); } catch { /* ignore */ }
+    // 按 sessionId 持久化；不再写全局 reasoning_effort，避免其他会话同步变化。
+    const setReasoningEffort = (v: ReasoningEffortValue) => {
+        updateSessionControls({ reasoningEffort: v });
     };
 
-    const [instructHistory, setInstructHistory] = useState<string[]>([]);
+    // 窄 Composer 下横向思考强度按 CSS 容器查询折叠；这里只控制纵向悬浮菜单的开关。
+    const [isThinkingMenuOpen, setIsThinkingMenuOpen] = useState(false);
+    const thinkingMenuRef = useRef<HTMLDivElement>(null);
+    useEffect(() => {
+        if (!isThinkingMenuOpen) return;
+
+        const handlePointerDown = (event: MouseEvent) => {
+            if (!thinkingMenuRef.current?.contains(event.target as Node)) {
+                setIsThinkingMenuOpen(false);
+            }
+        };
+        const handleKeyDown = (event: KeyboardEvent) => {
+            if (event.key === 'Escape') {
+                setIsThinkingMenuOpen(false);
+            }
+        };
+
+        window.addEventListener('mousedown', handlePointerDown);
+        window.addEventListener('keydown', handleKeyDown);
+        return () => {
+            window.removeEventListener('mousedown', handlePointerDown);
+            window.removeEventListener('keydown', handleKeyDown);
+        };
+    }, [isThinkingMenuOpen]);
+
+    // 视觉理解开关按 sessionId 隔离；附件仍是当前会话组件实例级 state。
+    // 关闭时：不捕获粘贴图片、不显示附件 chips、startAgentChat 请求体与默认模式完全一致。
+    const [visionAttachments, setVisionAttachments] = useState<VisionAttachment[]>([]);
+    const visionAttachmentsRef = useRef<VisionAttachment[]>([]);
+    // 首次翻阅历史时暂存当前草稿附件；回到草稿时原样恢复（含预览 URL）。
+    const tempVisionAttachmentsRef = useRef<VisionAttachment[]>([]);
+    visionAttachmentsRef.current = visionAttachments;
+    const [visionHint, setVisionHint] = useState<string | null>(null);
+    const [isStagingImages, setIsStagingImages] = useState(false);
+    const stagingQueueRef = useRef<Promise<void>>(Promise.resolve());
+    const stagingCountRef = useRef(0);
+    const visionHintTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+    const showVisionHint = useCallback((message: string) => {
+        if (visionHintTimerRef.current !== null) {
+            clearTimeout(visionHintTimerRef.current);
+            visionHintTimerRef.current = null;
+        }
+        setVisionHint(message);
+        visionHintTimerRef.current = setTimeout(() => {
+            visionHintTimerRef.current = null;
+            setVisionHint(null);
+        }, 4000);
+    }, []);
+
+    useEffect(() => () => {
+        const released = new Set<string>();
+        for (const attachment of [...visionAttachmentsRef.current, ...tempVisionAttachmentsRef.current]) {
+            if (attachment.previewUrl && !released.has(attachment.previewUrl)) {
+                released.add(attachment.previewUrl);
+                releaseAttachmentPreview(attachment);
+            }
+        }
+        tempVisionAttachmentsRef.current = [];
+        if (visionHintTimerRef.current !== null) {
+            clearTimeout(visionHintTimerRef.current);
+            visionHintTimerRef.current = null;
+        }
+    }, []);
+
+    const clearVisionAttachments = useCallback(() => {
+        const released = new Set<string>();
+        for (const attachment of [...visionAttachmentsRef.current, ...tempVisionAttachmentsRef.current]) {
+            if (attachment.previewUrl && !released.has(attachment.previewUrl)) {
+                released.add(attachment.previewUrl);
+                releaseAttachmentPreview(attachment);
+            }
+        }
+        visionAttachmentsRef.current = [];
+        tempVisionAttachmentsRef.current = [];
+        setVisionAttachments([]);
+    }, []);
+
+    const restoreVisionAttachments = useCallback((next: VisionAttachment[]) => {
+        const preservedIds = new Set(tempVisionAttachmentsRef.current.map(attachment => attachment.attachmentId));
+        visionAttachmentsRef.current.forEach(attachment => {
+            if (!preservedIds.has(attachment.attachmentId)) releaseAttachmentPreview(attachment);
+        });
+        visionAttachmentsRef.current = next;
+        setVisionAttachments(next);
+    }, []);
+
+    const toggleVision = useCallback(() => {
+        const next = !visionEnabled;
+        updateSessionControls({ visionEnabled: next });
+        if (!next) {
+            // 关闭视觉理解时丢弃当前会话未发送的附件，避免带着图片却按默认模式发送。
+            clearVisionAttachments();
+            setVisionHint(null);
+        }
+    }, [visionEnabled, updateSessionControls, clearVisionAttachments]);
+
+    const handleVisionPaste = useCallback(async (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+        const files = collectClipboardImageFiles(e.clipboardData);
+        if (files.length === 0) return;
+        if (!visionEnabled) {
+            // 默认模式：完全保留原粘贴行为，只给一次轻量提示。
+            showVisionHint('检测到剪贴板中的图片：请先开启视觉理解，再粘贴图片');
+            return;
+        }
+        // 阻止默认粘贴，避免图片文件名/占位文本落进输入框。
+        e.preventDefault();
+        const runStaging = async () => {
+            try {
+                const knownHashes = new Set(
+                    visionAttachmentsRef.current
+                        .map(attachment => attachment.contentHash)
+                        .filter((hash): hash is string => Boolean(hash)),
+                );
+                const staged = await stageClipboardImages(sessionId, files, knownHashes);
+                if (staged.length > 0) setVisionAttachments(prev => {
+                    const merged = mergeAttachments(prev, staged);
+                    visionAttachmentsRef.current = merged;
+                    return merged;
+                });
+            } catch (error) {
+                showVisionHint(`图片添加失败：${error instanceof Error ? error.message : String(error)}`);
+            }
+        };
+        // 每次粘贴都进入 FIFO；重复内容由字节指纹去重，不再丢弃暂存期间的新图片。
+        stagingCountRef.current += 1;
+        setIsStagingImages(true);
+        const queued = stagingQueueRef.current.then(runStaging, runStaging);
+        stagingQueueRef.current = queued;
+        try {
+            await queued;
+        } finally {
+            stagingCountRef.current = Math.max(0, stagingCountRef.current - 1);
+            setIsStagingImages(stagingCountRef.current > 0);
+        }
+    }, [sessionId, showVisionHint, visionEnabled]);
+
+    const handleRemoveVisionAttachment = useCallback((attachmentId: string) => {
+        const target = visionAttachmentsRef.current.find(attachment => attachment.attachmentId === attachmentId);
+        if (target) releaseAttachmentPreview(target);
+        setVisionAttachments(prev => {
+            const next = removeAttachment(prev, attachmentId);
+            visionAttachmentsRef.current = next;
+            return next;
+        });
+    }, []);
+
+    const [instructHistory, setInstructHistory] = useState<InstructHistoryEntry[]>([]);
     const [historyIndex, setHistoryIndex] = useState<number>(-1);
     const [tempInput, setTempInput] = useState<string>('');
 
-    // 输入历史严格按会话隔离。
+    // 输入历史严格按会话隔离；每项包含文本和可选附件引用，不保存 base64/Blob URL。
     const historyStorageKey = instructHistoryStorageKey(sessionId);
 
-    // 初次加载和回车发送后加载记录
-    const fetchInstructHistory = async () => {
+    const fetchInstructHistory = useCallback(async () => {
         if (!workspaceRoot) return;
         try {
             const raw = historyStorageKey ? localStorage.getItem(historyStorageKey) : null;
             const parsed = raw ? JSON.parse(raw) : [];
-            setInstructHistory(Array.isArray(parsed) ? parsed : []);
+            setInstructHistory(normalizeInstructHistory(parsed));
         } catch {
             setInstructHistory([]);
         }
-    };
+    }, [workspaceRoot, historyStorageKey]);
 
-    // 本地保存用户指令到 localStorage
-    // 存储顺序：[最新, ..., 最旧]，与 ArrowUp 从 index 0 开始匹配
-    const saveLocalInstruct = useCallback((content: string) => {
-        if (!historyStorageKey || !content.trim()) return;
+    // 存储顺序：[最新, ..., 最旧]，与 ArrowUp 从 index 0 开始匹配。
+    const saveLocalInstruct = useCallback((content: string, imageAttachments: VisionAttachmentRef[] = []) => {
+        const normalizedContent = content.trim();
+        if (!historyStorageKey || (!normalizedContent && imageAttachments.length === 0)) return;
         try {
-            const raw = localStorage.getItem(historyStorageKey);
-            const existing: string[] = raw ? JSON.parse(raw) : [];
-            // 去重：避免连续相同指令
-            if (existing.length > 0 && existing[0] === content.trim()) return;
-            // 前置插入，最新在前，最多 50 条
-            const updated = [content.trim(), ...existing].slice(0, 50);
+            const entry: InstructHistoryEntry = {
+                content: normalizedContent,
+                ...(imageAttachments.length > 0 ? {
+                    imageAttachments: imageAttachments.map(attachment => ({
+                        attachmentId: attachment.attachmentId,
+                        name: attachment.name,
+                        size: attachment.size || 0,
+                    })),
+                } : {}),
+            };
+            const existing = normalizeInstructHistory(JSON.parse(localStorage.getItem(historyStorageKey) || '[]'));
+            if (existing.length > 0 && instructHistoryEntryKey(existing[0]) === instructHistoryEntryKey(entry)) return;
+            const updated = [entry, ...existing].slice(0, 50);
             localStorage.setItem(historyStorageKey, JSON.stringify(updated));
         } catch { /* ignore */ }
     }, [historyStorageKey]);
 
-    // 监听新用户消息 → 自动保存到本地历史
-    useEffect(() => {
-        if (messages.length === 0) return;
-        const lastMsg = messages[messages.length - 1];
-        if (lastMsg?.role === 'user' && lastMsg?.content) {
-            saveLocalInstruct(String(lastMsg.content));
-            // 刷新列表
-            fetchInstructHistory();
-        }
-    }, [messages.length, saveLocalInstruct]);
+    const handleVisionSend = useCallback(async (e?: React.FormEvent) => {
+        e?.preventDefault();
+        if (isStagingImages) return;
+        const refs = toAttachmentRefs(visionAttachments);
+        if (!input.trim() && refs.length === 0) return;
+        await handleSubmit(e, refs, {
+            // 请求被 append 接受后才写入历史并清空 chips；使用发送时的原始附件引用，
+            // 不依赖后续为 UI 展示而剥离 imageAttachments 的消息对象。
+            onAccepted: () => {
+                saveLocalInstruct(input, refs);
+                void fetchInstructHistory();
+                clearVisionAttachments();
+                setVisionHint(null);
+            },
+        });
+    }, [
+        handleSubmit,
+        input,
+        isStagingImages,
+        visionAttachments,
+        clearVisionAttachments,
+        saveLocalInstruct,
+        fetchInstructHistory,
+    ]);
 
     useEffect(() => {
-        fetchInstructHistory();
-    }, [messages.length, sessionId]); // 输入历史随会话切换重新读取
+        void fetchInstructHistory();
+    }, [fetchInstructHistory, messages.length, sessionId]);
 
     const titledMessageRef = useRef<string | null>(null);
     useEffect(() => {
@@ -386,13 +612,18 @@ const AgentChatInner: React.FC<AgentChatProps> = ({ sessionId, controller, onTit
         })();
     }, [messages, sessionId, onTitleChange]);
 
-    // 快捷键支持：Enter 发送，Shift+Enter 换行，上/下箭头滚动历史记录
+    const applyHistoryEntry = (entry: InstructHistoryEntry) => {
+        setInput(entry.content);
+        restoreVisionAttachments(restoreHistoryAttachments(entry));
+    };
+
+    // 快捷键支持：Enter 发送，Shift+Enter 换行，上/下箭头滚动历史记录（含附件）。
     const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
         if (e.key === 'Enter' && !e.shiftKey) {
             e.preventDefault();
             setHistoryIndex(-1);
             setTempInput('');
-            handleSubmit(e as any);
+            void handleVisionSend(e as any);
         } else if (e.key === 'ArrowUp') {
             // 对于单行文本随时允许翻阅历史；对于多行文本，仅当光标位于最初始位置时允许翻阅
             const isFirstLine = !e.currentTarget.value.includes('\n') || e.currentTarget.selectionStart === 0;
@@ -402,9 +633,10 @@ const AgentChatInner: React.FC<AgentChatProps> = ({ sessionId, controller, onTit
                 if (nextIndex < instructHistory.length) {
                     if (historyIndex === -1) {
                         setTempInput(input);
+                        tempVisionAttachmentsRef.current = visionAttachmentsRef.current;
                     }
                     setHistoryIndex(nextIndex);
-                    setInput(instructHistory[nextIndex]);
+                    applyHistoryEntry(instructHistory[nextIndex]);
                 }
             }
         } else if (e.key === 'ArrowDown') {
@@ -413,9 +645,12 @@ const AgentChatInner: React.FC<AgentChatProps> = ({ sessionId, controller, onTit
                 const nextIndex = historyIndex - 1;
                 setHistoryIndex(nextIndex);
                 if (nextIndex === -1) {
+                    const draftAttachments = tempVisionAttachmentsRef.current;
+                    tempVisionAttachmentsRef.current = [];
                     setInput(tempInput);
+                    restoreVisionAttachments(draftAttachments);
                 } else {
-                    setInput(instructHistory[nextIndex]);
+                    applyHistoryEntry(instructHistory[nextIndex]);
                 }
             }
         }
@@ -423,6 +658,8 @@ const AgentChatInner: React.FC<AgentChatProps> = ({ sessionId, controller, onTit
 
     const customHandleInputChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
         if (historyIndex !== -1) {
+            tempVisionAttachmentsRef.current.forEach(releaseAttachmentPreview);
+            tempVisionAttachmentsRef.current = [];
             setHistoryIndex(-1);
         }
         handleInputChange(e);
@@ -877,13 +1114,15 @@ const AgentChatInner: React.FC<AgentChatProps> = ({ sessionId, controller, onTit
 
     const confirmClearHistory = useCallback(async () => {
         setIsClearConfirmOpen(false);
+        // 清空会话时一并丢弃未发送的图片附件（只清当前会话的组件实例状态）。
+        clearVisionAttachments();
         try {
             await clearHistory();
         } catch (error) {
             setCopyFeedbackState('error', error instanceof Error ? `清空失败：${error.message}` : '清空失败，本地消息已保留');
         }
         // 焦点恢复交给 useEffect 声明式处理
-    }, [clearHistory]);
+    }, [clearHistory, clearVisionAttachments]);
 
     const cancelClearHistory = useCallback(() => {
         setIsClearConfirmOpen(false);
@@ -1116,13 +1355,89 @@ const AgentChatInner: React.FC<AgentChatProps> = ({ sessionId, controller, onTit
                 </div>
             )}
 
-            <form onSubmit={handleSubmit} className='px-1.5 pt-1.5 pb-px bg-black border-t border-white/5'>
+            <form onSubmit={handleVisionSend} className='px-1.5 pt-1.5 pb-px bg-black border-t border-white/5'>
                 {/* 2026.03: 实时 TODO 任务悬浮窗 (已解耦重构) */}
                 <div className="mission-pipeline-container">
                     <TodoList sessionId={sessionId} todos={todos} setTodos={setTodos} />
                 </div>
 
-                <div className='max-w-4xl mx-auto relative group'>
+                {/* 2026.05: 视觉理解附件 chips（仅视觉模式开启且有暂存图片时渲染） */}
+                {visionAttachments.length > 0 && (
+                    <div data-testid='vision-attachments' className='max-w-4xl mx-auto mb-1.5 flex flex-wrap items-center gap-1.5 px-1 text-[10px]'>
+                        {visionAttachments.map(attachment => (
+                            <VisionAttachmentChip
+                                key={attachment.attachmentId}
+                                attachment={attachment}
+                                onRemove={handleRemoveVisionAttachment}
+                            />
+                        ))}
+                    </div>
+                )}
+                {visionHint && (
+                    <div role='status' data-testid='vision-hint' className='max-w-4xl mx-auto mb-1 px-1 text-[10px] text-amber-300/90'>
+                        {visionHint}
+                    </div>
+                )}
+
+                {queueNotice && (
+                    <div role='alert' data-testid='agent-queue-notice' className='max-w-4xl mx-auto mb-2 rounded-lg border border-amber-500/20 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200'>
+                        {queueNotice}
+                    </div>
+                )}
+                {queuedInstructions.length > 0 && (
+                    <section data-testid='agent-instruction-queue' aria-label='待执行指令队列' className='max-w-4xl mx-auto mb-2 rounded-lg border border-sky-500/20 bg-sky-500/5 px-3 py-2'>
+                        <div className='flex items-center justify-between gap-3 text-[11px]'>
+                            <span className='text-sky-200/90'>后续指令按顺序自动执行 · {queuedInstructions.length}/20</span>
+                            <button type='button' onClick={clearQueuedInstructions} className='shrink-0 text-white/40 hover:text-red-300 transition-colors' title='仅清空尚未开始的指令，不影响当前任务'>
+                                清空排队
+                            </button>
+                        </div>
+                        <ol className='mt-1.5 max-h-56 space-y-1 overflow-y-auto pr-1 scrollbar-thin scrollbar-thumb-white/10'>
+                            {queuedInstructions.map((instruction, index) => (
+                                <li key={instruction.id} data-testid='queued-instruction' data-queue-id={instruction.id} className='flex items-center gap-2 text-[11px] text-white/55'>
+                                    <span className='shrink-0 text-sky-300/70'>#{index + 1}</span>
+                                    {editingQueueId === instruction.id ? (
+                                        <div className='flex min-w-0 flex-1 items-start gap-1.5'>
+                                            <textarea
+                                                autoFocus
+                                                data-testid='queued-instruction-editor'
+                                                aria-label={`编辑排队指令 ${index + 1}`}
+                                                value={editingQueueContent}
+                                                onChange={event => setEditingQueueContent(event.target.value)}
+                                                onKeyDown={event => {
+                                                    if (event.key === 'Escape') {
+                                                        event.preventDefault();
+                                                        setEditingQueueId(null);
+                                                        setEditingQueueContent('');
+                                                    } else if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
+                                                        event.preventDefault();
+                                                        handleSaveQueuedInstruction();
+                                                    }
+                                                }}
+                                                className='min-h-14 flex-1 resize-y rounded border border-sky-400/30 bg-black/40 px-2 py-1.5 text-[11px] text-white/80 focus:outline-none focus:border-sky-400/60'
+                                            />
+                                            <button type='button' disabled={!editingQueueContent.trim()} onClick={handleSaveQueuedInstruction} className='shrink-0 rounded px-2 py-1 text-emerald-300 hover:bg-emerald-500/10 disabled:opacity-30' aria-label='保存排队指令修改' title='保存 (Ctrl+Enter)'>保存</button>
+                                            <button type='button' onClick={() => { setEditingQueueId(null); setEditingQueueContent(''); }} className='shrink-0 rounded px-2 py-1 text-white/40 hover:bg-white/5 hover:text-white/70' aria-label='取消排队指令修改' title='取消 (Esc)'>取消</button>
+                                        </div>
+                                    ) : (
+                                        <>
+                                            <span className='min-w-0 flex-1 truncate' title={instruction.content}>{instruction.content}</span>
+                                            {instruction.imageCount > 0 && (
+                                                <span className='shrink-0 rounded bg-sky-500/10 px-1.5 py-0.5 text-[10px] text-sky-200/80'>
+                                                    含 {instruction.imageCount} 张图片
+                                                </span>
+                                            )}
+                                            <button type='button' onClick={() => { setEditingQueueId(instruction.id); setEditingQueueContent(instruction.content); }} className='shrink-0 rounded px-1.5 py-0.5 text-white/35 hover:bg-white/5 hover:text-sky-200' aria-label={`修改排队指令 ${index + 1}`} title='修改文字，保留原位置和附件'>修改</button>
+                                            <button type='button' onClick={() => handleRemoveQueuedInstruction(instruction.id)} className='flex shrink-0 items-center gap-0.5 rounded px-1.5 py-0.5 text-white/35 hover:bg-red-500/10 hover:text-red-300' aria-label={`删除排队指令 ${index + 1}`} title='仅删除此待执行指令，不影响当前任务'><Trash2 className='h-3 w-3' />删除</button>
+                                        </>
+                                    )}
+                                </li>
+                            ))}
+                        </ol>
+                    </section>
+                )}
+
+                <div className='agent-composer max-w-4xl mx-auto relative group'>
                     <div className='relative w-full bg-white/5 border border-white/10 rounded-xl transition-all focus-within:ring-1 focus-within:ring-emerald-500/20 focus-within:border-emerald-500/40'>
                         <textarea 
                             ref={textareaRef}
@@ -1130,30 +1445,34 @@ const AgentChatInner: React.FC<AgentChatProps> = ({ sessionId, controller, onTit
                             value={input} 
                             onChange={customHandleInputChange} 
                             onKeyDown={handleKeyDown}
-                            placeholder={isConfigReady ? `${activeProviderConfig?.name || provider} 正在待命...` : '请先在设置中补全 API Key / Base URL / Model'}
-                            className='w-full bg-transparent border-0 rounded-xl px-4 py-2.5 pr-24 focus:outline-none transition-all resize-none h-20 text-[12px] leading-relaxed text-white placeholder:text-white/20'
+                            onPaste={handleVisionPaste}
+                            placeholder={isConfigReady ? (visionEnabled ? `${activeProviderConfig?.name || provider} 正在待命... 视觉理解已开启，可直接粘贴图片` : `${activeProviderConfig?.name || provider} 正在待命...`) : '请先在设置中补全 API Key / Base URL / Model'}
+                            className='w-full bg-transparent border-0 rounded-xl px-4 py-2.5 pr-24 focus:outline-none transition-all resize-none h-24 text-[12px] leading-relaxed text-white placeholder:text-white/20'
                         />
                         <div className='absolute right-2 bottom-2 flex items-center gap-2'>
+                            {isStagingImages && <Loader2 className='w-3.5 h-3.5 animate-spin text-sky-300/70' />}
                             {isLoading && (
-                                <button type='button' onClick={stop} title='停止生成' className='p-2 hover:bg-white/10 rounded-lg text-white/40 hover:text-red-400 transition-all'>
+                                <button type='button' onClick={stop} title={queuedInstructions.length > 0 ? '停止当前指令并自动继续下一条' : '停止生成'} className='p-2 hover:bg-white/10 rounded-lg text-white/40 hover:text-red-400 transition-all'>
                                     <Square className='w-4 h-4 fill-current' />
                                 </button>
                             )}
-                            <button type='submit' disabled={!isConfigReady || isLoading || !input.trim()} title='发送消息' className='p-2 bg-emerald-600 hover:bg-emerald-500 disabled:bg-white/5 disabled:text-white/10 rounded-lg text-white transition-all shadow-lg shadow-emerald-900/10'>
-                               {isLoading ? <Loader2 className='w-4 h-4 animate-spin' /> : <Send className='w-4 h-4' />}
+                            <button type='submit' disabled={!isConfigReady || isStagingImages || (!input.trim() && visionAttachments.length === 0)} title={isLoading ? '加入排队，前一条完成后自动执行' : '发送消息'} className='p-2 bg-emerald-600 hover:bg-emerald-500 disabled:bg-white/5 disabled:text-white/10 rounded-lg text-white transition-all shadow-lg shadow-emerald-900/10'>
+                               <Send className='w-4 h-4' />
                             </button>
                         </div>
                     </div>
-                    {/* 2026.04: 输入框下方工具条，显示思考强度开关 */}
-                    <div className='flex flex-wrap items-center gap-2 mt-px px-1 text-[11px]'>
+                    {/* 输入框下方工具条：与输入框共用父容器，不额外左右内缩，保证左右边缘对齐。 */}
+                    <div data-testid='agent-chat-toolbar' className='flex flex-wrap items-center gap-2 mt-px px-0 text-[11px]'>
                         <div
-                            className='inline-flex items-center gap-0.5 bg-white/5 border border-white/10 rounded-lg p-0.5'
+                            data-testid='agent-thinking-inline'
+                            className='agent-thinking-inline items-center gap-0.5 bg-white/5 border border-white/10 rounded-lg p-0.5'
                             title='思考强度：Default（不发送强度字段，采用模型默认）/ Low（轻量推理，省 Token）/ High（平衡）/ Max（最强推理，适合复杂 Agent 任务；会消耗更多 token）'
                         >
                             <Brain className='w-3 h-3 text-emerald-400/70 ml-1 mr-0.5' />
                             <span className='text-white/30 mr-1'>思考</span>
                             <button
                                 type='button'
+                                data-testid='agent-thinking-inline-default'
                                 disabled={!thinkingEnabled}
                                 onClick={() => setReasoningEffort('default')}
                                 className={`px-2 py-0.5 rounded-md transition-all disabled:opacity-30 disabled:cursor-not-allowed ${reasoningEffort === 'default' ? 'bg-sky-600/80 text-white shadow-inner' : 'text-white/40 hover:text-white/70'}`}
@@ -1162,6 +1481,7 @@ const AgentChatInner: React.FC<AgentChatProps> = ({ sessionId, controller, onTit
                             </button>
                             <button
                                 type='button'
+                                data-testid='agent-thinking-inline-low'
                                 disabled={!thinkingEnabled}
                                 onClick={() => setReasoningEffort('low')}
                                 className={`px-2 py-0.5 rounded-md transition-all disabled:opacity-30 disabled:cursor-not-allowed ${reasoningEffort === 'low' ? 'bg-amber-600/80 text-white shadow-inner' : 'text-white/40 hover:text-white/70'}`}
@@ -1170,6 +1490,7 @@ const AgentChatInner: React.FC<AgentChatProps> = ({ sessionId, controller, onTit
                             </button>
                             <button
                                 type='button'
+                                data-testid='agent-thinking-inline-high'
                                 disabled={!thinkingEnabled}
                                 onClick={() => setReasoningEffort('high')}
                                 className={`px-2 py-0.5 rounded-md transition-all disabled:opacity-30 disabled:cursor-not-allowed ${reasoningEffort === 'high' ? 'bg-emerald-600/80 text-white shadow-inner' : 'text-white/40 hover:text-white/70'}`}
@@ -1178,6 +1499,7 @@ const AgentChatInner: React.FC<AgentChatProps> = ({ sessionId, controller, onTit
                             </button>
                             <button
                                 type='button'
+                                data-testid='agent-thinking-inline-max'
                                 disabled={!thinkingEnabled}
                                 onClick={() => setReasoningEffort('max')}
                                 className={`px-2 py-0.5 rounded-md transition-all disabled:opacity-30 disabled:cursor-not-allowed ${reasoningEffort === 'max' ? 'bg-fuchsia-600/80 text-white shadow-inner' : 'text-white/40 hover:text-white/70'}`}
@@ -1185,8 +1507,76 @@ const AgentChatInner: React.FC<AgentChatProps> = ({ sessionId, controller, onTit
                                 Max
                             </button>
                         </div>
+                        <div
+                            ref={thinkingMenuRef}
+                            data-testid='agent-thinking-collapse'
+                            className='agent-thinking-collapse'
+                        >
+                            <button
+                                type='button'
+                                data-testid='agent-thinking-compact-toggle'
+                                disabled={!thinkingEnabled}
+                                aria-haspopup='menu'
+                                aria-expanded={isThinkingMenuOpen}
+                                onClick={() => setIsThinkingMenuOpen(prev => !prev)}
+                                title={`思考强度（当前：${REASONING_EFFORT_LABELS[reasoningEffort]}）。点击展开纵向菜单选择档位。`}
+                                className='inline-flex items-center gap-1 bg-white/5 border border-white/10 rounded-lg px-2 py-1 text-white/70 transition-all hover:text-white hover:bg-white/[0.08] disabled:opacity-30 disabled:cursor-not-allowed'
+                            >
+                                <Brain className='w-3 h-3 text-emerald-400/70' />
+                                <span>思考</span>
+                                <span className={reasoningEffort === 'default' ? 'text-sky-300' : reasoningEffort === 'low' ? 'text-amber-300' : reasoningEffort === 'high' ? 'text-emerald-300' : 'text-fuchsia-300'}>
+                                    {REASONING_EFFORT_LABELS[reasoningEffort]}
+                                </span>
+                                <ChevronDown className={`w-3 h-3 text-white/40 transition-transform duration-200 ${isThinkingMenuOpen ? 'rotate-180' : ''}`} />
+                            </button>
+                            {isThinkingMenuOpen && (
+                                <div
+                                    role='menu'
+                                    aria-label='思考强度'
+                                    data-testid='agent-thinking-menu'
+                                    className='absolute bottom-full left-0 z-50 mb-2 w-44 overflow-hidden rounded-xl border border-white/10 bg-[#0b0b0b] shadow-[0_16px_60px_rgba(0,0,0,0.75)] backdrop-blur-xl'
+                                >
+                                    <div className='flex flex-col py-1'>
+                                        {(Object.keys(REASONING_EFFORT_LABELS) as ReasoningEffortValue[]).map((value) => (
+                                            <button
+                                                key={value}
+                                                type='button'
+                                                role='menuitemradio'
+                                                aria-checked={reasoningEffort === value}
+                                                data-testid={`agent-thinking-menu-${value}`}
+                                                onClick={() => {
+                                                    setReasoningEffort(value);
+                                                    setIsThinkingMenuOpen(false);
+                                                }}
+                                                className={`flex w-full items-center justify-between px-3 py-2 text-left text-[11px] transition-colors ${reasoningEffort === value ? 'bg-white/[0.08] text-white' : 'text-white/70 hover:bg-white/[0.06] hover:text-white'}`}
+                                            >
+                                                <span>{REASONING_EFFORT_LABELS[value]}</span>
+                                                <span className='text-[10px] text-white/40'>
+                                                    {reasoningEffort === value ? '当前' : ''}
+                                                </span>
+                                            </button>
+                                        ))}
+                                    </div>
+                                </div>
+                            )}
+                        </div>
+                        {/* 2026.05: 视觉理解开关（严格位于思考强度之后、模型选择器之前） */}
+                        <button
+                            type='button'
+                            data-testid='vision-toggle'
+                            aria-pressed={visionEnabled}
+                            onClick={toggleVision}
+                            title={visionEnabled
+                                ? '视觉理解已开启：输入框内直接粘贴图片即可随指令一起发送（仅影响视觉能力）。点击关闭。'
+                                : '视觉理解默认关闭。开启后可在输入框粘贴图片，让模型理解截图/图片内容。'}
+                            className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 transition-all ${visionEnabled ? 'bg-sky-600/70 border-sky-400/40 text-white shadow-inner' : 'bg-white/5 border-white/10 text-white/40 hover:text-white/70 hover:bg-white/[0.08]'}`}
+                        >
+                            <ImageIcon className={`w-3 h-3 ${visionEnabled ? 'text-white' : 'text-sky-400/70'}`} />
+                            <span>视觉理解</span>
+                            <span className={visionEnabled ? 'text-white/80' : 'text-white/25'}>{visionEnabled ? '开' : '关'}</span>
+                        </button>
                         {settings?.providers && settings.providers.length > 0 && (
-                            <div ref={providerMenuRef} className='relative min-w-[220px] max-w-[320px]'>
+                            <div ref={providerMenuRef} data-testid='agent-provider-selector' className='relative min-w-[220px] max-w-[320px]'>
                                 <button
                                     type='button'
                                     onClick={() => setIsProviderMenuOpen((prev) => !prev)}
@@ -1216,7 +1606,7 @@ const AgentChatInner: React.FC<AgentChatProps> = ({ sessionId, controller, onTit
                                                         role='option'
                                                         aria-selected={isActive}
                                                         onClick={() => {
-                                                            setProvider(item.id);
+                                                            updateSessionControls({ provider: item.id, model: item.modelId });
                                                             setIsProviderMenuOpen(false);
                                                         }}
                                                         className={`flex w-full items-center justify-between gap-3 px-3 py-2 text-left text-[11px] transition-colors ${isActive ? 'bg-[#0088ff]/15 text-white' : 'text-white/80 hover:bg-white/[0.08] hover:text-white'}`}

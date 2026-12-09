@@ -11,6 +11,7 @@ import { PgProcessClient } from './PgProcessClient.js';
 import {
     PG_ERROR_CODES,
     PgToolError,
+    type PgAgentSessionScope,
 } from './pgProtocol.js';
 import {
     findPgConnection,
@@ -23,7 +24,7 @@ import {
 import { PG_LIMITS, clampInt } from './pgSqlGuard.js';
 import { PathUtils } from '@/utils/PathUtils.js';
 
-interface ToolContextLike {
+export interface PgToolContext extends Partial<PgAgentSessionScope> {
     abortSignal?: AbortSignal;
     userId?: string;
     traceId?: string;
@@ -86,10 +87,30 @@ const PG_ERROR_HINTS: Record<string, string> = {
     '22P02': '参数类型与列类型不匹配：检查 params 中传入的值。',
 };
 
+function requireAgentScope(context?: PgToolContext): PgAgentSessionScope {
+    const sessionId = context?.sessionId?.trim() ?? '';
+    const sessionDir = context?.sessionDir?.trim() ?? '';
+    if (!sessionId || !sessionDir) {
+        throw new PgToolError(
+            PG_ERROR_CODES.sessionRequired,
+            'pg_* 需要 ToolExecutionContext.sessionId/sessionDir；业务 connectionId 不能替代 Agent session。',
+        );
+    }
+    return { sessionId, sessionDir: path.resolve(sessionDir) };
+}
+
 export class PgSessionService {
     private configCache?: { path: string; mtimeMs: number; doc: PgConfigDocument };
 
-    constructor(private readonly workspaceRoot: string) {}
+    constructor(private readonly workspaceRoot: string, private readonly defaultAgentScope?: PgAgentSessionScope) {}
+
+    private agentScope(context?: PgToolContext): PgAgentSessionScope {
+        return requireAgentScope({
+            ...context,
+            sessionId: context?.sessionId ?? this.defaultAgentScope?.sessionId,
+            sessionDir: context?.sessionDir ?? this.defaultAgentScope?.sessionDir,
+        });
+    }
 
     private get client(): PgProcessClient {
         return PgProcessClient.getInstance();
@@ -101,10 +122,11 @@ export class PgSessionService {
 
     // ─── 工具入口 ──────────────────────────────────────────
 
-    public async listConnections(): Promise<string> {
+    public async listConnections(context?: PgToolContext): Promise<string> {
+        const scope = this.agentScope(context);
         const doc = await this.loadConfig();
         const sessions = new Map(
-            this.client.listSessions(this.root).map((session) => [session.connectionId, session]),
+            this.client.listSessions(scope, this.root).map((session) => [session.connectionId, session]),
         );
 
         const lines = [
@@ -136,9 +158,10 @@ export class PgSessionService {
         return lines.join('\n');
     }
 
-    public async openSession(params: Record<string, unknown>, context?: ToolContextLike): Promise<string> {
+    public async openSession(params: Record<string, unknown>, context?: PgToolContext): Promise<string> {
+        const scope = this.agentScope(context);
         const connection = await this.resolveConnection(params.connection);
-        const status = await this.client.openSession(this.root, connection, {
+        const status = await this.client.openSession(scope, this.root, connection, {
             force: params.force === true,
             signal: context?.abortSignal,
             timeoutMs: this.connectTimeoutMs(connection),
@@ -153,8 +176,9 @@ export class PgSessionService {
         ].join('\n');
     }
 
-    public async listSessions(): Promise<string> {
-        const handles = this.client.listSessions(this.root).filter((session) => session.running);
+    public async listSessions(context?: PgToolContext): Promise<string> {
+        const scope = this.agentScope(context);
+        const handles = this.client.listSessions(scope, this.root).filter((session) => session.running);
         if (!handles.length) {
             return [
                 '[pg_list_sessions] 当前没有存活的 PostgreSQL 会话。',
@@ -168,6 +192,7 @@ export class PgSessionService {
             if (!handle.busy) {
                 try {
                     status = await this.client.runExisting(
+                        scope,
                         this.root,
                         handle.connectionId,
                         'status',
@@ -192,7 +217,7 @@ export class PgSessionService {
             ]);
         }
 
-        const idle = this.client.describeIdlePolicy(this.root);
+        const idle = this.client.describeIdlePolicy(scope, this.root);
         const idleLabel = idle.idleTimeoutMs < 60_000
             ? `${Math.max(1, Math.round(idle.idleTimeoutMs / 1000))}s`
             : `${Math.round(idle.idleTimeoutMs / 60_000)}m`;
@@ -205,21 +230,23 @@ export class PgSessionService {
         ].join('\n');
     }
 
-    public async closeSession(params: Record<string, unknown>): Promise<string> {
+    public async closeSession(params: Record<string, unknown>, context?: PgToolContext): Promise<string> {
+        const scope = this.agentScope(context);
         if (params.all === true) {
-            const closed = await this.client.closeSession(this.root);
+            const closed = await this.client.closeSession(scope, this.root);
             return closed.length
                 ? `[pg_close_session] 已关闭全部会话：${closed.join(', ')}`
                 : '[pg_close_session] 当前没有会话。';
         }
         const connection = await this.resolveConnection(params.connection);
-        const closed = await this.client.closeSession(this.root, connection.id);
+        const closed = await this.client.closeSession(scope, this.root, connection.id);
         return closed.length
             ? `[pg_close_session] 已关闭会话 ${connection.id}。`
             : `[pg_close_session] 会话 ${connection.id} 原本未打开。`;
     }
 
-    public async query(params: Record<string, unknown>, context?: ToolContextLike): Promise<string | (PgQueryResult & { connection: string })> {
+    public async query(params: Record<string, unknown>, context?: PgToolContext    ): Promise<string | (PgQueryResult & { connection: string })> {
+        const scope = this.agentScope(context);
         const resultFormat = params.resultFormat ?? 'text';
         if (resultFormat !== 'text' && resultFormat !== 'json') {
             throw new PgToolError(PG_ERROR_CODES.invalidRequest, 'resultFormat 只支持 text 或 json。');
@@ -245,7 +272,7 @@ export class PgSessionService {
 
         let result: PgQueryResult;
         try {
-            result = await this.client.run(this.root, connection, 'query', {
+            result = await this.client.run(scope, this.root, connection, 'query', {
                 sql,
                 params: params.params,
                 maxRows,
@@ -278,10 +305,11 @@ export class PgSessionService {
             text += '\n提示：0 行通常是过滤条件过严、schema 不对或列值大小写不匹配；'
                 + '可用 pg_inspect { action: "table" } 确认结构。';
         }
-        return await this.finalize('pg_query', text, result);
+        return await this.finalize('pg_query', text, result, context);
     }
 
-    public async exportCsv(params: Record<string, unknown>, context?: ToolContextLike): Promise<Record<string, unknown>> {
+    public async exportCsv(params: Record<string, unknown>, context?: PgToolContext): Promise<Record<string, unknown>> {
+        const scope = this.agentScope(context);
         const sql = typeof params.sql === 'string' ? params.sql : '';
         if (!sql.trim()) {
             throw new PgToolError(PG_ERROR_CODES.invalidRequest, 'pg_export_csv 需要 sql 参数。');
@@ -306,11 +334,11 @@ export class PgSessionService {
             PG_LIMITS.exportBatchSizeDefault,
         );
         const maxRows = clampInt(params.maxRows, 1, PG_LIMITS.exportRowsMax, PG_LIMITS.exportRowsMax);
-        const outputPath = await this.resolveCsvOutputPath(params.path, params.overwrite === true);
+        const outputPath = await this.resolveCsvOutputPath(params.path, params.overwrite === true, scope);
         const exportId = randomUUID();
 
         try {
-            const result = await this.client.run(this.root, connection, 'exportCsv', {
+            const result = await this.client.run(scope, this.root, connection, 'exportCsv', {
                 sql,
                 params: params.params,
                 outputPath,
@@ -341,7 +369,8 @@ export class PgSessionService {
         }
     }
 
-    public async inspect(params: Record<string, unknown>, context?: ToolContextLike): Promise<string> {
+    public async inspect(params: Record<string, unknown>, context?: PgToolContext): Promise<string> {
+        const scope = this.agentScope(context);
 
         const action = String(params.action ?? 'tables').trim().toLowerCase();
         const connection = await this.resolveConnection(params.connection);
@@ -354,7 +383,7 @@ export class PgSessionService {
 
         let result: PgInspectResult | PgTableInspectResult;
         try {
-            result = await this.client.run(this.root, connection, 'inspect', {
+            result = await this.client.run(scope, this.root, connection, 'inspect', {
                 action,
                 schema: params.schema,
                 table: params.table,
@@ -379,7 +408,7 @@ export class PgSessionService {
                     : '(无)');
             }
             lines.push('', '提示：查询时用 schema.table 限定；列名区分大小写时用双引号包裹。');
-            return await this.finalize('pg_inspect', lines.join('\n'), result);
+return await this.finalize('pg_inspect', lines.join('\n'), result, context);
         }
 
         const lines = [
@@ -391,7 +420,7 @@ export class PgSessionService {
         if (result.truncated) {
             lines.push(`提示：结果超过 ${PG_LIMITS.inspectRowsMax} 行，请加 schema 过滤或缩小范围。`);
         }
-        return await this.finalize('pg_inspect', lines.join('\n'), result);
+        return await this.finalize('pg_inspect', lines.join('\n'), result, context);
     }
 
     // ─── 内部 ──────────────────────────────────────────────
@@ -459,9 +488,9 @@ export class PgSessionService {
     }
 
     /** 超限结果落盘，返回预览 + 文件指针，保证不撑爆模型上下文。 */
-    private async finalize(toolName: string, text: string, payload: unknown): Promise<string> {
+    private async finalize(toolName: string, text: string, payload: unknown, context?: PgToolContext): Promise<string> {
         if (Buffer.byteLength(text, 'utf8') <= DEFAULT_MAX_BYTES) return text;
-        const dir = path.join(this.root, EXPORT_DIR);
+        const dir = path.join(this.agentScope(context).sessionDir, EXPORT_DIR);
         await fs.mkdir(dir, { recursive: true });
         const stamp = new Date().toISOString().replace(/[:.]/g, '-');
         const filePath = path.join(dir, `${toolName}-${stamp}.json`);
@@ -476,14 +505,18 @@ export class PgSessionService {
         ].join('\n');
     }
 
-    private async resolveCsvOutputPath(reference: unknown, overwrite: boolean): Promise<string> {
+    private async resolveCsvOutputPath(reference: unknown, overwrite: boolean, scope: PgAgentSessionScope): Promise<string> {
         const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-        const requested = typeof reference === 'string' && reference.trim()
-            ? reference.trim()
-            : `exports/pg-export-${stamp}-${randomUUID().slice(0, 8)}.csv`;
+        const requested = typeof reference === 'string' && reference.trim() ? reference.trim() : '';
         let outputPath: string;
+        let allowedRoot = this.root;
         try {
-            outputPath = PathUtils.resolveWritePath(requested, this.root);
+            if (requested) {
+                outputPath = PathUtils.resolveWritePath(requested, this.root);
+            } else {
+                allowedRoot = scope.sessionDir;
+                outputPath = path.join(scope.sessionDir, 'exports', `pg-export-${stamp}-${randomUUID().slice(0, 8)}.csv`);
+            }
         } catch (error) {
             throw new PgToolError(PG_ERROR_CODES.invalidRequest, (error as Error).message);
         }
@@ -492,7 +525,7 @@ export class PgSessionService {
         }
         await fs.mkdir(path.dirname(outputPath), { recursive: true });
         const [realRoot, realParent] = await Promise.all([
-            fs.realpath(this.root),
+            fs.realpath(allowedRoot),
             fs.realpath(path.dirname(outputPath)),
         ]);
         const relativeParent = path.relative(realRoot, realParent);

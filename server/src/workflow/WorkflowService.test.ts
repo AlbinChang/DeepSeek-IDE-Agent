@@ -35,6 +35,28 @@ describe('WorkflowService', () => {
         expect(await service.resume({ userId: 'u', root: '/workspace', runId: 'run-1' })).toBe(false);
     });
 
+    it('includes the initialization failure reason in the unavailable error', async () => {
+        const service = new WorkflowService();
+        service.setEngineUnavailableReason('workflowWorker.cjs not found');
+
+        const result = await service.run({ userId: 'u', root: '/workspace', name: 'demo' });
+
+        expect(result).toEqual({
+            ok: false,
+            error: `${WORKFLOW_ENGINE_UNAVAILABLE}: workflowWorker.cjs not found`,
+        });
+    });
+
+    it('clears the unavailable reason once an engine is registered', async () => {
+        const service = new WorkflowService();
+        service.setEngineUnavailableReason('temporary initialization failure');
+        service.setEngine(createEngine());
+
+        const result = await service.run({ userId: 'u', root: '/workspace', name: 'demo' });
+
+        expect(result).toEqual({ ok: true, runId: 'run-1', status: 'queued' });
+    });
+
     it('delegates run operations to the engine port', async () => {
         const service = new WorkflowService();
         const engine = createEngine();

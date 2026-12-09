@@ -48,7 +48,18 @@ export type EsbTcpOperation =
     | 'session.list'
     | 'session.close';
 
-export interface EsbTcpRequest {
+export interface EsbTcpAgentSessionScope {
+    /** Agent 会话 id；不是 EsbTcpSessionConfig.sessionId（业务 TCP 会话）。 */
+    sessionId: string;
+    sessionDir: string;
+}
+
+interface EsbTcpAgentSessionFields {
+    agentSessionId: string;
+    agentSessionDir: string;
+}
+
+export interface EsbTcpRequest extends EsbTcpAgentSessionFields {
     id: number;
     op: EsbTcpOperation;
     payload?: Record<string, unknown>;
@@ -56,14 +67,14 @@ export interface EsbTcpRequest {
     timeoutMs?: number;
 }
 
-export interface EsbTcpCancelRequest {
+export interface EsbTcpCancelRequest extends EsbTcpAgentSessionFields {
     type: 'cancel';
     id: number;
 }
 
 export type EsbTcpClientMessage = EsbTcpRequest | EsbTcpCancelRequest;
 
-export interface EsbTcpReadyMessage {
+export interface EsbTcpReadyMessage extends EsbTcpAgentSessionFields {
     type: 'ready';
     protocolVersion: number;
     pid: number;
@@ -110,6 +121,8 @@ export const ESB_TCP_ERROR_CODES = {
     workerExited: 'E-ENV-002',
     interrupted: 'E-ENV-003',
     sessionNotFound: 'E-SESSION-001',
+    agentSessionRequired: 'E-SESSION-002',
+    agentSessionMismatch: 'E-SESSION-003',
 } as const;
 
 export type EsbTcpErrorCode = typeof ESB_TCP_ERROR_CODES[keyof typeof ESB_TCP_ERROR_CODES];

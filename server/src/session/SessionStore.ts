@@ -368,10 +368,15 @@ export class SessionStore {
     public async clearSessionData(sessionId: string): Promise<void> {
         const dir = await this.getSessionDirForId(sessionId);
         this.dropEventIndexCache(dir);
-        await Promise.all(['todo', 'memory', 'evaluation', 'journal', 'responses', 'events', 'chat-history'].map((name) => (
+        // 清空聊天保留 images/inbox：方向键召回历史指令后可凭 attachmentId 再次发送。
+        // 删除/淘汰会话仍删除整个 sessionDir；转换缓存不需要保留。
+        await Promise.all(['todo', 'memory', 'evaluation', 'journal', 'responses', 'events', 'chat-history', 'command'].map((name) => (
             this.removePath(path.join(dir, name))
         )));
-        await this.removePath(path.join(dir, 'events.jsonl'));
+        await Promise.all([
+            this.removePath(path.join(dir, 'events.jsonl')),
+            this.removePath(path.join(dir, 'images', 'converted')),
+        ]);
     }
 
     public async appendEvent(sessionId: string, event: unknown): Promise<void> {

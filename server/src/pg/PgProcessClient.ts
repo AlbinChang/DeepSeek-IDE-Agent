@@ -1,7 +1,7 @@
 /**
  * PostgreSQL 连接会话管理器（Agent 侧唯一入口）。
  *
- * - 每条连接一个 Worker 子进程，Worker 内只维持一个 pg.Client；同一时刻只跑一条请求。
+ * - 每个 Agent sessionId/sessionDir + connectionId 一个 Worker；Worker 内只维持一个 pg.Client。
  * - 请求/响应走 NDJSON over stdio；进程崩溃或空闲回收后，下次调用自动重启并重连。
  * - 会话生命周期：open → connected → idle → (query…) → closed；长时间空闲自动回收。
  * - 禁止任何调用方绕过此客户端直连数据库。
@@ -15,6 +15,7 @@ import {
     PG_PROTOCOL_VERSION,
     PgToolError,
     isPgWorkerMessage,
+    type PgAgentSessionScope,
     type PgOperation,
 } from './pgProtocol.js';
 import { PG_LIMITS } from './pgSqlGuard.js';
@@ -42,6 +43,8 @@ export interface PgRunOptions {
 }
 
 export interface PgSessionHandle {
+    agentSessionId: string;
+    agentSessionDir: string;
     connectionId: string;
     workspaceRoot: string;
     running: boolean;
@@ -68,6 +71,22 @@ function readEnvInt(name: string, fallback: number, min: number, max: number): n
     const raw = Number(process.env[name]);
     if (!Number.isFinite(raw)) return fallback;
     return Math.min(max, Math.max(min, Math.trunc(raw)));
+}
+
+function normalizeScope(scope: PgAgentSessionScope | undefined): PgAgentSessionScope {
+    const sessionId = scope?.sessionId?.trim() ?? '';
+    const sessionDir = scope?.sessionDir?.trim() ?? '';
+    if (!sessionId || !sessionDir) {
+        throw new PgToolError(
+            PG_ERROR_CODES.sessionRequired,
+            'PostgreSQL 生产调用必须提供非空 Agent sessionId/sessionDir；connectionId 不能替代 Agent scope。',
+        );
+    }
+    return { sessionId, sessionDir: path.resolve(sessionDir) };
+}
+
+function agentRootKey(scope: PgAgentSessionScope, workspaceRoot: string): string {
+    return JSON.stringify([scope.sessionId, scope.sessionDir, path.resolve(workspaceRoot)]);
 }
 
 export class PgProcessClient {
@@ -101,11 +120,13 @@ export class PgProcessClient {
 
     /** 打开（或复用）一条连接的会话；force=true 时先断开重建。 */
     public async openSession(
+        agentScope: PgAgentSessionScope,
         workspaceRoot: string,
         connection: PgConnectionConfig,
         options: { force?: boolean } & PgRunOptions = {},
     ): Promise<unknown> {
-        const session = this.getOrCreateSession(workspaceRoot, connection);
+        const scope = normalizeScope(agentScope);
+        const session = this.getOrCreateSession(scope, workspaceRoot, connection);
         return await session.run(
             'connect',
             { connection, force: options.force === true },
@@ -116,6 +137,7 @@ export class PgProcessClient {
 
     /** 向会话发一条请求；会话不存在或已回收时自动重连。 */
     public async run(
+        agentScope: PgAgentSessionScope,
         workspaceRoot: string,
         connection: PgConnectionConfig,
         op: Exclude<PgOperation, 'connect'>,
@@ -128,19 +150,22 @@ export class PgProcessClient {
                 'PostgreSQL 访问能力已被 PG_DISABLED=1 关闭。',
             );
         }
-        const session = this.getOrCreateSession(workspaceRoot, connection);
+        const scope = normalizeScope(agentScope);
+        const session = this.getOrCreateSession(scope, workspaceRoot, connection);
         return await session.run(op, payload, options.timeoutMs ?? this.options.queryTimeoutMs, options.signal);
     }
 
     /** 向已存在的会话发一条请求（不改变连接配置；用于状态查询）。 */
     public async runExisting(
+        agentScope: PgAgentSessionScope,
         workspaceRoot: string,
         connectionId: string,
         op: Exclude<PgOperation, 'connect'>,
         payload: Record<string, unknown> = {},
         options: PgRunOptions = {},
     ): Promise<unknown> {
-        const session = this.sessions.get(sessionKey(workspaceRoot, connectionId));
+        const scope = normalizeScope(agentScope);
+        const session = this.sessions.get(sessionKey(scope, workspaceRoot, connectionId));
         if (!session) {
             throw new PgToolError(
                 PG_ERROR_CODES.notConnected,
@@ -150,23 +175,39 @@ export class PgProcessClient {
         return await session.run(op, payload, options.timeoutMs ?? this.options.queryTimeoutMs, options.signal);
     }
 
-    public async closeSession(workspaceRoot: string, connectionId?: string): Promise<string[]> {
+    public async closeSession(
+        agentScope: PgAgentSessionScope,
+        workspaceRoot: string,
+        connectionId?: string,
+    ): Promise<string[]> {
+        const scope = normalizeScope(agentScope);
         const root = path.resolve(workspaceRoot);
         const closed: string[] = [];
         for (const [key, session] of Array.from(this.sessions.entries())) {
-            if (session.workspaceRoot !== root) continue;
+            if (!session.belongsTo(scope) || session.workspaceRoot !== root) continue;
             if (connectionId && session.connectionId !== connectionId) continue;
             this.sessions.delete(key);
+            this.keepAliveCounts.delete(agentRootKey(scope, root));
             await session.stop();
             closed.push(session.connectionId);
         }
         return closed;
     }
 
-    public async closeWorkspace(workspaceRoot: string): Promise<void> {
-        const root = path.resolve(workspaceRoot);
-        this.keepAliveCounts.delete(root);
-        await this.closeSession(root);
+    public async closeWorkspace(agentScope: PgAgentSessionScope, workspaceRoot: string): Promise<void> {
+        await this.closeSession(agentScope, workspaceRoot);
+    }
+
+    /** 精确清理一个 Agent 会话，不影响同 user/workspace/connectionId 的其它会话。 */
+    public async closeAgentSession(agentScope: PgAgentSessionScope): Promise<void> {
+        const scope = normalizeScope(agentScope);
+        const entries = Array.from(this.sessions.entries()).filter(([, session]) => session.belongsTo(scope));
+        for (const [key] of entries) this.sessions.delete(key);
+        for (const key of Array.from(this.keepAliveCounts.keys())) {
+            const parsed = JSON.parse(key) as [string, string, string];
+            if (parsed[0] === scope.sessionId && parsed[1] === scope.sessionDir) this.keepAliveCounts.delete(key);
+        }
+        await Promise.all(entries.map(([, session]) => session.stop()));
     }
 
     public async shutdownAll(): Promise<void> {
@@ -177,15 +218,17 @@ export class PgProcessClient {
     }
 
     /** 只读诊断：当前存活/曾打开的会话。 */
-    public listSessions(workspaceRoot?: string): PgSessionHandle[] {
+    public listSessions(agentScope: PgAgentSessionScope, workspaceRoot?: string): PgSessionHandle[] {
+        const scope = normalizeScope(agentScope);
         const root = workspaceRoot ? path.resolve(workspaceRoot) : undefined;
         return Array.from(this.sessions.values())
-            .filter((session) => !root || session.workspaceRoot === root)
+            .filter((session) => session.belongsTo(scope) && (!root || session.workspaceRoot === root))
             .map((session) => session.handle());
     }
 
-    public hasSession(workspaceRoot: string, connectionId: string): boolean {
-        const session = this.sessions.get(sessionKey(workspaceRoot, connectionId));
+    public hasSession(agentScope: PgAgentSessionScope, workspaceRoot: string, connectionId: string): boolean {
+        const scope = normalizeScope(agentScope);
+        const session = this.sessions.get(sessionKey(scope, workspaceRoot, connectionId));
         return Boolean(session?.isRunning);
     }
 
@@ -193,41 +236,56 @@ export class PgProcessClient {
      * 长任务保活：调用期间不回收该工作区的 PG 会话。
      * 返回释放函数（可重复调用）。
      */
-    public acquireKeepAlive(workspaceRoot: string): () => void {
-        const root = path.resolve(workspaceRoot);
-        this.keepAliveCounts.set(root, (this.keepAliveCounts.get(root) ?? 0) + 1);
+    public acquireKeepAlive(agentScope: PgAgentSessionScope, workspaceRoot: string): () => void;
+    /** @deprecated 仅保留源码兼容；运行时缺少 Agent scope 会明确失败。 */
+    public acquireKeepAlive(workspaceRoot: string): () => void;
+    public acquireKeepAlive(agentScope: PgAgentSessionScope | string, workspaceRoot?: string): () => void {
+        const scope = normalizeScope(typeof agentScope === 'string' ? undefined : agentScope);
+        if (typeof agentScope === 'string' || !workspaceRoot) {
+            throw new PgToolError(PG_ERROR_CODES.sessionRequired, 'acquireKeepAlive 需要 Agent scope 与 workspaceRoot。');
+        }
+        const key = agentRootKey(scope, workspaceRoot);
+        this.keepAliveCounts.set(key, (this.keepAliveCounts.get(key) ?? 0) + 1);
         for (const session of this.sessions.values()) {
-            if (session.workspaceRoot === root) session.notifyPinChanged();
+            if (session.belongsTo(scope) && key === agentRootKey(scope, session.workspaceRoot)) session.notifyPinChanged();
         }
         let released = false;
         return () => {
             if (released) return;
             released = true;
-            const next = Math.max(0, (this.keepAliveCounts.get(root) ?? 1) - 1);
-            if (next === 0) this.keepAliveCounts.delete(root);
-            else this.keepAliveCounts.set(root, next);
+            const next = Math.max(0, (this.keepAliveCounts.get(key) ?? 1) - 1);
+            if (next === 0) this.keepAliveCounts.delete(key);
+            else this.keepAliveCounts.set(key, next);
             for (const session of this.sessions.values()) {
-                if (session.workspaceRoot === root) session.notifyPinChanged();
+                if (session.belongsTo(scope) && key === agentRootKey(scope, session.workspaceRoot)) session.notifyPinChanged();
             }
         };
     }
 
-    public describeIdlePolicy(workspaceRoot: string): {
+    public describeIdlePolicy(agentScope: PgAgentSessionScope, workspaceRoot: string): {
         idleTimeoutMs: number;
         keepAlive: number;
         sessions: number;
     } {
+        const scope = normalizeScope(agentScope);
         const root = path.resolve(workspaceRoot);
+        const key = agentRootKey(scope, root);
         return {
             idleTimeoutMs: this.options.idleTimeoutMs,
-            keepAlive: this.keepAliveCounts.get(root) ?? 0,
-            sessions: Array.from(this.sessions.values()).filter((session) => session.workspaceRoot === root).length,
+            keepAlive: this.keepAliveCounts.get(key) ?? 0,
+            sessions: Array.from(this.sessions.values())
+                .filter((session) => session.belongsTo(scope) && session.workspaceRoot === root).length,
         };
     }
 
-    private getOrCreateSession(workspaceRoot: string, connection: PgConnectionConfig): PgSession {
+    private getOrCreateSession(
+        agentScope: PgAgentSessionScope,
+        workspaceRoot: string,
+        connection: PgConnectionConfig,
+    ): PgSession {
+        const scope = normalizeScope(agentScope);
         const root = path.resolve(workspaceRoot);
-        const key = sessionKey(root, connection.id);
+        const key = sessionKey(scope, root, connection.id);
         const existing = this.sessions.get(key);
         if (existing) {
             existing.updateConnection(connection);
@@ -246,18 +304,19 @@ export class PgProcessClient {
         }
 
         const session = new PgSession(
+            scope,
             root,
             connection,
             this.options,
-            () => (this.keepAliveCounts.get(root) ?? 0) > 0,
+            () => (this.keepAliveCounts.get(agentRootKey(scope, root)) ?? 0) > 0,
         );
         this.sessions.set(key, session);
         return session;
     }
 }
 
-function sessionKey(workspaceRoot: string, connectionId: string): string {
-    return `${path.resolve(workspaceRoot)}::${connectionId}`;
+function sessionKey(scope: PgAgentSessionScope, workspaceRoot: string, connectionId: string): string {
+    return JSON.stringify([scope.sessionId, scope.sessionDir, path.resolve(workspaceRoot), connectionId]);
 }
 
 function formatIdleWindow(ms: number): string {
@@ -284,6 +343,7 @@ class PgSession {
     private connected = false;
 
     constructor(
+        public readonly agentScope: PgAgentSessionScope,
         public readonly workspaceRoot: string,
         connection: PgConnectionConfig,
         private readonly options: {
@@ -299,6 +359,10 @@ class PgSession {
         this.connection = connection;
     }
 
+    public belongsTo(scope: PgAgentSessionScope): boolean {
+        return this.agentScope.sessionId === scope.sessionId && this.agentScope.sessionDir === scope.sessionDir;
+    }
+
     public get connectionId(): string {
         return this.connection.id;
     }
@@ -309,6 +373,8 @@ class PgSession {
 
     public handle(): PgSessionHandle {
         return {
+            agentSessionId: this.agentScope.sessionId,
+            agentSessionDir: this.agentScope.sessionDir,
             connectionId: this.connection.id,
             workspaceRoot: this.workspaceRoot,
             running: this.isRunning,
@@ -348,7 +414,7 @@ class PgSession {
                 if (signal?.aborted) {
                     throw new PgToolError(PG_ERROR_CODES.interrupted, '请求已被取消。');
                 }
-                if (op !== 'connect' && !this.connected) {
+                if (op !== 'connect' && op !== 'ping' && !this.connected) {
                     await this.connectLocked();
                 }
                 const result = await this.send(op, payload, timeoutMs, signal);
@@ -452,8 +518,10 @@ class PgSession {
         const env: NodeJS.ProcessEnv = {
             ...process.env,
             ...(this.options.env || {}),
-            ...(isElectronRuntime ? { ELECTRON_RUN_AS_NODE: '1' } : {}),
-        };
+                ...(isElectronRuntime ? { ELECTRON_RUN_AS_NODE: '1' } : {}),
+                AGENT_SESSION_ID: this.agentScope.sessionId,
+                AGENT_SESSION_DIR: this.agentScope.sessionDir,
+            };
         const nodePath = buildNodePath(entry);
         if (nodePath) {
             env.NODE_PATH = env.NODE_PATH ? `${nodePath}${path.delimiter}${env.NODE_PATH}` : nodePath;
@@ -503,6 +571,16 @@ class PgSession {
                         ));
                         return;
                     }
+                    if (parsed.agentSessionId !== this.agentScope.sessionId
+                        || !parsed.agentSessionDir
+                        || path.resolve(parsed.agentSessionDir) !== this.agentScope.sessionDir) {
+                        clearTimeout(timer);
+                        reject(new PgToolError(
+                            PG_ERROR_CODES.sessionMismatch,
+                            `PostgreSQL Worker ready 的 Agent session 不匹配：期望 ${this.agentScope.sessionId}，实际 ${parsed.agentSessionId ?? '(missing)'}。`,
+                        ));
+                        return;
+                    }
                     clearTimeout(timer);
                     resolve();
                     return;
@@ -548,7 +626,7 @@ class PgSession {
             throw error;
         }
 
-        console.log(`[PgWorker] started pid=${child.pid} connection=${this.connection.id}`);
+        console.log(`[PgWorker] started pid=${child.pid} agent=${this.agentScope.sessionId} connection=${this.connection.id}`);
     }
 
     /** 在队列内部调用；不要在 run 之外直接调用。 */
@@ -586,7 +664,7 @@ class PgSession {
                 }
             };
             const onAbort = () => {
-                this.write({ type: 'cancel', id });
+                this.write({ type: 'cancel', id, ...this.agentSessionFields() });
                 finish(new PgToolError(PG_ERROR_CODES.interrupted, '请求已被取消。'));
                 this.connected = false;
                 void this.stop();
@@ -594,7 +672,7 @@ class PgSession {
             const entry: PendingRequest = { finish };
             if (signal) signal.addEventListener('abort', onAbort, { once: true });
             entry.timer = setTimeout(() => {
-                this.write({ type: 'cancel', id });
+                this.write({ type: 'cancel', id, ...this.agentSessionFields() });
                 finish(new PgToolError(
                     PG_ERROR_CODES.workerTimeout,
                     `PostgreSQL 请求超时（${Math.round(timeoutMs / 1000)}s）：${op}。`,
@@ -607,7 +685,7 @@ class PgSession {
             entry.timer.unref?.();
             this.pending.set(id, entry);
 
-            const written = this.write({ id, op, payload, timeoutMs });
+            const written = this.write({ id, op, payload, timeoutMs, ...this.agentSessionFields() });
             if (!written) {
                 finish(new PgToolError(
                     PG_ERROR_CODES.workerExited,
@@ -616,6 +694,10 @@ class PgSession {
                 ));
             }
         });
+    }
+
+    private agentSessionFields(): { agentSessionId: string; agentSessionDir: string } {
+        return { agentSessionId: this.agentScope.sessionId, agentSessionDir: this.agentScope.sessionDir };
     }
 
     private write(message: Record<string, unknown>): boolean {

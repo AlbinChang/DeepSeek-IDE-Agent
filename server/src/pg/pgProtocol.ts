@@ -20,7 +20,18 @@ export type PgOperation =
     | 'status'
     | 'close';
 
-export interface PgRequest {
+export interface PgAgentSessionScope {
+    /** Agent 会话 id；与 PostgreSQL connectionId 无关。 */
+    sessionId: string;
+    sessionDir: string;
+}
+
+interface PgAgentSessionFields {
+    agentSessionId: string;
+    agentSessionDir: string;
+}
+
+export interface PgRequest extends PgAgentSessionFields {
     id: number;
     op: PgOperation;
     payload?: Record<string, unknown>;
@@ -28,14 +39,14 @@ export interface PgRequest {
     timeoutMs?: number;
 }
 
-export interface PgCancelRequest {
+export interface PgCancelRequest extends PgAgentSessionFields {
     type: 'cancel';
     id: number;
 }
 
 export type PgClientMessage = PgRequest | PgCancelRequest;
 
-export interface PgReadyMessage {
+export interface PgReadyMessage extends PgAgentSessionFields {
     type: 'ready';
     protocolVersion: number;
     pid: number;
@@ -76,6 +87,8 @@ export const PG_ERROR_CODES = {
     readOnlyViolation: 'READ_ONLY_VIOLATION',
     pgError: 'PG_ERROR',
     interrupted: 'INTERRUPTED',
+    sessionRequired: 'AGENT_SESSION_REQUIRED',
+    sessionMismatch: 'AGENT_SESSION_MISMATCH',
 } as const;
 
 export type PgErrorCode = typeof PG_ERROR_CODES[keyof typeof PG_ERROR_CODES];

@@ -26,12 +26,14 @@ export interface PlaywrightMcpLaunchConfig {
 export interface PlaywrightWorkerConnectRequest {
     type: 'mcp.connect';
     requestId: string;
+    sessionId: string;
     config: PlaywrightMcpLaunchConfig;
 }
 
 export interface PlaywrightWorkerCallRequest {
     type: 'mcp.call';
     requestId: string;
+    sessionId: string;
     name: string;
     args: Record<string, unknown>;
     /** Worker 侧工具超时；超时后 Worker 会自杀重建 MCP 子进程 */
@@ -41,6 +43,7 @@ export interface PlaywrightWorkerCallRequest {
 export interface PlaywrightWorkerCancelRequest {
     type: 'mcp.cancel';
     requestId: string;
+    sessionId: string;
     /** 要取消的调用 requestId */
     targetRequestId: string;
 }
@@ -48,12 +51,14 @@ export interface PlaywrightWorkerCancelRequest {
 export interface PlaywrightWorkerRestartRequest {
     type: 'mcp.restart';
     requestId: string;
+    sessionId: string;
     reason?: string;
 }
 
 export interface PlaywrightWorkerDisposeRequest {
     type: 'mcp.dispose';
     requestId: string;
+    sessionId: string;
 }
 
 export interface PlaywrightWorkerPingRequest {
@@ -107,10 +112,11 @@ export type PlaywrightWorkerErrorCode =
     | 'mcp_connect_failed'
     | 'tool_timeout'
     | 'tool_cancelled'
-    | 'tool_error';
+    | 'tool_error'
+    | 'session_scope_mismatch';
 
 export type WorkerToMainMessage =
-    | { type: 'worker.ready'; protocolVersion: number; pid: number }
+    | { type: 'worker.ready'; protocolVersion: number; pid: number; sessionId: string; sessionDir?: string }
     | { type: 'worker.pong'; seq: number }
     | {
         type: 'mcp.result';
@@ -133,8 +139,48 @@ export interface PlaywrightWorkerHandle {
     kill(): void;
 }
 
+export interface PlaywrightWorkerSpawnRequest {
+    /** 已经过宿主解析的会话作用域；standalone 调用也有稳定标识。 */
+    sessionId: string;
+    scopeKind: 'session' | 'standalone';
+    sessionDir?: string;
+    userId: string;
+    workspaceRoot: string;
+}
+
 export interface PlaywrightWorkerSpawner {
-    spawn(): PlaywrightWorkerHandle;
+    spawn(request: PlaywrightWorkerSpawnRequest): PlaywrightWorkerHandle;
+}
+
+/** 把会话身份传入 worker，便于进程、日志和崩溃诊断归属到具体会话。 */
+export function buildPlaywrightWorkerEnv(
+    request: PlaywrightWorkerSpawnRequest,
+    baseEnv: NodeJS.ProcessEnv,
+): Record<string, string> {
+    if (!request.sessionId?.trim() || !request.userId?.trim() || !request.workspaceRoot?.trim()) {
+        throw new Error('Playwright worker 需要非空 sessionId、userId 和 workspaceRoot');
+    }
+    const env = Object.fromEntries(
+        Object.entries(baseEnv).filter(([, value]) => typeof value === 'string'),
+    ) as Record<string, string>;
+    env.AGENT_SESSION_ID = request.sessionId;
+    env.PLAYWRIGHT_SESSION_ID = request.sessionId;
+    env.PLAYWRIGHT_USER_ID = request.userId;
+    env.PLAYWRIGHT_WORKSPACE_ROOT = request.workspaceRoot;
+    if (request.sessionDir) {
+        env.AGENT_SESSION_DIR = request.sessionDir;
+        env.PLAYWRIGHT_SESSION_DIR = request.sessionDir;
+    } else {
+        delete env.AGENT_SESSION_DIR;
+        delete env.PLAYWRIGHT_SESSION_DIR;
+    }
+    return env;
+}
+
+/** utilityProcess serviceName 只包含有界、可读的会话标识，不泄露完整路径。 */
+export function playwrightWorkerServiceName(prefix: string, sessionId: string): string {
+    const safeSessionId = sessionId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 48) || 'standalone';
+    return `${prefix}-${safeSessionId}-${process.pid}`;
 }
 
 const MAIN_TO_WORKER_TYPES = new Set<MainToWorkerMessage['type']>([
@@ -164,17 +210,29 @@ export function isMainToWorkerMessage(value: unknown): value is MainToWorkerMess
     if (typeof type !== 'string') return false;
     if (!MAIN_TO_WORKER_TYPES.has(type as MainToWorkerMessage['type'])) return false;
     switch (type) {
-        case 'mcp.connect':
-            return typeof value.requestId === 'string' && isObject(value.config);
+        case 'mcp.connect': {
+            const config = isObject(value.config) ? value.config : null;
+            return typeof value.requestId === 'string' && typeof value.sessionId === 'string'
+                && value.sessionId.trim().length > 0
+                && Boolean(config)
+                && typeof config!.command === 'string' && config!.command.trim().length > 0
+                && Array.isArray(config!.args) && config!.args.every((arg) => typeof arg === 'string')
+                && typeof config!.cwd === 'string'
+                && isObject(config!.env);
+        }
         case 'mcp.call':
             return typeof value.requestId === 'string'
+                && typeof value.sessionId === 'string' && value.sessionId.trim().length > 0
                 && typeof value.name === 'string'
-                && isObject(value.args);
+                && isObject(value.args)
+                && typeof value.timeoutMs === 'number' && Number.isFinite(value.timeoutMs) && value.timeoutMs > 0;
         case 'mcp.cancel':
-            return typeof value.requestId === 'string' && typeof value.targetRequestId === 'string';
+            return typeof value.requestId === 'string' && typeof value.targetRequestId === 'string'
+                && typeof value.sessionId === 'string' && value.sessionId.trim().length > 0;
         case 'mcp.restart':
         case 'mcp.dispose':
-            return typeof value.requestId === 'string';
+            return typeof value.requestId === 'string'
+                && typeof value.sessionId === 'string' && value.sessionId.trim().length > 0;
         case 'worker.ping':
             return typeof value.seq === 'number';
         default:
@@ -189,7 +247,10 @@ export function isWorkerToMainMessage(value: unknown): value is WorkerToMainMess
     if (!WORKER_TO_MAIN_TYPES.has(type as WorkerToMainMessage['type'])) return false;
     switch (type) {
         case 'worker.ready':
-            return typeof value.protocolVersion === 'number';
+            return typeof value.protocolVersion === 'number' && typeof value.pid === 'number'
+                && typeof value.sessionId === 'string' && value.sessionId.trim().length > 0
+                && (value.sessionDir === undefined
+                    || (typeof value.sessionDir === 'string' && value.sessionDir.trim().length > 0));
         case 'worker.pong':
             return typeof value.seq === 'number';
         case 'mcp.result':

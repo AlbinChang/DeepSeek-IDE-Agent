@@ -7,6 +7,10 @@ import { MemoryService } from '@/services/MemoryService.js';
 import { LLMRequestJournal } from '@/services/LLMRequestJournal.js';
 import { LLMResponseLog } from '@/services/LLMResponseLog.js';
 import { resolveAgentStateRoot } from '@/utils/AgentSessionState.js';
+import { SystemTools } from '@/tools/SystemTools.js';
+import { FileTools } from '@/tools/FileTools.js';
+import { EvaluationAgentService } from '@/services/EvaluationAgentService.js';
+import { PowerShellSessionManager } from '@/services/PowerShellSessionManager.js';
 
 let tempDir = '';
 let workspace = '';
@@ -20,6 +24,7 @@ beforeEach(async () => {
 });
 afterEach(async () => {
     delete process.env.AGENT_SESSION_DIR;
+    PowerShellSessionManager.getInstance().disposeAll();
     await fs.rm(tempDir, { recursive: true, force: true });
 });
 
@@ -87,5 +92,95 @@ describe('session state redirection', () => {
         process.env.AGENT_SESSION_DIR = firstDir;
         expect((await first.getPendingRecovery(workspace, 'u'))?.metadata.traceId).toBe('crash-a');
         expect((await first.readPendingRequest(workspace, 'u', 0))?.payload.messages[0].content).toBe('crash-a');
+    });
+
+    it.skipIf(process.platform !== 'win32')('isolates command output and the .command read alias by session', async () => {
+        const firstDir = path.join(tempDir, 'command-session-a');
+        const secondDir = path.join(tempDir, 'command-session-b');
+
+        process.env.AGENT_SESSION_DIR = firstDir;
+        const first = await SystemTools.executePowerShellCommand(
+            'Write-Output "command-session-a"', workspace, 'u', 30_000, undefined, workspace,
+            undefined, undefined, { sessionId: 'command-session-a', sessionDir: firstDir },
+        );
+        expect(first.status).toBe('success');
+        process.env.AGENT_SESSION_DIR = secondDir;
+        const second = await SystemTools.executePowerShellCommand(
+            'Write-Output "command-session-b"', workspace, 'u', 30_000, undefined, workspace,
+            undefined, undefined, { sessionId: 'command-session-b', sessionDir: secondDir },
+        );
+        expect(second.status).toBe('success');
+
+        const firstOutput = path.join(firstDir, 'command', '.command', 'output.txt');
+        const secondOutput = path.join(secondDir, 'command', '.command', 'output.txt');
+        await expect(fs.readFile(firstOutput, 'utf8')).resolves.toContain('command-session-a');
+        await expect(fs.readFile(secondOutput, 'utf8')).resolves.toContain('command-session-b');
+        expect(await fs.readFile(firstOutput, 'utf8')).not.toContain('command-session-b');
+
+        process.env.AGENT_SESSION_DIR = firstDir;
+        const readFirst = await FileTools.readFile(workspace, '.command/output.txt', 1, 30, true);
+        expect(readFirst.content).toContain('command-session-a');
+        process.env.AGENT_SESSION_DIR = secondDir;
+        const readSecond = await FileTools.readFile(workspace, '.command/output.txt', 1, 30, true);
+        expect(readSecond.content).toContain('command-session-b');
+        expect(readSecond.content).not.toContain('command-session-a');
+        await expect(fs.stat(path.join(workspace, '.command'))).rejects.toThrow();
+
+        const listed = await FileTools.listFiles(workspace, '.command', 1);
+        expect(listed).toMatchObject({ status: 'success' });
+        expect(listed.tree).toContain('.command/output.txt');
+
+        const searched = await FileTools.searchInFiles(workspace, { query: 'command-session-b', path: '.command' });
+        expect(searched).toMatchObject({ status: 'success' });
+        expect(searched.matches).toEqual(expect.arrayContaining([
+            expect.objectContaining({ path: '.command/output.txt' }),
+        ]));
+    }, 60_000);
+
+    it('persists evaluation reports in separate session directories', async () => {
+        const evaluator = new EvaluationAgentService() as any;
+        const firstDir = path.join(tempDir, 'evaluation-session-a');
+        const secondDir = path.join(tempDir, 'evaluation-session-b');
+
+        process.env.AGENT_SESSION_DIR = firstDir;
+        await evaluator.saveEvaluationReport(workspace, '# 评估Agent的评估报告\n\nsession-a-report');
+        process.env.AGENT_SESSION_DIR = secondDir;
+        await evaluator.saveEvaluationReport(workspace, '# 评估Agent的评估报告\n\nsession-b-report');
+
+        const firstReport = path.join(firstDir, 'evaluation', '.evaluate', 'evl_result.md');
+        const secondReport = path.join(secondDir, 'evaluation', '.evaluate', 'evl_result.md');
+        await expect(fs.readFile(firstReport, 'utf8')).resolves.toContain('session-a-report');
+        await expect(fs.readFile(secondReport, 'utf8')).resolves.toContain('session-b-report');
+        expect(await fs.readFile(firstReport, 'utf8')).not.toContain('session-b-report');
+        await expect(fs.stat(path.join(workspace, '.evaluate'))).rejects.toThrow();
+    });
+
+    it('reads and searches the session evaluation report through the .evaluate alias', async () => {
+        const evaluator = new EvaluationAgentService() as any;
+        const firstDir = path.join(tempDir, 'evaluation-read-session-a');
+        const secondDir = path.join(tempDir, 'evaluation-read-session-b');
+
+        process.env.AGENT_SESSION_DIR = firstDir;
+        await evaluator.saveEvaluationReport(workspace, '# 评估Agent的评估报告\n\nevaluation-read-token-a');
+        const readFirst = await FileTools.readFile(workspace, '.evaluate/evl_result.md', 1, 40, true);
+        expect(readFirst.content).toContain('evaluation-read-token-a');
+
+        const listed = await FileTools.listFiles(workspace, '.evaluate', 1);
+        expect(listed).toMatchObject({ status: 'success' });
+        expect(listed.tree).toContain('.evaluate/evl_result.md');
+
+        const searched = await FileTools.searchInFiles(workspace, {
+            query: 'evaluation-read-token-a',
+            path: '.evaluate',
+        });
+        expect(searched).toMatchObject({ status: 'success' });
+        expect(searched.matches).toEqual(expect.arrayContaining([
+            expect.objectContaining({ path: '.evaluate/evl_result.md' }),
+        ]));
+
+        process.env.AGENT_SESSION_DIR = secondDir;
+        const readSecond = await FileTools.readFile(workspace, '.evaluate/evl_result.md', 1, 40, true);
+        expect(readSecond).toMatchObject({ status: 'error', error: 'FILE_NOT_FOUND' });
+        await expect(fs.stat(path.join(workspace, '.evaluate'))).rejects.toThrow();
     });
 });

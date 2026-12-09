@@ -13,9 +13,14 @@ import type {
     MainToWorkerMessage,
     PlaywrightWorkerHandle,
     PlaywrightWorkerSpawner,
+    PlaywrightWorkerSpawnRequest,
     WorkerToMainMessage,
 } from '@/services/playwrightWorkerProtocol.js';
-import { isWorkerToMainMessage } from '@/services/playwrightWorkerProtocol.js';
+import {
+    buildPlaywrightWorkerEnv,
+    isWorkerToMainMessage,
+    playwrightWorkerServiceName,
+} from '@/services/playwrightWorkerProtocol.js';
 
 export interface UtilityProcessPlaywrightSpawnerOptions {
     /** playwrightMcpWorker.cjs 的绝对路径 */
@@ -26,28 +31,25 @@ export interface UtilityProcessPlaywrightSpawnerOptions {
 
 export class UtilityProcessPlaywrightSpawner implements PlaywrightWorkerSpawner {
     private readonly entry: string;
-    private readonly env: Record<string, string>;
+    private readonly env: NodeJS.ProcessEnv;
     private readonly serviceNamePrefix: string;
 
     constructor(options: UtilityProcessPlaywrightSpawnerOptions) {
         this.entry = options.entry;
         this.serviceNamePrefix = options.serviceNamePrefix || 'playwright-mcp-worker';
-        this.env = Object.fromEntries(
-            Object.entries(options.env || process.env)
-                .filter(([, value]) => typeof value === 'string'),
-        ) as Record<string, string>;
+        this.env = options.env || process.env;
     }
 
-    public spawn(): PlaywrightWorkerHandle {
-        const serviceName = `${this.serviceNamePrefix}-${process.pid}`;
+    public spawn(request: PlaywrightWorkerSpawnRequest): PlaywrightWorkerHandle {
+        const serviceName = playwrightWorkerServiceName(this.serviceNamePrefix, request.sessionId);
         const child = utilityProcess.fork(this.entry, [], {
             serviceName,
             // 用 'pipe' 并显式消费输出：若管道无人读取，写满缓冲区后
             // Worker（及其内部 Chrome）会被阻塞在 stderr 写入上，表现为工具调用卡死。
             stdio: 'pipe',
-            env: this.env,
+            env: buildPlaywrightWorkerEnv(request, this.env),
         });
-        return new UtilityProcessPlaywrightHandle(child, serviceName);
+        return new UtilityProcessPlaywrightHandle(child, serviceName, request.sessionId, request.sessionDir);
     }
 }
 
@@ -63,6 +65,8 @@ class UtilityProcessPlaywrightHandle implements PlaywrightWorkerHandle {
     constructor(
         private readonly child: Electron.UtilityProcess,
         private readonly serviceName: string,
+        private readonly sessionId: string,
+        private readonly sessionDir?: string,
     ) {
         this.pid = child.pid;
         drainToRingBuffer(child.stdout, this.outputTail);
@@ -70,7 +74,28 @@ class UtilityProcessPlaywrightHandle implements PlaywrightWorkerHandle {
         child.on('spawn', () => {
             this.pid = child.pid;
         });
-        child.on('message', (message: unknown) => {
+        child.on('message', (rawMessage: unknown) => {
+            let message = rawMessage;
+            if (rawMessage && typeof rawMessage === 'object'
+                && (rawMessage as Record<string, unknown>).type === 'worker.ready') {
+                const ready = rawMessage as Record<string, unknown>;
+                if (ready.sessionId !== undefined && ready.sessionId !== this.sessionId) {
+                    console.error(`[PlaywrightWorker] ready session 不匹配（期望 ${this.sessionId}，实际 ${ready.sessionId}），终止 Worker`);
+                    this.kill();
+                    return;
+                }
+                if (ready.sessionDir !== undefined && ready.sessionDir !== this.sessionDir) {
+                    console.error(`[PlaywrightWorker] ready sessionDir 不匹配（${this.serviceName}），终止 Worker`);
+                    this.kill();
+                    return;
+                }
+                // 仅兼容补全旧协议缺失字段；绝不覆盖 Worker 已上报的身份。
+                message = {
+                    ...ready,
+                    sessionId: this.sessionId,
+                    ...(this.sessionDir ? { sessionDir: this.sessionDir } : {}),
+                };
+            }
             if (!isWorkerToMainMessage(message)) {
                 console.warn(`[PlaywrightWorker] Ignoring invalid message (${this.serviceName})`);
                 return;

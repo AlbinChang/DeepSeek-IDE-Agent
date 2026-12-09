@@ -1,5 +1,5 @@
 import React from 'react';
-import { cleanup, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { GitStatusSnapshot } from '@/hooks/useGitRepository';
@@ -133,6 +133,31 @@ describe('SourceControl', () => {
       { path: 'both.ts', mode: 'diff', diffScope: 'worktree' },
       { path: 'new.ts', mode: 'diff', diffScope: 'untracked' },
     ]);
+  });
+
+  it('响应编辑器跨文件导航，只在相同 root/scope 的变更组内循环', async () => {
+    const user = userEvent.setup();
+    const dispatch = vi.spyOn(window, 'dispatchEvent');
+    mocks.gitStatus.mockResolvedValue(snapshot({ changes: [
+      { path: 'first.ts', index: ' ', workingTree: 'M', staged: false, unstaged: true, untracked: false, conflicted: false },
+      { path: 'second.ts', index: ' ', workingTree: 'M', staged: false, unstaged: true, untracked: false, conflicted: false },
+    ] }));
+    render(<SourceControl />);
+    await user.click(await screen.findByRole('button', { name: '查看 first.ts 的工作区修改差异' }));
+    act(() => {
+      window.dispatchEvent(new CustomEvent('ui:git:navigate-file', {
+        detail: { root: '/repo', path: 'first.ts', scope: 'worktree', direction: 'next' },
+      }));
+    });
+    expect(eventsOfType(dispatch, 'ui:file:select').at(-1)?.detail).toEqual({
+      path: 'second.ts', mode: 'diff', diffScope: 'worktree', commitHash: undefined,
+    });
+    act(() => {
+      window.dispatchEvent(new CustomEvent('ui:git:navigate-file', {
+        detail: { root: '/other', path: 'second.ts', scope: 'worktree', direction: 'next' },
+      }));
+    });
+    expect(eventsOfType(dispatch, 'ui:file:select').at(-1)?.detail.path).toBe('second.ts');
   });
 
   it('没有文件的分组不渲染，全部为空时只显示干净状态', async () => {

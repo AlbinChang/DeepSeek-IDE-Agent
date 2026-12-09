@@ -5,8 +5,10 @@ import type {
     AgentRecoveryDiscardParams,
     AgentRecoveryParams,
     CreateAgentSessionParams,
+    StageAgentImagesParams,
 } from '@/session/types.js';
 import { configureAgentSessionRuntime } from '../agent/agent-runtime.js';
+import { getLikeC4Runtime } from '../likec4/likec4-runtime.js';
 
 function errorResult(error: unknown): { success: false; error: string } {
     return { success: false, error: error instanceof Error ? error.message : String(error) };
@@ -14,6 +16,14 @@ function errorResult(error: unknown): { success: false; error: string } {
 
 export function registerAgentIpc(ipcMain: IpcMain, mainWindow: BrowserWindow) {
     const manager = configureAgentSessionRuntime((event) => {
+        if (event?.type === 'annotation' && (event as any).method === 'likec4/preview') {
+            const root = (event as any).params?.root;
+            if (typeof root === 'string' && root.trim()) {
+                void getLikeC4Runtime()?.openPreview(root).catch((error) => {
+                    console.error('[LikeC4] Failed to open preview:', error);
+                });
+            }
+        }
         if (!mainWindow.isDestroyed()) mainWindow.webContents.send('agent:event', event);
     });
 
@@ -63,6 +73,13 @@ export function registerAgentIpc(ipcMain: IpcMain, mainWindow: BrowserWindow) {
     });
 
     ipcMain.on('agent:cancel', (_event, streamId: string) => manager.cancel(streamId));
+
+    ipcMain.handle('agent:images:stage', async (_event, params: StageAgentImagesParams) => {
+        try {
+            const { attachments } = await manager.stageImages(params);
+            return { success: true, attachments };
+        } catch (error) { return errorResult(error); }
+    });
 
     ipcMain.handle('agent:clear', async (_event, params: { sessionId: string; userId: string; workspaceRoot?: string }) => {
         try {

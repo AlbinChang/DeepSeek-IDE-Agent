@@ -1,6 +1,7 @@
 ﻿import { config as globalConfig } from '@/config/index.js';
 import {
     AbstractWorkflowEngine,
+    workflowSessionScope,
     type WorkflowActiveRun,
     type WorkflowEngineLimits,
     type WorkflowQueuedRun,
@@ -9,6 +10,7 @@ import { clampTimerDelay } from '@/workflow/engineUtils.js';
 import { ProviderRequestRateLimiter } from '@/workflow/providerRateLimiter.js';
 import { WorkflowRunSession } from '@/workflow/WorkflowRunSession.js';
 import { WorkflowRunStore, sanitizeForStore } from '@/workflow/WorkflowRunStore.js';
+import { isWorkflowToolForbidden, normalizeWorkflowToolName } from '@/workflow/workflowToolPolicy.js';
 import type { WorkflowRunInfo, WorkflowWorkerStats } from '@/workflow/types.js';
 import type {
     WorkerToMainMessage,
@@ -19,11 +21,16 @@ import type {
     WorkflowWorkerRateCancelMessage,
     WorkflowWorkerSpawner,
     WorkflowWorkerResultMessage,
+    WorkflowWorkerToolRequestMessage,
+    WorkflowWorkerToolCancelMessage,
+    WorkflowToolExecutor,
 } from '@/workflow/workerProtocol.js';
 import { WORKFLOW_WORKER_PROTOCOL_VERSION } from '@/workflow/workerProtocol.js';
 
 export interface ProcessWorkerWorkflowEngineOptions extends WorkflowEngineLimits {
     spawner: WorkflowWorkerSpawner;
+    /** call:tool 必须委托给同 session Agent worker；background 请求会被拒绝。 */
+    executeTool?: WorkflowToolExecutor;
     agentConcurrencyPerProvider?: number;
     agentRequestsPerMinute?: number;
     agentRequestBurst?: number;
@@ -32,6 +39,8 @@ export interface ProcessWorkerWorkflowEngineOptions extends WorkflowEngineLimits
     workerReadyTimeoutMs?: number;
     cancelGraceMs?: number;
     workerHeapMB?: number;
+    /** 成功 run 后的会话 worker 空闲复用窗口；异常/审批/取消仍立即销毁。 */
+    workerIdleTimeoutMs?: number;
     env?: NodeJS.ProcessEnv;
 }
 
@@ -58,8 +67,18 @@ interface ActiveRun extends WorkflowActiveRun {
     initError?: string;
     heldPermits: Map<string, string>;
     rateRequests: Map<string, AbortController>;
+    toolRequests: Map<string, AbortController>;
     durationTimer?: ReturnType<typeof setTimeout>;
     cancelTimer?: ReturnType<typeof setTimeout>;
+}
+
+interface IdleWorker {
+    key: string;
+    sessionId: string;
+    handle: WorkflowWorkerHandle;
+    offMessage: () => void;
+    offExit: () => void;
+    timer?: ReturnType<typeof setTimeout>;
 }
 
 interface PermitWaiter {
@@ -79,7 +98,8 @@ interface FinalizeOutcome {
 /**
  * Phase 1.5 执行引擎：主进程调度 + Electron utilityProcess Worker 池。
  *
- * - 一个 run 独占一个 Worker（worker-per-run），多个 run 可并行
+ * - 一个 sessionId 同时只运行一个 run，并复用该会话的 Worker；不同会话可并行
+ * - 成功 run 的 Worker 在短空闲窗口内复用，异常/审批/取消和会话清理时销毁
  * - 主进程是 run.json/events.jsonl 的唯一写者；Worker 只上报状态/事件
  * - Worker 崩溃/心跳超时 → interrupted，可从最后一个顶层 checkpoint 恢复
  * - 审批暂停后 Worker 退出释放槽位，恢复时启动新 Worker
@@ -88,6 +108,7 @@ interface FinalizeOutcome {
  */
 export class ProcessWorkerWorkflowEngine extends AbstractWorkflowEngine<ActiveRun> {
     private readonly spawner: WorkflowWorkerSpawner;
+    private readonly executeTool?: WorkflowToolExecutor;
     private readonly agentConcurrencyPerProvider: number;
     private readonly rateLimiter: ProviderRequestRateLimiter;
     private readonly requestRateEnabled: boolean;
@@ -96,7 +117,10 @@ export class ProcessWorkerWorkflowEngine extends AbstractWorkflowEngine<ActiveRu
     private readonly workerReadyTimeoutMs: number;
     private readonly cancelGraceMs: number;
     private readonly workerHeapMB: number;
+    private readonly workerIdleTimeoutMs: number;
     private readonly env: NodeJS.ProcessEnv;
+
+    private readonly idleWorkers = new Map<string, IdleWorker>();
 
     private readonly permitActive = new Map<string, number>();
     private readonly permitWaiters = new Map<string, PermitWaiter[]>();
@@ -109,6 +133,7 @@ export class ProcessWorkerWorkflowEngine extends AbstractWorkflowEngine<ActiveRu
             throw new Error('ProcessWorkerWorkflowEngine requires a spawner');
         }
         this.spawner = options.spawner;
+        this.executeTool = options.executeTool;
         this.agentConcurrencyPerProvider = Math.max(
             1,
             options.agentConcurrencyPerProvider ?? globalConfig.workflow.agentConcurrencyPerProvider,
@@ -124,6 +149,7 @@ export class ProcessWorkerWorkflowEngine extends AbstractWorkflowEngine<ActiveRu
         this.workerReadyTimeoutMs = Math.max(1000, options.workerReadyTimeoutMs ?? globalConfig.workflow.workerReadyTimeoutMs);
         this.cancelGraceMs = Math.max(200, options.cancelGraceMs ?? globalConfig.workflow.cancelGraceMs);
         this.workerHeapMB = Math.max(128, options.workerHeapMB ?? globalConfig.workflow.workerHeapMB);
+        this.workerIdleTimeoutMs = Math.max(0, options.workerIdleTimeoutMs ?? 60_000);
         this.env = options.env || process.env;
 
         this.monitorTimer = setInterval(
@@ -136,16 +162,24 @@ export class ProcessWorkerWorkflowEngine extends AbstractWorkflowEngine<ActiveRu
     // ── AbstractWorkflowEngine 钩子 ──────────────────────────
 
     protected describeWorkers(): WorkflowWorkerStats[] {
-        return Array.from(this.active.values()).map((item) => {
+        const running = Array.from(this.active.values()).map((item) => {
             const metrics = item.handle?.getMetrics?.();
             return {
                 workerId: item.item.snapshot.worker?.workerId || item.handle?.workerId || 'pending',
                 pid: item.handle?.pid,
                 runId: item.runId,
+                sessionId: item.sessionId,
                 memMB: metrics?.memMB ?? item.memMB,
                 cpu: metrics?.cpu ?? item.cpu,
             };
         });
+        const idle = Array.from(this.idleWorkers.values()).map((item) => ({
+            workerId: item.handle.workerId,
+            pid: item.handle.pid,
+            sessionId: item.sessionId,
+            idle: true,
+        }));
+        return [...running, ...idle];
     }
 
     protected async stopRunningWork(): Promise<void> {
@@ -164,6 +198,7 @@ export class ProcessWorkerWorkflowEngine extends AbstractWorkflowEngine<ActiveRu
                 item.handle?.postMessage({
                     type: 'run.cancel',
                     runId: item.runId,
+                    sessionId: item.sessionId,
                     reason: '引擎关闭',
                 });
             } catch {
@@ -179,11 +214,18 @@ export class ProcessWorkerWorkflowEngine extends AbstractWorkflowEngine<ActiveRu
     }
 
     protected async afterShutdown(): Promise<void> {
+        for (const key of Array.from(this.idleWorkers.keys())) this.killIdleWorker(key);
         this.rateLimiter.shutdown();
         try {
             await this.spawner.shutdown?.();
         } catch (error) {
             console.warn('[WorkflowEngine] Failed to shutdown worker spawner:', error);
+        }
+    }
+
+    protected async disposeSessionWorkers(sessionId: string): Promise<void> {
+        for (const item of Array.from(this.idleWorkers.values())) {
+            if (item.sessionId === sessionId) this.killIdleWorker(item.key);
         }
     }
 
@@ -229,6 +271,7 @@ export class ProcessWorkerWorkflowEngine extends AbstractWorkflowEngine<ActiveRu
             runId: snapshot.runId,
             userId: snapshot.userId,
             root: snapshot.root,
+            sessionId: workflowSessionScope(snapshot.userId, snapshot.root, snapshot.sessionId),
             workflowName: snapshot.workflow.name,
             concurrencyKey: item.concurrencyKey,
             session,
@@ -243,6 +286,7 @@ export class ProcessWorkerWorkflowEngine extends AbstractWorkflowEngine<ActiveRu
             ready: false,
             heldPermits: new Map(),
             rateRequests: new Map(),
+            toolRequests: new Map(),
         };
         this.active.set(snapshot.runId, active);
         this.sessions.set(snapshot.runId, session);
@@ -252,22 +296,32 @@ export class ProcessWorkerWorkflowEngine extends AbstractWorkflowEngine<ActiveRu
         snapshot.position = undefined;
         snapshot.error = undefined;
 
-        const workerId = `wf-${this.workerSeq++}-${snapshot.runId.slice(-6)}`;
+        const workerKey = this.workerKey(active.sessionId, active.userId, active.root);
+        const idle = this.takeIdleWorker(workerKey);
         let handle: WorkflowWorkerHandle;
-        try {
-            handle = this.spawner.spawn({
-                workerId,
-                runId: snapshot.runId,
-                heapMB: this.workerHeapMB,
-                env: this.env,
-            });
-        } catch (error: any) {
-            await this.finalizeActive(active, {
-                status: 'interrupted',
-                error: `Worker 启动失败: ${error?.message || String(error)}`,
-                eventType: 'run.interrupted',
-            });
-            return;
+        let workerId: string;
+        const reused = Boolean(idle);
+        if (idle) {
+            handle = idle.handle;
+            workerId = handle.workerId;
+        } else {
+            workerId = `wf-${this.workerSeq++}-${active.sessionId.slice(-12)}`;
+            try {
+                handle = this.spawner.spawn({
+                    workerId,
+                    runId: snapshot.runId,
+                    sessionId: active.sessionId,
+                    heapMB: this.workerHeapMB,
+                    env: this.env,
+                });
+            } catch (error: any) {
+                await this.finalizeActive(active, {
+                    status: 'interrupted',
+                    error: `Worker 启动失败: ${error?.message || String(error)}`,
+                    eventType: 'run.interrupted',
+                });
+                return;
+            }
         }
 
         active.handle = handle;
@@ -295,7 +349,7 @@ export class ProcessWorkerWorkflowEngine extends AbstractWorkflowEngine<ActiveRu
             worker: snapshot.worker,
         });
 
-        const ready = await this.waitForReady(active);
+        const ready = reused ? true : await this.waitForReady(active);
         if (!ready) {
             if (active.finalized) return;
             if (active.initError) {
@@ -326,6 +380,7 @@ export class ProcessWorkerWorkflowEngine extends AbstractWorkflowEngine<ActiveRu
                     traceId: `wf-${snapshot.runId}`,
                     userId: snapshot.userId,
                     root: snapshot.root,
+                    sessionId: active.sessionId,
                     workflowName: snapshot.workflow.name,
                     provider: item.request.provider,
                     model: item.request.model,
@@ -367,6 +422,7 @@ export class ProcessWorkerWorkflowEngine extends AbstractWorkflowEngine<ActiveRu
                 type: 'worker.init',
                 protocolVersion: WORKFLOW_WORKER_PROTOCOL_VERSION,
                 workerId: active.handle.workerId,
+                sessionId: active.sessionId,
             });
         } catch {
             return false;
@@ -389,6 +445,11 @@ export class ProcessWorkerWorkflowEngine extends AbstractWorkflowEngine<ActiveRu
         if (active.finalized || (messageRunId && messageRunId !== active.runId)) return;
 
         if (message.type === 'worker.ready') {
+            if (message.sessionId !== active.sessionId) {
+                active.initError = `Worker 会话不匹配：期望 ${active.sessionId}，收到 ${message.sessionId}`;
+                active.readyResolver?.(false);
+                return;
+            }
             active.ready = true;
             active.lastHeartbeatAt = Date.now();
             active.readyResolver?.(true);
@@ -420,6 +481,12 @@ export class ProcessWorkerWorkflowEngine extends AbstractWorkflowEngine<ActiveRu
                 return;
             case 'run.rate.cancel':
                 this.handleRateCancel(active, message);
+                return;
+            case 'run.tool':
+                this.handleToolRequest(active, message);
+                return;
+            case 'run.tool.cancel':
+                this.handleToolCancel(active, message);
                 return;
             default:
                 break;
@@ -538,6 +605,76 @@ export class ProcessWorkerWorkflowEngine extends AbstractWorkflowEngine<ActiveRu
         const controller = active.rateRequests.get(message.requestId);
         active.rateRequests.delete(message.requestId);
         controller?.abort();
+    }
+
+    private handleToolRequest(active: ActiveRun, message: WorkflowWorkerToolRequestMessage): void {
+        if (active.toolRequests.has(message.requestId)) return;
+        const fail = (error: unknown) => {
+            try {
+                active.handle?.postMessage({
+                    type: 'run.tool.result',
+                    runId: active.runId,
+                    requestId: message.requestId,
+                    success: false,
+                    error: error instanceof Error ? error.message : String(error),
+                });
+            } catch {
+                // Worker exit/result handling owns run cleanup.
+            }
+        };
+        if (active.finalized || active.terminating || active.cancelRequested
+            || active.resultPending || active.resultReceived) {
+            fail(new Error('Workflow run is no longer accepting tool calls'));
+            return;
+        }
+        if (active.sessionId.startsWith('background:')) {
+            fail(new Error('Workflow call:tool requires a real Agent session; background runs cannot use a shared tool runtime'));
+            return;
+        }
+        if (!this.executeTool) {
+            fail(new Error('No same-session tool delegate is configured'));
+            return;
+        }
+        const normalizedToolName = normalizeWorkflowToolName(message.toolName);
+        if (message.userId !== active.userId || message.workspaceRoot !== active.root
+            || message.sessionId !== active.sessionId || message.traceId !== `wf-${active.runId}`
+            || !message.stepPath || !normalizedToolName || isWorkflowToolForbidden(normalizedToolName)) {
+            fail(new Error('Workflow tool request failed session/workspace/run/step/permission validation'));
+            return;
+        }
+        const controller = new AbortController();
+        active.toolRequests.set(message.requestId, controller);
+        void this.executeTool({
+            toolName: normalizedToolName,
+            args: message.args,
+            traceId: message.traceId,
+            userId: message.userId,
+            workspaceRoot: message.workspaceRoot,
+            sessionId: message.sessionId,
+            runId: message.runId,
+            stepPath: message.stepPath,
+        }, controller.signal).then((result) => {
+            if (controller.signal.aborted) return;
+            try {
+                active.handle?.postMessage({
+                    type: 'run.tool.result', runId: active.runId, requestId: message.requestId,
+                    success: true, result,
+                });
+            } catch (error) {
+                fail(error);
+            }
+        }).catch((error: unknown) => {
+            if (!controller.signal.aborted) fail(error);
+        }).finally(() => {
+            active.toolRequests.delete(message.requestId);
+        });
+    }
+
+    private handleToolCancel(active: ActiveRun, message: WorkflowWorkerToolCancelMessage): void {
+        if (message.runId !== active.runId || message.sessionId !== active.sessionId) return;
+        const controller = active.toolRequests.get(message.requestId);
+        active.toolRequests.delete(message.requestId);
+        controller?.abort(new Error('Workflow tool call cancelled'));
     }
 
     private handlePermitRequest(active: ActiveRun, message: WorkflowWorkerPermitMessage): void {
@@ -788,6 +925,7 @@ export class ProcessWorkerWorkflowEngine extends AbstractWorkflowEngine<ActiveRu
             active.handle?.postMessage({
                 type: 'run.cancel',
                 runId: active.runId,
+                sessionId: active.sessionId,
                 reason: reason === 'timeout' ? 'timeout' : 'user',
             });
         } catch {
@@ -838,6 +976,8 @@ export class ProcessWorkerWorkflowEngine extends AbstractWorkflowEngine<ActiveRu
         this.releaseRunPermits(active);
         for (const controller of active.rateRequests.values()) controller.abort();
         active.rateRequests.clear();
+        for (const controller of active.toolRequests.values()) controller.abort(new Error('Workflow run finished'));
+        active.toolRequests.clear();
         active.offMessage?.();
         active.offExit?.();
         try {
@@ -872,8 +1012,14 @@ export class ProcessWorkerWorkflowEngine extends AbstractWorkflowEngine<ActiveRu
         } catch {
             // ignore
         }
+        const keepIdle = active.session.snapshot.status === 'succeeded'
+            && !this.closed
+            && !active.cancelRequested
+            && !active.timedOut
+            && this.workerIdleTimeoutMs > 0;
         try {
-            active.handle?.kill();
+            if (keepIdle && active.handle) this.retainIdleWorker(active);
+            else active.handle?.kill();
         } catch {
             // ignore
         }
@@ -895,6 +1041,53 @@ export class ProcessWorkerWorkflowEngine extends AbstractWorkflowEngine<ActiveRu
             console.warn('[WorkflowEngine] Failed to prune workflow runs:', error);
         });
         this.pump();
+    }
+
+    private workerKey(sessionId: string, userId: string, root: string): string {
+        return `${sessionId}\u0000${userId}\u0000${root}`;
+    }
+
+    private takeIdleWorker(key: string): IdleWorker | null {
+        const idle = this.idleWorkers.get(key);
+        if (!idle) return null;
+        this.idleWorkers.delete(key);
+        if (idle.timer) clearTimeout(idle.timer);
+        idle.offMessage();
+        idle.offExit();
+        return idle;
+    }
+
+    private retainIdleWorker(active: ActiveRun): void {
+        if (!active.handle) return;
+        const key = this.workerKey(active.sessionId, active.userId, active.root);
+        this.killIdleWorker(key);
+        const idle: IdleWorker = {
+            key,
+            sessionId: active.sessionId,
+            handle: active.handle,
+            offMessage: () => {},
+            offExit: () => {},
+        };
+        // 空闲期间只 drain 消息并监听退出；下一次 run 会重新绑定 active 监听器。
+        idle.offMessage = active.handle.onMessage(() => {});
+        idle.offExit = active.handle.onExit(() => {
+            if (this.idleWorkers.get(key) !== idle) return;
+            if (idle.timer) clearTimeout(idle.timer);
+            this.idleWorkers.delete(key);
+        });
+        idle.timer = setTimeout(() => this.killIdleWorker(key), this.workerIdleTimeoutMs);
+        idle.timer.unref?.();
+        this.idleWorkers.set(key, idle);
+    }
+
+    private killIdleWorker(key: string): void {
+        const idle = this.idleWorkers.get(key);
+        if (!idle) return;
+        this.idleWorkers.delete(key);
+        if (idle.timer) clearTimeout(idle.timer);
+        idle.offMessage();
+        idle.offExit();
+        try { idle.handle.kill(); } catch { /* Worker 可能已退出 */ }
     }
 
     private clearTimers(active: ActiveRun): void {

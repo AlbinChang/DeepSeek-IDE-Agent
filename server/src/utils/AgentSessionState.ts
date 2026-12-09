@@ -2,7 +2,7 @@ import * as path from 'node:path';
 import { promises as fs } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 
-export const AGENT_SESSION_STATE_DIRS = ['todo', 'memory', 'evaluation', 'journal', 'responses'] as const;
+export const AGENT_SESSION_STATE_DIRS = ['todo', 'memory', 'evaluation', 'journal', 'responses', 'command'] as const;
 
 export function getAgentSessionStateDir(kind: typeof AGENT_SESSION_STATE_DIRS[number]): string | null {
     const sessionDir = process.env.AGENT_SESSION_DIR;

@@ -6,6 +6,7 @@ import type { AgentSessionInfo } from '@/services/electron-bridge';
 const state = vi.hoisted(() => ({
     sessions: [] as AgentSessionInfo[], listeners: new Set<(event: any) => void>(), starts: [] as any[], blockStarts: false, workspaceRoot: 'D:/workspace',
     streams: [] as any[], events: {} as Record<string, any[]>, beforeRead: undefined as undefined | ((streamId: string) => Promise<void>),
+    controllers: {} as Record<string, any>,
 }));
 
 vi.mock('@/providers/AgentContext', () => ({
@@ -16,23 +17,35 @@ vi.mock('@/providers/AgentContext', () => ({
     useProblemContext: () => ({ addProblems: vi.fn() }),
 }));
 vi.mock('@/components/AgentChat', () => ({
-    AgentChat: ({ sessionId, controller }: any) => (
-        <div data-testid="chat-view" data-session={sessionId}>
-            <div data-testid="running">{String(controller.isLoading)}</div>
-            <textarea data-testid="draft" value={controller.input} onChange={event => controller.setInput(event.target.value)} />
-            <button onClick={() => controller.append({ id: `user-${sessionId}`, role: 'user', content: `hello-${sessionId}` })}>send</button>
-            <button onClick={() => controller.clearHistory()}>clear</button>
-            <button onClick={() => controller.stop()}>stop</button>
-            <div data-testid="messages">{controller.messages.map((message: any) => message.content).join('|')}</div>
-            <div data-testid="todos">{controller.todos.map((todo: any) => todo.title).join('|')}</div>
-        </div>
-    ),
+    AgentChat: ({ sessionId, controller }: any) => {
+        state.controllers[sessionId] = controller;
+        return (
+            <div data-testid="chat-view" data-session={sessionId}>
+                <div data-testid="running">{String(controller.isLoading)}</div>
+                <textarea data-testid="draft" value={controller.input} onChange={event => controller.setInput(event.target.value)} />
+                <button onClick={() => controller.append({ id: `user-${sessionId}-${Math.random()}`, role: 'user', content: controller.input || `hello-${sessionId}` })}>send</button>
+                <button onClick={() => controller.clearHistory()}>clear</button>
+                <button onClick={() => controller.stop()}>stop</button>
+                <button onClick={() => controller.clearQueuedInstructions()}>clear-queue</button>
+                <div data-testid="queued">{controller.queuedInstructions.map((instruction: any) => instruction.content).join('|')}</div>
+                <div data-testid="queued-ids">{controller.queuedInstructions.map((instruction: any) => instruction.id).join('|')}</div>
+                <div data-testid="queue-notice">{controller.queueNotice || ''}</div>
+                <div data-testid="messages">{controller.messages.map((message: any) => message.content).join('|')}</div>
+                <div data-testid="todos">{controller.todos.map((todo: any) => todo.title).join('|')}</div>
+            </div>
+        );
+    },
 }));
 
 import { AgentSessionWorkspace } from '@/components/AgentSessionWorkspace';
 import { activeSessionStorageKey, selectSessionsToEvict } from '@/services/AgentSessionManager';
 import { USER_ID } from '@/config';
 import { db, loadSessionChatHistory, putChatMessages } from '@/services/db';
+import {
+    resetSessionPreferencesMemory,
+    sessionPreferencesStorageKey,
+    updateSessionPreferences,
+} from '@/services/sessionPreferences';
 
 const makeSession = (sessionId: string, createdAt: number): AgentSessionInfo => ({
     sessionId, userId: USER_ID, workspaceRoot: 'D:/workspace', title: sessionId, createdAt, updatedAt: createdAt,
@@ -67,8 +80,8 @@ function installApi() {
     };
 }
 
-const emit = (sessionId: string, event: any) => {
-    const start = state.starts.find(item => item.sessionId === sessionId);
+const emit = (sessionId: string, event: any, startIndex = 0) => {
+    const start = state.starts.filter(item => item.sessionId === sessionId)[startIndex];
     for (const listener of state.listeners) listener({ sessionId, streamId: `stream-${start.traceId}`, traceId: start.traceId, timestamp: Date.now(), ...event });
 };
 
@@ -97,7 +110,9 @@ describe('AgentSessionWorkspace', () => {
         state.events = {};
         state.beforeRead = undefined;
         state.sessions = [makeSession('a', 1), makeSession('b', 2)];
+        state.controllers = {};
         localStorage.clear();
+        resetSessionPreferencesMemory();
         installApi();
     });
     afterEach(() => cleanup());
@@ -145,6 +160,7 @@ describe('AgentSessionWorkspace', () => {
 
     it('evicts the oldest of 101 sessions, disposes its runtime and does not resurrect snapshots', async () => {
         state.sessions = Array.from({ length: 100 }, (_, index) => makeSession(`s${index}`, index + 1));
+        updateSessionPreferences('s0', { visionEnabled: true, reasoningEffort: 'max', provider: 'test', model: 'model' });
         localStorage.setItem(activeSessionStorageKey(USER_ID, 'd:/workspace'), 's0');
         render(<AgentSessionWorkspace />);
         const select = await screen.findByTestId('session-select');
@@ -160,6 +176,7 @@ describe('AgentSessionWorkspace', () => {
         act(() => emit('s0', { type: 'done' }));
         await new Promise(resolve => setTimeout(resolve, 20));
         expect(await loadSessionChatHistory('s0')).toEqual([]);
+        expect(localStorage.getItem(sessionPreferencesStorageKey('s0'))).toBeNull();
     });
 
     it('allows send immediately after stop without old finally clearing the new attempt', async () => {
@@ -240,6 +257,8 @@ describe('AgentSessionWorkspace', () => {
         state.workspaceRoot = 'D:/other';
         view.rerender(<AgentSessionWorkspace />);
         await waitFor(() => expect(screen.getByTestId('session-select')).toHaveValue('other'));
+        expect(screen.queryByRole('status')).not.toBeInTheDocument();
+        expect(screen.queryByText('其他工作区的后台任务仍在运行')).not.toBeInTheDocument();
         expect(screen.getByTestId('session-runtime-a')).toHaveAttribute('data-active', 'false');
         expect(state.listeners.size).toBe(listenerCount);
         act(() => emit('a', { type: 'text', content: '-background' }));
@@ -348,6 +367,23 @@ describe('AgentSessionWorkspace', () => {
         await waitFor(async () => expect((await loadSessionChatHistory('a')).some(row => row.content === 'complete' && row.isFinal)).toBe(true));
         expect(state.starts).toHaveLength(0);
     });
+    it('starts a queued instruction only after the active reattach reaches its terminal event', async () => {
+        await seedPartial();
+        state.streams = [streamInfo({ eventCount: 1, latestSeq: 1 })];
+        state.events['replay-stream'] = [entry(1, { type: 'text', content: 'continued' })];
+        render(<AgentSessionWorkspace />);
+        await waitFor(() => expect(screen.getByTestId('messages')).toHaveTextContent('continued'));
+        fireEvent.click(screen.getByText('send'));
+        expect(state.starts).toHaveLength(0);
+        expect(screen.getByTestId('queued')).toHaveTextContent('hello-a');
+        act(() => {
+            for (const listener of state.listeners) listener({ ...entry(2, { type: 'done' }).event });
+        });
+        await waitFor(() => expect(state.starts).toHaveLength(1));
+        expect(state.starts[0]).toMatchObject({ sessionId: 'a', userInstruct: 'hello-a' });
+        expect(screen.getByTestId('queued')).toBeEmptyDOMElement();
+    });
+
     it('stop releases an active reattach subscription without cancelling the backend worker', async () => {
         await seedPartial();
         state.streams = [streamInfo({ eventCount: 1, latestSeq: 1 })];
@@ -378,6 +414,178 @@ describe('AgentSessionWorkspace', () => {
         expect(screen.queryByText('late')).toBeNull();
         expect(state.listeners.size).toBe(0);
         expect(state.starts).toHaveLength(0);
+    });
+
+    it('queues three instructions FIFO with one active listener and drains them in order', async () => {
+        render(<AgentSessionWorkspace />);
+        const select = await screen.findByTestId('session-select');
+        await waitFor(() => expect(select).toHaveValue('b'));
+        for (const content of ['first', 'second', 'third']) {
+            fireEvent.change(screen.getByTestId('draft'), { target: { value: content } });
+            fireEvent.click(screen.getByText('send'));
+            if (content === 'first') await waitFor(() => expect(state.starts).toHaveLength(1));
+        }
+        expect(state.starts).toHaveLength(1);
+        expect(screen.getByTestId('queued')).toHaveTextContent('second|third');
+        expect(screen.getByTestId('running')).toHaveTextContent('true');
+        expect(state.listeners.size).toBe(1);
+
+        act(() => emit('b', { type: 'done' }, 0));
+        await waitFor(() => expect(state.starts).toHaveLength(2));
+        expect(screen.getByTestId('queued')).toHaveTextContent('third');
+        expect(state.listeners.size).toBe(1);
+        act(() => emit('b', { type: 'done' }, 1));
+        await waitFor(() => expect(state.starts).toHaveLength(3));
+        expect(screen.getByTestId('queued')).toBeEmptyDOMElement();
+        act(() => emit('b', { type: 'done' }, 2));
+        await waitFor(() => expect(screen.getByTestId('running')).toHaveTextContent('false'));
+        expect(state.starts.map(start => start.userInstruct)).toEqual(['first', 'second', 'third']);
+        expect(state.listeners.size).toBe(0);
+    });
+
+    it('continues after a stream error and after stopping the current instruction', async () => {
+        render(<AgentSessionWorkspace />);
+        await waitFor(() => expect(screen.getByTestId('session-select')).toHaveValue('b'));
+        for (const content of ['first', 'second', 'third']) {
+            fireEvent.change(screen.getByTestId('draft'), { target: { value: content } });
+            fireEvent.click(screen.getByText('send'));
+        }
+        await waitFor(() => expect(state.starts).toHaveLength(1));
+        act(() => emit('b', { type: 'error', content: 'first failed' }, 0));
+        await waitFor(() => expect(state.starts).toHaveLength(2));
+        expect(screen.getByTestId('queued')).toHaveTextContent('third');
+        fireEvent.click(screen.getByText('stop'));
+        await waitFor(() => expect(state.starts).toHaveLength(3));
+        expect(state.starts.map(start => start.userInstruct)).toEqual(['first', 'second', 'third']);
+        act(() => emit('b', { type: 'done' }, 2));
+        await waitFor(() => expect(screen.getByTestId('running')).toHaveTextContent('false'));
+    });
+
+    it('keeps a queued session running in the background while another session runs independently', async () => {
+        render(<AgentSessionWorkspace />);
+        const select = await screen.findByTestId('session-select');
+        await waitFor(() => expect(select).toHaveValue('b'));
+        fireEvent.click(screen.getByText('send'));
+        await waitFor(() => expect(state.starts).toHaveLength(1));
+        fireEvent.change(screen.getByTestId('draft'), { target: { value: 'b-next' } });
+        fireEvent.click(screen.getByText('send'));
+        expect(screen.getByTestId('queued')).toHaveTextContent('b-next');
+
+        fireEvent.change(select, { target: { value: 'a' } });
+        await waitFor(() => expect(select).toHaveValue('a'));
+        fireEvent.click(screen.getByText('send'));
+        await waitFor(() => expect(state.starts).toHaveLength(2));
+        act(() => emit('b', { type: 'done' }, 0));
+        await waitFor(() => expect(state.starts).toHaveLength(3));
+        expect(state.starts[2]).toMatchObject({ sessionId: 'b', userInstruct: 'b-next' });
+        expect(screen.getByTestId('running')).toHaveTextContent('true');
+        act(() => emit('a', { type: 'done' }, 0));
+        await waitFor(() => expect(screen.getByTestId('running')).toHaveTextContent('false'));
+        expect(state.starts).toHaveLength(3);
+    });
+
+    it('bounds pending work at twenty and can clear only instructions that have not started', async () => {
+        render(<AgentSessionWorkspace />);
+        await waitFor(() => expect(screen.getByTestId('session-select')).toHaveValue('b'));
+        fireEvent.click(screen.getByText('send'));
+        await waitFor(() => expect(state.starts).toHaveLength(1));
+        for (let index = 0; index < 20; index += 1) {
+            fireEvent.change(screen.getByTestId('draft'), { target: { value: `queued-${index}` } });
+            fireEvent.click(screen.getByText('send'));
+        }
+        expect(screen.getByTestId('queued').textContent?.split('|')).toHaveLength(20);
+        fireEvent.change(screen.getByTestId('draft'), { target: { value: 'overflow-draft' } });
+        fireEvent.click(screen.getByText('send'));
+        expect(state.starts).toHaveLength(1);
+        expect(screen.getByTestId('draft')).toHaveValue('overflow-draft');
+        expect(screen.getByTestId('queue-notice')).toHaveTextContent('最多排队 20 条');
+        fireEvent.click(screen.getByText('clear-queue'));
+        expect(screen.getByTestId('queued')).toBeEmptyDOMElement();
+        act(() => emit('b', { type: 'done' }, 0));
+        await waitFor(() => expect(screen.getByTestId('running')).toHaveTextContent('false'));
+        expect(state.starts).toHaveLength(1);
+    });
+
+    it('edits and deletes by stable id without changing the remaining execution order', async () => {
+        render(<AgentSessionWorkspace />);
+        await waitFor(() => expect(screen.getByTestId('session-select')).toHaveValue('b'));
+        for (const content of ['first', 'second', 'third', 'fourth']) {
+            fireEvent.change(screen.getByTestId('draft'), { target: { value: content } });
+            fireEvent.click(screen.getByText('send'));
+        }
+        await waitFor(() => expect(state.starts).toHaveLength(1));
+        const ids = state.controllers.b.queuedInstructions.map((item: any) => item.id);
+        let updated = false;
+        let removed = false;
+        act(() => {
+            updated = state.controllers.b.updateQueuedInstruction(ids[0], 'second-edited');
+            removed = state.controllers.b.removeQueuedInstruction(ids[1]);
+        });
+        expect(updated).toBe(true);
+        expect(removed).toBe(true);
+        expect(screen.getByTestId('queued')).toHaveTextContent('second-edited|fourth');
+        expect(screen.getByTestId('queued-ids').textContent?.split('|')).toEqual([ids[0], ids[2]]);
+        const select = screen.getByTestId('session-select');
+        fireEvent.change(select, { target: { value: 'a' } });
+        await waitFor(() => expect(select).toHaveValue('a'));
+        expect(screen.getByTestId('queued')).toBeEmptyDOMElement();
+        fireEvent.change(select, { target: { value: 'b' } });
+        await waitFor(() => expect(select).toHaveValue('b'));
+        expect(screen.getByTestId('queued')).toHaveTextContent('second-edited|fourth');
+
+        for (const index of [0, 1]) {
+            act(() => emit('b', { type: 'done' }, index));
+            await waitFor(() => expect(state.starts).toHaveLength(index + 2));
+        }
+        act(() => emit('b', { type: 'done' }, 2));
+        await waitFor(() => expect(screen.getByTestId('running')).toHaveTextContent('false'));
+        expect(state.starts.map(start => start.userInstruct)).toEqual(['first', 'second-edited', 'fourth']);
+    });
+
+    it('does not start the wrong head when the scheduled item is deleted during stop', async () => {
+        render(<AgentSessionWorkspace />);
+        await waitFor(() => expect(screen.getByTestId('session-select')).toHaveValue('b'));
+        for (const content of ['first', 'second', 'third']) {
+            fireEvent.change(screen.getByTestId('draft'), { target: { value: content } });
+            fireEvent.click(screen.getByText('send'));
+        }
+        await waitFor(() => expect(state.starts).toHaveLength(1));
+        const scheduledId = state.controllers.b.queuedInstructions[0].id;
+        await act(async () => {
+            const stopping = state.controllers.b.stop();
+            expect(state.controllers.b.removeQueuedInstruction(scheduledId)).toBe(true);
+            await stopping;
+        });
+        await waitFor(() => expect(state.starts).toHaveLength(2));
+        expect(state.starts.map(start => start.userInstruct)).toEqual(['first', 'third']);
+        act(() => emit('b', { type: 'done' }, 1));
+        await waitFor(() => expect(screen.getByTestId('running')).toHaveTextContent('false'));
+    });
+
+    it('rejects late edits and deletes after an instruction has started without replaying it', async () => {
+        render(<AgentSessionWorkspace />);
+        await waitFor(() => expect(screen.getByTestId('session-select')).toHaveValue('b'));
+        for (const content of ['first', 'second']) {
+            fireEvent.change(screen.getByTestId('draft'), { target: { value: content } });
+            fireEvent.click(screen.getByText('send'));
+        }
+        await waitFor(() => expect(state.starts).toHaveLength(1));
+        const startedId = state.controllers.b.queuedInstructions[0].id;
+        act(() => emit('b', { type: 'done' }, 0));
+        await waitFor(() => expect(state.starts).toHaveLength(2));
+        let updated = true;
+        let removed = true;
+        act(() => {
+            updated = state.controllers.b.updateQueuedInstruction(startedId, 'must-not-run');
+            removed = state.controllers.b.removeQueuedInstruction(startedId);
+        });
+        expect(updated).toBe(false);
+        expect(removed).toBe(false);
+        expect(screen.getByTestId('queue-notice')).toHaveTextContent('已开始执行或已被移除');
+        expect(state.starts.map(start => start.userInstruct)).toEqual(['first', 'second']);
+        act(() => emit('b', { type: 'done' }, 1));
+        await waitFor(() => expect(screen.getByTestId('running')).toHaveTextContent('false'));
+        expect(state.starts).toHaveLength(2);
     });
 
     it('clear aborts an in-flight reattach and waits for its generation before deleting history', async () => {

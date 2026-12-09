@@ -5,6 +5,7 @@ import {
     buildOfficeSystemPrompt,
     extractInstructionText,
     formatOfficeEditResult,
+    formatOfficeSchemaErrors,
     mentionsOfficeTask,
     normalizeOfficeOperations,
 } from '@/tools/OfficeTools.js';
@@ -142,6 +143,39 @@ describe('batch 结果渲染', () => {
         expect(text).toContain('[fail] deck.pptx');
         expect(text).toContain('已整体回滚');
         expect(text).toContain('[not_found] Slide 9 not found');
+    });
+});
+
+describe('office_validate schema 错误渲染', () => {
+    it('透出类型、原因、节点路径和 part，并按 limit 截断', () => {
+        const lines = formatOfficeSchemaErrors({
+            ok: false,
+            exitCode: 1,
+            durationMs: 10,
+            data: {
+                errorCount: 2,
+                errors: [
+                    {
+                        type: 'Schema',
+                        description: 'unexpected child element',
+                        path: '/w:styles[1]/w:style[36]',
+                        part: '/word/styles.xml',
+                    },
+                    { type: 'Schema', description: 'second error', path: '/w:styles[2]' },
+                ],
+            },
+            error: { code: 'officecli_error', message: 'Validation failed' },
+        }, 1);
+        expect(lines[0]).toBe('Schema 错误 2 项（展示前 1 项）');
+        expect(lines[1]).toContain('[Schema] unexpected child element');
+        expect(lines[1]).toContain('path=/w:styles[1]/w:style[36]');
+        expect(lines[1]).toContain('part=/word/styles.xml');
+        expect(lines).toHaveLength(2);
+    });
+
+    it('成功结果或无 errors 的旧版 CLI 不产生空错误段', () => {
+        expect(formatOfficeSchemaErrors({ ok: true, exitCode: 0, durationMs: 1, data: 'ok' })).toEqual([]);
+        expect(formatOfficeSchemaErrors({ ok: false, exitCode: 1, durationMs: 1, data: {} })).toEqual([]);
     });
 });
 

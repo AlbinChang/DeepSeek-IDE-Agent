@@ -190,6 +190,29 @@ describe('GitService real repositories', () => {
         await expect(fs.access(path.join(root, 'folder', 'untracked.txt'))).rejects.toThrow();
     });
 
+    it('rolls back already moved untracked files when a later backup rename fails', async () => {
+        const root = await makeRepo();
+        await write(root, 'first.txt', 'first\n');
+        await write(root, 'second.txt', 'second\n');
+        const before = await GitService.getStatus(root);
+        const originalRename = fs.rename.bind(fs);
+        let calls = 0;
+        const rename = vi.spyOn(fs, 'rename').mockImplementation(async (source: any, destination: any) => {
+            calls += 1;
+            if (calls === 2) throw Object.assign(new Error('simulated EPERM'), { code: 'EPERM' });
+            return originalRename(source, destination);
+        });
+        try {
+            await expect(GitService.discard({
+                root, paths: ['first.txt', 'second.txt'], expectedRevision: before.revision,
+            })).rejects.toMatchObject({ code: 'EPERM' });
+            expect(await fs.readFile(path.join(root, 'first.txt'), 'utf8')).toBe('first\n');
+            expect(await fs.readFile(path.join(root, 'second.txt'), 'utf8')).toBe('second\n');
+        } finally {
+            rename.mockRestore();
+        }
+    });
+
     it('rejects stale writes before changing the repository', async () => {
         const root = await makeRepo();
         await write(root, 'a.txt', 'a\n');

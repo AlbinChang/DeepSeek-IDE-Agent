@@ -29,7 +29,7 @@ import type {
     WorkflowStepInfo,
     WorkflowUsage,
 } from '@/workflow/types.js';
-import { isReplayValuePreserved, prepareWorkflowInputs, workflowDefinitionHash } from '@/workflow/engineUtils.js';
+import { clampTimerDelay, isReplayValuePreserved, prepareWorkflowInputs, workflowDefinitionHash } from '@/workflow/engineUtils.js';
 
 const CALLABLE_KINDS = new Set<WorkflowStepKind>(['agent', 'tool', 'shell', 'http', 'evaluator', 'approval']);
 const OPERATION_KEYS = ['call', 'run', 'set', 'switch', 'for', 'try', 'fork', 'wait', 'raise'] as const;
@@ -43,6 +43,9 @@ export interface WorkflowRunnerOptions {
     traceId: string;
     userId: string;
     root: string;
+    sessionId?: string;
+    /** 会话专属目录；与 sessionId 一起构成工具 worker 的唯一作用域。 */
+    sessionDir?: string;
     provider?: string;
     model?: string;
     reasoningEffort?: 'default' | 'low' | 'high' | 'max';
@@ -151,20 +154,23 @@ export class WorkflowRunner {
     /** 只有已存在 Worker 会话时才需要保活；取不到工作区就返回空操作。 */
     private acquireWorkerKeepAlive(): () => void {
         const root = this.options.session?.snapshot?.root;
-        if (!root) return () => undefined;
+        const sessionId = String(this.options.sessionId || process.env.AGENT_SESSION_ID || '').trim();
+        const sessionDir = String(this.options.sessionDir || process.env.AGENT_SESSION_DIR || '').trim();
+        if (!root || !sessionId || !sessionDir) return () => undefined;
+        const agentScope = { sessionId, sessionDir };
         const releases: (() => void)[] = [];
         try {
-            releases.push(DuckDbProcessClient.getInstance().acquireKeepAlive(root));
+            releases.push(DuckDbProcessClient.getInstance().acquireKeepAlive(agentScope, root));
         } catch {
             // ignore
         }
         try {
-            releases.push(PgProcessClient.getInstance().acquireKeepAlive(root));
+            releases.push(PgProcessClient.getInstance().acquireKeepAlive(agentScope, root));
         } catch {
             // ignore
         }
         try {
-            releases.push(EsbTcpProcessClient.getInstance().acquireKeepAlive(root));
+            releases.push(EsbTcpProcessClient.getInstance().acquireKeepAlive(agentScope, root));
         } catch {
             // ignore
         }
@@ -326,6 +332,13 @@ export class WorkflowRunner {
             this.rememberStep(previous);
             return { output: previous.output, exited: definition.then === 'exit' };
         }
+        // continueOnError 的失败也已完成：恢复审批时必须复用错误结果，
+        // 而不是再次执行可能产生副作用的步骤。
+        if (this.replayCompletedPaths.has(step.stepPath)
+            && previous?.status === 'failed' && previous.tolerated === true && !isContainer) {
+            this.rememberStep(previous);
+            return { output: previous.output, exited: definition.then === 'exit', tolerated: true };
+        }
         this.assertBudget(step.stepPath);
         const expressionContext = this.buildExpressionContext(step.vars, step.context);
         const timeoutMs = parseDurationMs(definition.timeout?.after) ?? this.defaultStepTimeoutMs;
@@ -379,7 +392,7 @@ export class WorkflowRunner {
             if (result.usage) {
                 record.usage = result.usage;
             }
-            this.rememberStep(record);
+            this.rememberStep(record, result.output);
             await this.options.session.upsertStep(record);
             await this.options.session.emit('step.output', {
                 path: step.stepPath,
@@ -613,6 +626,8 @@ export class WorkflowRunner {
                 traceId: this.options.traceId,
                 userId: this.options.userId,
                 root: this.options.root,
+                sessionId: this.options.sessionId,
+                sessionDir: this.options.sessionDir || process.env.AGENT_SESSION_DIR,
                 workflowName: this.options.definition.summary.name,
                 stepPath: step.stepPath,
                 stepName: step.name,
@@ -791,6 +806,35 @@ export class WorkflowRunner {
         const retryDelay = parseDurationMs(catchConfig?.retry?.delay) ?? 1000;
         const exponential = Boolean(catchConfig?.retry?.backoff?.exponential);
         const errorFilter = catchConfig?.errors?.with?.type;
+
+        // 审批发生在 catch.do 内时，恢复只能继续 catch，不能重新进入 try。
+        // completedPaths 已包含审批前完成的 catch 步骤和刚批准的审批步骤。
+        const catchBase = `${step.stepPath}/catch`;
+        const catchAlreadyStarted = [...this.replayCompletedPaths].some((path) => path.startsWith(`${catchBase}/`));
+        if (catchAlreadyStarted) {
+            const tryBase = `${step.stepPath}/try/`;
+            const failedTryStep = [...this.stepByPath.values()]
+                .filter((record) => record.path.startsWith(tryBase) && record.status === 'failed')
+                .sort((left, right) => (left.finishedAt || 0) - (right.finishedAt || 0))
+                .at(-1);
+            const result = await this.executeSequence(
+                catchSteps,
+                catchBase,
+                {
+                    depth: step.depth + 1,
+                    vars: {
+                        ...step.vars,
+                        error: {
+                            message: failedTryStep?.error || 'try step failed',
+                            type: 'step',
+                        },
+                    },
+                    context: step.context,
+                    signal: step.signal,
+                },
+            );
+            return { output: result.lastOutput };
+        }
 
         let lastError: any;
         for (let attempt = 0; attempt <= retryLimit; attempt++) {
@@ -1106,9 +1150,13 @@ export class WorkflowRunner {
             inputs: prepared.inputs,
             executor: this.options.executor,
             abortSignal: step.signal,
-            traceId: `${this.options.traceId}/sub/${nestedDefinition.summary.name}`,
+            // traceId 同时用于 run.tool 鉴权，必须在整个子工作流树中保持 wf-<runId>。
+            // 子工作流身份已经由 stepPath/basePath 表达，不能改写鉴权标识。
+            traceId: this.options.traceId,
             userId: this.options.userId,
             root: this.options.root,
+            sessionId: this.options.sessionId,
+            sessionDir: this.options.sessionDir,
             provider: this.options.provider,
             model: this.options.model,
             reasoningEffort: this.options.reasoningEffort,
@@ -1268,14 +1316,15 @@ export class WorkflowRunner {
         return record;
     }
 
-    private rememberStep(record: WorkflowStepInfo): void {
+    private rememberStep(record: WorkflowStepInfo, rawOutput: unknown = record.output): void {
         this.stepByPath.set(record.path, record);
         this.stepByName.set(record.name, record);
         if (isForbiddenPropertyKey(record.name)) return;
         this.expressionSteps[record.name] = {
             status: record.status,
             input: record.input,
-            output: record.output,
+            // 表达式在内存中传递原始值；脱敏/截断仅用于 run.json 和事件预览。
+            output: rawOutput,
             error: record.error,
             ...(record.tolerated ? { tolerated: true } : {}),
             ...(record.skipReason ? { skipReason: record.skipReason } : {}),
@@ -1320,7 +1369,7 @@ export class WorkflowRunner {
                 `步骤超时（>${timeoutMs}ms）`,
                 stepPath,
             ));
-        }, timeoutMs);
+        }, clampTimerDelay(timeoutMs));
 
         try {
             const execution = run(controller.signal);
@@ -1361,7 +1410,7 @@ export class WorkflowRunner {
             const timer = setTimeout(() => {
                 signal.removeEventListener('abort', onAbort);
                 resolve();
-            }, ms);
+            }, clampTimerDelay(ms));
             const onAbort = () => {
                 clearTimeout(timer);
                 reject(new WorkflowCancelledError('Workflow cancelled'));

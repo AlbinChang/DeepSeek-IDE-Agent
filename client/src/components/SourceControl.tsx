@@ -91,6 +91,8 @@ export const SourceControl: React.FC = () => {
   const lastDiffRequestRef = useRef<string | null>(null);
   const revisionRef = useRef(status?.revision);
   revisionRef.current = status?.revision;
+  const workspaceRootRef = useRef(workspaceRoot);
+  workspaceRootRef.current = workspaceRoot;
 
   const [message, setMessage] = useState('');
   const [aiNotice, setAiNotice] = useState<{ truncated: boolean; excludedFiles: string[] } | null>(null);
@@ -165,12 +167,12 @@ export const SourceControl: React.FC = () => {
         commitHash: selection.commitHash,
         revision,
       });
-      if (requestId !== diffSequenceRef.current || revisionRef.current !== revision) return;
+      if (requestId !== diffSequenceRef.current || revisionRef.current !== revision || workspaceRootRef.current !== workspaceRoot) return;
       window.dispatchEvent(new CustomEvent('ui:git:commit-review', {
         detail: { diff: loadedDiff, selection, revision, requestId },
       }));
     } catch (cause) {
-      if (requestId !== diffSequenceRef.current) return;
+      if (requestId !== diffSequenceRef.current || workspaceRootRef.current !== workspaceRoot) return;
       lastDiffRequestRef.current = null;
       setHistoryError(getErrorMessage(cause, '无法加载提交差异'));
     } finally {
@@ -198,6 +200,33 @@ export const SourceControl: React.FC = () => {
       detail: { path, mode: 'diff', diffScope: scope, commitHash },
     }));
   }, [invalidateCommitReview]);
+
+  useEffect(() => {
+    const navigateFile = (event: Event) => {
+      const detail = (event as CustomEvent<{
+        root?: string;
+        path?: string;
+        scope?: GitDiffScope;
+        direction?: 'previous' | 'next';
+      }>).detail;
+      if (!detail || detail.root !== workspaceRoot || !detail.path) return;
+      const group: GroupKey | null = detail.scope === 'staged' ? 'staged'
+        : detail.scope === 'untracked' ? 'untracked'
+          : detail.scope === 'conflict' ? 'conflicted'
+            : detail.scope === 'worktree' ? 'unstaged' : null;
+      if (!group) return;
+      const changes = groupedChanges[group];
+      if (changes.length === 0) return;
+      const currentIndex = changes.findIndex(change => change.path === detail.path);
+      const delta = detail.direction === 'previous' ? -1 : 1;
+      const nextIndex = currentIndex < 0
+        ? (delta > 0 ? 0 : changes.length - 1)
+        : (currentIndex + delta + changes.length) % changes.length;
+      selectFile(changes[nextIndex].path, detail.scope as GitDiffScope);
+    };
+    window.addEventListener('ui:git:navigate-file', navigateFile);
+    return () => window.removeEventListener('ui:git:navigate-file', navigateFile);
+  }, [groupedChanges, selectFile, workspaceRoot]);
 
   const fetchHistory = useCallback(async (filePath: string | null) => {
     if (!workspaceRoot) return;

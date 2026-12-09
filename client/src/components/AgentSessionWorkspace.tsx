@@ -10,6 +10,7 @@ import { useAgentSSE } from '@/hooks/useAgentSSE';
 import { AgentChat } from '@/components/AgentChat';
 import { createClientId } from '@/utils/id';
 import { normalizeWorkspaceKey } from '@/utils/path';
+import { removeSessionPreferences } from '@/services/sessionPreferences';
 
 type RuntimeDispose = (options?: { flush?: boolean }) => Promise<void>;
 interface RuntimeProps {
@@ -27,7 +28,7 @@ const AgentSessionRuntime: React.FC<RuntimeProps> = ({ session, active, register
     useEffect(() => registerDispose(session.sessionId, dispose), [session.sessionId, dispose, registerDispose]);
     useEffect(() => { onRunningChange(session.sessionId, running); }, [session.sessionId, running, onRunningChange]);
     if (!active) return null;
-    return <AgentChat sessionId={session.sessionId} controller={controller} onTitleChange={onTitleChange} />;
+            return <AgentChat key={session.sessionId} sessionId={session.sessionId} controller={controller} onTitleChange={onTitleChange} />;
 };
 
 export const AgentSessionWorkspace: React.FC = () => {
@@ -38,7 +39,6 @@ export const AgentSessionWorkspace: React.FC = () => {
     const [runningIds, setRunningIds] = useState<Set<string>>(new Set());
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState<string | null>(null);
-    const [continuityNotice, setContinuityNotice] = useState<string | null>(null);
     const disposersRef = useRef(new Map<string, RuntimeDispose>());
     const operationRef = useRef(Promise.resolve());
     const workspaceEpochRef = useRef(0);
@@ -88,6 +88,7 @@ export const AgentSessionWorkspace: React.FC = () => {
             await deleteSessionData(sessionId);
             localStorage.removeItem(instructHistoryStorageKey(sessionId));
             localStorage.removeItem(`instruct_history_session_${sessionId.replace(/[^a-zA-Z0-9\-_]/g, '_')}`);
+            removeSessionPreferences(sessionId);
             visitedRef.current = visitedRef.current.filter(id => id !== sessionId);
             setMountedIds(previous => { const next = new Set(previous); next.delete(sessionId); return next; });
             setRunningIds(previous => { const next = new Set(previous); next.delete(sessionId); return next; });
@@ -130,7 +131,6 @@ export const AgentSessionWorkspace: React.FC = () => {
     useEffect(() => {
         const epoch = ++workspaceEpochRef.current;
         const root = workspaceRoot;
-        setContinuityNotice(runningRef.current.size > 0 ? '其他工作区的后台任务仍在运行，返回后会直接显示持续累积的内容。' : null);
         setActiveSessionId('');
         setError(null);
         if (!root) return;
@@ -216,7 +216,6 @@ export const AgentSessionWorkspace: React.FC = () => {
             </div>
 
             {error && <div role="alert" className="shrink-0 border-b border-red-500/20 bg-red-950/20 px-3 py-2 text-[11px] text-red-300">{error}</div>}
-            {continuityNotice && <div role="status" className="shrink-0 border-b border-amber-500/20 bg-amber-950/20 px-3 py-2 text-[11px] text-amber-200">{continuityNotice}</div>}
             <div className="min-h-0 flex-1">
                 {allSessions.filter(session => mountedIds.has(session.sessionId)).map(session => (
                     <div key={session.sessionId} className={session.sessionId === activeSessionId ? 'h-full' : 'hidden'} data-testid={`session-runtime-${session.sessionId}`} data-active={session.sessionId === activeSessionId}>

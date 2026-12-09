@@ -1,11 +1,14 @@
 import { randomUUID } from 'node:crypto';
+import { promises as fs } from 'node:fs';
 import * as path from 'node:path';
 import { SessionStore } from './SessionStore.js';
+import { isWorkflowToolForbidden, normalizeWorkflowToolName } from '@/workflow/workflowToolPolicy.js';
 import type {
     AgentMainToWorkerMessage,
     AgentWorkerHandle,
     AgentWorkerSpawner,
     AgentWorkerToMainMessage,
+    AgentSessionToolExecutionParams,
 } from './workerProtocol.js';
 import type {
     AgentChatParams,
@@ -16,12 +19,14 @@ import type {
     AgentSessionInfo,
     AgentStreamEvent,
     CreateAgentSessionParams,
+    StageAgentImagesAttachment,
+    StageAgentImagesParams,
 } from './types.js';
 
 interface WorkerRecord {
     handle: AgentWorkerHandle;
     session: AgentSessionInfo;
-    pending: Map<string, { resolve: (value: any) => void; reject: (error: Error) => void; timer?: NodeJS.Timeout }>;
+    pending: Map<string, { resolve: (value: any) => void; reject: (error: Error) => void; timer?: NodeJS.Timeout; cleanup?: () => void }>;
     stopping: boolean;
     stopPromise?: Promise<void>;
     idleTimer?: NodeJS.Timeout;
@@ -52,6 +57,10 @@ interface PendingEventBatch {
 
 const EVENT_BATCH_SIZE = 256;
 const EVENT_BATCH_DELAY_MS = 5;
+const MAX_STAGED_IMAGE_BYTES = 32 * 1024 * 1024;
+const MAX_STAGED_IMAGES_PER_REQUEST = 20;
+const MAX_STAGED_IMAGES_TOTAL_BYTES = 64 * 1024 * 1024;
+const IMAGE_FILE_EXTENSION_PATTERN = /\.(?:png|jpe?g|gif|webp)$/i;
 
 export interface AgentSessionManagerOptions {
     store: SessionStore;
@@ -74,6 +83,9 @@ export class AgentSessionManager {
     private readonly workers = new Map<string, WorkerRecord>();
     private readonly startingWorkers = new Map<string, Promise<WorkerRecord>>();
     private readonly sessionQueues = new Map<string, Promise<unknown>>();
+    // 图片暂存是与聊天无关的短 IO。不能复用 sessionQueues：运行中的 chat 会长期占住
+    // 会话队列（chat 请求无超时），导致用户在任务运行中粘贴图片一直排队、chips 不出现。
+    private readonly stagingQueues = new Map<string, Promise<unknown>>();
     private readonly streams = new Map<string, ActiveStream>();
     private readonly eventWrites = new Map<string, Promise<void>>();
     private readonly eventBatches = new Map<string, PendingEventBatch>();
@@ -168,6 +180,83 @@ export class AgentSessionManager {
         return this.store.update(sessionId, { title });
     }
 
+    /**
+     * 视觉附件 staging：字节只在本次 IPC 落盘，后续聊天仅传 attachmentId。
+     * 文件写入会话目录 images/inbox/，会话目录被淘汰删除时随之清理。
+     */
+    public async stageImages(params: StageAgentImagesParams): Promise<{ attachments: StageAgentImagesAttachment[] }> {
+        if (!params || typeof params.sessionId !== 'string' || !params.sessionId) {
+            throw new Error('sessionId is required');
+        }
+        if (!Array.isArray(params.images) || params.images.length === 0) {
+            throw new Error('images 不能为空');
+        }
+        if (params.images.length > MAX_STAGED_IMAGES_PER_REQUEST) {
+            throw new Error(`单次最多暂存 ${MAX_STAGED_IMAGES_PER_REQUEST} 张图片`);
+        }
+
+        const session = await this.requireSession(params.sessionId);
+        if (this.retiringSessions.has(session.sessionId)) {
+            throw new Error(`Agent session is being retired: ${session.sessionId}`);
+        }
+
+        const prepared: Array<{ buffer: Buffer; name: string }> = [];
+        let totalBytes = 0;
+        for (const image of params.images) {
+            if (!image || typeof image !== 'object') throw new Error('图片数据格式非法');
+            let buffer: Buffer;
+            if (image.data instanceof ArrayBuffer) {
+                buffer = Buffer.from(image.data);
+            } else if (ArrayBuffer.isView(image.data)) {
+                const view = image.data as ArrayBufferView;
+                buffer = Buffer.from(view.buffer, view.byteOffset, view.byteLength);
+            } else {
+                throw new Error('图片数据必须是 Uint8Array/ArrayBuffer，不接受字符串或其它形状');
+            }
+            if (buffer.byteLength === 0) throw new Error('图片数据为空');
+            if (buffer.byteLength > MAX_STAGED_IMAGE_BYTES) {
+                throw new Error(`单张图片不能超过 32MiB：${buffer.byteLength} bytes`);
+            }
+            totalBytes += buffer.byteLength;
+            if (totalBytes > MAX_STAGED_IMAGES_TOTAL_BYTES) {
+                throw new Error('图片总量超过 64MiB 暂存上限，请减少图片数量或压缩后重试');
+            }
+
+            const rawName = typeof image.name === 'string' && image.name.trim()
+                ? path.basename(image.name.trim())
+                : 'image.png';
+            const safeName = rawName
+                .replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_')
+                .replace(/^\.+/, '')
+                .slice(0, 80) || 'image.png';
+            if (!IMAGE_FILE_EXTENSION_PATTERN.test(safeName)) {
+                throw new Error(`不支持的图片文件名：${safeName}（仅支持 png/jpg/jpeg/gif/webp）`);
+            }
+            prepared.push({ buffer, name: safeName });
+        }
+
+        const sessionDir = this.store.getSessionDir(session.userId, session.sessionId);
+        return this.enqueueStaging(session.sessionId, async () => {
+            if (this.retiringSessions.has(session.sessionId)) {
+                throw new Error(`Agent session is being retired: ${session.sessionId}`);
+            }
+            const inboxDir = path.join(sessionDir, 'images', 'inbox');
+            await fs.mkdir(inboxDir, { recursive: true });
+            const attachments: StageAgentImagesAttachment[] = [];
+            for (const item of prepared) {
+                const attachmentId = randomUUID();
+                const fileName = `${attachmentId}-${item.name}`;
+                await fs.writeFile(path.join(inboxDir, fileName), item.buffer, { flag: 'wx' });
+                attachments.push({
+                    attachmentId,
+                    name: item.name,
+                    size: item.buffer.byteLength,
+                });
+            }
+            return { attachments };
+        });
+    }
+
     public async deleteSession(sessionId: string): Promise<void> {
         const release = this.beginRetiring(sessionId, 'deleted');
         try {
@@ -211,12 +300,16 @@ export class AgentSessionManager {
             try {
                 const session = await this.requireSession(params.sessionId);
                 this.assertAuthority(session, params.userId, params.root);
+                if (active.cancelled) return;
                 // A caller-supplied streamId may refer to a previous run; continue its persisted
                 // sequence instead of introducing duplicate seq values in the same log file.
                 active.eventSeq = (await this.store.readEventStream(session.sessionId, streamId, 0, 1)).latestSeq;
+                if (active.cancelled) return;
                 const worker = await this.ensureWorker(session);
                 active.worker = worker;
+                if (active.cancelled) return;
                 await this.store.update(session.sessionId, { status: 'running' });
+                if (active.cancelled) return;
                 await this.request(worker, {
                     type: 'chat', requestId: randomUUID(),
                     params: { ...params, userId: session.userId, root: session.workspaceRoot, streamId },
@@ -325,6 +418,40 @@ export class AgentSessionManager {
         });
     }
 
+    public async executeSessionTool(
+        params: AgentSessionToolExecutionParams,
+        abortSignal?: AbortSignal,
+    ): Promise<unknown> {
+        if (!params || !params.sessionId || params.sessionId.startsWith('background:')) {
+            throw new Error('Workflow call:tool requires a real Agent session; background runs cannot use a shared tool runtime');
+        }
+        if (abortSignal?.aborted) throw abortSignal.reason || new Error('Tool call cancelled');
+        const session = await this.requireSession(params.sessionId);
+        this.assertAuthority(session, params.userId, params.workspaceRoot);
+        const toolName = normalizeWorkflowToolName(params.toolName);
+        if (!toolName || isWorkflowToolForbidden(toolName)
+            || !params.runId || !params.stepPath || params.traceId !== `wf-${params.runId}`
+            || !params.args || typeof params.args !== 'object' || Array.isArray(params.args)) {
+            throw new Error('Workflow tool request failed run/step/args/permission validation');
+        }
+        const worker = await this.ensureWorker(session);
+        if (abortSignal?.aborted) throw abortSignal.reason || new Error('Tool call cancelled');
+        const requestId = randomUUID();
+        return this.request(worker, {
+            type: 'tool:execute', requestId,
+            params: {
+                ...params,
+                toolName,
+                userId: session.userId,
+                workspaceRoot: session.workspaceRoot,
+            },
+        }, {
+            timeoutMs: 0,
+            signal: abortSignal,
+            onAbort: () => worker.handle.postMessage({ type: 'tool:cancel', requestId }),
+        });
+    }
+
     public async shutdown(): Promise<void> {
         if (this.shuttingDown) return;
         this.shuttingDown = true;
@@ -387,6 +514,7 @@ export class AgentSessionManager {
             if (!pending) return;
             record.pending.delete(message.requestId);
             if (pending.timer) clearTimeout(pending.timer);
+            pending.cleanup?.();
             if (message.success) pending.resolve(message.result);
             else pending.reject(new Error(message.error || 'Agent worker request failed'));
             return;
@@ -414,6 +542,7 @@ export class AgentSessionManager {
         const error = new Error(`Agent worker exited${code === null ? '' : ` with code ${code}`}`);
         for (const pending of record.pending.values()) {
             if (pending.timer) clearTimeout(pending.timer);
+            pending.cleanup?.();
             pending.reject(error);
         }
         record.pending.clear();
@@ -506,20 +635,47 @@ export class AgentSessionManager {
         await this.beginStopWorker(worker);
     }
 
-    private request<T = any>(worker: WorkerRecord, message: AgentMainToWorkerMessage & { requestId: string }): Promise<T> {
+    private request<T = any>(
+        worker: WorkerRecord,
+        message: AgentMainToWorkerMessage & { requestId: string },
+        options: { timeoutMs?: number; signal?: AbortSignal; onAbort?: () => void } = {},
+    ): Promise<T> {
         this.clearIdleTimer(worker);
         return new Promise<T>((resolve, reject) => {
-            const timer = message.type === 'chat' ? undefined : setTimeout(() => {
+            const timeoutMs = options.timeoutMs ?? (message.type === 'chat' ? 0 : this.requestTimeoutMs);
+            const cleanup = () => {
+                options.signal?.removeEventListener('abort', onAbort);
+            };
+            const onAbort = () => {
                 if (!worker.pending.delete(message.requestId)) return;
-                const error = new Error(`Agent worker ${message.type} request timed out after ${this.requestTimeoutMs}ms`);
+                if (timer) clearTimeout(timer);
+                cleanup();
+                try { options.onAbort?.(); } catch { // Worker may already have exited.
+                }
+                const error = options.signal?.reason instanceof Error
+                    ? options.signal.reason
+                    : new Error('Agent worker request cancelled');
+                error.name = 'AbortError';
+                reject(error);
+            };
+            const timer = timeoutMs > 0 ? setTimeout(() => {
+                if (!worker.pending.delete(message.requestId)) return;
+                cleanup();
+                const error = new Error(`Agent worker ${message.type} request timed out after ${timeoutMs}ms`);
                 error.name = 'TimeoutError';
                 reject(error);
-            }, this.requestTimeoutMs);
-            worker.pending.set(message.requestId, { resolve, reject, timer });
+            }, timeoutMs) : undefined;
+            worker.pending.set(message.requestId, { resolve, reject, timer, cleanup });
+            if (options.signal?.aborted) {
+                onAbort();
+                return;
+            }
+            options.signal?.addEventListener('abort', onAbort, { once: true });
             try {
                 worker.handle.postMessage(message);
             } catch (error: any) {
                 if (timer) clearTimeout(timer);
+                cleanup();
                 worker.pending.delete(message.requestId);
                 reject(error);
             }
@@ -635,7 +791,22 @@ export class AgentSessionManager {
         return current;
     }
 
+    private enqueueStaging<T>(sessionId: string, operation: () => Promise<T>): Promise<T> {
+        const previous = this.stagingQueues.get(sessionId) || Promise.resolve();
+        const current = previous.then(operation, operation);
+        const settled = current.then(() => undefined, () => undefined);
+        this.stagingQueues.set(sessionId, settled);
+        void settled.then(() => {
+            if (this.stagingQueues.get(sessionId) === settled) this.stagingQueues.delete(sessionId);
+        });
+        return current;
+    }
+
     private async waitForSession(sessionId: string): Promise<void> {
-        await this.sessionQueues.get(sessionId)?.catch(() => undefined);
+        // 删除/淘汰必须同时等 chat 队列和图片暂存队列，避免目录删除和 inbox 写入竞争。
+        await Promise.all([
+            this.sessionQueues.get(sessionId)?.catch(() => undefined),
+            this.stagingQueues.get(sessionId)?.catch(() => undefined),
+        ]);
     }
 }

@@ -6,6 +6,7 @@
  * 注意：请求 payload 里含数据库密码，任何日志都不得输出 payload。
  */
 import { createInterface } from 'node:readline';
+import * as path from 'node:path';
 import {
     PG_ERROR_CODES,
     PG_MAX_MESSAGE_BYTES,
@@ -39,9 +40,31 @@ console.info = console.log;
 console.debug = console.log;
 console.warn = console.log;
 
-const core = new PgWorkerCore({ log: sendLog });
-const inFlight = new Map<number, { timer: NodeJS.Timeout }>();
+const agentSessionId = process.env.AGENT_SESSION_ID?.trim() ?? '';
+const rawSessionDir = process.env.AGENT_SESSION_DIR?.trim() ?? '';
+if (!agentSessionId || !rawSessionDir) {
+    process.stderr.write('[pg-worker error] AGENT_SESSION_ID and AGENT_SESSION_DIR are required\n');
+    process.exit(1);
+}
+const agentSessionDir = path.resolve(rawSessionDir);
+
+const core = new PgWorkerCore({ log: sendLog, agentSessionDir });
+const inFlight = new Map<number, { timer?: NodeJS.Timeout }>();
 let closing = false;
+
+function scopeError(message: { agentSessionId?: string; agentSessionDir?: string }): PgToolError | undefined {
+    if (!message.agentSessionId?.trim() || !message.agentSessionDir?.trim()) {
+        return new PgToolError(PG_ERROR_CODES.sessionRequired, '请求缺少非空 agentSessionId/agentSessionDir。');
+    }
+    if (message.agentSessionId !== agentSessionId || path.resolve(message.agentSessionDir) !== agentSessionDir) {
+        return new PgToolError(
+            PG_ERROR_CODES.sessionMismatch,
+            `Agent session 不匹配：Worker 属于 ${agentSessionId}，请求属于 ${message.agentSessionId}。`,
+        );
+    }
+    return undefined;
+}
+
 
 async function handleLine(line: string): Promise<void> {
     const text = line.trim();
@@ -62,6 +85,12 @@ async function handleLine(line: string): Promise<void> {
 
     if (!isPgClientMessage(parsed)) {
         sendLog('warn', 'dropped IPC message with invalid shape');
+        return;
+    }
+
+    const invalidScope = scopeError(parsed);
+    if (invalidScope) {
+        send({ id: parsed.id, ok: false, error: invalidScope.toPayload() });
         return;
     }
 
@@ -87,7 +116,13 @@ async function handleLine(line: string): Promise<void> {
     let response: PgResponse;
     try {
         const result = await core.handle(request.op, request.payload || {});
-        response = { id: request.id, ok: true, result };
+        response = {
+            id: request.id,
+            ok: true,
+            result: request.op === 'ping' && result && typeof result === 'object'
+                ? { ...result, agentSessionId, agentSessionDir }
+                : result,
+        };
     } catch (error) {
         const toolError = error instanceof PgToolError
             ? error
@@ -140,5 +175,7 @@ send({
     type: 'ready',
     protocolVersion: PG_PROTOCOL_VERSION,
     pid: process.pid,
+    agentSessionId,
+    agentSessionDir,
     node: process.version,
 });

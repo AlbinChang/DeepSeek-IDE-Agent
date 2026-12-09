@@ -1,7 +1,7 @@
 /**
  * ESB TCP Worker 客户端（Agent 侧唯一入口）。
  *
- * - 每个工作区一个 Worker 进程；进程内可同时管理多个 TCP 会话（短连接/长连接混用）。
+ * - 每个 Agent sessionId/sessionDir + 工作区一个 Worker；Worker 内管理该 Agent 的业务 TCP 会话。
  * - 请求/响应走 NDJSON over stdio；进程崩溃或空闲回收后，下次调用自动重启。
  * - 不同会话的请求可并行；同一会话的串行由 Worker 内部保证。
  * - 取消只中断目标会话的 socket，不影响同进程内其他会话。
@@ -15,6 +15,7 @@ import {
     ESB_TCP_PROTOCOL_VERSION,
     EsbTcpError,
     isEsbTcpWorkerMessage,
+    type EsbTcpAgentSessionScope,
     type EsbTcpOperation,
 } from './esbTcpProtocol.js';
 import { ESB_TCP_LIMITS } from './esbTcpCodec.js';
@@ -39,6 +40,8 @@ export interface EsbTcpRunOptions {
 }
 
 export interface EsbTcpWorkerHandle {
+    agentSessionId: string;
+    agentSessionDir: string;
     workspaceRoot: string;
     running: boolean;
     pid?: number;
@@ -62,6 +65,22 @@ function readEnvInt(name: string, fallback: number, min: number, max: number): n
     const raw = Number(process.env[name]);
     if (!Number.isFinite(raw)) return fallback;
     return Math.min(max, Math.max(min, Math.trunc(raw)));
+}
+
+function normalizeScope(scope: EsbTcpAgentSessionScope | undefined): EsbTcpAgentSessionScope {
+    const sessionId = scope?.sessionId?.trim() ?? '';
+    const sessionDir = scope?.sessionDir?.trim() ?? '';
+    if (!sessionId || !sessionDir) {
+        throw new EsbTcpError(
+            ESB_TCP_ERROR_CODES.agentSessionRequired,
+            'ESB TCP 生产调用必须提供非空 Agent sessionId/sessionDir；业务 TCP sessionId 不能替代 Agent scope。',
+        );
+    }
+    return { sessionId, sessionDir: path.resolve(sessionDir) };
+}
+
+function workerKey(scope: EsbTcpAgentSessionScope, workspaceRoot: string): string {
+    return JSON.stringify([scope.sessionId, scope.sessionDir, path.resolve(workspaceRoot)]);
 }
 
 export class EsbTcpProcessClient {
@@ -94,6 +113,7 @@ export class EsbTcpProcessClient {
 
     /** 向工作区 Worker 发一条请求；Worker 不存在或已回收时自动启动。 */
     public async run(
+        agentScope: EsbTcpAgentSessionScope,
         workspaceRoot: string,
         op: Exclude<EsbTcpOperation, 'ping'> | 'ping',
         payload: Record<string, unknown> = {},
@@ -105,7 +125,8 @@ export class EsbTcpProcessClient {
                 'TCP 会话能力已被 ESB_TCP_DISABLED=1 关闭。',
             );
         }
-        const worker = this.getOrCreateWorker(workspaceRoot);
+        const scope = normalizeScope(agentScope);
+        const worker = this.getOrCreateWorker(scope, workspaceRoot);
         return await worker.run(
             op,
             payload,
@@ -114,23 +135,36 @@ export class EsbTcpProcessClient {
         );
     }
 
-    public listWorkers(workspaceRoot?: string): EsbTcpWorkerHandle[] {
+    public listWorkers(agentScope: EsbTcpAgentSessionScope, workspaceRoot?: string): EsbTcpWorkerHandle[] {
+        const scope = normalizeScope(agentScope);
         const root = workspaceRoot ? path.resolve(workspaceRoot) : undefined;
         return Array.from(this.workers.values())
-            .filter((worker) => !root || worker.workspaceRoot === root)
+            .filter((worker) => worker.belongsTo(scope) && (!root || worker.workspaceRoot === root))
             .map((worker) => worker.handle());
     }
 
-    public hasWorker(workspaceRoot: string): boolean {
-        return Boolean(this.workers.get(path.resolve(workspaceRoot))?.isRunning);
+    public hasWorker(agentScope: EsbTcpAgentSessionScope, workspaceRoot: string): boolean {
+        const scope = normalizeScope(agentScope);
+        return Boolean(this.workers.get(workerKey(scope, workspaceRoot))?.isRunning);
     }
 
-    public async closeWorkspace(workspaceRoot: string): Promise<void> {
-        const root = path.resolve(workspaceRoot);
-        this.keepAliveCounts.delete(root);
-        const worker = this.workers.get(root);
-        this.workers.delete(root);
+    public async closeWorkspace(agentScope: EsbTcpAgentSessionScope, workspaceRoot: string): Promise<void> {
+        const scope = normalizeScope(agentScope);
+        const key = workerKey(scope, workspaceRoot);
+        this.keepAliveCounts.delete(key);
+        const worker = this.workers.get(key);
+        this.workers.delete(key);
         if (worker) await worker.stop();
+    }
+
+    public async closeAgentSession(agentScope: EsbTcpAgentSessionScope): Promise<void> {
+        const scope = normalizeScope(agentScope);
+        const entries = Array.from(this.workers.entries()).filter(([, worker]) => worker.belongsTo(scope));
+        for (const [key] of entries) {
+            this.workers.delete(key);
+            this.keepAliveCounts.delete(key);
+        }
+        await Promise.all(entries.map(([, worker]) => worker.stop()));
     }
 
     public async shutdownAll(): Promise<void> {
@@ -144,41 +178,53 @@ export class EsbTcpProcessClient {
      * 长任务保活：调用期间不回收该工作区的 Worker（否则中途休眠会导致所有会话断链）。
      * 返回释放函数（可重复调用）。
      */
-    public acquireKeepAlive(workspaceRoot: string): () => void {
-        const root = path.resolve(workspaceRoot);
-        this.keepAliveCounts.set(root, (this.keepAliveCounts.get(root) ?? 0) + 1);
-        const worker = this.workers.get(root);
-        worker?.notifyPinChanged();
+    public acquireKeepAlive(agentScope: EsbTcpAgentSessionScope, workspaceRoot: string): () => void;
+    /** @deprecated 仅保留源码兼容；运行时缺少 Agent scope 会明确失败。 */
+    public acquireKeepAlive(workspaceRoot: string): () => void;
+    public acquireKeepAlive(agentScope: EsbTcpAgentSessionScope | string, workspaceRoot?: string): () => void {
+        const scope = normalizeScope(typeof agentScope === 'string' ? undefined : agentScope);
+        if (typeof agentScope === 'string' || !workspaceRoot) {
+            throw new EsbTcpError(ESB_TCP_ERROR_CODES.agentSessionRequired, 'acquireKeepAlive 需要 Agent scope 与 workspaceRoot。');
+        }
+        const key = workerKey(scope, workspaceRoot);
+        this.keepAliveCounts.set(key, (this.keepAliveCounts.get(key) ?? 0) + 1);
+        this.workers.get(key)?.notifyPinChanged();
         let released = false;
         return () => {
             if (released) return;
             released = true;
-            const next = Math.max(0, (this.keepAliveCounts.get(root) ?? 1) - 1);
-            if (next === 0) this.keepAliveCounts.delete(root);
-            else this.keepAliveCounts.set(root, next);
-            this.workers.get(root)?.notifyPinChanged();
+            const next = Math.max(0, (this.keepAliveCounts.get(key) ?? 1) - 1);
+            if (next === 0) this.keepAliveCounts.delete(key);
+            else this.keepAliveCounts.set(key, next);
+            this.workers.get(key)?.notifyPinChanged();
         };
     }
 
-    public describeIdlePolicy(workspaceRoot: string): { idleTimeoutMs: number; keepAlive: number; workers: number } {
+    public describeIdlePolicy(agentScope: EsbTcpAgentSessionScope, workspaceRoot: string): { idleTimeoutMs: number; keepAlive: number; workers: number } {
+        const scope = normalizeScope(agentScope);
         const root = path.resolve(workspaceRoot);
+        const key = workerKey(scope, root);
         return {
             idleTimeoutMs: this.options.idleTimeoutMs,
-            keepAlive: this.keepAliveCounts.get(root) ?? 0,
-            workers: Array.from(this.workers.values()).filter((worker) => worker.workspaceRoot === root).length,
+            keepAlive: this.keepAliveCounts.get(key) ?? 0,
+            workers: Array.from(this.workers.values())
+                .filter((worker) => worker.belongsTo(scope) && worker.workspaceRoot === root).length,
         };
     }
 
-    private getOrCreateWorker(workspaceRoot: string): WorkspaceWorker {
+    private getOrCreateWorker(agentScope: EsbTcpAgentSessionScope, workspaceRoot: string): WorkspaceWorker {
+        const scope = normalizeScope(agentScope);
         const root = path.resolve(workspaceRoot);
-        const existing = this.workers.get(root);
+        const key = workerKey(scope, root);
+        const existing = this.workers.get(key);
         if (existing) return existing;
         const worker = new WorkspaceWorker(
+            scope,
             root,
             this.options,
-            () => (this.keepAliveCounts.get(root) ?? 0) > 0,
+            () => (this.keepAliveCounts.get(key) ?? 0) > 0,
         );
-        this.workers.set(root, worker);
+        this.workers.set(key, worker);
         return worker;
     }
 }
@@ -199,6 +245,7 @@ class WorkspaceWorker {
     private startedAtValue?: number;
 
     constructor(
+        public readonly agentScope: EsbTcpAgentSessionScope,
         public readonly workspaceRoot: string,
         private readonly options: {
             defaultTimeoutMs: number;
@@ -211,12 +258,18 @@ class WorkspaceWorker {
         private readonly isPinned: () => boolean = () => false,
     ) {}
 
+    public belongsTo(scope: EsbTcpAgentSessionScope): boolean {
+        return this.agentScope.sessionId === scope.sessionId && this.agentScope.sessionDir === scope.sessionDir;
+    }
+
     public get isRunning(): boolean {
         return Boolean(this.child);
     }
 
     public handle(): EsbTcpWorkerHandle {
         return {
+            agentSessionId: this.agentScope.sessionId,
+            agentSessionDir: this.agentScope.sessionDir,
             workspaceRoot: this.workspaceRoot,
             running: this.isRunning,
             pid: this.pidValue,
@@ -341,6 +394,8 @@ class WorkspaceWorker {
             ...process.env,
             ...(this.options.env || {}),
             ...(isElectronRuntime ? { ELECTRON_RUN_AS_NODE: '1' } : {}),
+            AGENT_SESSION_ID: this.agentScope.sessionId,
+            AGENT_SESSION_DIR: this.agentScope.sessionDir,
         };
 
         const heapMb = readEnvInt('ESB_TCP_WORKER_HEAP_MB', 256, 128, 8192);
@@ -383,6 +438,16 @@ class WorkspaceWorker {
                         reject(new EsbTcpError(
                             ESB_TCP_ERROR_CODES.workerUnavailable,
                             `TCP Worker 协议版本不匹配：${parsed.protocolVersion} != ${ESB_TCP_PROTOCOL_VERSION}。`,
+                        ));
+                        return;
+                    }
+                    if (parsed.agentSessionId !== this.agentScope.sessionId
+                        || !parsed.agentSessionDir
+                        || path.resolve(parsed.agentSessionDir) !== this.agentScope.sessionDir) {
+                        clearTimeout(timer);
+                        reject(new EsbTcpError(
+                            ESB_TCP_ERROR_CODES.agentSessionMismatch,
+                            `TCP Worker ready 的 Agent session 不匹配：期望 ${this.agentScope.sessionId}，实际 ${parsed.agentSessionId ?? '(missing)'}。`,
                         ));
                         return;
                     }
@@ -429,7 +494,7 @@ class WorkspaceWorker {
             throw error;
         }
 
-        console.log(`[EsbTcpWorker] started pid=${child.pid} workspace=${this.workspaceRoot}`);
+        console.log(`[EsbTcpWorker] started pid=${child.pid} agent=${this.agentScope.sessionId} workspace=${this.workspaceRoot}`);
     }
 
     private send(
@@ -455,13 +520,13 @@ class WorkspaceWorker {
                 else resolve(value);
             };
             const onAbort = () => {
-                this.write({ type: 'cancel', id });
+                this.write({ type: 'cancel', id, ...this.agentSessionFields() });
                 finish(new EsbTcpError(ESB_TCP_ERROR_CODES.interrupted, '请求已被取消。'));
             };
             const entry: PendingRequest = { finish };
             if (signal) signal.addEventListener('abort', onAbort, { once: true });
             entry.timer = setTimeout(() => {
-                this.write({ type: 'cancel', id });
+                this.write({ type: 'cancel', id, ...this.agentSessionFields() });
                 finish(new EsbTcpError(
                     ESB_TCP_ERROR_CODES.readTimeout,
                     `TCP 请求超时（${Math.round(timeoutMs / 1000)}s）：${op}。`,
@@ -471,7 +536,7 @@ class WorkspaceWorker {
             entry.timer.unref?.();
             this.pending.set(id, entry);
 
-            const written = this.write({ id, op, payload, timeoutMs });
+            const written = this.write({ id, op, payload, timeoutMs, ...this.agentSessionFields() });
             if (!written) {
                 finish(new EsbTcpError(
                     ESB_TCP_ERROR_CODES.workerExited,
@@ -480,6 +545,10 @@ class WorkspaceWorker {
                 ));
             }
         });
+    }
+
+    private agentSessionFields(): { agentSessionId: string; agentSessionDir: string } {
+        return { agentSessionId: this.agentScope.sessionId, agentSessionDir: this.agentScope.sessionDir };
     }
 
     private write(message: Record<string, unknown>): boolean {

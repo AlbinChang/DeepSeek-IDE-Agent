@@ -4,6 +4,7 @@ import * as path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AgentSessionManager } from './AgentSessionManager.js';
 import { SessionStore } from './SessionStore.js';
+import { resolveStagedImages } from '@/services/AgentVisionService.js';
 import type { AgentMainToWorkerMessage, AgentWorkerHandle, AgentWorkerSpawner, AgentWorkerToMainMessage } from './workerProtocol.js';
 import type { AgentStreamEvent } from './types.js';
 
@@ -16,6 +17,7 @@ class FakeHandle implements AgentWorkerHandle {
     public chats: AgentMainToWorkerMessage[] = [];
     private readonly messages = new Set<(message: AgentWorkerToMainMessage) => void>();
     private readonly exits = new Set<(code: number | null) => void>();
+    private readonly pendingInit = new Set<Extract<AgentMainToWorkerMessage, { type: 'init' }>>();
     private exited = false;
 
     constructor(public readonly sessionId: string, private readonly owner: FakeSpawner) {
@@ -25,7 +27,8 @@ class FakeHandle implements AgentWorkerHandle {
 
     public postMessage(message: AgentMainToWorkerMessage): void {
         if (message.type === 'init') {
-            if (!this.owner.hangInit) queueMicrotask(() => this.emit({ type: 'response', requestId: message.requestId, success: true, result: { pid: this.pid } }));
+            if (this.owner.hangInit) this.pendingInit.add(message);
+            else queueMicrotask(() => this.emit({ type: 'response', requestId: message.requestId, success: true, result: { pid: this.pid } }));
         } else if (message.type === 'chat') {
             this.chats.push(message);
             this.owner.active.set(message.params.streamId!, this);
@@ -40,6 +43,19 @@ class FakeHandle implements AgentWorkerHandle {
             queueMicrotask(() => this.emit({ type: 'response', requestId: message.requestId, success: true, result: { success: true, context: null } }));
         } else if (message.type === 'recovery:get') {
             queueMicrotask(() => this.emit({ type: 'response', requestId: message.requestId, success: true, result: { success: true, recovery: null } }));
+        } else if (message.type === 'tool:execute') {
+            this.owner.toolExecutions.push(message);
+            if (!this.owner.holdTools) {
+                queueMicrotask(() => this.emit({
+                    type: 'response', requestId: message.requestId, success: true,
+                    result: { sessionId: message.params.sessionId, toolName: message.params.toolName },
+                }));
+            }
+        } else if (message.type === 'tool:cancel') {
+            this.owner.cancelledTools.push(message.requestId);
+            queueMicrotask(() => this.emit({
+                type: 'response', requestId: message.requestId, success: false, error: 'cancelled',
+            }));
         } else if (message.type === 'shutdown') {
             this.shutdownRequested = true;
             const completeShutdown = () => {
@@ -60,6 +76,13 @@ class FakeHandle implements AgentWorkerHandle {
         queueMicrotask(() => this.emit({ type: 'response', requestId: chat.requestId, success: true }));
     }
 
+    public releaseInit(): void {
+        for (const message of this.pendingInit) {
+            this.emit({ type: 'response', requestId: message.requestId, success: true, result: { pid: this.pid } });
+        }
+        this.pendingInit.clear();
+    }
+
     public crash(): void { this.exit(1); }
     public async kill(): Promise<void> { this.killCount++; this.killed = true; this.exit(0); }
     public onMessage(listener: (message: AgentWorkerToMainMessage) => void): () => void { this.messages.add(listener); return () => this.messages.delete(listener); }
@@ -72,6 +95,9 @@ class FakeSpawner implements AgentWorkerSpawner {
     public readonly handles: FakeHandle[] = [];
     public readonly active = new Map<string, FakeHandle>();
     public readonly cleared: string[] = [];
+    public readonly toolExecutions: Extract<AgentMainToWorkerMessage, { type: 'tool:execute' }>[] = [];
+    public readonly cancelledTools: string[] = [];
+    public holdTools = false;
     public autoComplete = false;
     public hangInit = false;
     public shutdownDelayMs = 0;
@@ -110,6 +136,93 @@ function setup(maxSessionsPerUser = 100, requestTimeoutMs = 1000, idleTimeoutMs 
 }
 
 describe('AgentSessionManager', () => {
+    it('stages image bytes into the session inbox and removes them with the session directory', async () => {
+        const { manager, store } = setup();
+        await manager.createSession({ userId: 'u', root: path.join(tempDir, 'workspace'), sessionId: 'staged' });
+
+        const result = await manager.stageImages({
+            sessionId: 'staged',
+            images: [{ name: 'clipboard.png', data: new Uint8Array([1, 2, 3]) }],
+        });
+
+        expect(result.attachments).toHaveLength(1);
+        expect(result.attachments[0].name).toBe('clipboard.png');
+        expect(result.attachments[0].size).toBe(3);
+        const inbox = path.join(store.getSessionDir('u', 'staged'), 'images', 'inbox');
+        const files = await fs.readdir(inbox);
+        expect(files).toHaveLength(1);
+        expect(files[0].startsWith(`${result.attachments[0].attachmentId}-`)).toBe(true);
+        expect(await fs.readFile(path.join(inbox, files[0]))).toEqual(Buffer.from([1, 2, 3]));
+
+        await manager.deleteSession('staged');
+        await expect(fs.access(inbox)).rejects.toBeTruthy();
+    });
+
+    it('keeps staged inbox images resolvable after clear for instruction-history recall', async () => {
+        const { manager, store } = setup();
+        const root = path.join(tempDir, 'workspace');
+        await manager.createSession({ userId: 'u', root, sessionId: 'recall' });
+        const staged = await manager.stageImages({
+            sessionId: 'recall',
+            images: [{ name: 'recall.png', data: new Uint8Array([9, 8, 7]) }],
+        });
+        const attachmentId = staged.attachments[0].attachmentId;
+        const sessionDir = store.getSessionDir('u', 'recall');
+        const inbox = path.join(sessionDir, 'images', 'inbox');
+
+        await manager.clearSession({ sessionId: 'recall', userId: 'u', workspaceRoot: root });
+
+        const files = await fs.readdir(inbox);
+        expect(files).toHaveLength(1);
+        expect(await fs.readFile(path.join(inbox, files[0]))).toEqual(Buffer.from([9, 8, 7]));
+        const resolved = await resolveStagedImages([{ attachmentId }], sessionDir);
+        expect(resolved).toEqual([expect.objectContaining({
+            attachmentId,
+            name: 'recall.png',
+            size: 3,
+        })]);
+
+        await manager.deleteSession('recall');
+        await expect(fs.access(inbox)).rejects.toBeTruthy();
+    });
+
+    it('rejects illegal image payloads before writing to the session directory', async () => {
+        const { manager } = setup();
+        await manager.createSession({ userId: 'u', root: path.join(tempDir, 'workspace'), sessionId: 'invalid' });
+
+        await expect(manager.stageImages({
+            sessionId: 'invalid',
+            images: [{ name: 'note.txt', data: new Uint8Array([1]) }],
+        })).rejects.toThrow('不支持的图片文件名');
+        await expect(manager.stageImages({
+            sessionId: 'invalid',
+            images: [{ name: 'image.png', data: 'base64-string' as any }],
+        })).rejects.toThrow('Uint8Array/ArrayBuffer');
+    });
+
+    it('stages images immediately while a chat is running on the same session', async () => {
+        const { manager, spawner, store, events } = setup();
+        const root = path.join(tempDir, 'workspace');
+        await manager.createSession({ userId: 'u', root, sessionId: 'stage-during-chat' });
+        const stream = manager.startChat({
+            sessionId: 'stage-during-chat', userId: 'u', userInstruct: 'long running', traceId: 'long',
+        });
+        await waitFor(() => spawner.active.has(stream));
+
+        const result = await manager.stageImages({
+            sessionId: 'stage-during-chat',
+            images: [{ name: 'queued.png', data: new Uint8Array([7, 8, 9]) }],
+        });
+        expect(result.attachments).toHaveLength(1);
+        const inbox = path.join(store.getSessionDir('u', 'stage-during-chat'), 'images', 'inbox');
+        const files = await fs.readdir(inbox);
+        expect(files[0].endsWith('-queued.png')).toBe(true);
+
+        spawner.active.get(stream)!.complete(stream);
+        await waitFor(() => events.some((event) => event.streamId === stream && event.type === 'done'));
+        await manager.shutdown();
+    });
+
     it('allows the event callback to be configured after an earlier get-only initialization', async () => {
         const { manager, spawner } = setup();
         const events: AgentStreamEvent[] = [];
@@ -245,6 +358,21 @@ describe('AgentSessionManager', () => {
         expect(replay.entries.map((entry) => entry.seq)).toEqual([1, 2, 3]);
         expect(replay.entries.map((entry) => entry.event.type)).toEqual(['init', 'error', 'done']);
         expect(replay.terminal).toBe(true);
+        await manager.shutdown();
+    });
+
+    it('does not execute a chat cancelled while worker initialization is pending', async () => {
+        const { manager, spawner, events } = setup();
+        spawner.hangInit = true;
+        await manager.createSession({ userId: 'u', root: path.join(tempDir, 'workspace'), sessionId: 'cancel-init' });
+        const streamId = manager.startChat({ sessionId: 'cancel-init', userId: 'u', userInstruct: 'must-not-run', traceId: 'cancel-init' });
+        await waitFor(() => spawner.handles.length === 1);
+        manager.cancel(streamId);
+        spawner.handles[0].releaseInit();
+        await new Promise(resolve => setTimeout(resolve, 30));
+        expect(spawner.handles[0].chats).toHaveLength(0);
+        expect(events.filter(event => event.streamId === streamId && event.type === 'done')).toHaveLength(1);
+        expect(spawner.active.has(streamId)).toBe(false);
         await manager.shutdown();
     });
 
@@ -447,6 +575,55 @@ describe('AgentSessionManager', () => {
         spawner.active.get(b)!.complete(b);
         await waitFor(() => events.some((event) => event.streamId === b && event.type === 'done'));
         expect(events.find((event) => event.streamId === b && event.type === 'text')?.content).toBe('healthy-b:ok');
+        await manager.shutdown();
+    });
+
+    it('routes workflow tools only to the matching real session worker', async () => {
+        const { manager, spawner } = setup();
+        const root = path.join(tempDir, 'workspace');
+        await manager.createSession({ userId: 'u', root, sessionId: 'tool-session' });
+        const result = await manager.executeSessionTool({
+            sessionId: 'tool-session', userId: 'u', workspaceRoot: root,
+            toolName: 'read_file', args: { path: 'a.txt' }, traceId: 'wf-run-1',
+            runId: 'run-1', stepPath: '/do/0/read',
+        });
+        expect(result).toEqual({ sessionId: 'tool-session', toolName: 'read_file' });
+        expect(spawner.handles).toHaveLength(1);
+        expect(spawner.toolExecutions[0].params).toMatchObject({
+            sessionId: 'tool-session', userId: 'u', workspaceRoot: root,
+            runId: 'run-1', stepPath: '/do/0/read',
+        });
+        await expect(manager.executeSessionTool({
+            sessionId: 'background:u:' + root, userId: 'u', workspaceRoot: root,
+            toolName: 'read_file', args: {}, traceId: 'wf-run-2', runId: 'run-2', stepPath: '/do/0/read',
+        })).rejects.toThrow('real Agent session');
+        await expect(manager.executeSessionTool({
+            sessionId: 'tool-session', userId: 'other', workspaceRoot: root,
+            toolName: 'read_file', args: {}, traceId: 'wf-run-3', runId: 'run-3', stepPath: '/do/0/read',
+        })).rejects.toThrow('session owner');
+        await expect(manager.executeSessionTool({
+            sessionId: 'tool-session', userId: 'u', workspaceRoot: root,
+            toolName: 'run_workflow', args: {}, traceId: 'wf-run-4', runId: 'run-4', stepPath: '/do/0/nested',
+        })).rejects.toThrow('permission validation');
+        expect(spawner.toolExecutions).toHaveLength(1);
+        await manager.shutdown();
+    });
+
+    it('propagates workflow tool abort to the Agent worker without a short RPC timeout', async () => {
+        const { manager, spawner } = setup(100, 10);
+        const root = path.join(tempDir, 'workspace');
+        await manager.createSession({ userId: 'u', root, sessionId: 'tool-abort' });
+        spawner.holdTools = true;
+        const controller = new AbortController();
+        const executing = manager.executeSessionTool({
+            sessionId: 'tool-abort', userId: 'u', workspaceRoot: root,
+            toolName: 'read_file', args: {}, traceId: 'wf-run-abort', runId: 'run-abort', stepPath: '/do/0/read',
+        }, controller.signal);
+        await waitFor(() => spawner.toolExecutions.length === 1);
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        controller.abort(new Error('workflow cancelled'));
+        await expect(executing).rejects.toThrow('workflow cancelled');
+        expect(spawner.cancelledTools).toEqual([spawner.toolExecutions[0].requestId]);
         await manager.shutdown();
     });
 

@@ -22,6 +22,25 @@ export interface AgentWorkerContextUpdateMessage { type: 'context:update'; reque
 export interface AgentWorkerContextGetMessage { type: 'context:get'; requestId: string; userId: string; workspaceRoot?: string }
 export interface AgentWorkerShutdownMessage { type: 'shutdown'; requestId: string }
 
+export interface AgentSessionToolExecutionParams {
+    sessionId: string;
+    userId: string;
+    workspaceRoot: string;
+    toolName: string;
+    args: Record<string, unknown>;
+    traceId: string;
+    runId: string;
+    stepPath: string;
+}
+
+export interface AgentWorkerToolExecuteMessage {
+    type: 'tool:execute';
+    requestId: string;
+    params: AgentSessionToolExecutionParams;
+}
+
+export interface AgentWorkerToolCancelMessage { type: 'tool:cancel'; requestId: string }
+
 export type AgentMainToWorkerMessage =
     | AgentWorkerInitMessage
     | AgentWorkerChatMessage
@@ -31,6 +50,8 @@ export type AgentMainToWorkerMessage =
     | AgentWorkerClearMessage
     | AgentWorkerContextUpdateMessage
     | AgentWorkerContextGetMessage
+    | AgentWorkerToolExecuteMessage
+    | AgentWorkerToolCancelMessage
     | AgentWorkerShutdownMessage;
 
 export interface AgentWorkerResponseMessage {

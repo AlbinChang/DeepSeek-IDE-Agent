@@ -7,10 +7,14 @@ import {
     PowerShellSessionManager,
     PowerShellSessionUnavailableError,
 } from '@/services/PowerShellSessionManager.js';
-import type { PowerShellSessionRunResult } from '@/services/PowerShellSessionManager.js';
+import type {
+    PowerShellSessionRunResult,
+    PowerShellSessionScope,
+} from '@/services/PowerShellSessionManager.js';
 import { GitService } from '@/services/GitService.js';
 import { FileIO } from '@/utils/FileIO.js';
 import { config } from '@/config/index.js';
+import { resolveAgentStateRoot } from '@/utils/AgentSessionState.js';
 
 export interface CommandResult {
     stdout: string;
@@ -566,7 +570,7 @@ export class SystemTools {
         hardKilled: boolean
     ): Promise<string | null> {
         try {
-            const dir = path.join(workspaceRoot, this.COMMAND_OUTPUT_DIR);
+            const dir = path.join(resolveAgentStateRoot(workspaceRoot, 'command'), this.COMMAND_OUTPUT_DIR);
             await fs.mkdir(dir, { recursive: true });
             const filePath = path.join(dir, this.COMMAND_OUTPUT_FILE);
 
@@ -691,8 +695,9 @@ export class SystemTools {
         workspaceRoot?: string,
         extraEnv?: Record<string, string>,
         abortSignal?: AbortSignal,
+        sessionScope?: PowerShellSessionScope,
     ): Promise<CommandResult> {
-        return this.executeCommandInternal(command, cwd, userId, timeout, javaEncoding, 'powershell', workspaceRoot, 'run_powershell_command', extraEnv, abortSignal);
+        return this.executeCommandInternal(command, cwd, userId, timeout, javaEncoding, 'powershell', workspaceRoot, 'run_powershell_command', extraEnv, abortSignal, sessionScope);
     }
 
     /**
@@ -728,6 +733,7 @@ export class SystemTools {
         toolName: string,
         extraEnv?: Record<string, string>,
         abortSignal?: AbortSignal,
+        sessionScope?: PowerShellSessionScope,
     ): Promise<CommandResult> {
         if (!timeout || timeout <= 0) {
             throw new Error(`[${toolName}] timeout 为必填项且必须 > 0，请在调用时明确指定超时时间（ms），例如：简单命令 30000，构建/测试 120000~300000，依赖安装 600000`);
@@ -766,7 +772,11 @@ export class SystemTools {
         // 会话不可用返回 null，回退到下面的一次性 spawn（行为与旧实现一致）。
         if (shell === 'powershell' && PowerShellSessionManager.shouldUseSession(command)) {
             const sessionManager = PowerShellSessionManager.getInstance();
-            if (sessionManager.isReady(userId)) {
+            const resolvedSessionScope: PowerShellSessionScope = sessionScope ?? {
+                sessionId: String(process.env.AGENT_SESSION_ID || ''),
+                sessionDir: String(process.env.AGENT_SESSION_DIR || ''),
+            };
+            if (sessionManager.isReady(resolvedSessionScope)) {
                 const sessionResult = await this.executePowerShellViaSession(
                     command,
                     cwd,
@@ -776,10 +786,11 @@ export class SystemTools {
                     workspaceRoot,
                     extraEnv,
                     abortSignal,
+                    resolvedSessionScope,
                 );
                 if (sessionResult) return sessionResult;
             } else {
-                void sessionManager.prewarm(userId).catch((error) => {
+                void sessionManager.prewarm(resolvedSessionScope).catch((error) => {
                     console.warn('[SystemTools] PowerShell session prewarm failed:', error);
                 });
             }
@@ -1110,10 +1121,11 @@ export class SystemTools {
         workspaceRoot: string | undefined,
         extraEnv: Record<string, string> | undefined,
         abortSignal: AbortSignal | undefined,
+        sessionScope: PowerShellSessionScope,
     ): Promise<CommandResult | null> {
         let sessionResult: PowerShellSessionRunResult;
         try {
-            sessionResult = await PowerShellSessionManager.getInstance().run(userId, {
+            sessionResult = await PowerShellSessionManager.getInstance().run(sessionScope, {
                 command,
                 cwd,
                 timeout,

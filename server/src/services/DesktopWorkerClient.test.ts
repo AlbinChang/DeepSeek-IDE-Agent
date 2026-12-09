@@ -6,10 +6,11 @@ import type {
     DesktopWorkerErrorCode,
     DesktopWorkerHandle,
     DesktopWorkerSpawner,
+    DesktopWorkerSpawnRequest,
     MainToWorkerMessage,
     WorkerToMainMessage,
 } from '@/services/desktopWorkerProtocol.js';
-import { DESKTOP_WORKER_PROTOCOL_VERSION } from '@/services/desktopWorkerProtocol.js';
+import { bindDesktopWorkerReadyScope, DESKTOP_WORKER_PROTOCOL_VERSION } from '@/services/desktopWorkerProtocol.js';
 
 const LAUNCH_CONFIG: DesktopMcpLaunchConfig = {
     command: 'agent-desktop',
@@ -17,6 +18,7 @@ const LAUNCH_CONFIG: DesktopMcpLaunchConfig = {
     cwd: '/fake/ws',
     env: {},
 };
+const SCOPE = { sessionId: 'session-test', sessionDir: '/fake/session', userId: 'u', workspaceRoot: '/fake/ws' };
 
 /** 可编程的假 Worker：记录收到的消息，按用例决定如何应答 */
 class FakeHandle implements DesktopWorkerHandle {
@@ -28,7 +30,10 @@ class FakeHandle implements DesktopWorkerHandle {
     private readonly exitListeners = new Set<(code: number | null) => void>();
     private exiting = false;
 
-    constructor(private readonly respond: (handle: FakeHandle, message: MainToWorkerMessage) => void) {}
+    constructor(
+        private readonly respond: (handle: FakeHandle, message: MainToWorkerMessage) => void,
+        public readonly request: DesktopWorkerSpawnRequest,
+    ) {}
 
     public postMessage(message: MainToWorkerMessage): void {
         if (this.killed) return;
@@ -66,7 +71,13 @@ class FakeHandle implements DesktopWorkerHandle {
     }
 
     public ready(): void {
-        this.emit({ type: 'worker.ready', protocolVersion: DESKTOP_WORKER_PROTOCOL_VERSION, pid: this.pid });
+        this.emit({
+            type: 'worker.ready',
+            protocolVersion: DESKTOP_WORKER_PROTOCOL_VERSION,
+            pid: this.pid,
+            sessionId: this.request.sessionId,
+            sessionDir: this.request.sessionDir,
+        });
     }
 
     public ok(requestId: string, data: unknown): void {
@@ -85,8 +96,8 @@ class FakeSpawner implements DesktopWorkerSpawner {
 
     constructor(private readonly respond: (handle: FakeHandle, message: MainToWorkerMessage) => void) {}
 
-    public spawn(): DesktopWorkerHandle {
-        const handle = new FakeHandle(this.respond);
+    public spawn(request: DesktopWorkerSpawnRequest): DesktopWorkerHandle {
+        const handle = new FakeHandle(this.respond, request);
         this.handles.push(handle);
         queueMicrotask(() => handle.ready());
         return handle;
@@ -97,17 +108,18 @@ class FakeSpawner implements DesktopWorkerSpawner {
     }
 }
 
-/** 默认应答：connect 立刻成功，call 立刻返回文本 */
 const defaultRespond = (handle: FakeHandle, message: MainToWorkerMessage): void => {
     if (message.type === 'mcp.connect') handle.ok(message.requestId, CONNECT_RESULT);
     if (message.type === 'mcp.call') handle.ok(message.requestId, { content: [{ type: 'text', text: 'ok' }] });
 };
+const badReadyRespond = (_handle: FakeHandle, _message: MainToWorkerMessage): void => {};
 
 const createClient = (
     spawner: FakeSpawner,
     overrides: Partial<ConstructorParameters<typeof DesktopWorkerClient>[0]> = {},
 ) => new DesktopWorkerClient({
     spawner,
+    scope: SCOPE,
     readyTimeoutMs: 50,
     watchdogGraceMs: 20,
     maxRestarts: 2,
@@ -118,20 +130,37 @@ describe('DesktopWorkerClient', () => {
     it('connect 后工具调用走 worker 进程', async () => {
         const spawner = new FakeSpawner(defaultRespond);
         const client = createClient(spawner);
-
         await client.connect(LAUNCH_CONFIG, true);
         const result = await client.callTool('desktop_status', {}, 1000);
-
         expect(result).toEqual({ content: [{ type: 'text', text: 'ok' }] });
         expect(spawner.latest.sent.find((message) => message.type === 'mcp.call'))
             .toMatchObject({ name: 'desktop_status' });
         await client.dispose();
     });
 
+    it('abort 时立即拒绝并向 Worker 下发 mcp.cancel', async () => {
+        const spawner = new FakeSpawner((handle, message) => {
+            if (message.type === 'mcp.connect') handle.ok(message.requestId, CONNECT_RESULT);
+            // mcp.call 故意不返回
+        });
+        const client = createClient(spawner);
+        await client.connect(LAUNCH_CONFIG, true);
+
+        const controller = new AbortController();
+        const execution = client.callTool('desktop_click', { ref: '@s1:e1' }, 5000, controller.signal);
+        controller.abort();
+
+        await expect(execution).rejects.toMatchObject({ code: 'tool_cancelled' });
+        const call = spawner.latest.sent.find((message) => message.type === 'mcp.call');
+        expect(call).toMatchObject({ name: 'desktop_click' });
+        expect(spawner.latest.sent.find((message) => message.type === 'mcp.cancel'))
+            .toMatchObject({ targetRequestId: (call as any).requestId });
+        await client.dispose();
+    });
+
     it('未连接时调用直接失败，不排队等待', async () => {
         const spawner = new FakeSpawner(defaultRespond);
         const client = createClient(spawner);
-
         await expect(client.callTool('desktop_status', {}, 1000))
             .rejects.toMatchObject({ code: 'mcp_not_connected' });
         await client.dispose();
@@ -146,7 +175,6 @@ describe('DesktopWorkerClient', () => {
             }
             if (message.type === 'mcp.call') {
                 callCount += 1;
-                // 第一次：Worker 内部判定超时（它会自己杀掉 MCP 子进程）
                 if (callCount === 1) {
                     handle.fail(message.requestId, 'tool_timeout', 'agent-desktop MCP tool call timed out');
                     return;
@@ -156,10 +184,8 @@ describe('DesktopWorkerClient', () => {
         });
         const client = createClient(spawner);
         await client.connect(LAUNCH_CONFIG, true);
-
         await expect(client.callTool('desktop_snapshot', { app: 'Finder' }, 1000))
             .rejects.toMatchObject({ code: 'tool_timeout' });
-        // tool_timeout 已触发自动重建调度
         expect(client.getStatus().connected).toBe(false);
         await client.dispose();
     });
@@ -169,29 +195,22 @@ describe('DesktopWorkerClient', () => {
         const client = createClient(spawner, { watchdogGraceMs: 5 });
         await client.connect(LAUNCH_CONFIG, true);
         expect(client.getStatus().connected).toBe(true);
-
-        // 模拟崩溃：旧 handle 触发 exit
         spawner.latest.emitExit(1);
         expect(client.getStatus().connected).toBe(false);
-
-        // 等待退避重建（maxRestarts>0，第一次退避 500ms 内）
         await new Promise((resolve) => setTimeout(resolve, 700));
         expect(spawner.handles.length).toBeGreaterThanOrEqual(2);
         await client.dispose();
     });
 
     it('看门狗超时：宿主强杀僵死 Worker 并重建', async () => {
-        // connect 成功，但 mcp.call 永不应答 → 触发宿主看门狗
         const spawner = new FakeSpawner((handle, message) => {
             if (message.type === 'mcp.connect') {
                 handle.ok(message.requestId, CONNECT_RESULT);
                 return;
             }
-            // mcp.call 不应答
         });
         const client = createClient(spawner, { watchdogGraceMs: 10 });
         await client.connect(LAUNCH_CONFIG, true);
-
         await expect(client.callTool('desktop_snapshot', { app: 'x' }, 30))
             .rejects.toMatchObject({ code: 'worker_timeout' });
         expect(spawner.latest.killed).toBe(true);
@@ -199,31 +218,62 @@ describe('DesktopWorkerClient', () => {
     });
 
     it('协议版本不匹配的就绪握手被拒绝', async () => {
-        const spawner = new FakeSpawner(defaultRespond);
-        // 覆盖 ready 行为：发送错误协议版本
         const badRespond = (handle: FakeHandle, message: MainToWorkerMessage): void => {
             if (message.type === 'mcp.connect') handle.ok(message.requestId, CONNECT_RESULT);
         };
         const client = new DesktopWorkerClient({
             spawner: {
-                spawn: () => {
-                    const handle = new FakeHandle(badRespond);
+                spawn: (request) => {
+                    const handle = new FakeHandle(badRespond, request);
                     queueMicrotask(() => handle.emit({
                         type: 'worker.ready',
                         protocolVersion: DESKTOP_WORKER_PROTOCOL_VERSION + 999,
                         pid: handle.pid,
+                        sessionId: SCOPE.sessionId,
+                        sessionDir: SCOPE.sessionDir,
                     }));
                     return handle;
                 },
             },
+            scope: SCOPE,
             readyTimeoutMs: 50,
             watchdogGraceMs: 20,
             maxRestarts: 0,
         });
-
         await expect(client.connect(LAUNCH_CONFIG, true))
             .rejects.toMatchObject({ code: 'worker_not_started' });
         await client.dispose();
+    });
+
+    it('ready session 不匹配时拒绝连接，每个请求都带完整 scope', async () => {
+        const spawner = new FakeSpawner(defaultRespond);
+        const client = createClient(spawner);
+        await client.connect(LAUNCH_CONFIG, true);
+        await client.callTool('desktop_status', {}, 1000);
+        expect(spawner.latest.sent.every((message) =>
+            message.scope.sessionId === SCOPE.sessionId && message.scope.sessionDir === SCOPE.sessionDir)).toBe(true);
+        await client.dispose();
+
+        const mismatched = new DesktopWorkerClient({
+            spawner: {
+                spawn: (request) => {
+                    const handle = new FakeHandle(badReadyRespond, request);
+                    queueMicrotask(() => handle.emit(bindDesktopWorkerReadyScope({
+                        type: 'worker.ready',
+                        protocolVersion: DESKTOP_WORKER_PROTOCOL_VERSION,
+                        pid: handle.pid,
+                        sessionId: 'other-session',
+                        sessionDir: '/fake/other-session',
+                    }, request) as WorkerToMainMessage));
+                    return handle;
+                },
+            },
+            scope: SCOPE,
+            readyTimeoutMs: 50,
+            maxRestarts: 0,
+        });
+        await expect(mismatched.connect(LAUNCH_CONFIG, true)).rejects.toThrow('session 不匹配');
+        await mismatched.dispose();
     });
 
     it('dispose 后调用立即失败且不再重启', async () => {
@@ -231,12 +281,9 @@ describe('DesktopWorkerClient', () => {
         const client = createClient(spawner);
         await client.connect(LAUNCH_CONFIG, true);
         const handlesBefore = spawner.handles.length;
-
         await client.dispose();
         await expect(client.callTool('desktop_status', {}, 1000))
             .rejects.toMatchObject({ code: 'worker_not_started' });
-
-        // dispose 后不应触发任何重建
         await new Promise((resolve) => setTimeout(resolve, 700));
         expect(spawner.handles.length).toBe(handlesBefore);
     });

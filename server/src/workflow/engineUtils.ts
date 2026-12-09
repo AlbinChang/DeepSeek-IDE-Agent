@@ -130,7 +130,7 @@ export function buildCheckpoint(
         step.path.startsWith(`/do/${nextStepIndex}/`)
         && step.status === 'succeeded'
         && step.replayOutputUnavailable);
-    const resumeError = replayFromStep && !isReplayValuePreserved(context, storedContext)
+    const resumeError = !isReplayValuePreserved(context, storedContext)
         ? '嵌套审批的上下文已被脱敏或截断，无法安全恢复'
         : unsafeStep
             ? `步骤 ${unsafeStep.path} 的输出已被脱敏或截断，无法安全恢复`
@@ -138,7 +138,9 @@ export function buildCheckpoint(
     return {
         nextStepIndex,
         context: storedContext,
-        completedPaths: steps.filter((step) => step.status === 'succeeded').map((step) => step.path),
+        completedPaths: steps.filter((step) =>
+            step.status === 'succeeded' || (step.status === 'failed' && step.tolerated === true)
+        ).map((step) => step.path),
         ...(replayFromStep ? { replayFromStep: true } : {}),
         ...(resumeError ? { resumeError } : {}),
         ...(definitionHashes && Object.keys(definitionHashes).length > 0 ? { definitionHashes } : {}),

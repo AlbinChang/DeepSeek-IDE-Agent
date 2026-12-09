@@ -10,5 +10,8 @@
     "electron:build:main": "pnpm --filter deepseek-ide-agent-electron run build:main",
     "electron:dist": "pnpm run electron:build && pnpm --filter deepseek-ide-agent-electron run dist",
     "electron:pack": "pnpm run electron:build && pnpm --filter deepseek-ide-agent-electron run pack"
+  },
+  "dependencies": {
+    "sharp": "^0.35.6"
   }
 }

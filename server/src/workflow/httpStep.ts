@@ -39,6 +39,8 @@ const PRIVATE_IPV6 = new net.BlockList();
 for (const [address, prefix] of [
     ['::', 128], ['::1', 128], ['::ffff:0:0', 96], ['fc00::', 7],
     ['fe80::', 10], ['fec0::', 10], ['ff00::', 8], ['2001:db8::', 32],
+    // 6to4 与 NAT64 可内嵌 IPv4，包括 127.0.0.1 / 169.254.169.254。
+    ['2002::', 16], ['64:ff9b::', 96],
 ] as const) {
     PRIVATE_IPV6.addSubnet(address, prefix, 'ipv6');
 }

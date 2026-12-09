@@ -16,7 +16,7 @@ export class PgTools {
     }
 
     async listConnections(params: any, context?: any) {
-        return await this.service().listConnections();
+        return await this.service().listConnections(context);
     }
 
     async openSession(params: any, context?: any) {
@@ -24,11 +24,11 @@ export class PgTools {
     }
 
     async listSessions(params: any, context?: any) {
-        return await this.service().listSessions();
+        return await this.service().listSessions(context);
     }
 
     async closeSession(params: any, context?: any) {
-        return await this.service().closeSession(params || {});
+        return await this.service().closeSession(params || {}, context);
     }
 
     async query(params: any, context?: any) {
@@ -82,7 +82,7 @@ export class PgTools {
             },
             {
                 name: 'pg_close_session',
-                description: '关闭 PostgreSQL 会话；可用 all=true 关闭当前工作区全部会话。',
+                description: '关闭 PostgreSQL 会话；可用 all=true 关闭当前 Agent 会话在当前工作区的全部连接。',
                 parameters: {
                     type: 'object',
                     properties: {

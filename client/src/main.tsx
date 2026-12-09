@@ -24,10 +24,22 @@ import { USER_ID } from '@/config'
 
 (window as any).USER_ID = USER_ID;
 
-createRoot(document.getElementById('root')!).render(
-  <ErrorBoundary>
-    <AgentProvider>
-      <App />
-    </AgentProvider>
-  </ErrorBoundary>,
-)
+const isLikeC4Preview = new URLSearchParams(window.location.search).get('window') === 'likec4-preview'
+
+if (isLikeC4Preview) {
+  void import('@/likec4-preview/LikeC4PreviewApp').then(({ LikeC4PreviewApp }) => {
+    createRoot(document.getElementById('root')!).render(
+      <ErrorBoundary>
+        <LikeC4PreviewApp />
+      </ErrorBoundary>,
+    )
+  })
+} else {
+  createRoot(document.getElementById('root')!).render(
+    <ErrorBoundary>
+      <AgentProvider>
+        <App />
+      </AgentProvider>
+    </ErrorBoundary>,
+  )
+}

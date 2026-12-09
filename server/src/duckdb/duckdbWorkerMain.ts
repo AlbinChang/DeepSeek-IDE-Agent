@@ -5,6 +5,7 @@
  * stdout 只写协议消息；所有日志改写到 stderr，避免污染 IPC。
  */
 import { createInterface } from 'node:readline';
+import * as path from 'node:path';
 import {
     DUCKDB_ERROR_CODES,
     DUCKDB_MAX_MESSAGE_BYTES,
@@ -38,9 +39,34 @@ console.info = console.log;
 console.debug = console.log;
 console.warn = console.log;
 
+const agentSessionId = process.env.AGENT_SESSION_ID?.trim() ?? '';
+const rawSessionDir = process.env.AGENT_SESSION_DIR?.trim() ?? '';
+if (!agentSessionId || !rawSessionDir) {
+    process.stderr.write('[duckdb-worker error] AGENT_SESSION_ID and AGENT_SESSION_DIR are required\n');
+    process.exit(1);
+}
+const agentSessionDir = path.resolve(rawSessionDir);
+
 const core = new DuckDbWorkerCore({ log: sendLog });
 const inFlight = new Map<number, { timer?: NodeJS.Timeout }>();
 let closing = false;
+
+function scopeError(message: { agentSessionId?: string; agentSessionDir?: string }): DuckDbToolError | undefined {
+    if (!message.agentSessionId?.trim() || !message.agentSessionDir?.trim()) {
+        return new DuckDbToolError(
+            DUCKDB_ERROR_CODES.sessionRequired,
+            '请求缺少非空 agentSessionId/agentSessionDir。',
+        );
+    }
+    if (message.agentSessionId !== agentSessionId || path.resolve(message.agentSessionDir) !== agentSessionDir) {
+        return new DuckDbToolError(
+            DUCKDB_ERROR_CODES.sessionMismatch,
+            `Agent session 不匹配：Worker 属于 ${agentSessionId}，请求属于 ${message.agentSessionId}。`,
+        );
+    }
+    return undefined;
+}
+
 
 async function handleLine(line: string): Promise<void> {
     const text = line.trim();
@@ -60,6 +86,12 @@ async function handleLine(line: string): Promise<void> {
 
     if (!isDuckDbClientMessage(parsed)) {
         sendLog('warn', 'dropped IPC message with invalid shape');
+        return;
+    }
+
+    const invalidScope = scopeError(parsed);
+    if (invalidScope) {
+        send({ id: parsed.id, ok: false, error: invalidScope.toPayload() });
         return;
     }
 
@@ -85,8 +117,22 @@ async function handleLine(line: string): Promise<void> {
 
     let response: DuckDbResponse;
     try {
-        const result = await core.handle(request.op, request.payload || {});
-        response = { id: request.id, ok: true, result };
+        const payload = request.op === 'open'
+            ? {
+                ...(request.payload || {}),
+                dbPath: path.join(agentSessionDir, '.duckdb', 'kg.duckdb'),
+                agentSessionDir,
+                tempDir: path.join(agentSessionDir, '.duckdb', 'tmp'),
+            }
+            : request.payload || {};
+        const result = await core.handle(request.op, payload);
+        response = {
+            id: request.id,
+            ok: true,
+            result: request.op === 'ping' && result && typeof result === 'object'
+                ? { ...result, agentSessionId, agentSessionDir }
+                : result,
+        };
     } catch (error) {
         const toolError = error instanceof DuckDbToolError
             ? error
@@ -139,5 +185,7 @@ send({
     type: 'ready',
     protocolVersion: DUCKDB_PROTOCOL_VERSION,
     pid: process.pid,
+    agentSessionId,
+    agentSessionDir,
     node: process.version,
 });

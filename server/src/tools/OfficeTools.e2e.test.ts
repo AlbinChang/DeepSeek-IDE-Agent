@@ -18,7 +18,10 @@ describe.skipIf(!enabled)('office tools end-to-end (real officecli binary)', () 
 
     beforeAll(async () => {
         workspace = await fs.mkdtemp(path.join(os.tmpdir(), 'officecli-e2e-'));
-        tools = new OfficeTools(workspace);
+        tools = new OfficeTools(workspace, {
+            sessionId: 'office-cli-e2e',
+            sessionDir: path.join(workspace, '.office-session'),
+        });
     });
 
     afterAll(async () => {

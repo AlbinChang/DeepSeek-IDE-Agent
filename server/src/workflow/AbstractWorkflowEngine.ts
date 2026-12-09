@@ -50,6 +50,7 @@ export interface WorkflowActiveRun {
     readonly runId: string;
     readonly userId: string;
     readonly root: string;
+    readonly sessionId: string;
     readonly workflowName: string;
     readonly concurrencyKey: string;
     readonly session: WorkflowRunSession;
@@ -65,12 +66,20 @@ export interface WorkflowEngineLimits {
     maxRunDurationMs?: number;
     maxStoredRuns?: number;
     maxTokens?: number;
+    /** Agent 专属引擎只恢复自己的 run；缺省主进程只恢复 background run。 */
+    ownerSessionId?: string;
 }
 
 export function concurrencyKeyFor(request: WorkflowRunRequest, workflowName: string): string {
     const group = request.concurrencyGroup?.trim();
     return group ? `group:${group}` : `workflow:${workflowName}`;
 }
+
+/** Agent run 使用真实 sessionId；UI/触发器及旧记录使用明确的 background 作用域。 */
+export function workflowSessionScope(userId: string, root: string, sessionId?: string): string {
+    return sessionId?.trim() || `background:${userId}:${root}`;
+}
+
 
 export function terminalStatus(status: WorkflowRunInfo['status']): boolean {
     return ['succeeded', 'failed', 'cancelled', 'interrupted'].includes(status);
@@ -96,6 +105,7 @@ implements WorkflowEngine {
     protected readonly maxRunDurationMs: number;
     protected readonly maxStoredRuns: number;
     protected readonly maxTokens: number;
+    protected readonly ownerSessionId?: string;
     protected readonly admission: WorkflowQueueAdmission;
 
     protected readonly queue: WorkflowQueuedRun[] = [];
@@ -118,6 +128,7 @@ implements WorkflowEngine {
         this.maxRunDurationMs = Math.max(1000, options.maxRunDurationMs ?? globalConfig.workflow.maxRunDurationMs);
         this.maxStoredRuns = Math.max(1, options.maxStoredRuns ?? globalConfig.workflow.maxStoredRuns);
         this.maxTokens = Math.max(0, options.maxTokens ?? globalConfig.workflow.maxTokens);
+        this.ownerSessionId = options.ownerSessionId?.trim() || undefined;
         this.admission = new WorkflowQueueAdmission(this.maxQueueSize, () => this.queue.length);
     }
 
@@ -143,6 +154,10 @@ implements WorkflowEngine {
     /** 关停收尾（释放限流器等）。 */
     protected abstract afterShutdown(): void | Promise<void>;
 
+    /** 子类清理该会话的空闲 worker；活跃/排队 run 由公共方法取消。 */
+    protected async disposeSessionWorkers(_sessionId: string): Promise<void> {}
+
+
     // ── 公共生命周期 ──────────────────────────────────────────
 
     public setEventBus(bus: WorkflowEventBus): void {
@@ -157,8 +172,12 @@ implements WorkflowEngine {
         if (!releaseAdmission) {
             return { ok: false, error: 'WORKFLOW_QUEUE_FULL' };
         }
+        const scopedRequest: WorkflowRunRequest = {
+            ...request,
+            sessionId: workflowSessionScope(request.userId, request.root, request.sessionId),
+        };
         try {
-            return await this.startAdmittedRun(request, releaseAdmission);
+            return await this.startAdmittedRun(scopedRequest, releaseAdmission);
         } finally {
             releaseAdmission();
         }
@@ -170,6 +189,7 @@ implements WorkflowEngine {
         const run = active ? { ...active.snapshot } : await store.read(query.runId);
         if (!run) return null;
         if (run.userId !== query.userId || !samePath(run.root, query.root)) return null;
+        if (query.sessionId && workflowSessionScope(run.userId, run.root, run.sessionId) !== query.sessionId) return null;
         if (query.includeEvents) {
             run.events = await store.readEvents(query.runId);
         }
@@ -179,7 +199,9 @@ implements WorkflowEngine {
     public async listRuns(query: WorkflowRunQuery): Promise<WorkflowRunInfo[]> {
         if (!query.root) return [];
         await this.reconcile(query.root);
-        return new WorkflowRunStore(query.root).list(query);
+        const runs = await new WorkflowRunStore(query.root).list(query);
+        if (!query.sessionId) return runs;
+        return runs.filter((run) => workflowSessionScope(run.userId, run.root, run.sessionId) === query.sessionId);
     }
 
     public async cancelRun(request: WorkflowRunCancelRequest): Promise<boolean> {
@@ -233,6 +255,32 @@ implements WorkflowEngine {
             root: run.root,
             runId: run.runId,
         })));
+    }
+
+    /** 会话删除/淘汰：只取消该会话的 run 并清理其空闲 worker。 */
+    public async disposeSession(sessionId: string): Promise<void> {
+        const belongs = (candidateUserId: string, candidateRoot: string, candidateSessionId?: string) => (
+            workflowSessionScope(candidateUserId, candidateRoot, candidateSessionId) === sessionId
+        );
+        const targets = [
+            ...Array.from(this.active.values())
+                .filter((item) => belongs(item.userId, item.root, item.sessionId))
+                .map((item) => ({ userId: item.userId, root: item.root, runId: item.runId })),
+            ...this.queue
+                .filter((item) => belongs(item.snapshot.userId, item.snapshot.root, item.snapshot.sessionId))
+                .map((item) => ({
+                    userId: item.snapshot.userId,
+                    root: item.snapshot.root,
+                    runId: item.snapshot.runId,
+                })),
+        ];
+        await Promise.all(targets.map((item) => this.cancelRun({
+            userId: item.userId,
+            root: item.root,
+            sessionId,
+            runId: item.runId,
+        })));
+        await this.disposeSessionWorkers(sessionId);
     }
 
     public getStats(): WorkflowRuntimeStats {
@@ -355,6 +403,7 @@ implements WorkflowEngine {
             workflowDefinitionHash: workflowDefinitionHash(definition.yaml),
             userId: request.userId,
             root: request.root,
+            sessionId: workflowSessionScope(request.userId, request.root, request.sessionId),
             status: 'queued',
             inputs: storedInputs,
             resumeInputsRequired: !isReplayValuePreserved(inputs, storedInputs),
@@ -431,7 +480,12 @@ implements WorkflowEngine {
         const queuedIndex = this.queue.findIndex((item) => item.snapshot.runId === request.runId);
         if (queuedIndex >= 0) {
             const [item] = this.queue.splice(queuedIndex, 1);
-            if (item.snapshot.userId !== request.userId || !samePath(item.snapshot.root, request.root)) {
+            if (item.snapshot.userId !== request.userId || !samePath(item.snapshot.root, request.root)
+                || (request.sessionId && workflowSessionScope(
+                    item.snapshot.userId,
+                    item.snapshot.root,
+                    item.snapshot.sessionId,
+                ) !== request.sessionId)) {
                 this.queue.splice(queuedIndex, 0, item);
                 return false;
             }
@@ -444,7 +498,8 @@ implements WorkflowEngine {
 
         const active = this.active.get(request.runId);
         if (active) {
-            if (active.userId !== request.userId || !samePath(active.root, request.root)) return false;
+            if (active.userId !== request.userId || !samePath(active.root, request.root)
+                || (request.sessionId && active.sessionId !== request.sessionId)) return false;
             if (await this.cancelActiveRun(active)) return true;
             if (active.cancelSupersededByResult) return false;
         }
@@ -453,6 +508,7 @@ implements WorkflowEngine {
         const store = new WorkflowRunStore(request.root);
         const run = await store.read(request.runId);
         if (!run || run.userId !== request.userId || !samePath(run.root, request.root)) return false;
+        if (request.sessionId && workflowSessionScope(run.userId, run.root, run.sessionId) !== request.sessionId) return false;
         if (terminalStatus(run.status)) return false;
 
         run.status = 'cancelled';
@@ -472,14 +528,23 @@ implements WorkflowEngine {
     ): Promise<boolean> {
         if (this.closed) return false;
         const active = this.active.get(request.runId);
+        if (active && request.sessionId && active.sessionId !== request.sessionId) return false;
         if (active?.session.snapshot.status === 'waiting_approval') {
             await this.awaitActivePause(active);
         }
         const store = new WorkflowRunStore(request.root);
         const run = await store.read(request.runId);
         if (!run || run.userId !== request.userId || !samePath(run.root, request.root)) return false;
+        if (request.sessionId && workflowSessionScope(run.userId, run.root, run.sessionId) !== request.sessionId) return false;
         if (run.status !== 'waiting_approval' && run.status !== 'interrupted') return false;
+        // interrupted 恢复同样不能使用脱敏/截断后的 checkpoint 上下文。
+        if (run.status === 'interrupted' && run.checkpoint?.resumeError) {
+            run.error = run.checkpoint.resumeError;
+            await store.save(run);
+            return false;
+        }
 
+        run.sessionId = workflowSessionScope(run.userId, run.root, run.sessionId);
         const previousStatus = run.status;
         const decision = resolveApprovalDecision(request.decision);
         if (previousStatus === 'waiting_approval' && decision === undefined) return false;
@@ -573,6 +638,7 @@ implements WorkflowEngine {
             request: {
                 userId: run.userId,
                 root: run.root,
+                sessionId: workflowSessionScope(run.userId, run.root, run.sessionId),
                 name: run.workflow.name,
                 path: run.workflowPath || run.workflow.path,
                 ...run.execution,
@@ -596,6 +662,11 @@ implements WorkflowEngine {
         const store = new WorkflowRunStore(root);
         const runs = await store.list({ root });
         for (const run of runs) {
+            const runSessionId = workflowSessionScope(run.userId, run.root, run.sessionId);
+            const owned = this.ownerSessionId
+                ? runSessionId === this.ownerSessionId
+                : runSessionId.startsWith('background:');
+            if (!owned) continue;
             if (run.status === 'running') {
                 if (this.active.has(run.runId)) continue;
                 run.status = 'interrupted';
@@ -619,12 +690,31 @@ implements WorkflowEngine {
                 continue;
             }
 
+            if (run.checkpoint?.resumeError) {
+                run.status = 'interrupted';
+                run.finishedAt = Date.now();
+                run.error = run.checkpoint.resumeError;
+                await store.save(run);
+                await this.createSession(store, run).emit('run.interrupted', { error: run.error });
+                continue;
+            }
+
             const definition = await new WorkflowRegistry(root).loadDefinition(run.workflowPath || run.workflow.name);
             if (!definition || !definition.validation.ok) {
                 run.status = 'failed';
                 run.finishedAt = Date.now();
                 run.error = '重新入队失败：工作流定义不可用或校验失败';
                 await store.save(run);
+                continue;
+            }
+            // 重启重入队与主动 resume 必须使用同一套定义版本校验，否则会拿旧 checkpoint 执行新定义。
+            const definitionError = await getResumeDefinitionError(root, run, definition);
+            if (definitionError) {
+                run.status = 'interrupted';
+                run.finishedAt = Date.now();
+                run.error = definitionError;
+                await store.save(run);
+                await this.createSession(store, run).emit('run.interrupted', { error: run.error });
                 continue;
             }
 
@@ -658,7 +748,14 @@ implements WorkflowEngine {
         while (this.active.size < this.maxWorkers) {
             const index = this.queue.findIndex((item) => {
                 if (item.ready === false) return false;
-                const runningForKey = Array.from(this.active.values())
+                const activeItems = Array.from(this.active.values());
+                const itemSessionId = workflowSessionScope(
+                    item.snapshot.userId,
+                    item.snapshot.root,
+                    item.snapshot.sessionId,
+                );
+                if (activeItems.some((active) => active.sessionId === itemSessionId)) return false;
+                const runningForKey = activeItems
                     .filter((active) => active.concurrencyKey === item.concurrencyKey)
                     .length;
                 return runningForKey < this.maxConcurrentRunsPerWorkflow;

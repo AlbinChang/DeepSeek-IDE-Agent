@@ -1,7 +1,13 @@
 ﻿import React, { useState, useEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { Virtuoso } from 'react-virtuoso';
-import { sortFileEntries } from '../../../server/src/utils/FileOrdering';
+import type {
+  FileTreeComputeOperation,
+  FileTreeComputeResult,
+  FileTreeMutationResult,
+  FileTreeNode,
+  FileTreeRow,
+} from '../../../server/src/filetree/fileTreeWorkerProtocol';
 import { 
   File, Folder, ChevronRight, ChevronDown, 
   Loader2, Lock, FolderPlus, Compass, Copy, Trash2, AlertTriangle, Pencil, Clock, X, FolderOpen, Box, FilePlus
@@ -14,16 +20,7 @@ import { getRecentWorkspaces, removeRecentWorkspace, type RecentWorkspaceEntry }
 import { ContextMenu, ContextMenuItem, ContextMenuSeparator } from '@/components/ContextMenu';
 import { createRefreshGate } from '@/services/refreshGate';
 
-interface FileNode {
-  name: string;
-  path: string;
-  isDirectory: boolean;
-  children?: FileNode[];
-  isOpen?: boolean;
-  lockedBy?: string | null;
-  /** 若设置，表示此节点为 JAR/WAR/EAR 内部条目，值为宿主归档文件的真实路径 */
-  jarBase?: string;
-}
+type FileNode = FileTreeNode;
 
 /** 判断文件名是否为支持的归档格式（JAR/WAR/EAR） */
 const isArchiveFile = (fileName: string): boolean => {
@@ -50,50 +47,11 @@ interface FileTreeProps {
 
 const FILE_TREE_POLL_INTERVAL_MS = 15000;
 const MAX_AUTO_REFRESH_PATHS = 25;
-const AUTO_REFRESH_SKIP_SEGMENTS = new Set([
-  'node_modules', '.git', 'dist', 'build', '.ide-agent',
-  // 每次模型调用都会往这两个目录写日志；不跳过会让文件树被无意义地反复刷新
-  '.llm-request', '.llm_response',
-]);
-
-const shouldSkipAutoRefreshPath = (targetPath: string) => {
-  const segments = targetPath.replace(/\\/g, '/').split('/').filter(Boolean);
-  return segments.some(segment => AUTO_REFRESH_SKIP_SEGMENTS.has(segment));
-};
-
-/** 目录优先；同组按自然名称顺序排列，包含中文章序号。 */
-const sortFileNodes = (nodes: FileNode[]): FileNode[] => sortFileEntries(nodes);
-
-const normalizePathForCompare = (value: string): string =>
-  value.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
-
-/** 按归一化路径查找已加载节点（跨 Windows/Unix 分隔符）。 */
-const findNodeByNormalizedPath = (nodes: FileNode[], targetPath: string): FileNode | null => {
-  const target = normalizePathForCompare(targetPath);
-  for (const node of nodes) {
-    if (normalizePathForCompare(node.path) === target) return node;
-    if (node.children) {
-      const found = findNodeByNormalizedPath(node.children, targetPath);
-      if (found) return found;
-    }
-  }
-  return null;
-};
-
-/** 只比较文件树结构字段；内容/展开状态变化不影响相等性。 */
-const areNodeListsEqual = (left: FileNode[], right: FileNode[]): boolean => {
-  if (left.length !== right.length) return false;
-  for (let index = 0; index < left.length; index++) {
-    const a = left[index];
-    const b = right[index];
-    if (a.path !== b.path || a.name !== b.name || a.isDirectory !== b.isDirectory) return false;
-  }
-  return true;
-};
 
 export const FileTree: React.FC<FileTreeProps> = ({ onFileSelect, activeFile, isVisible = true }) => {
   const { workspaceRoot, setWorkspaceRoot } = useAgentContext();
   const [nodes, setNodes] = useState<FileNode[]>([]);
+  const [visibleRows, setVisibleRows] = useState<FileTreeRow[]>([]);
   const [isLoading, setIsLoading] = useState(false);
   const [isSwitchingWorkspace, setIsSwitchingWorkspace] = useState(false);
   const [isInitModalOpen, setIsInitModalOpen] = useState(false);
@@ -116,14 +74,61 @@ export const FileTree: React.FC<FileTreeProps> = ({ onFileSelect, activeFile, is
   const directoryVersionsRef = useRef<Map<string, string>>(new Map());
   /** 同目录刷新节流，避免轮询与 Agent 事件同时触发重复 IPC */
   const refreshStartedAtRef = useRef<Map<string, number>>(new Map());
+  /** 工作区/组件代次：旧 Worker 结果不得覆盖新工作区状态。 */
+  const treeEpochRef = useRef(0);
+  useEffect(() => () => { treeEpochRef.current++; }, []);
+  const workspaceRootRef = useRef(workspaceRoot);
+  if (workspaceRootRef.current !== workspaceRoot) {
+    workspaceRootRef.current = workspaceRoot;
+    treeEpochRef.current++;
+  }
+  /** 计算按提交顺序串行，且执行时读取最新树快照，避免并发合并互相覆盖。 */
+  const treeComputeQueueRef = useRef<Promise<unknown>>(Promise.resolve());
   useEffect(() => {
     nodesRef.current = nodes;
   }, [nodes]);
+
+  const runTreeCompute = React.useCallback(async (
+    makeOperation: (currentNodes: FileNode[]) => FileTreeComputeOperation,
+  ): Promise<FileTreeComputeResult | null> => {
+    const epoch = treeEpochRef.current;
+    const root = workspaceRoot;
+    const queued = treeComputeQueueRef.current.catch(() => undefined).then(async () => {
+      if (!root || epoch !== treeEpochRef.current) return null;
+      const response = await electronBridge.computeFileTree({
+        workspaceRoot: root,
+        operation: makeOperation(nodesRef.current),
+      });
+      if (epoch !== treeEpochRef.current) return null;
+      if (!response.success) throw new Error(response.error || 'File tree worker compute failed');
+      return response.result ?? null;
+    });
+    treeComputeQueueRef.current = queued.catch(() => undefined);
+    return queued;
+  }, [workspaceRoot]);
+
+  const applyTreeMutation = (result: FileTreeComputeResult | null) => {
+    if (!result || typeof result !== 'object' || !('nodes' in result)) return;
+    const mutation = result as FileTreeMutationResult;
+    if (!mutation.changed) return;
+    nodesRef.current = mutation.nodes;
+    setNodes(mutation.nodes);
+  };
 
   // ── 新建文件/文件夹状态 ──
   const [newItem, setNewItem] = useState<{ type: 'file' | 'folder'; parentPath: string } | null>(null);
   const [newItemName, setNewItemName] = useState('');
   const [isCreating, setIsCreating] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    void runTreeCompute(currentNodes => ({ type: 'flatten', nodes: currentNodes, newItem }))
+      .then(result => {
+        if (!cancelled && Array.isArray(result)) setVisibleRows(result as FileTreeRow[]);
+      })
+      .catch(error => console.error('[FileTree] Worker flatten failed:', error));
+    return () => { cancelled = true; };
+  }, [nodes, newItem, workspaceRoot, runTreeCompute]);
   const [createError, setCreateError] = useState<string | null>(null);
   /** 空白区域右键菜单（仅含新建文件/文件夹） */
   const [emptyMenu, setEmptyMenu] = useState<{ x: number; y: number } | null>(null);
@@ -238,12 +243,14 @@ export const FileTree: React.FC<FileTreeProps> = ({ onFileSelect, activeFile, is
     setNewItem({ type, parentPath });
     setNewItemName('');
     setCreateError(null);
-    // 目标为子目录时确保其展开，让内联输入行可见
+    // 目标为子目录时确保其展开，让内联输入行可见；查找在 Worker 中执行。
     if (parentPath !== '.') {
-      const parentNode = findNodeByPath(nodes, parentPath);
-      if (parentNode && parentNode.isDirectory && !parentNode.isOpen) {
-        toggleFolder(parentNode);
-      }
+      void runTreeCompute(currentNodes => ({ type: 'find', nodes: currentNodes, path: parentPath }))
+        .then(result => {
+          const parentNode = result as FileNode | null;
+          if (parentNode?.isDirectory && !parentNode.isOpen) void toggleFolder(parentNode);
+        })
+        .catch(error => console.error('[FileTree] Worker find failed:', error));
     }
   };
 
@@ -468,27 +475,20 @@ export const FileTree: React.FC<FileTreeProps> = ({ onFileSelect, activeFile, is
     if (workspaceChanged) {
       directoryVersionsRef.current.clear();
       refreshStartedAtRef.current.clear();
+      nodesRef.current = [];
       setNodes([]);
+      setVisibleRows([]);
     }
 
-    const collectOpenPaths = (): string[] => {
-      const openPaths: string[] = [];
-      const walk = (list: FileNode[]) => {
-        for (const node of list) {
-          if (openPaths.length >= MAX_AUTO_REFRESH_PATHS) return;
-          if (node.jarBase) continue;
-          if (node.isDirectory && node.isOpen && !shouldSkipAutoRefreshPath(node.path)) {
-            openPaths.push(node.path);
-          }
-          if (node.children) walk(node.children);
-        }
-      };
-      walk(nodesRef.current);
-      return openPaths;
+    const collectOpenPaths = async (): Promise<string[]> => {
+      const result = await runTreeCompute(currentNodes => ({
+        type: 'collect-open', nodes: currentNodes, maxPaths: MAX_AUTO_REFRESH_PATHS,
+      }));
+      return Array.isArray(result) ? result as string[] : [];
     };
 
-    const refreshOpenPaths = (silent = true, force = false) => {
-      for (const p of collectOpenPaths()) {
+    const refreshOpenPaths = async (silent = true, force = false) => {
+      for (const p of await collectOpenPaths()) {
         void refreshPath(p, silent, force);
       }
     };
@@ -544,12 +544,18 @@ export const FileTree: React.FC<FileTreeProps> = ({ onFileSelect, activeFile, is
       const absoluteParent = parentPath === '.'
         ? workspaceRoot
         : `${workspaceRoot.replace(/[\\/]+$/, '')}/${parentPath}`;
-      if (parentPath === '.' || findNodeByNormalizedPath(nodesRef.current, absoluteParent)) {
-        void refreshPath(parentPath, true);
-      }
-      if (detail.isDirectory && findNodeByNormalizedPath(nodesRef.current, relativePath)) {
-        void refreshPath(relativePath, true);
-      }
+      void (async () => {
+        const parentExists = parentPath === '.' || Boolean(await runTreeCompute(currentNodes => ({
+          type: 'find', nodes: currentNodes, path: absoluteParent, normalized: true,
+        })));
+        if (parentExists) void refreshPath(parentPath, true);
+        if (detail.isDirectory) {
+          const directoryExists = await runTreeCompute(currentNodes => ({
+            type: 'find', nodes: currentNodes, path: relativePath, normalized: true,
+          }));
+          if (directoryExists) void refreshPath(relativePath, true);
+        }
+      })().catch(error => console.error('[FileTree] Worker file-change locate failed:', error));
     };
 
     window.addEventListener(GATEWAY_EVENT, handleWsMessage);
@@ -574,76 +580,51 @@ export const FileTree: React.FC<FileTreeProps> = ({ onFileSelect, activeFile, is
         return;
       }
 
-      const pathsToRefresh = ['.', ...collectOpenPaths()].slice(0, MAX_AUTO_REFRESH_PATHS);
       pollInFlightRef.current = true;
       pollAbortRef.current?.abort();
       const controller = new AbortController();
       pollAbortRef.current = controller;
 
-      Promise.all(pathsToRefresh.map(async (p) => {
-        try {
-          const knownVersion = directoryVersionsRef.current.get(p);
-          const result = await electronBridge.listFiles({
-            dirPath: p,
-            depth: 1,
-            root: workspaceRoot,
-            knownVersion,
-          });
-          if (result.success === false) return null;
-          if (result.unchanged) return { path: p, unchanged: true as const };
-          if (!Array.isArray(result.files)) return { path: p, unchanged: true as const };
-          if (typeof result.version === 'string') {
-            directoryVersionsRef.current.set(p, result.version);
-          }
-          const children = result.files.map((f: any) => ({
-            name: f.name,
-            path: f.path,
-            isDirectory: f.isDirectory || f.type === 'directory',
-          }));
-          return { path: p, unchanged: false as const, children };
-        } catch {
-          return null;
-        }
-      })).then(results => {
+      void (async () => {
+        const openPaths = await collectOpenPaths();
         if (controller.signal.aborted) return;
-        const changedResults = results.filter(
+        const pathsToRefresh = ['.', ...openPaths].slice(0, MAX_AUTO_REFRESH_PATHS);
+        const results = await Promise.all(pathsToRefresh.map(async (p) => {
+          try {
+            const knownVersion = directoryVersionsRef.current.get(p);
+            const result = await electronBridge.listFiles({
+              dirPath: p,
+              depth: 1,
+              root: workspaceRoot,
+              knownVersion,
+            });
+            if (result.success === false) return null;
+            if (result.unchanged) return { path: p, unchanged: true as const };
+            if (!Array.isArray(result.files)) return { path: p, unchanged: true as const };
+            if (typeof result.version === 'string') directoryVersionsRef.current.set(p, result.version);
+            const children = result.files.map((f: any) => ({
+              name: f.name,
+              path: f.path,
+              isDirectory: f.isDirectory || f.type === 'directory',
+            }));
+            return { path: p, unchanged: false as const, children };
+          } catch {
+            return null;
+          }
+        }));
+        if (controller.signal.aborted) return;
+        const updates = results.filter(
           (res): res is { path: string; unchanged: false; children: FileNode[] } =>
             !!res && res.unchanged === false,
         );
-        if (changedResults.length === 0) return;
-
-        setNodes(oldTree => {
-          let nextTree = oldTree;
-          // 【性能优化】预构建 path → node 索引，O(N) 一次构建，后续 O(1) 定位
-          const nodeIndex = new Map<string, FileNode>();
-          const buildIndex = (nodes: FileNode[]) => {
-            for (const n of nodes) {
-              nodeIndex.set(n.path, n);
-              if (n.children) buildIndex(n.children);
-            }
-          };
-          buildIndex(oldTree);
-
-          for (const res of changedResults) {
-            if (res.path === '.') {
-              const merged = mergeNodes(nextTree, res.children);
-              if (merged !== nextTree) nextTree = merged;
-              continue;
-            }
-            const target = nodeIndex.get(res.path);
-            if (!target) continue;
-            const merged = mergeNodes(target.children || [], res.children);
-            if (merged === target.children) continue;
-            target.children = merged;
-            // 触发 React 重渲染：只浅拷贝根链，保持其他节点引用稳定
-            nextTree = nextTree === oldTree ? [...oldTree] : nextTree;
-          }
-          return nextTree;
-        });
+        if (updates.length === 0) return;
+        applyTreeMutation(await runTreeCompute(currentNodes => ({
+          type: 'refresh-many', nodes: currentNodes, updates,
+        })));
+      })().catch(error => {
+        if (!controller.signal.aborted) console.error('[FileTree] Worker poll merge failed:', error);
       }).finally(() => {
-        if (pollAbortRef.current === controller) {
-          pollAbortRef.current = null;
-        }
+        if (pollAbortRef.current === controller) pollAbortRef.current = null;
         pollInFlightRef.current = false;
       });
     }, FILE_TREE_POLL_INTERVAL_MS);
@@ -737,21 +718,13 @@ export const FileTree: React.FC<FileTreeProps> = ({ onFileSelect, activeFile, is
         isDirectory: f.isDirectory || f.type === 'directory',
       }));
 
-      setNodes(prev => {
-        if (parentPath === '.') {
-          return mergeNodes(prev, filesData);
-        }
-        const target = findNodeInMutableTree(prev, parentPath);
-        if (!target) return prev;
-        const nextChildren = sortFileNodes(filesData);
-        if (areNodeListsEqual(target.children || [], nextChildren)) return prev;
-        target.children = nextChildren;
-        // 只浅拷贝根数组触发渲染；未变化节点保持引用稳定，配合 memo 避免全树重绘。
-        return [...prev];
-      });
+      applyTreeMutation(await runTreeCompute(currentNodes => ({
+        type: 'refresh', nodes: currentNodes, parentPath, children: filesData,
+      })));
     } catch (error: any) {
       console.error(`Failed to refresh path ${parentPath}:`, error);
-      if (parentPath === '.') {
+      // 旧工作区的请求失败不得关闭已经切换成功的新工作区。
+      if (parentPath === '.' && workspaceRootRef.current === workspaceRoot) {
           // 如果根目录加载失败，强制回退至锁定状态
           setWorkspaceRoot(null);
           setNodes([]);
@@ -759,7 +732,7 @@ export const FileTree: React.FC<FileTreeProps> = ({ onFileSelect, activeFile, is
           console.error(`Root directory load failed: ${errorMsg}`);
       }
     } finally {
-      if (!silent) setIsLoading(false);
+      if (!silent && workspaceRootRef.current === workspaceRoot) setIsLoading(false);
     }
   };
 
@@ -779,50 +752,6 @@ export const FileTree: React.FC<FileTreeProps> = ({ onFileSelect, activeFile, is
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [contextMenu, emptyMenu]);
 
-  const findNodeInMutableTree = (nodes: FileNode[], path: string): FileNode | null => {
-    for (const node of nodes) {
-      if (node.path === path) return node;
-      if (node.children) {
-        const found = findNodeInMutableTree(node.children, path);
-        if (found) return found;
-      }
-    }
-    return null;
-  };
-
-  const mergeNodes = (oldNodes: FileNode[], newNodes: FileNode[]): FileNode[] => {
-    // 【性能优化】预构建 path → oldNode 的映射，O(N+M) 替代原 O(N×M) 的 find() 扫描
-    const oldNodeByPath = new Map<string, FileNode>();
-    for (const o of oldNodes) {
-      oldNodeByPath.set(o.path, o);
-    }
-
-    let changed = oldNodes.length !== newNodes.length;
-    const merged = newNodes.map((newNode, index) => {
-      const oldNode = oldNodeByPath.get(newNode.path);
-      if (!oldNode) {
-        changed = true;
-        return newNode;
-      }
-      if (oldNode.name !== newNode.name || oldNode.isDirectory !== newNode.isDirectory) {
-        changed = true;
-      }
-      if (oldNodes[index]?.path !== newNode.path) {
-        changed = true;
-      }
-      const sameStructure = oldNode.name === newNode.name && oldNode.isDirectory === newNode.isDirectory;
-      // 结构未变化时复用旧节点引用（保留 isOpen/children，并避免整棵子树重渲染）。
-      const next = sameStructure ? oldNode : { ...oldNode, ...newNode };
-      if (next.isOpen && oldNode.children) {
-        next.children = oldNode.children;
-      }
-      return next;
-    });
-
-    // 完全未变化时返回原数组引用，React 会跳过状态更新。
-    if (!changed) return oldNodes;
-    return sortFileNodes(merged);
-  };
 
   const toggleFolder = async (node: FileNode) => {
     // ── JAR/WAR/EAR 归档文件：视为虚拟目录展开 ──
@@ -835,27 +764,14 @@ export const FileTree: React.FC<FileTreeProps> = ({ onFileSelect, activeFile, is
 
     const isNowOpen = !node.isOpen;
 
-    setNodes(currentNodes => {
-      const updateNode = (nodes: FileNode[]): FileNode[] => {
-        let changed = false;
-        const next = nodes.map(n => {
-          if (n.path === node.path) {
-            changed = true;
-            return { ...n, isOpen: isNowOpen };
-          }
-          if (n.children) {
-            const nextChildren = updateNode(n.children);
-            if (nextChildren !== n.children) {
-              changed = true;
-              return { ...n, children: nextChildren };
-            }
-          }
-          return n;
-        });
-        return changed ? next : nodes;
-      };
-      return updateNode(currentNodes);
-    });
+    try {
+      applyTreeMutation(await runTreeCompute(currentNodes => ({
+        type: 'toggle', nodes: currentNodes, nodePath: node.path, isOpen: isNowOpen,
+      })));
+    } catch (error) {
+      console.error('[FileTree] Worker toggle failed:', error);
+      return;
+    }
 
     // 修复「Agent 创建文件/目录后目录树不更新」问题：
     // 普通目录每次展开都强制重新拉取子项（此前仅在没有缓存子项时才拉取，
@@ -895,65 +811,22 @@ export const FileTree: React.FC<FileTreeProps> = ({ onFileSelect, activeFile, is
           }));
         }
         
-        const sortedChildData = sortFileNodes(childData);
-        setNodes(currentNodes => {
-          const updateChildren = (nodes: FileNode[]): FileNode[] => {
-            let changed = false;
-            const next = nodes.map(n => {
-              if (n.path === node.path) {
-                changed = true;
-                return { ...n, children: sortedChildData };
-              }
-              if (n.children) {
-                const nextChildren = updateChildren(n.children);
-                if (nextChildren !== n.children) {
-                  changed = true;
-                  return { ...n, children: nextChildren };
-                }
-              }
-              return n;
-            });
-            return changed ? next : nodes;
-          };
-          return updateChildren(currentNodes);
-        });
+        applyTreeMutation(await runTreeCompute(currentNodes => ({
+          type: 'set-children', nodes: currentNodes, nodePath: node.path, children: childData,
+        })));
       } catch (e) {
         console.error(e);
-        setNodes(currentNodes => {
-          const revert = (nodes: FileNode[]): FileNode[] => {
-            let changed = false;
-            const next = nodes.map(n => {
-              if (n.path === node.path) {
-                changed = true;
-                return { ...n, isOpen: false };
-              }
-              if (n.children) {
-                const nextChildren = revert(n.children);
-                if (nextChildren !== n.children) {
-                  changed = true;
-                  return { ...n, children: nextChildren };
-                }
-              }
-              return n;
-            });
-            return changed ? next : nodes;
-          };
-          return revert(currentNodes);
-        });
+        try {
+          applyTreeMutation(await runTreeCompute(currentNodes => ({
+            type: 'toggle', nodes: currentNodes, nodePath: node.path, isOpen: false,
+          })));
+        } catch (revertError) {
+          console.error('[FileTree] Worker revert failed:', revertError);
+        }
       }
     }
   };
 
-  const findNodeByPath = (nodes: FileNode[], path: string): FileNode | null => {
-    for (const node of nodes) {
-      if (node.path === path) return node;
-      if (node.children) {
-        const found = findNodeByPath(node.children, path);
-        if (found) return found;
-      }
-    }
-    return null;
-  };
 
   const renderNodeRow = (node: FileNode, depth: number = 0) => {
     const isActive = activeFile === node.path;
@@ -1007,31 +880,7 @@ export const FileTree: React.FC<FileTreeProps> = ({ onFileSelect, activeFile, is
     );
   };
 
-  // 将树扁平化为可见行，交给 Virtuoso 虚拟滚动：
-  // 大仓库展开上万个节点时只渲染视口附近的行，避免整棵树 DOM/重排卡死 UI。
-  type FileTreeRow =
-    | { kind: 'node'; node: FileNode; depth: number }
-    | { kind: 'new-item'; depth: number };
-
-  const visibleRows = React.useMemo<FileTreeRow[]>(() => {
-    const rows: FileTreeRow[] = [];
-    const walk = (list: FileNode[], depth: number) => {
-      for (const node of list) {
-        rows.push({ kind: 'node', node, depth });
-        if ((node.isDirectory || isArchiveFile(node.name)) && node.isOpen) {
-          if (node.children) walk(node.children, depth + 1);
-          if (newItem && newItem.parentPath === node.path && !node.jarBase) {
-            rows.push({ kind: 'new-item', depth: depth + 1 });
-          }
-        }
-      }
-    };
-    walk(nodes, 0);
-    if (newItem && newItem.parentPath === '.') {
-      rows.push({ kind: 'new-item', depth: 0 });
-    }
-    return rows;
-  }, [nodes, newItem]);
+  // 可见行由 fileTreeWorker 计算；Virtuoso 只负责按结果渲染视口附近的行。
 
   return (
     <div className="flex flex-col h-full bg-[#000000]" data-testid="file-tree-container">

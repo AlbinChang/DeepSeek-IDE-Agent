@@ -95,3 +95,32 @@ body {
 .xterm-viewport::-webkit-scrollbar-thumb:hover {
   background: rgba(255, 255, 255, 0.3) !important;
 }
+
+/*
+ * Agent 输入区容器查询：
+ * 折叠判定必须跟随中间拖拽条调整后的 Agent 对话区实际宽度，
+ * 不能使用 window media query（窗口宽但 Agent 面板窄时会误判为宽屏）。
+ */
+.agent-composer {
+  container-name: agent-composer;
+  container-type: inline-size;
+}
+
+.agent-thinking-inline {
+  display: inline-flex;
+}
+
+.agent-thinking-collapse {
+  position: relative;
+  display: none;
+}
+
+@container agent-composer (max-width: 39.5rem) {
+  .agent-thinking-inline {
+    display: none;
+  }
+
+  .agent-thinking-collapse {
+    display: flex;
+  }
+}

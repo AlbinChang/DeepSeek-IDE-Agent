@@ -5,7 +5,7 @@ import { EsbTcpService } from './EsbTcpService.js';
  *
  * 设计原则：
  * - 模型只接触「目标 id / 会话名」，host/port、协议参数与超时由 `.esb-tcp/tcp-targets.json` 统一管理；
- * - 所有收发由独立 Worker 进程执行：一个 Worker 进程内可同时管理多个会话，短连接按请求建连、收包即关；
+ * - 每个 Agent 会话使用独立 Worker，Worker 内可管理该 Agent 的多个业务 TCP 会话。
  * - 组包/解包规则与 tcp-client 一致：msglength / strhead / ishead / encoding / maxBodyBytes。
  */
 export class EsbTcpTools {
@@ -16,7 +16,7 @@ export class EsbTcpTools {
     }
 
     async listTargets(params: any, context?: any) {
-        return await this.service().listTargets();
+        return await this.service().listTargets(context);
     }
 
     async openSession(params: any, context?: any) {
@@ -24,11 +24,11 @@ export class EsbTcpTools {
     }
 
     async listSessions(params: any, context?: any) {
-        return await this.service().listSessions();
+        return await this.service().listSessions(context);
     }
 
     async closeSession(params: any, context?: any) {
-        return await this.service().closeSession(params || {});
+        return await this.service().closeSession(params || {}, context);
     }
 
     async send(params: any, context?: any) {
@@ -40,7 +40,7 @@ export class EsbTcpTools {
     }
 
     async listHistory(params: any, context?: any) {
-        return await this.service().listHistory(params || {});
+        return await this.service().listHistory(params || {}, context);
     }
 
     static getDefinitions() {
@@ -98,7 +98,7 @@ export class EsbTcpTools {
             },
             {
                 name: 'esb_tcp_close_session',
-                description: '关闭 TCP 会话；all=true 关闭当前工作区全部会话。',
+                description: '关闭 TCP 会话；all=true 关闭当前 Agent 会话在当前工作区的全部业务 TCP 会话。',
                 parameters: {
                     type: 'object',
                     properties: {

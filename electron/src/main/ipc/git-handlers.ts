@@ -23,6 +23,11 @@ async function getCommitMessageService(): Promise<any> {
     return module.GitCommitMessageService;
 }
 
+async function getGitDiffWorker() {
+    const module = await import('../git/git-diff-runtime.js');
+    return module.getGitDiffWorkerClient();
+}
+
 function success(data: unknown) {
     return { success: true, data };
 }
@@ -59,13 +64,22 @@ export function registerGitIpc(ipcMain: IpcMain) {
 
     ipcMain.handle('git:diff', async (_event, params: any = {}) => {
         try {
-            const input = {
-                ...params,
-                root: resolveRepoPath(params.root),
+            const root = resolveRepoPath(params.root);
+            const result = await (await getGitDiffWorker()).load(root, {
+                type: 'load',
                 path: params.path || params.file,
                 scope: params.scope || (params.commitHash ? 'commit' : 'worktree'),
-            };
-            return success(await (await getGitService()).getDiff(input));
+                ...(params.commitHash ? { commitHash: params.commitHash } : {}),
+                ...(params.revision ? { revision: params.revision } : {}),
+            }, params.sessionId);
+            return success(result);
+        } catch (error) { return failure(error); }
+    });
+
+    ipcMain.handle('git:diffCompute', async (_event, params: any = {}) => {
+        try {
+            const root = resolveRepoPath(params.workspaceRoot || params.root);
+            return success(await (await getGitDiffWorker()).request(root, params.operation, params.sessionId));
         } catch (error) { return failure(error); }
     });
 

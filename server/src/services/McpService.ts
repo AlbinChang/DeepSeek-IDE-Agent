@@ -47,6 +47,16 @@ const DEFAULT_TOOL_TIMEOUT = 30_000;
 /** 连接失败熔断阈值（连续失败 N 次后不再重试） */
 const CIRCUIT_BREAKER_THRESHOLD = 3;
 
+export interface McpSessionScope {
+    sessionId?: string;
+    sessionDir?: string;
+}
+
+interface ResolvedMcpSessionScope {
+    sessionId: string;
+    sessionDir: string;
+}
+
 export class McpService {
     private static instance: McpService;
 
@@ -66,9 +76,36 @@ export class McpService {
         return McpService.instance;
     }
 
-    /** 构建 session 级别的隔离 key */
-    private static sessionKey(userId: string, workspaceRoot: string): string {
-        return `${userId}\u0000${workspaceRoot}`;
+    private static resolveScope(
+        options: McpSessionScope | string = {},
+        sessionDir?: string,
+    ): ResolvedMcpSessionScope {
+        const clean = (value: string | undefined): string => String(value || '').trim();
+        const explicitId = clean(typeof options === 'string' ? options : options.sessionId);
+        const explicitDir = clean(sessionDir) || clean(typeof options === 'string' ? undefined : options.sessionDir);
+        if (explicitId || explicitDir) {
+            if (!explicitId || !explicitDir) {
+                throw new Error('MCP explicit sessionId/sessionDir must be provided together');
+            }
+            return { sessionId: explicitId, sessionDir: explicitDir };
+        }
+        const scope = {
+            sessionId: clean(process.env.AGENT_SESSION_ID),
+            sessionDir: clean(process.env.AGENT_SESSION_DIR),
+        };
+        if (!scope.sessionId || !scope.sessionDir) {
+            throw new Error('MCP requires non-empty Agent sessionId and sessionDir');
+        }
+        return scope;
+    }
+
+    /** 每个 Agent session + server 都持有独立 stdio transport；配置缓存仍可 workspace 共享。 */
+    private static sessionKey(
+        scope: ResolvedMcpSessionScope,
+        userId: string,
+        workspaceRoot: string,
+    ): string {
+        return `${scope.sessionId}\u0000${scope.sessionDir}\u0000${userId}\u0000${workspaceRoot}`;
     }
 
     // ============================================================
@@ -164,20 +201,26 @@ export class McpService {
      * 为指定用户+workspace 连接所有 MCP 服务器
      * 应在 workspace 初始化 / 切换时调用
      */
-    async connectAll(userId: string, workspaceRoot: string): Promise<void> {
+    async connectAll(
+        userId: string,
+        workspaceRoot: string,
+        options: McpSessionScope | string = {},
+        sessionDir?: string,
+    ): Promise<void> {
+        const scope = McpService.resolveScope(options, sessionDir);
         const { configs } = await this.loadWorkspaceMcpConfigs(workspaceRoot);
 
-        // 先断开该用户的旧连接
-        await this.disconnectAll(userId, workspaceRoot);
+        // 只断开当前 session，不影响同 user/workspace 的其他 session。
+        await this.disconnectAll(userId, workspaceRoot, scope);
 
         if (configs.length === 0) return;
 
         const states: McpClientState[] = [];
         for (const config of configs) {
-            const state = await this.connectOne(config);
+            const state = await this.connectOne(config, scope);
             states.push(state);
         }
-        this.sessionClients.set(McpService.sessionKey(userId, workspaceRoot), states);
+        this.sessionClients.set(McpService.sessionKey(scope, userId, workspaceRoot), states);
 
         const connectedCount = states.filter((s) => s.connected).length;
         console.log(`${getTS()} [McpService] Connected ${connectedCount}/${states.length} MCP servers for user ${userId} @ ${workspaceRoot}`);
@@ -186,7 +229,10 @@ export class McpService {
     /**
      * 连接单个 MCP 服务器
      */
-    private async connectOne(config: McpServerConfig): Promise<McpClientState> {
+    private async connectOne(
+        config: McpServerConfig,
+        scope: ResolvedMcpSessionScope,
+    ): Promise<McpClientState> {
         const startedAt = Date.now();
         console.log(`${getTS()} [McpService] Connecting MCP server "${config.name}" (${config.command} ${config.args?.join(' ')})...`);
 
@@ -204,11 +250,15 @@ export class McpService {
             const transport = new StdioClientTransport({
                 command: config.command,
                 args: config.args,
-                env: config.env as Record<string, string> | undefined,
+                env: {
+                    ...(config.env || {}),
+                    AGENT_SESSION_ID: scope.sessionId,
+                    AGENT_SESSION_DIR: scope.sessionDir,
+                },
             });
 
             const client = new Client(
-                { name: `deepseek-ide-agent__${config.name}`, version: '1.0.0' },
+                { name: `deepseek-ide-agent__${config.name}__${scope.sessionId}`, version: '1.0.0' },
                 { capabilities: {} },
             );
 
@@ -254,8 +304,14 @@ export class McpService {
     /**
      * 断开指定用户+workspace 的所有 MCP 连接
      */
-    async disconnectAll(userId: string, workspaceRoot: string): Promise<void> {
-        const key = McpService.sessionKey(userId, workspaceRoot);
+    async disconnectAll(
+        userId: string,
+        workspaceRoot: string,
+        options: McpSessionScope | string = {},
+        sessionDir?: string,
+    ): Promise<void> {
+        const scope = McpService.resolveScope(options, sessionDir);
+        const key = McpService.sessionKey(scope, userId, workspaceRoot);
         const states = this.sessionClients.get(key);
         if (!states || states.length === 0) return;
 
@@ -270,15 +326,24 @@ export class McpService {
     /**
      * 获取指定用户+workspace 的 MCP 客户端状态
      */
-    private getClientStates(userId: string, workspaceRoot: string): McpClientState[] {
-        return this.sessionClients.get(McpService.sessionKey(userId, workspaceRoot)) || [];
+    private getClientStates(
+        userId: string,
+        workspaceRoot: string,
+        options: McpSessionScope | string = {},
+        sessionDir?: string,
+    ): McpClientState[] {
+        const scope = McpService.resolveScope(options, sessionDir);
+        return this.sessionClients.get(McpService.sessionKey(scope, userId, workspaceRoot)) || [];
     }
 
-    /**
-     * 根据服务器名查找客户端状态
-     */
-    private findClientState(userId: string, workspaceRoot: string, serverName: string): McpClientState | undefined {
-        return this.getClientStates(userId, workspaceRoot).find((s) => s.config.name === serverName);
+    /** 根据服务器名查找当前 session 的客户端状态。 */
+    private findClientState(
+        userId: string,
+        workspaceRoot: string,
+        serverName: string,
+        scope: ResolvedMcpSessionScope,
+    ): McpClientState | undefined {
+        return this.getClientStates(userId, workspaceRoot, scope).find((s) => s.config.name === serverName);
     }
 
     // ============================================================
@@ -288,8 +353,14 @@ export class McpService {
     /**
      * 生成所有 MCP 桥接工具的 ToolDefinition（供 ToolManager.registerTool 使用）
      */
-    getBridgeToolDefinitions(userId: string, workspaceRoot: string): ToolDefinition[] {
-        const states = this.getClientStates(userId, workspaceRoot);
+    getBridgeToolDefinitions(
+        userId: string,
+        workspaceRoot: string,
+        options: McpSessionScope | string = {},
+        sessionDir?: string,
+    ): ToolDefinition[] {
+        const scope = McpService.resolveScope(options, sessionDir);
+        const states = this.getClientStates(userId, workspaceRoot, scope);
         const definitions: ToolDefinition[] = [];
 
         for (const state of states) {
@@ -310,7 +381,10 @@ export class McpService {
                     execute: async (params: any, context?: any) => {
                         const resolvedUserId = context?.userId || userId;
                         const wsRoot = context?.workspaceRoot || workspaceRoot;
-                        return await this.executeMcpTool(agentName, params, resolvedUserId, wsRoot);
+                        const executionScope = context?.sessionId || context?.sessionDir
+                            ? { sessionId: context?.sessionId, sessionDir: context?.sessionDir }
+                            : scope;
+                        return await this.executeMcpTool(agentName, params, resolvedUserId, wsRoot, executionScope);
                     },
                 });
             }
@@ -323,8 +397,13 @@ export class McpService {
     /**
      * 生成 MCP 工具的 OpenAI function-calling 元数据
      */
-    getMcpToolsMetadata(userId: string, workspaceRoot: string): Array<{ type: 'function'; function: { name: string; description: string; parameters: any } }> {
-        const states = this.getClientStates(userId, workspaceRoot);
+    getMcpToolsMetadata(
+        userId: string,
+        workspaceRoot: string,
+        options: McpSessionScope | string = {},
+        sessionDir?: string,
+    ): Array<{ type: 'function'; function: { name: string; description: string; parameters: any } }> {
+        const states = this.getClientStates(userId, workspaceRoot, options, sessionDir);
         const metadata: Array<{ type: 'function'; function: { name: string; description: string; parameters: any } }> = [];
 
         for (const state of states) {
@@ -371,6 +450,8 @@ export class McpService {
         params: Record<string, unknown>,
         userId: string,
         workspaceRoot: string,
+        options: McpSessionScope | string = {},
+        sessionDir?: string,
     ): Promise<any> {
         const parsed = parseMcpAgentToolName(agentToolName);
         if (!parsed) {
@@ -378,7 +459,8 @@ export class McpService {
         }
 
         const { serverName, nativeToolName } = parsed;
-        const state = this.findClientState(userId, workspaceRoot, serverName);
+        const scope = McpService.resolveScope(options, sessionDir);
+        const state = this.findClientState(userId, workspaceRoot, serverName, scope);
 
         if (!state) {
             return { status: 'error', message: `MCP 服务器 "${serverName}" 未找到或未连接` };
@@ -388,15 +470,15 @@ export class McpService {
             // 尝试重连
             if (state.errorCount < CIRCUIT_BREAKER_THRESHOLD) {
                 console.log(`${getTS()} [McpService] Attempting reconnect for "${serverName}"...`);
-                const newState = await this.connectOne(state.config);
+                const newState = await this.connectOne(state.config, scope);
                 // 替换旧状态
-                const key = McpService.sessionKey(userId, workspaceRoot);
+                const key = McpService.sessionKey(scope, userId, workspaceRoot);
                 const states = this.sessionClients.get(key) || [];
                 const idx = states.findIndex((s) => s.config.name === serverName);
                 if (idx >= 0) states[idx] = newState;
 
                 if (newState.connected) {
-                    return await this.executeMcpTool(agentToolName, params, userId, workspaceRoot);
+                    return await this.executeMcpTool(agentToolName, params, userId, workspaceRoot, scope);
                 }
             }
             return { status: 'error', message: `MCP 服务器 "${serverName}" 未连接（${state.lastError || '未知原因'}）` };
@@ -480,8 +562,13 @@ export class McpService {
      * 生成 MCP 工具的系统提示词片段
      * 注入到 buildSystemPrompt 的 DYNAMIC SUFFIX 区域
      */
-    buildMcpSystemPrompt(userId: string, workspaceRoot: string): string {
-        const states = this.getClientStates(userId, workspaceRoot);
+    buildMcpSystemPrompt(
+        userId: string,
+        workspaceRoot: string,
+        options: McpSessionScope | string = {},
+        sessionDir?: string,
+    ): string {
+        const states = this.getClientStates(userId, workspaceRoot, options, sessionDir);
         const connected = states.filter((s) => s.connected);
         const disconnected = states.filter((s) => !s.connected);
 
@@ -520,8 +607,13 @@ export class McpService {
     /**
      * 获取 MCP 工具组摘要（用于其他上下文）
      */
-    getToolGroupSummaries(userId: string, workspaceRoot: string): McpToolGroupSummary[] {
-        const states = this.getClientStates(userId, workspaceRoot);
+    getToolGroupSummaries(
+        userId: string,
+        workspaceRoot: string,
+        options: McpSessionScope | string = {},
+        sessionDir?: string,
+    ): McpToolGroupSummary[] {
+        const states = this.getClientStates(userId, workspaceRoot, options, sessionDir);
         return states.map((state) => ({
             serverName: state.config.name,
             description: state.config.description,

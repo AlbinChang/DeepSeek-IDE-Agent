@@ -134,15 +134,40 @@ export class WorkflowRunStore {
     }
 
     public async readEvents(runId: string, limit = 500): Promise<WorkflowEvent[]> {
+        const keep = Math.max(1, Math.floor(limit));
+        const filePath = path.join(this.getRunDirectory(runId), 'events.jsonl');
         let raw: string;
         try {
-            raw = await fs.readFile(path.join(this.getRunDirectory(runId), 'events.jsonl'), 'utf8');
+            const handle = await fs.open(filePath, 'r');
+            try {
+                const { size } = await handle.stat();
+                if (size === 0) return [];
+                // 只从文件尾部按块倒读，避免为最后几百条事件加载整份 events.jsonl。
+                const chunkSize = 64 * 1024;
+                const chunks: Buffer[] = [];
+                let position = size;
+                let newlines = 0;
+                while (position > 0 && newlines <= keep) {
+                    const length = Math.min(chunkSize, position);
+                    position -= length;
+                    const buffer = Buffer.alloc(length);
+                    const { bytesRead } = await handle.read(buffer, 0, length, position);
+                    const chunk = buffer.subarray(0, bytesRead);
+                    chunks.unshift(chunk);
+                    for (const byte of chunk) {
+                        if (byte === 0x0a) newlines += 1;
+                    }
+                }
+                raw = Buffer.concat(chunks).toString('utf8');
+            } finally {
+                await handle.close();
+            }
         } catch (error: any) {
             if (error?.code === 'ENOENT') return [];
             throw error;
         }
         const lines = raw.split(/\r?\n/).filter(Boolean);
-        const selected = lines.slice(-Math.max(1, limit));
+        const selected = lines.slice(-keep);
         const events: WorkflowEvent[] = [];
         for (const line of selected) {
             try {

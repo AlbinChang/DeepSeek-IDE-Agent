@@ -41,7 +41,7 @@ export const CLIENT_DIST = isPackaged
 export const LOG_DIR = path.join(PROJECT_ROOT, 'logs');
 
 /** Preload 脚本路径（编译后在 electron/dist/preload.cjs）。Electron preload 在 type=module 包内需要 .cjs。 */
-const PRELOAD_PATH = path.join(ELECTRON_ROOT, 'dist', 'preload.cjs');
+export const PRELOAD_PATH = path.join(ELECTRON_ROOT, 'dist', 'preload.cjs');
 
 // ── 路径环境变量注入（必须在任何 server 模块被 import 之前执行） ──
 // server/src/utils/PathUtils.ts 在模块初始化时读取这些变量并冻结为常量。
@@ -64,9 +64,9 @@ process.env.SCENE3D_REQUIRE_BASE = path.join(ELECTRON_ROOT, 'package.json');
 let dotenv: any;
 try {
     dotenv = await import('dotenv');
-    const envCandidatePaths = isPackaged
-        ? [path.join(process.resourcesPath, '.env'), path.join(PROJECT_ROOT, '.env')]
-        : [path.join(PROJECT_ROOT, '.env')];
+    // 只从用户数据目录读取。安装包内不得携带 .env（含密钥），
+    // 生产环境由用户在 userData/.env 中配置。
+    const envCandidatePaths = [path.join(PROJECT_ROOT, '.env')];
 
     for (const envPath of envCandidatePaths) {
         if (fs.existsSync(envPath)) {
@@ -98,8 +98,10 @@ async function registerIpcHandlers() {
     const { registerContextIpc, registerCompletionIpc } = await import('./ipc/context-handlers.js');
     const { registerAppIpc } = await import('./ipc/app-handlers.js');
     const { registerDiagnosticsIpc } = await import('./ipc/diagnostics-handlers.js');
+    const { registerFileTreeIpc } = await import('./ipc/filetree-handlers.js');
     const { registerWorkflowIpc } = await import('./ipc/workflow-handlers.js');
     const { WorkflowRuntime } = await import('./workflow/workflow-runtime.js');
+    const { registerLikeC4Ipc } = await import('./likec4/likec4-runtime.js');
     const { configurePlaywrightWorkerRuntime } = await import('./browser/playwright-runtime.js');
     const { configureDesktopWorkerRuntime } = await import('./browser/desktop-runtime.js');
 
@@ -112,6 +114,8 @@ async function registerIpcHandlers() {
     registerCompletionIpc(ipcMain, mainWindow!);
     registerAppIpc(ipcMain, mainWindow!);
     registerDiagnosticsIpc(ipcMain);
+    registerFileTreeIpc(ipcMain);
+    registerLikeC4Ipc();
 
     // Workflow：先初始化运行时（事件总线/工作区钩子），再注册 IPC
     WorkflowRuntime.getInstance().initialize(() => mainWindow);
@@ -149,8 +153,37 @@ function createMainWindow(): BrowserWindow {
 
     console.log(`[Electron] Preload path: ${PRELOAD_PATH} (exists: ${fs.existsSync(PRELOAD_PATH)})`);
 
+    let rendererRecoveryAttempted = false;
+    win.webContents.on('render-process-gone', (_event, details) => {
+        console.error('[Electron] Renderer process gone:', details);
+        if (details.reason === 'clean-exit' || win.isDestroyed()) return;
+        if (!rendererRecoveryAttempted) {
+            rendererRecoveryAttempted = true;
+            setTimeout(() => {
+                if (!win.isDestroyed()) win.webContents.reload();
+            }, 300);
+            return;
+        }
+        dialog.showErrorBox('渲染进程异常退出', '界面进程连续异常退出，请重启应用。');
+    });
+
+    // 只允许未打包的 E2E 进程注入远程页面，防止生产包加载任意来源并继承 preload 特权 API。
+    const e2eUrl = app.isPackaged ? undefined : process.env.ELECTRON_E2E_URL;
+    const isInternalUrl = (url: string) =>
+        url.startsWith('file://') ||
+        (!app.isPackaged && (url.startsWith('http://localhost:') || Boolean(e2eUrl && url.startsWith(e2eUrl))));
+    // 外部链接交给系统浏览器；禁止新窗口继承本应用 preload 特权。
+    win.webContents.setWindowOpenHandler(({ url }) => {
+        if (/^https?:/i.test(url)) void shell.openExternal(url);
+        return { action: 'deny' };
+    });
+    win.webContents.on('will-navigate', (event, url) => {
+        if (isInternalUrl(url)) return;
+        event.preventDefault();
+        if (/^https?:/i.test(url)) void shell.openExternal(url);
+    });
+
     // 加载页面
-    const e2eUrl = process.env.ELECTRON_E2E_URL;
     if (e2eUrl) {
         console.log(`[Electron] E2E mode: loading ${e2eUrl}`);
         win.loadURL(e2eUrl);
@@ -219,6 +252,12 @@ app.whenReady().then(async () => {
             mainWindow = createMainWindow();
         }
     });
+}).catch((error) => {
+    // 初始化失败时窗口可能已经显示，但所有 IPC 都未注册。必须显式退出并提示，
+    // 否则应用会以“界面可点但完全无响应”的状态继续运行。
+    console.error('[Electron] Fatal initialization error:', error);
+    dialog.showErrorBox('应用初始化失败', error instanceof Error ? error.message : String(error));
+    app.exit(1);
 });
 
 let normalShutdownStarted = false;
@@ -229,12 +268,39 @@ app.on('before-quit', (event) => {
     if (normalShutdownStarted) return;
 
     normalShutdownStarted = true;
+    // 任一 worker 的 shutdown 不返回时，不能让进程永久驻留并占住单实例锁。
+    const forceExitTimer = setTimeout(() => {
+        console.error('[Electron] Graceful shutdown timed out; forcing exit.');
+        app.exit(1);
+    }, 15000);
+    forceExitTimer.unref?.();
     void (async () => {
+        try {
+            const { shutdownLikeC4Runtime } = await import('./likec4/likec4-runtime.js');
+            await shutdownLikeC4Runtime();
+        } catch (error) {
+            console.error('[Electron] Failed to shutdown LikeC4 runtime:', error);
+        }
+
         try {
             const { shutdownDiagnosticsWorker } = await import('./diagnostics/diagnostics-runtime.js');
             await shutdownDiagnosticsWorker();
         } catch (error) {
             console.error('[Electron] Failed to shutdown diagnostics worker:', error);
+        }
+
+        try {
+            const { shutdownFileTreeWorker } = await import('./filetree/filetree-runtime.js');
+            await shutdownFileTreeWorker();
+        } catch (error) {
+            console.error('[Electron] Failed to shutdown file tree worker:', error);
+        }
+
+        try {
+            const { shutdownGitDiffWorker } = await import('./git/git-diff-runtime.js');
+            await shutdownGitDiffWorker();
+        } catch (error) {
+            console.error('[Electron] Failed to shutdown Git diff worker:', error);
         }
 
         try {
@@ -271,6 +337,7 @@ app.on('before-quit', (event) => {
         } catch (error) {
             console.error('[Electron] Failed to shutdown Agent session workers:', error);
         } finally {
+            clearTimeout(forceExitTimer);
             normalShutdownMarked = true;
             app.quit();
         }

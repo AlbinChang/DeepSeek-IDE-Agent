@@ -30,6 +30,8 @@ export class WorkflowService {
     private static instance: WorkflowService | undefined;
 
     private engine: WorkflowEngine | null = null;
+    /** 引擎初始化失败原因；仅在 engine 为空时用于把通用错误码变成可诊断信息。 */
+    private engineUnavailableReason: string | null = null;
     private triggers: WorkflowTriggerManager | null = null;
     private eventBus: WorkflowEventBus = NULL_WORKFLOW_EVENT_BUS;
     private readonly subscribers = new Set<(event: WorkflowEvent) => void>();
@@ -63,7 +65,17 @@ export class WorkflowService {
 
     public setEngine(engine: WorkflowEngine | null): void {
         this.engine = engine;
+        if (engine) this.engineUnavailableReason = null;
         engine?.setEventBus?.(this.dispatcher);
+    }
+
+    /**
+     * 记录引擎初始化失败原因。Agent Worker 会保留对话可用性，
+     * 但 run_workflow 不能只返回一个无法定位的错误码。
+     */
+    public setEngineUnavailableReason(reason: string | null): void {
+        const normalized = reason?.trim();
+        this.engineUnavailableReason = normalized || null;
     }
 
     public getEngine(): WorkflowEngine | null {
@@ -105,7 +117,12 @@ export class WorkflowService {
             return { ok: false, error: WORKFLOW_DISABLED };
         }
         if (!this.engine) {
-            return { ok: false, error: WORKFLOW_ENGINE_UNAVAILABLE };
+            return {
+                ok: false,
+                error: this.engineUnavailableReason
+                    ? `${WORKFLOW_ENGINE_UNAVAILABLE}: ${this.engineUnavailableReason}`
+                    : WORKFLOW_ENGINE_UNAVAILABLE,
+            };
         }
         return this.engine.startRun(request);
     }
@@ -139,6 +156,10 @@ export class WorkflowService {
 
     public async cancelUserRuns(userId: string, root?: string): Promise<void> {
         await this.engine?.cancelUserRuns?.(userId, root);
+    }
+
+    public async disposeSession(sessionId: string): Promise<void> {
+        await this.engine?.disposeSession?.(sessionId);
     }
 
     public async activateTriggers(userId: string, root: string): Promise<void> {

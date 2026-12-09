@@ -1,0 +1,53 @@
+.diff-review-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  color: #aeb6bf;
+  white-space: nowrap;
+}
+
+.diff-review-controls button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 20px;
+  padding: 0;
+  color: inherit;
+  border: 1px solid transparent;
+  border-radius: 3px;
+  background: transparent;
+  cursor: pointer;
+}
+
+.diff-review-controls button:hover:not(:disabled) {
+  color: #fff;
+  border-color: #ffffff1a;
+  background: #ffffff0d;
+}
+
+.diff-review-controls button:focus-visible {
+  outline: 1px solid #4b9cd3;
+  outline-offset: 0;
+}
+
+.diff-review-controls button:disabled {
+  opacity: .35;
+  cursor: default;
+}
+
+.diff-review-position {
+  min-width: 38px;
+  text-align: center;
+  color: #c5ccd4;
+  font-size: 9px;
+  font-variant-numeric: tabular-nums;
+}
+
+.diff-review-divider {
+  width: 1px;
+  height: 12px;
+  margin: 0 3px;
+  background: #ffffff1a;
+}

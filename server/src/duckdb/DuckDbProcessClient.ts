@@ -1,7 +1,7 @@
 ﻿/**
  * DuckDB 独立进程客户端（Agent 侧唯一入口）。
  *
- * - 每个工作区一个 Worker 子进程；同一时刻只跑一条请求（DuckDB 单连接串行）。
+ * - 每个 Agent sessionId/sessionDir + 工作区一个 Worker；同一 Worker 只跑一条请求。
  * - 请求/响应走 NDJSON over stdio；进程崩溃自动在下次调用时重启。
  * - 禁止任何调用方直接打开 .duckdb 文件，数据访问只能经此客户端。
  */
@@ -15,6 +15,7 @@ import {
     DUCKDB_PROTOCOL_VERSION,
     DuckDbToolError,
     isDuckDbWorkerMessage,
+    type DuckDbAgentSessionScope,
     type DuckDbOperation,
 } from './duckdbProtocol.js';
 import { PROJECT_ROOT } from '@/utils/PathUtils.js';
@@ -103,6 +104,22 @@ function abortReason(signal: AbortSignal | undefined, fallback: Error): Error {
     return signal?.reason instanceof Error ? signal.reason : fallback;
 }
 
+function normalizeScope(scope: DuckDbAgentSessionScope | undefined): DuckDbAgentSessionScope {
+    const sessionId = scope?.sessionId?.trim() ?? '';
+    const sessionDir = scope?.sessionDir?.trim() ?? '';
+    if (!sessionId || !sessionDir) {
+        throw new DuckDbToolError(
+            DUCKDB_ERROR_CODES.sessionRequired,
+            'DuckDB 生产调用必须提供非空 Agent sessionId/sessionDir；禁止退化为工作区全局 Worker。',
+        );
+    }
+    return { sessionId, sessionDir: path.resolve(sessionDir) };
+}
+
+function sessionKey(scope: DuckDbAgentSessionScope, workspaceRoot: string): string {
+    return JSON.stringify([scope.sessionId, scope.sessionDir, path.resolve(workspaceRoot)]);
+}
+
 export class DuckDbProcessClient {
     private static instance?: DuckDbProcessClient;
 
@@ -145,6 +162,7 @@ export class DuckDbProcessClient {
 
     /** 向指定工作区的 DuckDB Worker 发一条请求。 */
     public async run(
+        agentScope: DuckDbAgentSessionScope,
         workspaceRoot: string,
         op: DuckDbOperation,
         payload: Record<string, unknown> = {},
@@ -156,23 +174,43 @@ export class DuckDbProcessClient {
                 'DuckDB 知识图谱能力已被 DUCKDB_DISABLED=1 关闭。',
             );
         }
+        const scope = normalizeScope(agentScope);
         const root = path.resolve(workspaceRoot);
-        const session = this.getOrCreateSession(root);
+        const session = this.getOrCreateSession(scope, root);
         const timeoutMs = options.timeoutMs ?? this.options.queryTimeoutMs;
         return await session.run(op, payload, timeoutMs, options.signal);
     }
 
-    public async closeWorkspace(workspaceRoot: string): Promise<void> {
+    public async closeWorkspace(agentScope: DuckDbAgentSessionScope, workspaceRoot: string): Promise<void> {
+        const scope = normalizeScope(agentScope);
         const root = path.resolve(workspaceRoot);
-        this.keepAliveCounts.delete(root);
-        const session = this.sessions.get(root);
+        const key = sessionKey(scope, root);
+        this.keepAliveCounts.delete(key);
+        const session = this.sessions.get(key);
         if (!session) return;
-        this.sessions.delete(root);
+        this.sessions.delete(key);
         this.cancelCapacityWait(session, new DuckDbToolError(
             DUCKDB_ERROR_CODES.workerExited,
-            'DuckDB 工作区已关闭。',
+            'DuckDB Agent 会话已关闭。',
         ));
         await session.close();
+        this.pumpCapacityQueue();
+    }
+
+    /** 会话淘汰入口：只关闭该 Agent sessionId/sessionDir 的 Worker。 */
+    public async closeAgentSession(agentScope: DuckDbAgentSessionScope): Promise<void> {
+        const scope = normalizeScope(agentScope);
+        const sessions = Array.from(this.sessions.entries())
+            .filter(([, session]) => session.belongsTo(scope));
+        await Promise.all(sessions.map(async ([key, session]) => {
+            this.sessions.delete(key);
+            this.keepAliveCounts.delete(key);
+            this.cancelCapacityWait(session, new DuckDbToolError(
+                DUCKDB_ERROR_CODES.workerExited,
+                'DuckDB Agent 会话已关闭。',
+            ));
+            await session.close();
+        }));
         this.pumpCapacityQueue();
     }
 
@@ -188,60 +226,85 @@ export class DuckDbProcessClient {
     }
 
     /** 只读诊断：当前存活的工作区 Worker。 */
-    public listSessions(): { workspaceRoot: string; pid?: number; startedAt?: number; lastUsedAt: number }[] {
-        return Array.from(this.sessions.entries()).map(([root, session]) => ({
-            workspaceRoot: root,
-            pid: session.pid,
-            startedAt: session.startedAt,
-            lastUsedAt: session.lastUsedAt,
-        }));
+    public listSessions(
+        agentScope: DuckDbAgentSessionScope,
+        workspaceRoot?: string,
+    ): { agentSessionId: string; agentSessionDir: string; workspaceRoot: string; pid?: number; startedAt?: number; lastUsedAt: number }[] {
+        const scope = normalizeScope(agentScope);
+        const root = workspaceRoot ? path.resolve(workspaceRoot) : undefined;
+        return Array.from(this.sessions.values())
+            .filter((session) => session.belongsTo(scope) && (!root || session.workspaceRoot === root))
+            .map((session) => ({
+                agentSessionId: session.agentSessionId,
+                agentSessionDir: session.agentSessionDir,
+                workspaceRoot: session.workspaceRoot,
+                pid: session.pid,
+                startedAt: session.startedAt,
+                lastUsedAt: session.lastUsedAt,
+            }));
     }
 
     /** 长任务保活：调用期间不回收 Worker。 */
-    public acquireKeepAlive(workspaceRoot: string): () => void {
+    public acquireKeepAlive(agentScope: DuckDbAgentSessionScope, workspaceRoot: string): () => void;
+    /** @deprecated 仅保留源码兼容；运行时缺少 Agent scope 会明确失败。 */
+    public acquireKeepAlive(workspaceRoot: string): () => void;
+    public acquireKeepAlive(
+        agentScope: DuckDbAgentSessionScope | string,
+        workspaceRoot?: string,
+    ): () => void {
+        const scope = normalizeScope(typeof agentScope === 'string' ? undefined : agentScope);
+        if (typeof agentScope === 'string' || !workspaceRoot) {
+            throw new DuckDbToolError(DUCKDB_ERROR_CODES.sessionRequired, 'acquireKeepAlive 需要 Agent scope 与 workspaceRoot。');
+        }
         const root = path.resolve(workspaceRoot);
-        this.keepAliveCounts.set(root, (this.keepAliveCounts.get(root) ?? 0) + 1);
-        this.sessions.get(root)?.notifyPinChanged();
+        const key = sessionKey(scope, root);
+        this.keepAliveCounts.set(key, (this.keepAliveCounts.get(key) ?? 0) + 1);
+        this.sessions.get(key)?.notifyPinChanged();
         let released = false;
         return () => {
             if (released) return;
             released = true;
-            const next = Math.max(0, (this.keepAliveCounts.get(root) ?? 1) - 1);
-            if (next === 0) this.keepAliveCounts.delete(root);
-            else this.keepAliveCounts.set(root, next);
-            this.sessions.get(root)?.notifyPinChanged();
+            const next = Math.max(0, (this.keepAliveCounts.get(key) ?? 1) - 1);
+            if (next === 0) this.keepAliveCounts.delete(key);
+            else this.keepAliveCounts.set(key, next);
+            this.sessions.get(key)?.notifyPinChanged();
             this.pumpCapacityQueue();
         };
     }
 
     /** 诊断：空闲回收策略与保活状态。 */
-    public describeIdlePolicy(workspaceRoot: string): {
+    public describeIdlePolicy(agentScope: DuckDbAgentSessionScope, workspaceRoot: string): {
         idleTimeoutMs: number;
         keepAlive: number;
         running: boolean;
         lastUsedAt?: number;
     } {
+        const scope = normalizeScope(agentScope);
         const root = path.resolve(workspaceRoot);
-        const session = this.sessions.get(root);
+        const key = sessionKey(scope, root);
+        const session = this.sessions.get(key);
         return {
             idleTimeoutMs: this.options.idleTimeoutMs,
-            keepAlive: this.keepAliveCounts.get(root) ?? 0,
+            keepAlive: this.keepAliveCounts.get(key) ?? 0,
             running: session?.isRunning ?? false,
             lastUsedAt: session?.lastUsedAt,
         };
     }
 
-    private getOrCreateSession(root: string): WorkspaceSession {
-        const existing = this.sessions.get(root);
+    private getOrCreateSession(agentScope: DuckDbAgentSessionScope, root: string): WorkspaceSession {
+        const scope = normalizeScope(agentScope);
+        const key = sessionKey(scope, root);
+        const existing = this.sessions.get(key);
         if (existing) return existing;
         const session: WorkspaceSession = new WorkspaceSession(
+            scope,
             root,
             this.options,
-            () => (this.keepAliveCounts.get(root) ?? 0) > 0,
+            () => (this.keepAliveCounts.get(key) ?? 0) > 0,
             (signal) => this.acquireWorkerSlot(session, signal),
             () => this.releaseWorkerSlot(session),
         );
-        this.sessions.set(root, session);
+        this.sessions.set(key, session);
         return session;
     }
 
@@ -315,6 +378,8 @@ export class DuckDbProcessClient {
 }
 
 class WorkspaceSession {
+    public readonly agentSessionId: string;
+    public readonly agentSessionDir: string;
     public pid?: number;
     public startedAt?: number;
     public lastUsedAt = Date.now();
@@ -334,6 +399,7 @@ class WorkspaceSession {
     private stopPromise?: Promise<void>;
 
     constructor(
+        agentScope: DuckDbAgentSessionScope,
         public readonly workspaceRoot: string,
         private readonly options: {
             memoryLimitMb: number;
@@ -350,7 +416,14 @@ class WorkspaceSession {
         private readonly isPinned: () => boolean = () => false,
         private readonly acquireWorkerSlot: (signal?: AbortSignal) => Promise<void>,
         private readonly releaseWorkerSlot: () => void,
-    ) {}
+    ) {
+        this.agentSessionId = agentScope.sessionId;
+        this.agentSessionDir = agentScope.sessionDir;
+    }
+
+    public belongsTo(scope: DuckDbAgentSessionScope): boolean {
+        return this.agentSessionId === scope.sessionId && this.agentSessionDir === scope.sessionDir;
+    }
 
     public get busy(): boolean {
         return Boolean(this.active || this.queue.length);
@@ -617,6 +690,8 @@ class WorkspaceSession {
                 ...process.env,
                 ...(this.options.env || {}),
                 ...(isElectronRuntime ? { ELECTRON_RUN_AS_NODE: '1' } : {}),
+                AGENT_SESSION_ID: this.agentSessionId,
+                AGENT_SESSION_DIR: this.agentSessionDir,
             };
             const nodePath = buildNodePath(entry);
             if (nodePath) env.NODE_PATH = env.NODE_PATH ? `${nodePath}${path.delimiter}${env.NODE_PATH}` : nodePath;
@@ -672,6 +747,13 @@ class WorkspaceSession {
                                 DUCKDB_ERROR_CODES.workerUnavailable,
                                 `DuckDB Worker 协议版本不匹配：${parsed.protocolVersion} != ${DUCKDB_PROTOCOL_VERSION}。`,
                             ));
+                        } else if (parsed.agentSessionId !== this.agentSessionId
+                            || !parsed.agentSessionDir
+                            || path.resolve(parsed.agentSessionDir) !== this.agentSessionDir) {
+                            reject(new DuckDbToolError(
+                                DUCKDB_ERROR_CODES.sessionMismatch,
+                                `DuckDB Worker ready 的 Agent session 不匹配：期望 ${this.agentSessionId}，实际 ${parsed.agentSessionId ?? '(missing)'}。`,
+                            ));
                         } else {
                             resolve();
                         }
@@ -715,11 +797,12 @@ class WorkspaceSession {
             if (this.handle !== handle || handle.exited) {
                 throw new DuckDbToolError(DUCKDB_ERROR_CODES.workerExited, 'DuckDB Worker 在启动期间退出。');
             }
-            console.log(`[DuckDbWorker] started pid=${child.pid} workspace=${this.workspaceRoot}`);
+            console.log(`[DuckDbWorker] started pid=${child.pid} agent=${this.agentSessionId} workspace=${this.workspaceRoot}`);
             await this.send('open', {
-                dbPath: path.join(this.workspaceRoot, '.duckdb', 'kg.duckdb'),
+                dbPath: path.join(this.agentSessionDir, '.duckdb', 'kg.duckdb'),
                 workspaceRoot: this.workspaceRoot,
-                tempDir: path.join(this.workspaceRoot, '.duckdb', 'tmp'),
+                agentSessionDir: this.agentSessionDir,
+                tempDir: path.join(this.agentSessionDir, '.duckdb', 'tmp'),
                 memoryLimitMb: this.options.memoryLimitMb,
                 threads: this.options.threads,
             }, READY_TIMEOUT_MS * 3);
@@ -760,7 +843,7 @@ class WorkspaceSession {
                 else resolve(value);
             };
             const recycle = (error: Error): void => {
-                this.write({ type: 'cancel', id }, handle);
+                this.write({ type: 'cancel', id, ...this.agentSessionFields() }, handle);
                 finish(error);
                 if (this.handle === handle && !handle.exited) {
                     void this.stop().catch((stopError) => {
@@ -779,7 +862,7 @@ class WorkspaceSession {
             }, timeoutMs);
             entry.timer.unref?.();
             this.pending.set(id, entry);
-            const written = this.write({ id, op, payload, timeoutMs }, handle);
+            const written = this.write({ id, op, payload, timeoutMs, ...this.agentSessionFields() }, handle);
             if (!written) {
                 finish(new DuckDbToolError(
                     DUCKDB_ERROR_CODES.workerExited,
@@ -788,6 +871,10 @@ class WorkspaceSession {
                 ));
             }
         });
+    }
+
+    private agentSessionFields(): { agentSessionId: string; agentSessionDir: string } {
+        return { agentSessionId: this.agentSessionId, agentSessionDir: this.agentSessionDir };
     }
 
     private write(message: Record<string, unknown>, handle = this.handle): boolean {

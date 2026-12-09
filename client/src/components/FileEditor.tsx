@@ -1,4 +1,4 @@
-import React, { useRef, useEffect, useLayoutEffect, useState, useMemo, lazy, Suspense } from 'react';
+import React, { useRef, useEffect, useLayoutEffect, useState, useMemo, useCallback, lazy, Suspense } from 'react';
 import { Editor, DiffEditor, loader } from '@monaco-editor/react';
 import type { OnMount } from '@monaco-editor/react';
 import * as monaco from 'monaco-editor';
@@ -7,12 +7,13 @@ import * as monaco from 'monaco-editor';
 loader.config({ monaco });
 (window as any).monaco = monaco;
 
-import { Lock, FileCode, Eye, Code, ChevronRight, Search } from 'lucide-react';
+import { Lock, FileCode, Eye, Code, ChevronRight, Search, Undo2 } from 'lucide-react';
 import { useEditorDiagnostics } from '@/hooks/useEditorDiagnostics';
 import { useInlineCompletions } from '@/hooks/useInlineCompletions';
 import { GATEWAY_EVENT } from '@/config';
 import { useAgentContext } from '@/providers/AgentContext';
 import { MarkdownPreview } from '@/components/MarkdownPreview';
+import { DiffReviewControls } from '@/components/DiffReviewControls';
 import { electronBridge } from '@/services/electron-bridge';
 import { isSameFilePath } from '@/utils/path';
 import { getMonacoModelFilePath, normalizeEditorCacheKey } from '@/utils/editorFileCache';
@@ -22,7 +23,7 @@ import { CsvParseWorkerClient, StaleCsvParseError } from '@/utils/csvParserClien
 import type { CsvPage } from '@/utils/csvParserClient';
 import { readContentAfterModelChange, isModelDirtyAtSavedVersion } from '@/utils/monacoContent';
 import { CsvTableView } from '@/components/CsvTableView';
-import type { GitDiffResult, GitDiffScope } from '@/types/git';
+import type { GitDiffAnalysis, GitDiffResult, GitDiffScope } from '@/types/git';
 
 
 // PDF 预览组件按需懒加载（避免为所有用户增加 ~200KB bundle）
@@ -63,6 +64,19 @@ const fileEncodingCache = new Map<string, string>();
  */
 const fileViewModeCache = new Map<string, 'editor' | 'preview' | 'table' | 'pdf' | 'image' | 'diff' | '3d'>();
 
+/**
+ * Workspace switch must drop all path-keyed caches: keys are workspace-relative,
+ * so keeping them would let workspace B open workspace A's content for the same path.
+ */
+export function clearEditorWorkspaceCaches(): void {
+  editorViewStateCache.clear();
+  fileContentCache.clear();
+  fileSavedContentCache.clear();
+  fileSavedVersionCache.clear();
+  fileEncodingCache.clear();
+  fileViewModeCache.clear();
+}
+
 const MODEL_3D_EXTENSIONS = new Set(['glb', 'gltf', 'obj', 'stl']);
 
 const DIFF_SCOPE_LABELS: Record<GitDiffScope, string> = {
@@ -99,6 +113,13 @@ function is3dFilePath(filePath: string): boolean {
 function is3dTextEditable(filePath: string): boolean {
   const lower = filePath.toLowerCase();
   return lower.endsWith('.scene3d.json') || lower.endsWith('.gltf') || lower.endsWith('.obj');
+}
+
+function isGitDiffAnalysis(value: unknown): value is GitDiffAnalysis {
+  if (!value || typeof value !== 'object') return false;
+  const analysis = value as Partial<GitDiffAnalysis>;
+  return Array.isArray(analysis.files) && Array.isArray(analysis.hunks) && Array.isArray(analysis.conflicts)
+    && typeof analysis.additions === 'number' && typeof analysis.deletions === 'number';
 }
 
 function resolveTargetViewMode(
@@ -171,6 +192,9 @@ export const FileEditor: React.FC<FileEditorProps> = ({
   const editorContainerRef = useRef<HTMLDivElement | null>(null);
   const [editorReady, setEditorReady] = useState(false);
   const activeFileRef = useRef(activeFile);
+  const workspaceRootRef = useRef(workspaceRoot);
+  workspaceRootRef.current = workspaceRoot;
+  const fileChangeRequestRef = useRef(new Map<string, number>());
   useLayoutEffect(() => {
     // 在被动 effect 启动前更新路径，避免旧文件的异步读取在切换后通过过期检查。
     activeFileRef.current = activeFile;
@@ -199,9 +223,17 @@ export const FileEditor: React.FC<FileEditorProps> = ({
   const [readonlyDiffContent, setReadonlyDiffContent] = useState<string>('');
   const [diffBinary, setDiffBinary] = useState(false);
   const [diffTruncated, setDiffTruncated] = useState(false);
+  const [diffAnalysis, setDiffAnalysis] = useState<GitDiffAnalysis | null>(null);
+  const [activeChangeIndex, setActiveChangeIndex] = useState(0);
+  const [diffActionPending, setDiffActionPending] = useState(false);
+  const [diffActionError, setDiffActionError] = useState<string | null>(null);
+  const [diffModelReady, setDiffModelReady] = useState(false);
   const [diffRefreshToken, setDiffRefreshToken] = useState(0);
   const latestGitRevisionRef = useRef<string | undefined>(undefined);
   const diffRequestSequenceRef = useRef(0);
+  const diffAnalysisSequenceRef = useRef(0);
+  const diffAnalysisRef = useRef<GitDiffAnalysis | null>(null);
+  diffAnalysisRef.current = diffAnalysis;
   const [viewMode, setViewMode] = useState<'editor' | 'diff' | 'preview' | 'pdf' | 'image' | 'table' | '3d'>(() =>
     resolveTargetViewMode(activeFile, mode)
   );
@@ -277,7 +309,9 @@ export const FileEditor: React.FC<FileEditorProps> = ({
   }, [activeFile, isJarEntry]);
 
   const isWorkspaceDiff = diffScope === 'worktree' || diffScope === 'untracked' || diffScope === 'conflict';
-  const isDiffReadOnly = !isWorkspaceDiff || isLocked || isJarEntry || diffBinary || diffTruncated;
+  // Worktree edits use the complete file model, not the possibly truncated Git snapshot.
+  // Historical/staged snapshots remain immutable; binary and locked files are never writable.
+  const isDiffReadOnly = !isWorkspaceDiff || isLocked || isJarEntry || diffBinary;
   const isDiffSaveBlocked = viewMode === 'diff' && isDiffReadOnly;
 
   // JAR 内部文件为只读（无法直接保存回归档）
@@ -522,18 +556,22 @@ export const FileEditor: React.FC<FileEditorProps> = ({
     }
   }, [activeFile, mode, viewMode]);
 
-  // Git original/history snapshots are loaded independently from the editable main model.
+  // Git loading, patch parsing and review indexes are computed by gitDiffWorker.
   // A sequence guard prevents an older scope/file response from replacing the current selection.
   useEffect(() => {
     if (!activeFile || viewMode !== 'diff') return;
     const effectiveRoot = workspaceRoot || new URLSearchParams(window.location.search).get('root');
     if (!effectiveRoot) return;
     const sequence = ++diffRequestSequenceRef.current;
+    diffAnalysisSequenceRef.current += 1;
     const requestedFile = activeFile;
     setOriginalContent('');
     setReadonlyDiffContent('');
     setDiffBinary(false);
     setDiffTruncated(false);
+    setDiffAnalysis(null);
+    setActiveChangeIndex(0);
+    setDiffActionError(null);
     void electronBridge.gitDiff({
       root: effectiveRoot,
       path: requestedFile,
@@ -546,16 +584,145 @@ export const FileEditor: React.FC<FileEditorProps> = ({
       setReadonlyDiffContent(result.modified?.content || '');
       setDiffBinary(Boolean(result.binary));
       setDiffTruncated(Boolean(result.original?.truncated || result.modified?.truncated));
+      setDiffAnalysis(result.analysis || null);
+      setActiveChangeIndex(0);
     }).catch((error: unknown) => {
       if (sequence !== diffRequestSequenceRef.current || activeFileRef.current !== requestedFile) return;
       console.warn('[Editor] Git diff load failed:', error);
       setOriginalContent('');
       setReadonlyDiffContent('');
+      setDiffAnalysis(null);
+      setDiffActionError(error instanceof Error ? error.message : 'Git Diff 加载失败');
     });
     return () => {
       if (sequence === diffRequestSequenceRef.current) diffRequestSequenceRef.current += 1;
     };
   }, [activeFile, viewMode, diffScope, commitHash, workspaceRoot, diffRefreshToken]);
+
+  // While the user edits, only the Worker recomputes the navigation index.
+  // Monaco still owns its own visual diff Web Worker; no line-diff algorithm runs in React.
+  useEffect(() => {
+    if (!activeFile || viewMode !== 'diff' || !isWorkspaceDiff || diffBinary || diffActionPending || !diffAnalysisRef.current) return;
+    if (fileContent.includes('[LOADING]') || fileContent.includes('[CRITICAL_ERROR]')) return;
+    const effectiveRoot = workspaceRoot || new URLSearchParams(window.location.search).get('root');
+    if (!effectiveRoot) return;
+    const requestedFile = activeFile;
+    const sequence = ++diffAnalysisSequenceRef.current;
+    const timer = window.setTimeout(() => {
+      void electronBridge.gitDiffCompute({
+        workspaceRoot: effectiveRoot,
+        operation: {
+          type: 'analyze', path: requestedFile, original: originalContent,
+          modified: fileContent, truncated: diffTruncated,
+        },
+      }).then((analysis: GitDiffAnalysis) => {
+        if (sequence !== diffAnalysisSequenceRef.current || activeFileRef.current !== requestedFile) return;
+        if (!isGitDiffAnalysis(analysis)) throw new Error('Git Diff Worker 返回了无效分析结果');
+        setDiffAnalysis(analysis);
+        setActiveChangeIndex(current => {
+          const count = diffScope === 'conflict' && analysis.conflicts.length > 0
+            ? analysis.conflicts.length : analysis.hunks.length;
+          return Math.min(current, Math.max(0, count - 1));
+        });
+      }).catch((error: unknown) => {
+        if (sequence !== diffAnalysisSequenceRef.current || activeFileRef.current !== requestedFile) return;
+        setDiffActionError(error instanceof Error ? error.message : 'Git Diff 分析失败');
+      });
+    }, 200);
+    return () => window.clearTimeout(timer);
+  }, [activeFile, viewMode, isWorkspaceDiff, diffBinary, diffActionPending, diffTruncated, fileContent, originalContent, workspaceRoot, diffScope]);
+
+  const navigationItems = diffScope === 'conflict' && (diffAnalysis?.conflicts.length || 0) > 0
+    ? diffAnalysis?.conflicts || []
+    : diffAnalysis?.hunks || [];
+  const activeHunk = diffScope !== 'conflict'
+    ? diffAnalysis?.hunks[Math.min(activeChangeIndex, Math.max(0, diffAnalysis.hunks.length - 1))]
+    : undefined;
+  const activeConflict = diffScope === 'conflict'
+    ? diffAnalysis?.conflicts[Math.min(activeChangeIndex, Math.max(0, diffAnalysis.conflicts.length - 1))]
+    : undefined;
+
+  const navigateChange = useCallback((direction: 'previous' | 'next') => {
+    if (navigationItems.length === 0) return;
+    const delta = direction === 'previous' ? -1 : 1;
+    const nextIndex = (activeChangeIndex + delta + navigationItems.length) % navigationItems.length;
+    const item = navigationItems[nextIndex];
+    const line = Math.max(1, 'modifiedStart' in item ? item.modifiedStart : item.startLine);
+    setActiveChangeIndex(nextIndex);
+    const editor = diffEditorRef.current?.getModifiedEditor?.();
+    editor?.revealLineInCenter?.(line);
+    editor?.setPosition?.({ lineNumber: line, column: 1 });
+    editor?.focus?.();
+  }, [activeChangeIndex, navigationItems]);
+
+  const navigateFile = useCallback((direction: 'previous' | 'next') => {
+    const effectiveRoot = workspaceRoot || new URLSearchParams(window.location.search).get('root');
+    if (!effectiveRoot || !activeFile) return;
+    window.dispatchEvent(new CustomEvent('ui:git:navigate-file', {
+      detail: { root: effectiveRoot, path: activeFile, scope: diffScope, direction, commitHash },
+    }));
+  }, [activeFile, commitHash, diffScope, workspaceRoot]);
+
+  useEffect(() => {
+    if (viewMode !== 'diff') return;
+    const handleDiffNavigation = (event: KeyboardEvent) => {
+      if (!event.ctrlKey || !event.altKey || event.shiftKey || event.metaKey) return;
+      if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
+        event.preventDefault();
+        event.stopPropagation();
+        navigateChange(event.key === 'ArrowUp' ? 'previous' : 'next');
+      } else if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+        event.preventDefault();
+        event.stopPropagation();
+        navigateFile(event.key === 'ArrowLeft' ? 'previous' : 'next');
+      }
+    };
+    window.addEventListener('keydown', handleDiffNavigation, true);
+    return () => window.removeEventListener('keydown', handleDiffNavigation, true);
+  }, [navigateChange, navigateFile, viewMode]);
+
+  const runDiffComputation = async (
+    operation: (content: string) => Record<string, unknown>,
+  ) => {
+    const effectiveRoot = workspaceRoot || new URLSearchParams(window.location.search).get('root');
+    const requestedFile = activeFile;
+    const editor = diffEditorRef.current?.getModifiedEditor?.();
+    const model = editor?.getModel?.();
+    if (!effectiveRoot || !requestedFile || !editor || !model || isDiffReadOnly || !diffModelReady) return;
+    const content = model.getValue();
+    const sourceVersion = model.getAlternativeVersionId();
+    // A manual mutation supersedes any debounced background analysis already in flight.
+    diffAnalysisSequenceRef.current += 1;
+    setDiffActionPending(true);
+    setDiffActionError(null);
+    try {
+      const result = await electronBridge.gitDiffCompute({
+        workspaceRoot: effectiveRoot,
+        operation: operation(content),
+      });
+      if (activeFileRef.current !== requestedFile) return;
+      if (model.getAlternativeVersionId() !== sourceVersion || model.getValue() !== content) {
+        throw new Error('编辑内容已变化，请重新定位变更后再操作');
+      }
+      if (typeof result?.content !== 'string') throw new Error('Git Diff Worker 未返回合并内容');
+      if (result.content !== content) {
+        editor.pushUndoStop?.();
+        editor.executeEdits('git-diff-worker', [{
+          range: model.getFullModelRange(), text: result.content, forceMoveMarkers: true,
+        }]);
+        editor.pushUndoStop?.();
+      }
+      if (!isGitDiffAnalysis(result.analysis)) throw new Error('Git Diff Worker 未返回有效合并分析');
+      setDiffAnalysis(result.analysis);
+      setActiveChangeIndex(0);
+    } catch (error) {
+      if (activeFileRef.current === requestedFile) {
+        setDiffActionError(error instanceof Error ? error.message : '变更合并失败');
+      }
+    } finally {
+      if (isMountedRef.current) setDiffActionPending(false);
+    }
+  };
 
   useEffect(() => {
     const handleRevision = (event: Event) => {
@@ -1025,6 +1192,8 @@ export const FileEditor: React.FC<FileEditorProps> = ({
   useEffect(() => {
     if (!activeFile || !editorReady) return;
     const targetFile = activeFile;
+    // Diff actions must not accept input until the bound model is actually attached.
+    setDiffModelReady(false);
 
     const mainUri = getFixedUri(targetFile, 'file');
     const originalUri = getFixedUri(targetFile, 'git-original');
@@ -1115,6 +1284,7 @@ export const FileEditor: React.FC<FileEditorProps> = ({
                if (editorState) editorViewStateCache.set(targetFile, editorState);
             }
             diffEditorRef.current.setModel({ original: originalModel, modified: modifiedModel });
+            setDiffModelReady(true);
           } else {
             // 进入非编辑模式（preview/pdf/image/table 等）前保存当前光标位置
             if (viewMode !== lastModeRef.current && editorRef.current && editorRef.current.getModel()) {
@@ -1181,12 +1351,21 @@ export const FileEditor: React.FC<FileEditorProps> = ({
       const targetPath = String(detail.absolutePath || detail.path || '');
       if (!targetPath) return;
 
+      // 同一文件连续变更时，只允许最新一次读取结果落地；切换工作区后旧请求也不得写入。
+      const requestSeq = (fileChangeRequestRef.current.get(targetPath) || 0) + 1;
+      fileChangeRequestRef.current.set(targetPath, requestSeq);
+      const requestWorkspaceRoot = effectiveRoot;
+
       console.log(`[Editor] File changed by agent: ${targetPath}, reloading content...`);
       try {
         const result = await electronBridge.readFile({
           filePath: targetPath,
           root: effectiveRoot,
         });
+        if (
+          workspaceRootRef.current !== requestWorkspaceRoot
+          || fileChangeRequestRef.current.get(targetPath) !== requestSeq
+        ) return;
 
         // 处理文件被物理删除场景
         if (!result || result.success === false) {
@@ -1350,6 +1529,19 @@ export const FileEditor: React.FC<FileEditorProps> = ({
     modifiedEditor.onDidChangeModelContent((event) => {
       const model = modifiedEditor.getModel();
       if (model?.uri.scheme === 'file') handleMainModelContentChange(event, model);
+    });
+    modifiedEditor.onDidChangeCursorSelection?.((event) => {
+      const line = event.selection.positionLineNumber;
+      const analysis = diffAnalysisRef.current;
+      if (!analysis) return;
+      const items = diffScope === 'conflict' && analysis.conflicts.length > 0
+        ? analysis.conflicts : analysis.hunks;
+      const index = items.findIndex(item => {
+        const start = 'modifiedStart' in item ? item.modifiedStart : item.startLine;
+        const end = 'modifiedEnd' in item ? item.modifiedEnd : item.endLine;
+        return line >= Math.max(1, start) && line <= Math.max(start, end);
+      });
+      if (index >= 0) setActiveChangeIndex(index);
     });
     modifiedEditor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => {
       void saveFileRef.current();
@@ -1692,8 +1884,9 @@ export const FileEditor: React.FC<FileEditorProps> = ({
                   {DIFF_SCOPE_LABELS[diffScope]}{diffScope === 'commit' && commitHash ? ` · ${commitHash.slice(0, 8)}` : ''}
                 </span>
                 <span className={`shrink-0 text-[8px] ${isDiffReadOnly ? 'text-white/45' : 'text-emerald-300'}`} data-testid="diff-editable-status">
-                  {diffBinary ? '二进制 · 禁止保存' : diffTruncated ? '内容截断 · 禁止保存' : isDiffReadOnly ? '只读' : '可编辑 · Ctrl+S 保存'}
+                  {diffBinary ? '二进制 · 禁止保存' : diffTruncated && !isWorkspaceDiff ? '内容截断 · 禁止保存' : isDiffReadOnly ? '只读' : diffTruncated ? 'Diff 快照截断 · 完整工作区可编辑' : '可编辑 · Ctrl+S 保存'}
                 </span>
+                {diffActionError && <span className="max-w-[280px] truncate text-[8px] text-red-300" role="alert" title={diffActionError}>{diffActionError}</span>}
               </>
             )}
             {isEffectivelyReadOnly && (
@@ -1703,6 +1896,36 @@ export const FileEditor: React.FC<FileEditorProps> = ({
             )}
           </div>
           <div className="flex items-center gap-2 shrink-0 ml-2">
+              {viewMode === 'diff' && (
+                <>
+                  <DiffReviewControls
+                    index={activeChangeIndex}
+                    total={diffModelReady ? navigationItems.length : 0}
+                    onNavigate={navigateChange}
+                    onNavigateFile={navigateFile}
+                  />
+                  {activeHunk && isWorkspaceDiff && diffScope !== 'conflict' && !isDiffReadOnly && (
+                    <button
+                      type="button"
+                      disabled={diffActionPending || !diffModelReady}
+                      onClick={() => void runDiffComputation(content => ({
+                        type: 'apply-hunk', path: activeFile, original: originalContent,
+                        content, hunk: activeHunk,
+                      }))}
+                      className="flex items-center gap-1 px-1.5 py-0.5 rounded text-[8px] text-white/60 hover:text-white hover:bg-white/5 disabled:opacity-40"
+                      aria-label="还原当前变更块"
+                      title="将当前变更块还原为原版本；可用 Monaco 撤销，Ctrl+S 后写入磁盘"
+                    ><Undo2 size={9} />还原此块</button>
+                  )}
+                  {activeConflict && !isDiffReadOnly && (
+                    <div className="flex items-center gap-1" role="group" aria-label="当前冲突块合并">
+                      <button type="button" disabled={diffActionPending || !diffModelReady} onClick={() => void runDiffComputation(content => ({ type: 'resolve-conflict', path: activeFile, original: originalContent, content, conflict: activeConflict, choice: 'ours' }))} aria-label="冲突块采用当前分支" className="px-1.5 py-0.5 rounded text-[8px] text-emerald-300 hover:bg-emerald-500/10 disabled:opacity-40">当前</button>
+                      <button type="button" disabled={diffActionPending || !diffModelReady} onClick={() => void runDiffComputation(content => ({ type: 'resolve-conflict', path: activeFile, original: originalContent, content, conflict: activeConflict, choice: 'theirs' }))} aria-label="冲突块采用传入分支" className="px-1.5 py-0.5 rounded text-[8px] text-sky-300 hover:bg-sky-500/10 disabled:opacity-40">传入</button>
+                      <button type="button" disabled={diffActionPending || !diffModelReady} onClick={() => void runDiffComputation(content => ({ type: 'resolve-conflict', path: activeFile, original: originalContent, content, conflict: activeConflict, choice: 'both' }))} aria-label="冲突块保留双方" className="px-1.5 py-0.5 rounded text-[8px] text-white/60 hover:bg-white/5 disabled:opacity-40">两者</button>
+                    </div>
+                  )}
+                </>
+              )}
               {isMarkdown && (
                 <button 
                   onClick={handleToggleMarkdownView}

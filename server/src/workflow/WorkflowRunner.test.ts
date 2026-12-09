@@ -145,6 +145,23 @@ describe('WorkflowRunner', () => {
         ]));
     });
 
+    it('passes the raw tool output to later steps while persisting a sanitized preview', async () => {
+        const executor = new FakeExecutor();
+        executor.handler = async (kind) => kind === 'tool'
+            ? { output: { cookies: { JSESSIONID: 'session-secret' }, rows: [1, 2, 3] } }
+            : { output: 'ok' };
+        const runner = createRunner([
+            { login: { call: 'tool', with: { tool: 'playwright__browser_evaluate', args: {} } } },
+            { consume: { set: { session: '${.steps.login.output.cookies.JSESSIONID}' } } },
+        ], executor);
+
+        await runner.run();
+
+        expect(runner.getContextValues().session).toBe('session-secret');
+        const persisted = snapshot.steps.find((step) => step.name === 'login');
+        expect(JSON.stringify(persisted?.output)).not.toContain('session-secret');
+    });
+
     it('executes the first matching switch case', async () => {
         const executor = new FakeExecutor();
         const runner = createRunner([
@@ -1002,6 +1019,128 @@ describe('WorkflowRunner', () => {
         expect(finalSnapshot?.steps.find((step) => step.name === 'prepare')?.input).toEqual({
             query: { text: 'persisted-query' },
         });
+    });
+
+    it('does not replay a tolerated failure after an approval resume', async () => {
+        const executor = new FakeExecutor();
+        let sensitiveCalls = 0;
+        executor.handler = async (kind, definition, ctx) => {
+            if (kind === 'approval') {
+                return { approval: { stepPath: ctx.stepPath, message: 'continue?', requestedAt: Date.now() } };
+            }
+            if (ctx.stepName === 'sensitive') {
+                sensitiveCalls += 1;
+                throw new WorkflowError('tolerated failure', 'step', ctx.stepPath);
+            }
+            return { output: definition.with?.prompt || 'ok' };
+        };
+        const steps = [{
+            guarded: {
+                switch: [{
+                    when: 'true',
+                    do: [
+                        { sensitive: { continueOnError: true, call: 'agent', with: { prompt: 'side-effect' } } },
+                        { approve: { call: 'approval', with: { message: 'continue?' } } },
+                        { after: { call: 'agent', with: { prompt: 'after' } } },
+                    ],
+                }],
+            },
+        }];
+        const runner = createRunner(steps, executor);
+        await expect(runner.run()).rejects.toBeInstanceOf(WorkflowApprovalPause);
+        expect(sensitiveCalls).toBe(1);
+        await session.close();
+
+        const persisted = await store.read(snapshot.runId);
+        expect(persisted).not.toBeNull();
+        const approval = persisted!.steps.find((step) => step.name === 'approve')!;
+        approval.status = 'succeeded';
+        approval.output = { approved: true };
+        const replayCompletedPaths = persisted!.steps
+            .filter((step) => step.status === 'succeeded'
+                || (step.status === 'failed' && step.tolerated === true))
+            .map((step) => step.path);
+        const resumedSession = new WorkflowRunSession(store, persisted!, (event) => events.push(event), 4096);
+        const resumedRunner = new WorkflowRunner({
+            session: resumedSession,
+            definition: createDefinition(steps),
+            inputs: {},
+            executor,
+            abortSignal: new AbortController().signal,
+            traceId: 'trace-1',
+            userId: 'user-1',
+            root,
+            replayCompletedPaths,
+        });
+
+        await resumedRunner.run();
+        await resumedSession.close();
+
+        expect(sensitiveCalls).toBe(1);
+        expect(executor.calls.filter((call) => call.ctx.stepName === 'after')).toHaveLength(1);
+        const finalSnapshot = await store.read(snapshot.runId);
+        expect(finalSnapshot?.steps.find((step) => step.name === 'sensitive')).toMatchObject({
+            status: 'failed',
+            tolerated: true,
+        });
+    });
+
+    it('resumes inside catch.do instead of re-entering try after an approval', async () => {
+        const executor = new FakeExecutor();
+        executor.handler = async (kind, definition, ctx) => {
+            if (kind === 'approval') {
+                return { approval: { stepPath: ctx.stepPath, message: 'continue?', requestedAt: Date.now() } };
+            }
+            if (ctx.stepName === 'work') {
+                throw new WorkflowError('try failed', 'step', ctx.stepPath);
+            }
+            return { output: definition.with?.prompt || 'ok' };
+        };
+        const steps = [{
+            guarded: {
+                try: [{ work: { call: 'agent', with: { prompt: 'try' } } }],
+                catch: {
+                    do: [
+                        { mark: { set: { caught: true } } },
+                        { approve: { call: 'approval', with: { message: 'continue?' } } },
+                        { afterCatch: { set: { recovered: true } } },
+                    ],
+                },
+            },
+        }];
+        const runner = createRunner(steps, executor);
+        await expect(runner.run()).rejects.toBeInstanceOf(WorkflowApprovalPause);
+        expect(executor.calls.filter((call) => call.ctx.stepName === 'work')).toHaveLength(1);
+        await session.close();
+
+        const persisted = await store.read(snapshot.runId);
+        expect(persisted).not.toBeNull();
+        const approval = persisted!.steps.find((step) => step.name === 'approve')!;
+        approval.status = 'succeeded';
+        approval.output = { approved: true };
+        const replayCompletedPaths = persisted!.steps
+            .filter((step) => step.status === 'succeeded')
+            .map((step) => step.path);
+        const resumedSession = new WorkflowRunSession(store, persisted!, (event) => events.push(event), 4096);
+        const resumedRunner = new WorkflowRunner({
+            session: resumedSession,
+            definition: createDefinition(steps),
+            inputs: {},
+            executor,
+            abortSignal: new AbortController().signal,
+            traceId: 'trace-1',
+            userId: 'user-1',
+            root,
+            replayCompletedPaths,
+        });
+
+        await resumedRunner.run();
+        await resumedSession.close();
+
+        expect(executor.calls.filter((call) => call.ctx.stepName === 'work')).toHaveLength(1);
+        expect(resumedRunner.getContextValues()).toMatchObject({ caught: true, recovered: true });
+        const finalSnapshot = await store.read(snapshot.runId);
+        expect(finalSnapshot?.steps.find((step) => step.name === 'afterCatch')?.status).toBe('succeeded');
     });
 
     it('maintains the expression steps view incrementally with last-write-wins semantics', async () => {

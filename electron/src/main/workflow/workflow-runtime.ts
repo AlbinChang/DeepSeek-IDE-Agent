@@ -7,6 +7,7 @@ import { InProcessWorkflowEngine } from '@/workflow/InProcessWorkflowEngine.js';
 import { ProcessWorkerWorkflowEngine } from '@/workflow/ProcessWorkerWorkflowEngine.js';
 import { WorkflowService } from '@/workflow/WorkflowService.js';
 import type { WorkflowEvent, WorkflowEventBus } from '@/workflow/types.js';
+import type { WorkflowToolExecutor } from '@/workflow/workerProtocol.js';
 import { UtilityProcessWorkflowSpawner } from './utility-process-spawner.js';
 
 /** 开发/打包两种布局下定位 Worker bundle。 */
@@ -52,12 +53,18 @@ export class WorkflowRuntime {
         };
         this.service.setEventBus(eventBus);
 
-        // Phase 1.5：Electron 内使用 utilityProcess Worker 池；
-        // Worker bundle 缺失时回退到进程内引擎，避免开发环境未构建时完全不可用。
+        const executeTool: WorkflowToolExecutor = async (request, signal) => {
+            const { getAgentSessionManager } = await import('../agent/agent-runtime.js');
+            return getAgentSessionManager().executeSessionTool(request, signal);
+        };
+
+        // call:tool 始终经 AgentSessionManager 路由到同 session Agent worker。
+        // Worker bundle 缺失时的进程内回退也使用同一委托；background 工具步骤会明确失败。
         if (!this.service.getEngine()) {
             const workerEntry = resolveWorkflowWorkerEntry();
             if (workerEntry) {
                 this.service.setEngine(new ProcessWorkerWorkflowEngine({
+                    executeTool,
                     spawner: new UtilityProcessWorkflowSpawner({
                         entry: workerEntry,
                         env: process.env,
@@ -66,7 +73,7 @@ export class WorkflowRuntime {
                 console.log('[WorkflowRuntime] Using utilityProcess workflow workers:', workerEntry);
             } else {
                 console.warn('[WorkflowRuntime] workflowWorker.js not found; falling back to in-process engine.');
-                this.service.setEngine(new InProcessWorkflowEngine());
+                this.service.setEngine(new InProcessWorkflowEngine({ executeTool }));
             }
         }
 

@@ -1,5 +1,5 @@
 import { useEffect } from 'react';
-import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const harness = vi.hoisted(() => {
@@ -60,6 +60,7 @@ vi.mock('@/services/electron-bridge', () => ({
     readFile: vi.fn(async () => ({ success: true, content: 'saved', encoding: 'utf8' })),
     writeFile: vi.fn(async () => ({ success: true })),
     gitDiff: vi.fn(async () => ({ original: { content: 'original' } })),
+    gitDiffCompute: vi.fn(async () => ({})),
     fileExists: vi.fn(async () => ({ success: true, exists: false })),
   },
 }));
@@ -115,6 +116,7 @@ vi.mock('monaco-editor', () => ({
         getValue: vi.fn(() => value),
         setValue: vi.fn((next: string) => { value = next; version++; }),
         getAlternativeVersionId: vi.fn(() => version),
+        getFullModelRange: vi.fn(() => ({ startLineNumber: 1, startColumn: 1, endLineNumber: 1, endColumn: 1 })),
         setVersionForTest(next: number) { version = next; },
         dispose: vi.fn(() => harness.models.delete(uri.toString())),
       };
@@ -162,7 +164,14 @@ const fakeDiffModifiedEditor = {
   onDidChangeModelContent: vi.fn((listener: (event: { isFlush: boolean }) => void) => {
     harness.modifiedContentListener = listener;
   }),
+  onDidChangeCursorSelection: vi.fn(),
   hasTextFocus: vi.fn(() => false),
+  revealLineInCenter: vi.fn(),
+  setPosition: vi.fn(),
+  pushUndoStop: vi.fn(),
+  executeEdits: vi.fn((_source: string, edits: Array<{ text: string }>) => {
+    fakeDiffModifiedEditor.getModel()?.setValue(edits[0].text);
+  }),
   focus: vi.fn(),
 };
 
@@ -172,6 +181,7 @@ import { electronBridge } from '@/services/electron-bridge';
 describe('FileEditor performance regressions', () => {
   afterEach(() => cleanup());
   beforeEach(() => {
+    vi.clearAllMocks();
     harness.models.clear();
     harness.contentListener = null;
     harness.editorMounts = 0;
@@ -340,5 +350,112 @@ describe('FileEditor performance regressions', () => {
       });
     });
     expect(harness.diffSetModel.mock.calls.at(-1)?.[0].original.getValue()).toBe('new-original');
+  });
+
+  it('截断工作区仍可编辑，Worker hunks 驱动按钮与 Ctrl+Alt 快捷键导航', async () => {
+    const analysis = {
+      files: [], conflicts: [], additions: 2, deletions: 2, truncated: true,
+      hunks: [
+        { id: 'h1', filePath: 'review.ts', header: '@@ -2 +2 @@', originalStart: 2, originalEnd: 2, modifiedStart: 2, modifiedEnd: 2, originalLines: ['a'], modifiedLines: ['b'] },
+        { id: 'h2', filePath: 'review.ts', header: '@@ -8 +8 @@', originalStart: 8, originalEnd: 8, modifiedStart: 8, modifiedEnd: 8, originalLines: ['c'], modifiedLines: ['d'] },
+      ],
+    };
+    vi.mocked(electronBridge.gitDiff).mockResolvedValue({
+      scope: 'worktree', path: 'review.ts', original: { content: 'old', truncated: true },
+      modified: { content: 'saved', truncated: true }, binary: false, revision: 'r1', analysis,
+    });
+    vi.mocked(electronBridge.gitDiffCompute).mockResolvedValue(analysis);
+    const dispatch = vi.spyOn(window, 'dispatchEvent');
+    render(<FileEditor activeFile="review.ts" isLocked={false} mode="diff" diffScope="worktree" />);
+
+    await waitFor(() => expect(screen.getByRole('button', { name: '下一处变更' })).toBeEnabled());
+    expect(harness.diffOptions.at(-1).readOnly).toBe(false);
+    expect(screen.getByTestId('diff-editable-status')).toHaveTextContent('完整工作区可编辑');
+    fireEvent.click(screen.getByRole('button', { name: '下一处变更' }));
+    expect(fakeDiffModifiedEditor.revealLineInCenter).toHaveBeenLastCalledWith(8);
+    fireEvent.keyDown(window, { key: 'ArrowDown', ctrlKey: true, altKey: true });
+    expect(fakeDiffModifiedEditor.setPosition).toHaveBeenLastCalledWith({ lineNumber: 2, column: 1 });
+    fireEvent.keyDown(window, { key: 'ArrowRight', ctrlKey: true, altKey: true });
+    expect(dispatch).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'ui:git:navigate-file',
+      detail: expect.objectContaining({ root: '/workspace', path: 'review.ts', scope: 'worktree', direction: 'next' }),
+    }));
+  });
+
+  it('逐块还原由 Worker 计算并写入 Monaco 撤销栈，不自动写磁盘', async () => {
+    const hunk = { id: 'h1', filePath: 'apply.ts', header: '', originalStart: 2, originalEnd: 2, modifiedStart: 2, modifiedEnd: 2, originalLines: ['b'], modifiedLines: ['x'] };
+    const analysis = { files: [], hunks: [hunk], conflicts: [], additions: 1, deletions: 1, truncated: false };
+    vi.mocked(electronBridge.readFile).mockResolvedValue({ success: true, content: 'a\nx\nc\n', encoding: 'utf8' } as any);
+    vi.mocked(electronBridge.gitDiff).mockResolvedValue({
+      scope: 'worktree', path: 'apply.ts', original: { content: 'a\nb\nc\n', truncated: false },
+      modified: { content: 'a\nx\nc\n', truncated: false }, binary: false, revision: 'r1', analysis,
+    });
+    vi.mocked(electronBridge.gitDiffCompute).mockImplementation(({ operation }: any) => Promise.resolve(
+      operation.type === 'analyze' ? analysis : {
+        content: 'a\nb\nc\n', analysis: { ...analysis, hunks: [], additions: 0, deletions: 0 },
+      },
+    ));
+    render(<FileEditor activeFile="apply.ts" isLocked={false} mode="diff" diffScope="worktree" />);
+    await waitFor(() => expect(screen.getByRole('button', { name: '还原当前变更块' })).toBeEnabled());
+    fireEvent.click(screen.getByRole('button', { name: '还原当前变更块' }));
+
+    await waitFor(() => expect(fakeDiffModifiedEditor.executeEdits).toHaveBeenCalled());
+    expect(electronBridge.gitDiffCompute).toHaveBeenCalledWith(expect.objectContaining({
+      workspaceRoot: '/workspace', operation: expect.objectContaining({ type: 'apply-hunk', hunk }),
+    }));
+    expect(fakeDiffModifiedEditor.executeEdits.mock.calls[0][1][0].text).toBe('a\nb\nc\n');
+    expect(fakeDiffModifiedEditor.pushUndoStop).toHaveBeenCalledTimes(2);
+    expect(electronBridge.writeFile).not.toHaveBeenCalled();
+  });
+
+  it('冲突块合并使用 Worker choice，并保持为可撤销的未保存编辑', async () => {
+    const conflict = { id: 'c1', startLine: 2, endLine: 6, ours: ['our'], theirs: ['their'] };
+    const content = 'before\n<<<<<<< HEAD\nour\n=======\ntheir\n>>>>>>> branch\nafter\n';
+    const analysis = { files: [], hunks: [], conflicts: [conflict], additions: 0, deletions: 0, truncated: false };
+    vi.mocked(electronBridge.readFile).mockResolvedValue({ success: true, content, encoding: 'utf8' } as any);
+    vi.mocked(electronBridge.gitDiff).mockResolvedValue({
+      scope: 'conflict', path: 'merge.ts', original: { content: 'our', truncated: false },
+      modified: { content, truncated: false }, binary: false, revision: 'r1', analysis,
+    });
+    vi.mocked(electronBridge.gitDiffCompute).mockImplementation(({ operation }: any) => Promise.resolve(
+      operation.type === 'analyze' ? analysis : { content: 'before\nour\nafter\n', analysis: { ...analysis, conflicts: [] } },
+    ));
+    render(<FileEditor activeFile="merge.ts" isLocked={false} mode="diff" diffScope="conflict" />);
+    await waitFor(() => expect(screen.getByRole('button', { name: '冲突块采用当前分支' })).toBeEnabled());
+    fireEvent.click(screen.getByRole('button', { name: '冲突块采用当前分支' }));
+
+    await waitFor(() => expect(fakeDiffModifiedEditor.executeEdits).toHaveBeenCalled());
+    expect(electronBridge.gitDiffCompute).toHaveBeenCalledWith(expect.objectContaining({
+      operation: expect.objectContaining({ type: 'resolve-conflict', choice: 'ours', conflict }),
+    }));
+    expect(fakeDiffModifiedEditor.executeEdits.mock.calls[0][1][0].text).toBe('before\nour\nafter\n');
+    expect(electronBridge.writeFile).not.toHaveBeenCalled();
+  });
+
+  it('Worker 计算期间模型版本变化时拒绝覆盖新输入', async () => {
+    const hunk = { id: 'h1', filePath: 'stale.ts', header: '', originalStart: 1, originalEnd: 1, modifiedStart: 1, modifiedEnd: 1, originalLines: ['old'], modifiedLines: ['saved'] };
+    const analysis = { files: [], hunks: [hunk], conflicts: [], additions: 1, deletions: 1, truncated: false };
+    let resolveCompute!: (value: any) => void;
+    vi.mocked(electronBridge.gitDiff).mockResolvedValue({
+      scope: 'worktree', path: 'stale.ts', original: { content: 'old', truncated: false },
+      modified: { content: 'saved', truncated: false }, binary: false, revision: 'r1', analysis,
+    });
+    vi.mocked(electronBridge.gitDiffCompute).mockImplementation(({ operation }: any) => operation.type === 'analyze'
+      ? Promise.resolve(analysis)
+      : new Promise(resolve => { resolveCompute = resolve; }));
+    render(<FileEditor activeFile="stale.ts" isLocked={false} mode="diff" diffScope="worktree" />);
+    await waitFor(() => expect(screen.getByRole('button', { name: '还原当前变更块' })).toBeEnabled());
+    fireEvent.click(screen.getByRole('button', { name: '还原当前变更块' }));
+    await waitFor(() => {
+      expect(vi.mocked(electronBridge.gitDiffCompute).mock.calls.some(([params]) => params.operation.type === 'apply-hunk')).toBe(true);
+      expect(resolveCompute).toBeTypeOf('function');
+    });
+    const model = harness.models.get('file:///stale.ts');
+    act(() => { model.setValue('new typing'); });
+    await act(async () => { resolveCompute({ content: 'old', analysis }); });
+
+    expect(fakeDiffModifiedEditor.executeEdits).not.toHaveBeenCalled();
+    expect(model.getValue()).toBe('new typing');
+    expect(await screen.findByRole('alert')).toHaveTextContent('编辑内容已变化');
   });
 });

@@ -13,11 +13,14 @@
 
 import {
     DESKTOP_WORKER_PROTOCOL_VERSION,
+    isMainToWorkerMessage,
     type DesktopMcpLaunchConfig,
     type DesktopWorkerConnectResult,
     type DesktopWorkerErrorCode,
     type DesktopWorkerHandle,
+    type DesktopWorkerSessionScope,
     type DesktopWorkerSpawner,
+    type DesktopWorkerSpawnRequest,
     type MainToWorkerMessage,
     type WorkerToMainMessage,
 } from '@/services/desktopWorkerProtocol.js';
@@ -61,6 +64,8 @@ export interface DesktopWorkerStatus {
 
 export interface DesktopWorkerClientOptions {
     spawner: DesktopWorkerSpawner;
+    /** 固定的进程身份；自愈重建必须继续使用同一 session scope。 */
+    scope: DesktopWorkerSpawnRequest;
     readyTimeoutMs?: number;
     watchdogGraceMs?: number;
     maxRestarts?: number;
@@ -70,6 +75,7 @@ export interface DesktopWorkerClientOptions {
 
 export class DesktopWorkerClient {
     private readonly spawner: DesktopWorkerSpawner;
+    private readonly scope: DesktopWorkerSpawnRequest;
     private readonly readyTimeoutMs: number;
     private readonly watchdogGraceMs: number;
     private readonly maxRestarts: number;
@@ -89,7 +95,15 @@ export class DesktopWorkerClient {
     private starting: Promise<void> | null = null;
 
     constructor(options: DesktopWorkerClientOptions) {
+        if (!options.scope?.sessionId?.trim() || !options.scope?.sessionDir?.trim()) {
+            throw new Error('DesktopWorkerClient requires non-empty sessionId and sessionDir');
+        }
         this.spawner = options.spawner;
+        this.scope = {
+            ...options.scope,
+            sessionId: options.scope.sessionId.trim(),
+            sessionDir: options.scope.sessionDir.trim(),
+        };
         this.readyTimeoutMs = options.readyTimeoutMs ?? DEFAULT_READY_TIMEOUT_MS;
         this.watchdogGraceMs = options.watchdogGraceMs ?? DEFAULT_WATCHDOG_GRACE_MS;
         this.maxRestarts = options.maxRestarts ?? DEFAULT_MAX_RESTARTS;
@@ -113,7 +127,7 @@ export class DesktopWorkerClient {
         if (this.starting) return this.starting;
 
         this.starting = (async () => {
-            const handle = this.spawner.spawn();
+            const handle = this.spawner.spawn(this.scope);
             this.handle = handle;
             handle.onMessage((message) => this.handleMessage(message));
             handle.onExit((code) => this.handleExit(handle, code));
@@ -143,6 +157,7 @@ export class DesktopWorkerClient {
         const result = await this.request(requestId, {
             type: 'mcp.connect',
             requestId,
+            scope: this.requestScope(),
             config,
         }, timeoutMs, 'connect') as DesktopWorkerConnectResult;
 
@@ -184,21 +199,24 @@ export class DesktopWorkerClient {
      * 调用一个 MCP 原生工具。
      * 超时/进程死亡都会让 Worker 自愈：这里额外加上看门狗时间，超时后强杀并重建。
      */
-    async callTool(name: string, args: Record<string, unknown>, timeoutMs: number): Promise<unknown> {
+    async callTool(name: string, args: Record<string, unknown>, timeoutMs: number, abortSignal?: AbortSignal): Promise<unknown> {
         if (this.disposed) throw createCallError('worker_not_started', 'agent-desktop Worker 已释放');
         if (!this.connected) {
             throw createCallError('mcp_not_connected', 'agent-desktop MCP 未连接');
         }
+        if (abortSignal?.aborted) throw createCallError('tool_cancelled', '桌面调用已取消');
 
         const requestId = this.nextRequestId('call');
         try {
-            return await this.request(requestId, {
+            const execution = this.request(requestId, {
                 type: 'mcp.call',
                 requestId,
+                scope: this.requestScope(),
                 name,
                 args,
                 timeoutMs,
             }, timeoutMs + this.watchdogGraceMs, 'call');
+            return await this.withCallAbort(execution, requestId, abortSignal);
         } catch (error) {
             const code = (error as DesktopWorkerCallError).code;
             // Worker 侧已判定超时：它正在自杀重建 MCP 子进程，这里等待重连即可
@@ -240,9 +258,56 @@ export class DesktopWorkerClient {
 
     // ── 内部实现 ──────────────────────────────────────────
 
+    private requestScope(): DesktopWorkerSessionScope {
+        return { sessionId: this.scope.sessionId, sessionDir: this.scope.sessionDir };
+    }
+
     private nextRequestId(kind: string): string {
         this.seq += 1;
         return `${kind}-${this.seq}`;
+    }
+
+    private withCallAbort(execution: Promise<unknown>, requestId: string, signal?: AbortSignal): Promise<unknown> {
+        if (!signal) return execution;
+        return new Promise<unknown>((resolve, reject) => {
+            let settled = false;
+            const cleanup = () => signal.removeEventListener('abort', onAbort);
+            const onAbort = () => {
+                if (settled) return;
+                settled = true;
+                cleanup();
+                try {
+                    this.handle?.postMessage({
+                        type: 'mcp.cancel',
+                        requestId: `${requestId}-cancel`,
+                        scope: this.requestScope(),
+                        targetRequestId: requestId,
+                    });
+                } catch {
+                    // Worker may already be gone; the watchdog still owns cleanup.
+                }
+                reject(createCallError('tool_cancelled', '桌面调用已取消'));
+            };
+            if (signal.aborted) {
+                onAbort();
+                return;
+            }
+            signal.addEventListener('abort', onAbort, { once: true });
+            execution.then(
+                (value) => {
+                    if (settled) return;
+                    settled = true;
+                    cleanup();
+                    resolve(value);
+                },
+                (error) => {
+                    if (settled) return;
+                    settled = true;
+                    cleanup();
+                    reject(error);
+                },
+            );
+        });
     }
 
     private notifyConnected(): void {
@@ -274,9 +339,18 @@ export class DesktopWorkerClient {
                 if (message.type !== 'worker.ready') return;
                 cleanup();
                 if (message.protocolVersion !== DESKTOP_WORKER_PROTOCOL_VERSION) {
+                    this.killHandle();
                     reject(createCallError(
                         'worker_not_started',
                         `agent-desktop Worker 协议版本不匹配（期望 ${DESKTOP_WORKER_PROTOCOL_VERSION}，实际 ${message.protocolVersion}）`,
+                    ));
+                    return;
+                }
+                if (message.sessionId !== this.scope.sessionId || message.sessionDir !== this.scope.sessionDir) {
+                    this.killHandle();
+                    reject(createCallError(
+                        'worker_not_started',
+                        `agent-desktop Worker session 不匹配（期望 ${this.scope.sessionId}，实际 ${message.sessionId || 'missing'}）`,
                     ));
                     return;
                 }
@@ -319,6 +393,13 @@ export class DesktopWorkerClient {
                 reject(createCallError('worker_timeout', this.lastError));
             }, timeoutMs);
 
+            if (!isMainToWorkerMessage(message)
+                || message.scope.sessionId !== this.scope.sessionId
+                || message.scope.sessionDir !== this.scope.sessionDir) {
+                clearTimeout(timer);
+                reject(createCallError('worker_not_started', 'Desktop Worker 请求缺少匹配的 session scope'));
+                return;
+            }
             this.pending.set(requestId, { resolve, reject, timer, kind });
             try {
                 handle.postMessage(message);

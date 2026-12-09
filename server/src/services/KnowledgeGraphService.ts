@@ -8,11 +8,11 @@
 import { promises as fs } from 'node:fs';
 import * as path from 'node:path';
 import { DuckDbProcessClient } from '@/duckdb/DuckDbProcessClient.js';
-import { DuckDbToolError, DUCKDB_ERROR_CODES } from '@/duckdb/duckdbProtocol.js';
+import { DuckDbToolError, DUCKDB_ERROR_CODES, type DuckDbAgentSessionScope } from '@/duckdb/duckdbProtocol.js';
 import { KG_LIMITS, assertSafeIdentifier } from '@/duckdb/sqlGuard.js';
 import { PathUtils } from '@/utils/PathUtils.js';
 
-interface ToolContextLike {
+export interface KnowledgeGraphToolContext extends Partial<DuckDbAgentSessionScope> {
     abortSignal?: AbortSignal;
     userId?: string;
     traceId?: string;
@@ -33,6 +33,18 @@ const DUCKDB_RESERVED_ALIAS_WORDS = new Set([
     'describe', 'pragma', 'copy', 'window', 'columns', 'recursive', 'semi', 'anti',
 ]);
 
+function requireAgentScope(context?: KnowledgeGraphToolContext): DuckDbAgentSessionScope {
+    const sessionId = context?.sessionId?.trim() ?? '';
+    const sessionDir = context?.sessionDir?.trim() ?? '';
+    if (!sessionId || !sessionDir) {
+        throw new DuckDbToolError(
+            DUCKDB_ERROR_CODES.sessionRequired,
+            'kg_* 需要 ToolExecutionContext.sessionId/sessionDir；工作区或 userId 不能替代 Agent session。',
+        );
+    }
+    return { sessionId, sessionDir: path.resolve(sessionDir) };
+}
+
 export class KnowledgeGraphService {
     constructor(private readonly workspaceRoot: string) {}
 
@@ -46,7 +58,7 @@ export class KnowledgeGraphService {
 
     // ─── 工具入口 ──────────────────────────────────────────
 
-    public async admin(params: Record<string, unknown>, context?: ToolContextLike): Promise<string> {
+    public async admin(params: Record<string, unknown>, context?: KnowledgeGraphToolContext): Promise<string> {
         const action = String(params.action || 'status').trim().toLowerCase();
         if (!['status', 'schema', 'optimize', 'validate', 'reindex'].includes(action)) {
             throw new DuckDbToolError(
@@ -57,7 +69,7 @@ export class KnowledgeGraphService {
         switch (action) {
             case 'status': {
                 const stats = await this.run('stats', {}, context);
-                return this.formatStats(stats);
+                return this.formatStats(stats, context);
             }
             case 'schema': {
                 const schema = await this.run('schema', {}, context);
@@ -84,7 +96,7 @@ export class KnowledgeGraphService {
             case 'optimize': {
                 const checkpoint = await this.run('checkpoint', {}, context);
                 const stats = await this.run('stats', {}, context);
-                return `[kg_admin optimize] 已 checkpoint，用时 ${(checkpoint as any).elapsedMs}ms。\n${this.formatStats(stats)}`;
+                return `[kg_admin optimize] 已 checkpoint，用时 ${(checkpoint as any).elapsedMs}ms。\n${this.formatStats(stats, context)}`;
             }
             case 'reindex': {
                 const result = await this.run('attr_reindex', {}, context);
@@ -131,7 +143,7 @@ export class KnowledgeGraphService {
         }
     }
 
-    public async query(params: Record<string, unknown>, context?: ToolContextLike): Promise<string> {
+    public async query(params: Record<string, unknown>, context?: KnowledgeGraphToolContext): Promise<string> {
         const sql = typeof params.sql === 'string' ? params.sql : '';
         if (!sql.trim()) {
             throw new DuckDbToolError(DUCKDB_ERROR_CODES.invalidRequest, 'kg_query 需要 sql 参数。');
@@ -175,10 +187,10 @@ export class KnowledgeGraphService {
         if (!result.rowCount) {
             text += '\n提示：0 行通常是属性键名/取值不匹配（props->>\'键\' 区分大小写）或关系方向反了；先用 kg_list_attrs 或 kg_find 确认键名与取值，再调整 SQL。';
         }
-        return await this.finalize('kg_query', text, result);
+        return await this.finalize('kg_query', text, result, context);
     }
 
-    public async upsert(params: Record<string, unknown>, context?: ToolContextLike): Promise<string> {
+    public async upsert(params: Record<string, unknown>, context?: KnowledgeGraphToolContext): Promise<string> {
         const nodes = Array.isArray(params.nodes) ? params.nodes : [];
         const edges = Array.isArray(params.edges) ? params.edges : [];
         if (!nodes.length && !edges.length) {
@@ -235,7 +247,7 @@ export class KnowledgeGraphService {
         ].filter(Boolean).join('\n');
     }
 
-    public async delete(params: Record<string, unknown>, context?: ToolContextLike): Promise<string> {
+    public async delete(params: Record<string, unknown>, context?: KnowledgeGraphToolContext): Promise<string> {
         const result = await this.run('delete', {
             nodeIds: params.nodeIds,
             nodeTypes: params.nodeTypes,
@@ -253,7 +265,7 @@ export class KnowledgeGraphService {
         ].filter(Boolean).join('\n');
     }
 
-    public async traverse(params: Record<string, unknown>, context?: ToolContextLike): Promise<string> {
+    public async traverse(params: Record<string, unknown>, context?: KnowledgeGraphToolContext): Promise<string> {
         const result = await this.run('traverse', {
             startIds: params.startIds,
             depth: params.depth,
@@ -300,10 +312,10 @@ export class KnowledgeGraphService {
             `## 关系（${edgeLines.length}/${result.totalEdges}）`,
             this.formatTable(edgeColumns, edgeLines),
         ].join('\n');
-        return await this.finalize('kg_traverse', text, result);
+        return await this.finalize('kg_traverse', text, result, context);
     }
 
-    public async path(params: Record<string, unknown>, context?: ToolContextLike): Promise<string> {
+    public async path(params: Record<string, unknown>, context?: KnowledgeGraphToolContext): Promise<string> {
         const result = await this.run('path', {
             from: params.from,
             to: params.to,
@@ -373,10 +385,11 @@ export class KnowledgeGraphService {
             `[kg_path] ${result.from} → ${result.to}，命中 ${paths.length} 条`
             + `${result.truncated ? '（可能还有更多）' : ''} · ${result.elapsedMs}ms\n${lines.join('\n')}${edgeTable}`,
             result,
+            context,
         );
     }
 
-    public async analyze(params: Record<string, unknown>, context?: ToolContextLike): Promise<string> {
+    public async analyze(params: Record<string, unknown>, context?: KnowledgeGraphToolContext): Promise<string> {
         const algorithm = String(params.algorithm || '').trim().toLowerCase();
         if (!['summary', 'degree', 'pagerank', 'components', 'communities'].includes(algorithm)) {
             throw new DuckDbToolError(
@@ -405,7 +418,7 @@ export class KnowledgeGraphService {
                 '',
                 `存储：${formatBytes(result.stats?.dbBytes || 0)}（WAL ${formatBytes(result.stats?.walBytes || 0)}）· DuckDB ${result.stats?.duckdbVersion || ''}`,
             ].join('\n');
-            return await this.finalize('kg_analyze_summary', text, result);
+            return await this.finalize('kg_analyze_summary', text, result, context);
         }
 
         if (algorithm === 'degree') {
@@ -413,7 +426,7 @@ export class KnowledgeGraphService {
                 `[kg_analyze degree] Top ${(result.top || []).length} 节点${result.persisted ? '（已写入 kg_metrics）' : ''} · ${result.elapsedMs}ms`,
                 this.formatTable(['degree', 'out_degree', 'in_degree', 'id', 'type', 'name'], result.top || []),
             ].join('\n');
-            return await this.finalize('kg_analyze_degree', text, result);
+            return await this.finalize('kg_analyze_degree', text, result, context);
         }
 
         if (algorithm === 'pagerank') {
@@ -421,7 +434,7 @@ export class KnowledgeGraphService {
                 `[kg_analyze pagerank] 迭代 ${result.iterations} 次 · ${result.converged ? '已收敛' : '未收敛（可加大 iterations）'} · maxDelta=${round(result.maxDelta)} · ${result.elapsedMs}ms`,
                 this.formatTable(['score', 'id', 'type', 'name'], result.top || []),
             ].join('\n');
-            return await this.finalize('kg_analyze_pagerank', text, result);
+            return await this.finalize('kg_analyze_pagerank', text, result, context);
         }
 
         if (algorithm === 'components' || algorithm === 'communities') {
@@ -433,7 +446,7 @@ export class KnowledgeGraphService {
                 this.formatTable([key, 'size'], result.top || []),
                 result.persisted ? '结果已写入 kg_metrics。' : '',
             ].filter(Boolean).join('\n');
-            return await this.finalize(`kg_analyze_${algorithm}`, text, result);
+            return await this.finalize(`kg_analyze_${algorithm}`, text, result, context);
         }
 
         throw new DuckDbToolError(
@@ -442,7 +455,7 @@ export class KnowledgeGraphService {
         );
     }
 
-    public async importData(params: Record<string, unknown>, context?: ToolContextLike): Promise<string> {
+    public async importData(params: Record<string, unknown>, context?: KnowledgeGraphToolContext): Promise<string> {
         const target = String(params.target || '').trim().toLowerCase();
         if (target !== 'nodes' && target !== 'edges') {
             throw new DuckDbToolError(DUCKDB_ERROR_CODES.invalidRequest, 'target 必须是 nodes 或 edges。');
@@ -472,7 +485,7 @@ export class KnowledgeGraphService {
         ].filter(Boolean).join('\n');
     }
 
-    public async attrDefine(params: Record<string, unknown>, context?: ToolContextLike): Promise<string> {
+    public async attrDefine(params: Record<string, unknown>, context?: KnowledgeGraphToolContext): Promise<string> {
         const result = await this.run('attr_define', {
             scope: params.scope,
             key: params.key,
@@ -507,7 +520,7 @@ export class KnowledgeGraphService {
         ].filter(Boolean).join('\n');
     }
 
-    public async attrList(params: Record<string, unknown>, context?: ToolContextLike): Promise<string> {
+    public async attrList(params: Record<string, unknown>, context?: KnowledgeGraphToolContext): Promise<string> {
         const includeStats = params.includeStats === true;
         const result = await this.run('attr_list', {
             scope: params.scope || 'all',
@@ -529,10 +542,10 @@ export class KnowledgeGraphService {
                 lines.push('', `## ${def.scope}.${def.key} Top`, this.formatTable(['value', 'count'], def.topValues));
             }
         }
-        return await this.finalize('kg_list_attrs', lines.join('\n'), result);
+        return await this.finalize('kg_list_attrs', lines.join('\n'), result, context);
     }
 
-    public async attrDelete(params: Record<string, unknown>, context?: ToolContextLike): Promise<string> {
+    public async attrDelete(params: Record<string, unknown>, context?: KnowledgeGraphToolContext): Promise<string> {
         const result = await this.run('attr_delete', {
             scope: params.scope,
             key: params.key,
@@ -543,7 +556,7 @@ export class KnowledgeGraphService {
         ].join('\n');
     }
 
-    public async find(params: Record<string, unknown>, context?: ToolContextLike): Promise<string> {
+    public async find(params: Record<string, unknown>, context?: KnowledgeGraphToolContext): Promise<string> {
         const result = await this.run('find', {
             scope: params.scope || 'nodes',
             filter: params.filter,
@@ -571,12 +584,13 @@ export class KnowledgeGraphService {
             `kg_find_${scope}`,
             `${header}${warning}\n${this.formatTable(columns, items)}`,
             result,
+            context,
         );
     }
 
     // ─── 语义层：词表 / 编译检查 / 合并 ────────────────────
 
-    public async vocab(params: Record<string, unknown>, context?: ToolContextLike): Promise<string> {
+    public async vocab(params: Record<string, unknown>, context?: KnowledgeGraphToolContext): Promise<string> {
         const action = String(params.action || 'list').trim().toLowerCase();
         if (!['define', 'list', 'delete'].includes(action)) {
             throw new DuckDbToolError(
@@ -646,10 +660,10 @@ export class KnowledgeGraphService {
         const undeclaredEdges: string[] = result.undeclaredEdgeTypes || [];
         if (undeclaredNodes.length) lines.push('', `⚠ 未声明的节点类型：${undeclaredNodes.join(', ')}`);
         if (undeclaredEdges.length) lines.push('', `⚠ 未声明的关系类型：${undeclaredEdges.join(', ')}`);
-        return await this.finalize('kg_vocab_list', lines.join('\n'), result);
+        return await this.finalize('kg_vocab_list', lines.join('\n'), result, context);
     }
 
-    public async lint(params: Record<string, unknown>, context?: ToolContextLike): Promise<string> {
+    public async lint(params: Record<string, unknown>, context?: KnowledgeGraphToolContext): Promise<string> {
         const result = await this.run('lint', {
             strict: params.strict === true,
             deep: params.deep === true,
@@ -688,10 +702,10 @@ export class KnowledgeGraphService {
         if (fixable.length) {
             lines.push('', '修复建议：实体重复用 kg_merge 合并；索引/身份漂移用 kg_admin reindex。');
         }
-        return await this.finalize('kg_lint', lines.join('\n'), result);
+        return await this.finalize('kg_lint', lines.join('\n'), result, context);
     }
 
-    public async merge(params: Record<string, unknown>, context?: ToolContextLike): Promise<string> {
+    public async merge(params: Record<string, unknown>, context?: KnowledgeGraphToolContext): Promise<string> {
         const result = await this.run('merge', {
             source: params.source,
             target: params.target,
@@ -708,21 +722,21 @@ export class KnowledgeGraphService {
 
     public async model(
         params: Record<string, unknown>,
-        context?: ToolContextLike,
+        context?: KnowledgeGraphToolContext,
     ): Promise<Record<string, unknown>> {
         return await this.run('model', params, context) as Record<string, unknown>;
     }
 
     public async compile(
         params: Record<string, unknown>,
-        context?: ToolContextLike,
+        context?: KnowledgeGraphToolContext,
     ): Promise<Record<string, unknown>> {
         return await this.run('compile', params, context) as Record<string, unknown>;
     }
 
     public async reason(
         params: Record<string, unknown>,
-        context?: ToolContextLike,
+        context?: KnowledgeGraphToolContext,
     ): Promise<Record<string, unknown>> {
         return await this.run('reason', params, context) as Record<string, unknown>;
     }
@@ -731,11 +745,12 @@ export class KnowledgeGraphService {
 
 
     private async run(
-        op: Parameters<DuckDbProcessClient['run']>[1],
+        op: Parameters<DuckDbProcessClient['run']>[2],
         payload: Record<string, unknown>,
-        context?: ToolContextLike,
+        context?: KnowledgeGraphToolContext,
     ): Promise<unknown> {
-        return await this.client.run(this.root, op, payload, {
+        const scope = requireAgentScope(context);
+        return await this.client.run(scope, this.root, op, payload, {
             signal: context?.abortSignal,
         });
     }
@@ -786,9 +801,9 @@ export class KnowledgeGraphService {
         return [header, ...lines].join('\n');
     }
 
-    private formatStats(stats: unknown): string {
+    private formatStats(stats: unknown, context?: KnowledgeGraphToolContext): string {
         const value = stats as any;
-        const idle = DuckDbProcessClient.getInstance().describeIdlePolicy(this.root);
+        const idle = DuckDbProcessClient.getInstance().describeIdlePolicy(requireAgentScope(context), this.root);
         const idleMinutes = Math.max(1, Math.round(idle.idleTimeoutMs / 60_000));
         return [
             `[kg_admin status] DuckDB ${value.duckdbVersion || '?'} · 数据库 ${this.toWorkspaceRelative(value.dbPath || '')}`,
@@ -800,9 +815,9 @@ export class KnowledgeGraphService {
     }
 
     /** 超限结果落盘，返回预览 + 文件指针，保证不撑爆模型上下文。 */
-    private async finalize(toolName: string, text: string, payload: unknown): Promise<string> {
+    private async finalize(toolName: string, text: string, payload: unknown, context?: KnowledgeGraphToolContext): Promise<string> {
         if (Buffer.byteLength(text, 'utf8') <= DEFAULT_MAX_BYTES) return text;
-        const dir = path.join(this.root, EXPORT_DIR);
+        const dir = path.join(requireAgentScope(context).sessionDir, EXPORT_DIR);
         await fs.mkdir(dir, { recursive: true });
         const stamp = new Date().toISOString().replace(/[:.]/g, '-');
         const filePath = path.join(dir, `${toolName}-${stamp}.json`);
@@ -858,7 +873,8 @@ export class KnowledgeGraphService {
     private toWorkspaceRelative(absPath: string): string {
         if (!absPath) return '';
         try {
-            return PathUtils.getRelativePath(absPath, this.root);
+            const relative = PathUtils.getRelativePath(absPath, this.root);
+            return relative.startsWith('..') ? absPath : relative;
         } catch {
             return absPath;
         }

@@ -14,7 +14,11 @@ import { PgTools } from '@/pg/PgTools.js';
 import { EsbTcpTools } from '@/esbtcp/EsbTcpTools.js';
 import { FileTools, normalizeReadFileArgs } from '@/tools/FileTools.js';
 import { Scene3dTools } from '@/tools/Scene3dTools.js';
+import { LikeC4Tools } from '@/tools/LikeC4Tools.js';
 import { OfficeTools, buildOfficeSystemPrompt } from '@/tools/OfficeTools.js';
+import { OfficeProcessClient } from '@/office/OfficeProcessClient.js';
+import type { OfficeToolName } from '@/office/officeProtocol.js';
+import { DocumentMarkdownTool } from '@/tools/DocumentMarkdownTool.js';
 import { BrowserMcpAdapter } from '@/services/BrowserMcpAdapter.js';
 import { DesktopMcpAdapter } from '@/services/DesktopMcpAdapter.js';
 import { ProcessSafetyGuard } from '@/services/ProcessSafetyGuard.js';
@@ -35,6 +39,8 @@ import { fileURLToPath } from 'node:url';
 import { config as globalConfig } from '@/config/index.js';
 import { SyntaxCheckService } from '@/services/SyntaxCheckService.js';
 import { readJsonState, writeJsonStateAtomic } from '@/utils/AgentSessionState.js';
+import { prepareToolVisionImages, type VisionTurnState } from '@/services/AgentVisionService.js';
+import { sanitizeHistoryForPersistence } from '@/services/VisionHistorySanitizer.js';
 
 // SOLID 重构：新的提示词构建架构（可逐步迁移）
 
@@ -59,6 +65,8 @@ function normalizeCommandEnvironment(value: unknown): Record<string, string> | u
 export interface SystemPromptOptions {
     /** false 用于单次无工具调用场景，避免注入工具、全局任务状态与历史记忆指令。 */
     toolsAvailable?: boolean;
+    /** 仅在视觉理解模式追加图片说明，默认模式提示词保持完全不变。 */
+    visionEnabled?: boolean;
 }
 
 export class AgentService extends EventEmitter {
@@ -98,8 +106,8 @@ export class AgentService extends EventEmitter {
     private readonly MAX_SYSTEM_PROMPT_CACHE = 10;
 
     /** 构建缓存复合 key：`${requestId}::${agentConfigFile}` */
-    private buildCacheKey(requestId: string, agentConfigFile: string, toolsAvailable = true): string {
-        return `${requestId}::${agentConfigFile}::tools=${toolsAvailable}`;
+    private buildCacheKey(requestId: string, agentConfigFile: string, toolsAvailable = true, visionEnabled = false): string {
+        return `${requestId}::${agentConfigFile}::tools=${toolsAvailable}::vision=${visionEnabled}`;
     }
 
     public static getInstance(): AgentService {
@@ -338,6 +346,43 @@ export class AgentService extends EventEmitter {
             }
         });
 
+        console.log('[AgentService] Registering view_image...');
+        // 仅视觉理解模式会进入本轮 toolsMetadata；工具本身常驻注册以保持 ToolManager 结构稳定，
+        // 默认模式由 AgentChatComponent 过滤，避免任何行为变化。
+        this.toolManager.registerTool({
+            name: 'view_image',
+            description: '查看工作区内的图片。传入一个或多个图片路径（png/jpg/jpeg/gif/webp）。图片会以紧随其后的 user 消息提供，不要重复查看同一图片。',
+            parameters: {
+                type: 'object',
+                properties: {
+                    paths: {
+                        type: 'array',
+                        items: { type: 'string' },
+                        description: '工作区内图片路径列表（相对工作区或绝对路径），单次最多 10 张。',
+                    },
+                    path: {
+                        type: 'string',
+                        description: '单张图片路径（兼容一次查看一张的写法）。',
+                    },
+                },
+            },
+            execute: async (params, context) => {
+                const root = this.resolveWorkspaceRootFromContext(context);
+                if (!root) throw new Error('Workspace not initialized');
+                const state = context?.visionState as VisionTurnState | undefined;
+                if (!state) throw new Error('view_image 仅在视觉理解模式可用');
+                const sessionScope = this.resolveAgentSessionScope(context);
+                return prepareToolVisionImages({
+                    args: params,
+                    workspaceRoot: root,
+                    state,
+                    sessionId: sessionScope.sessionId,
+                    sessionDir: sessionScope.sessionDir,
+                    signal: context?.abortSignal,
+                });
+            },
+        });
+
         console.log('[AgentService] Registering read_file...');
         // 注册文件核心工具 (原子化 IO)
         this.toolManager.registerTool({
@@ -463,7 +508,11 @@ export class AgentService extends EventEmitter {
                     };
                 }
 
-                const [syntaxCheck] = await SyntaxCheckService.checkFiles(root, [params.path]);
+                const [syntaxCheck] = await SyntaxCheckService.checkFiles(
+                    root,
+                    [params.path],
+                    { sessionId: this.resolveAgentSessionScope(context).sessionId },
+                );
                 return {
                     ...writeResult,
                     ...SyntaxCheckService.buildWriteFeedback(syntaxCheck),
@@ -620,7 +669,11 @@ export class AgentService extends EventEmitter {
                         errorPhase: 'replace'
                     };
                 }
-                const [syntaxCheck] = await SyntaxCheckService.checkFiles(root, [params.path]);
+                const [syntaxCheck] = await SyntaxCheckService.checkFiles(
+                    root,
+                    [params.path],
+                    { sessionId: this.resolveAgentSessionScope(context).sessionId },
+                );
                 return {
                     ...editResult,
                     ...SyntaxCheckService.buildWriteFeedback(syntaxCheck),
@@ -676,7 +729,11 @@ export class AgentService extends EventEmitter {
                         errorPhase: 'insert'
                     };
                 }
-                const [syntaxCheck] = await SyntaxCheckService.checkFiles(root, [params.path]);
+                const [syntaxCheck] = await SyntaxCheckService.checkFiles(
+                    root,
+                    [params.path],
+                    { sessionId: this.resolveAgentSessionScope(context).sessionId },
+                );
                 return {
                     ...editResult,
                     ...SyntaxCheckService.buildWriteFeedback(syntaxCheck),
@@ -734,7 +791,11 @@ export class AgentService extends EventEmitter {
                     };
                 }
 
-                const [syntaxCheck] = await SyntaxCheckService.checkFiles(root, [params.path]);
+                const [syntaxCheck] = await SyntaxCheckService.checkFiles(
+                    root,
+                    [params.path],
+                    { sessionId: this.resolveAgentSessionScope(context).sessionId },
+                );
                 return {
                     ...replaceResult,
                     ...SyntaxCheckService.buildWriteFeedback(syntaxCheck),
@@ -774,6 +835,7 @@ export class AgentService extends EventEmitter {
                     root,
                     normalizeCommandEnvironment(params.environment),
                     context?.abortSignal,
+                    this.resolveAgentSessionScope(context),
                 );
             }
         });
@@ -856,6 +918,17 @@ export class AgentService extends EventEmitter {
             });
         }
 
+        console.log('[AgentService] Registering LikeC4Tools (architecture diagrams + live preview)...');
+        for (const def of LikeC4Tools.getDefinitions()) {
+            this.toolManager.registerTool({
+                ...def,
+                execute: async (params, context) => def.execute(params, {
+                    ...context,
+                    workspaceRoot: this.resolveWorkspaceRootFromContext(context),
+                }),
+            });
+        }
+
         console.log('[AgentService] Registering OfficeTools (docx/xlsx/pptx via officecli)...');
         if (globalConfig.officeCli.enabled) {
             for (const def of OfficeTools.getDefinitions()) {
@@ -864,14 +937,34 @@ export class AgentService extends EventEmitter {
                     ...def,
                     execute: async (params, context) => {
                         const root = this.resolveWorkspaceRootFromContext(context);
+                        const sessionId = context?.sessionId?.trim();
+                        const sessionDir = context?.sessionDir?.trim();
                         if (!root) throw new Error('Workspace not initialized');
-                        return new OfficeTools(root).execute(toolName, params, context?.abortSignal);
+                        if (!sessionId || !sessionDir) {
+                            throw new Error('office_* 工具需要非空 sessionId 和 sessionDir，拒绝退化为共享 worker。');
+                        }
+                        return OfficeProcessClient.getInstance({ sessionId, sessionDir }).execute({
+                            sessionId,
+                            sessionDir,
+                            workspaceRoot: root,
+                            toolName: toolName as OfficeToolName,
+                            params: params || {},
+                        }, { signal: context?.abortSignal });
                     },
                 });
             }
         } else {
             console.log('[AgentService] officecli disabled (OFFICECLI_ENABLED=false); skipping OfficeTools registration.');
         }
+
+        console.log('[AgentService] Registering DocumentMarkdownTool (session-isolated docling worker)...');
+        this.toolManager.registerTool({
+            ...DocumentMarkdownTool,
+            execute: async (params, context) => DocumentMarkdownTool.execute(params, {
+                ...context,
+                workspaceRoot: this.resolveWorkspaceRootFromContext(context),
+            }),
+        });
 
         console.log('[AgentService] Registering WorkflowTools (declarative .workflow)...');        if (globalConfig.workflow.enabled) {
             for (const definition of WorkflowTools.getDefinitions({
@@ -894,16 +987,21 @@ export class AgentService extends EventEmitter {
      * 应在 workspace 初始化时调用（AgentChatComponent.handleChat）
      * 会自动清理上一个 workspace 的 MCP 工具
      */
-    public async registerMcpTools(userId: string, workspaceRoot: string): Promise<void> {
+    public async registerMcpTools(
+        userId: string,
+        workspaceRoot: string,
+        sessionScope?: { sessionId: string; sessionDir?: string },
+    ): Promise<void> {
         // 1. 清理旧的 MCP 工具
         this.clearMcpTools();
 
-        // 2. 连接 MCP 服务器
+        // 2. 连接 MCP 服务器（每会话独立进程）
+        const scope = this.resolveAgentSessionScope(sessionScope);
         const mcpService = McpService.getInstance();
-        await mcpService.connectAll(userId, workspaceRoot);
+        await mcpService.connectAll(userId, workspaceRoot, scope);
 
         // 3. 注册桥接工具
-        const definitions = mcpService.getBridgeToolDefinitions(userId, workspaceRoot);
+        const definitions = mcpService.getBridgeToolDefinitions(userId, workspaceRoot, scope);
         for (const def of definitions) {
             this.toolManager.registerTool(def);
             this.currentMcpToolNames.add(def.name);
@@ -917,16 +1015,21 @@ export class AgentService extends EventEmitter {
      * 应在 workspace 初始化时调用（AgentChatComponent.handleChat）
      * 与 registerMcpTools 同级，独立管理 Playwright MCP 连接
      */
-    public async registerBrowserMcpAdapter(userId: string, workspaceRoot: string): Promise<void> {
+    public async registerBrowserMcpAdapter(
+        userId: string,
+        workspaceRoot: string,
+        sessionScope?: { sessionId: string; sessionDir?: string },
+    ): Promise<void> {
         // 1. 清理旧的 Playwright MCP 工具
         this.clearPlaywrightTools();
 
-        // 2. 连接 Playwright MCP 服务器
+        // 2. 连接 Playwright MCP 服务器（每会话独立进程与 profile）
+        const scope = this.resolveAgentSessionScope(sessionScope);
         const adapter = BrowserMcpAdapter.getInstance();
-        await adapter.connect(userId, workspaceRoot);
+        await adapter.connect(userId, workspaceRoot, scope);
 
         // 3. 注册桥接工具
-        const definitions = adapter.getBridgeToolDefinitions(userId, workspaceRoot);
+        const definitions = adapter.getBridgeToolDefinitions(userId, workspaceRoot, scope);
         for (const def of definitions) {
             this.toolManager.registerTool(def);
             this.currentPlaywrightToolNames.add(def.name);
@@ -947,16 +1050,21 @@ export class AgentService extends EventEmitter {
      * 应在 workspace 初始化时调用（AgentChatComponent.handleChat）
      * 与 registerBrowserMcpAdapter 同级，独立管理 agent-desktop MCP 连接
      */
-    public async registerDesktopMcpAdapter(userId: string, workspaceRoot: string): Promise<void> {
+    public async registerDesktopMcpAdapter(
+        userId: string,
+        workspaceRoot: string,
+        sessionScope?: { sessionId: string; sessionDir?: string },
+    ): Promise<void> {
         // 1. 清理旧的桌面自动化工具
         this.clearDesktopTools();
 
-        // 2. 连接 agent-desktop MCP 服务器
+        // 2. 连接 agent-desktop MCP 服务器（每会话独立进程）
+        const scope = this.resolveAgentSessionScope(sessionScope);
         const adapter = DesktopMcpAdapter.getInstance();
-        await adapter.connect(userId, workspaceRoot);
+        await adapter.connect(userId, workspaceRoot, scope);
 
         // 3. 注册桥接工具
-        const definitions = adapter.getBridgeToolDefinitions(userId, workspaceRoot);
+        const definitions = adapter.getBridgeToolDefinitions(userId, workspaceRoot, scope);
         for (const def of definitions) {
             this.toolManager.registerTool(def);
             this.currentDesktopToolNames.add(def.name);
@@ -1029,6 +1137,27 @@ export class AgentService extends EventEmitter {
         //   - execute 中通过 context.workspaceRoot 定位正确的 MCP 连接
         //   - 旧 workspace 的 MCP 连接已断开，调用会返回错误
         this.currentMcpToolNames.clear();
+    }
+
+    /**
+     * 解析工具 worker 的会话身份。生产环境 Agent worker 的 env 与显式 context 同源；
+     * 两者都缺失时必须失败，禁止回落到 user/workspace/standalone 共享池。
+     */
+    private resolveAgentSessionScope(explicit?: { sessionId?: string; sessionDir?: string }): { sessionId: string; sessionDir: string } {
+        const sessionId = String(explicit?.sessionId || process.env.AGENT_SESSION_ID || '').trim();
+        const sessionDir = String(explicit?.sessionDir || process.env.AGENT_SESSION_DIR || '').trim();
+        if (!sessionId || !sessionDir) {
+            throw new Error('Agent 工具需要非空 sessionId/sessionDir，拒绝退化为跨会话共享 worker');
+        }
+        return { sessionId, sessionDir: path.resolve(sessionDir) };
+    }
+
+    private tryResolveAgentSessionScope(): { sessionId: string; sessionDir: string } | null {
+        try {
+            return this.resolveAgentSessionScope();
+        } catch {
+            return null;
+        }
     }
 
     private resolveWorkspaceRootFromContext(context?: any): string | undefined {
@@ -1105,7 +1234,9 @@ export class AgentService extends EventEmitter {
 
     public async updateSessionHistory(userId: string, history: any[], workspaceRoot?: string): Promise<void> {
         const safeHistory = Array.isArray(history) ? history : [];
-        const trimmed = this.trimSessionHistory(safeHistory);
+        // 会话持久化绝不允许携带 image data URL：activeHistory 可以有 blocks，
+        // 但落盘前统一退化为文字占位，避免 base64 撑爆历史文件。
+        const trimmed = this.trimSessionHistory(sanitizeHistoryForPersistence(safeHistory));
         this.userHistories.set(this.getWorkspaceStateKey(userId, workspaceRoot), trimmed);
         await this.persistSessionHistories();
     }
@@ -1215,9 +1346,10 @@ export class AgentService extends EventEmitter {
         options: SystemPromptOptions = {},
     ): Promise<string> {
         const toolsAvailable = options.toolsAvailable ?? true;
+        const visionEnabled = options.visionEnabled === true;
         // 【缓存命中】同一对话、Agent 与能力模式下复用已构建的系统提示词
         if (requestId) {
-            const cacheKey = this.buildCacheKey(requestId, agentConfigFile, toolsAvailable);
+            const cacheKey = this.buildCacheKey(requestId, agentConfigFile, toolsAvailable, visionEnabled);
             if (this.systemPromptCache.has(cacheKey)) {
                 console.log(`[AgentService] System prompt cache HIT for key: ${cacheKey}`);
                 return this.systemPromptCache.get(cacheKey)!;
@@ -1420,6 +1552,10 @@ export class AgentService extends EventEmitter {
         // Office 文档能力（docx/xlsx/pptx）：状态随二进制就绪情况变化，放在动态区
         const officeDocumentPrompt = buildOfficeSystemPrompt();
 
+        const visionPrompt = toolsAvailable && visionEnabled
+            ? '### 图片理解能力\n使用 `view_image` 查看工作区图片。工具只返回图片批次元数据，图片内容会由该轮全部工具结果之后的 user 消息提供；请直接理解这些图片，不要重复查看同一图片。'
+            : '';
+
         const terminalShellPrompt = [
             '### 终端工具选择',
             `- run_powershell_command：${envInfo.powershellAvailable ? `✅ 可用（${envInfo.powershellVersion}）` : '❌ 不可用，禁止调用'}。跨平台；Windows 调 powershell.exe，Linux/macOS 调 pwsh。command 直接写原生命令体；PS 5.1 无 &&，多命令用分号。`,
@@ -1454,22 +1590,23 @@ export class AgentService extends EventEmitter {
 
 
 
-        // 浏览器自动化策略：动态从 Playwright MCP 适配器获取可用工具列表
+        // 浏览器/桌面自动化提示词只读取当前会话连接；无会话身份时不得查询共享池。
+        const automationScope = this.tryResolveAgentSessionScope();
         let browserAutomationPrompt = '';
-        try {
-            const browserAdapter = BrowserMcpAdapter.getInstance();
-            browserAutomationPrompt = browserAdapter.buildSystemPrompt(userId, root);
-        } catch (browserErr) {
-            console.warn('[AgentService] Failed to build browser automation system prompt:', browserErr);
-        }
-
-        // 桌面自动化策略：动态从 agent-desktop 适配器获取可用工具列表
         let desktopAutomationPrompt = '';
-        try {
-            const desktopAdapter = DesktopMcpAdapter.getInstance();
-            desktopAutomationPrompt = desktopAdapter.buildSystemPrompt(userId, root);
-        } catch (desktopErr) {
-            console.warn('[AgentService] Failed to build desktop automation system prompt:', desktopErr);
+        if (automationScope) {
+            try {
+                const browserAdapter = BrowserMcpAdapter.getInstance();
+                browserAutomationPrompt = browserAdapter.buildSystemPrompt(userId, root, automationScope);
+            } catch (browserErr) {
+                console.warn('[AgentService] Failed to build browser automation system prompt:', browserErr);
+            }
+            try {
+                const desktopAdapter = DesktopMcpAdapter.getInstance();
+                desktopAutomationPrompt = desktopAdapter.buildSystemPrompt(userId, root, automationScope);
+            } catch (desktopErr) {
+                console.warn('[AgentService] Failed to build desktop automation system prompt:', desktopErr);
+            }
         }
         const langPrompt = config.i18n?.[locale.split('-')[0]] || config.i18n?.zh || "";
 
@@ -1564,13 +1701,15 @@ export class AgentService extends EventEmitter {
             '所有输出必须服务当前步骤意图，严防旧任务或无关背景造成意图漂移。',
         ].join('\n');
 
-        // MCP 工具系统提示词（动态：随 workspace 的 .mcp/ 配置变化）
+        // MCP 工具系统提示词只读取当前会话连接，避免把其它会话的服务器写进提示词。
         let mcpSystemPrompt = '';
-        try {
-            const mcpService = McpService.getInstance();
-            mcpSystemPrompt = mcpService.buildMcpSystemPrompt(userId, root);
-        } catch (mcpErr) {
-            console.warn('[AgentService] Failed to build MCP system prompt:', mcpErr);
+        if (automationScope) {
+            try {
+                const mcpService = McpService.getInstance();
+                mcpSystemPrompt = mcpService.buildMcpSystemPrompt(userId, root, automationScope);
+            } catch (mcpErr) {
+                console.warn('[AgentService] Failed to build MCP system prompt:', mcpErr);
+            }
         }
 
         const systemPrompt = [
@@ -1647,6 +1786,7 @@ export class AgentService extends EventEmitter {
             toolsAvailable ? servicePortProtectionPrompt : '',
             toolsAvailable ? tempFilePolicyPrompt : '',
             toolsAvailable ? officeDocumentPrompt : '',
+            visionPrompt,
             toolsAvailable ? browserAutomationPrompt : '',
             toolsAvailable ? desktopAutomationPrompt : '',
             toolsAvailable ? mcpSystemPrompt : '',
@@ -1664,7 +1804,7 @@ export class AgentService extends EventEmitter {
 
         // 【缓存写入】按复合 key 存储，同一 request 不同 Agent 各自独立
         if (requestId) {
-            this.setSystemPromptCache(requestId, agentConfigFile, systemPrompt, toolsAvailable);
+            this.setSystemPromptCache(requestId, agentConfigFile, systemPrompt, toolsAvailable, visionEnabled);
         }
 
         return systemPrompt;
@@ -1676,8 +1816,8 @@ export class AgentService extends EventEmitter {
      * @param agentConfigFile Agent 配置文件名（如 main-agent.json / evaluator-agent.json）
      * @param prompt 系统提示词内容
      */
-    private setSystemPromptCache(requestId: string, agentConfigFile: string, prompt: string, toolsAvailable = true): void {
-        const cacheKey = this.buildCacheKey(requestId, agentConfigFile, toolsAvailable);
+    private setSystemPromptCache(requestId: string, agentConfigFile: string, prompt: string, toolsAvailable = true, visionEnabled = false): void {
+        const cacheKey = this.buildCacheKey(requestId, agentConfigFile, toolsAvailable, visionEnabled);
 
         if (this.systemPromptCache.has(cacheKey)) {
             // 已存在则更新（不改变 FIFO 顺序）
@@ -1744,19 +1884,23 @@ export class AgentService extends EventEmitter {
     }
 
     public async resetWorkspace(userId: string): Promise<void> {
-        // 释放该用户的长驻 PowerShell 会话，避免切换工作区后宿主进程残留
-        PowerShellSessionManager.getInstance().disposeUser(userId);
-        // 先断开 MCP 连接和 Playwright MCP 连接
+        const scope = this.tryResolveAgentSessionScope();
+        if (!scope) {
+            console.warn('[AgentService] resetWorkspace 缺少 sessionId/sessionDir，已跳过跨会话全局清理');
+        } else {
+            PowerShellSessionManager.getInstance().dispose(scope);
+        }
+        // 只断开当前会话的连接，绝不清理同进程内其它会话。
         const root = this.workspaces.get(userId);
-        if (root) {
+        if (root && scope) {
             try {
                 this.clearMcpTools();
                 this.clearPlaywrightTools();
                 this.clearDesktopTools();
                 await Promise.all([
-                    McpService.getInstance().disconnectAll(userId, root),
-                    BrowserMcpAdapter.getInstance().disconnect(userId, root),
-                    DesktopMcpAdapter.getInstance().disconnect(userId, root),
+                    McpService.getInstance().disconnectAll(userId, root, scope),
+                    BrowserMcpAdapter.getInstance().disconnect(userId, root, scope),
+                    DesktopMcpAdapter.getInstance().disconnect(userId, root, scope),
                 ]);
             } catch (err) {
                 console.warn('[AgentService] Failed to disconnect MCP/Playwright during workspace reset:', err);
@@ -1767,25 +1911,27 @@ export class AgentService extends EventEmitter {
     }
 
     public disconnectWorkspaceConnections(userId: string, reason: string, previousWorkspaceRoot: string | null): void {
-        // 释放该用户的长驻 PowerShell 会话（后台服务由命令自行管理，不受影响）
-        PowerShellSessionManager.getInstance().disposeUser(userId);
-        // Handle workspace disconnection logic
+        const scope = this.tryResolveAgentSessionScope();
+        if (scope) {
+            PowerShellSessionManager.getInstance().dispose(scope);
+        }
         console.log(`Disconnecting workspace for user ${userId}: ${reason}`);
 
-        // 断开 MCP 连接和 Playwright MCP 连接
-        if (previousWorkspaceRoot) {
+        if (previousWorkspaceRoot && scope) {
             this.clearMcpTools();
             this.clearPlaywrightTools();
             this.clearDesktopTools();
-            McpService.getInstance().disconnectAll(userId, previousWorkspaceRoot).catch((err) => {
+            McpService.getInstance().disconnectAll(userId, previousWorkspaceRoot, scope).catch((err) => {
                 console.warn('[AgentService] Failed to disconnect MCP during workspace switch:', err);
             });
-            BrowserMcpAdapter.getInstance().disconnect(userId, previousWorkspaceRoot).catch((err) => {
+            BrowserMcpAdapter.getInstance().disconnect(userId, previousWorkspaceRoot, scope).catch((err) => {
                 console.warn('[AgentService] Failed to disconnect Playwright MCP during workspace switch:', err);
             });
-            DesktopMcpAdapter.getInstance().disconnect(userId, previousWorkspaceRoot).catch((err) => {
+            DesktopMcpAdapter.getInstance().disconnect(userId, previousWorkspaceRoot, scope).catch((err) => {
                 console.warn('[AgentService] Failed to disconnect agent-desktop MCP during workspace switch:', err);
             });
+        } else if (previousWorkspaceRoot) {
+            console.warn('[AgentService] 缺少 sessionId/sessionDir，已跳过跨会话全局断开');
         }
     }
 

@@ -40,7 +40,19 @@ export type DuckDbOperation =
     | 'compile'
     | 'reason';
 
-export interface DuckDbRequest {
+export interface DuckDbAgentSessionScope {
+    /** Agent 会话 id；不是工作区、数据库或业务连接 id。 */
+    sessionId: string;
+    /** Agent 会话专属目录；与 sessionId 一起绑定 Worker。 */
+    sessionDir: string;
+}
+
+interface DuckDbAgentSessionFields {
+    agentSessionId: string;
+    agentSessionDir: string;
+}
+
+export interface DuckDbRequest extends DuckDbAgentSessionFields {
     id: number;
     op: DuckDbOperation;
     payload?: Record<string, unknown>;
@@ -48,14 +60,14 @@ export interface DuckDbRequest {
     timeoutMs?: number;
 }
 
-export interface DuckDbCancelRequest {
+export interface DuckDbCancelRequest extends DuckDbAgentSessionFields {
     type: 'cancel';
     id: number;
 }
 
 export type DuckDbClientMessage = DuckDbRequest | DuckDbCancelRequest;
 
-export interface DuckDbReadyMessage {
+export interface DuckDbReadyMessage extends DuckDbAgentSessionFields {
     type: 'ready';
     protocolVersion: number;
     pid: number;
@@ -91,6 +103,8 @@ export const DUCKDB_ERROR_CODES = {
     limitExceeded: 'LIMIT_EXCEEDED',
     duckdbError: 'DUCKDB_ERROR',
     interrupted: 'INTERRUPTED',
+    sessionRequired: 'AGENT_SESSION_REQUIRED',
+    sessionMismatch: 'AGENT_SESSION_MISMATCH',
 } as const;
 
 export type DuckDbErrorCode = typeof DUCKDB_ERROR_CODES[keyof typeof DUCKDB_ERROR_CODES];

@@ -1,0 +1,26 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Legacy Main</title></head>
+<body>
+  <h3>Orders</h3>
+  <button id="dwr-submit" type="button">Submit via DWR</button>
+  <div id="result">idle</div>
+  <button id="open-popup" type="button">Open popup</button>
+  <button id="confirm" type="button">Confirm submit</button>
+  <iframe id="detail-frame" name="detail" src="/detail.html" width="640" height="240"></iframe>
+  <script>
+    document.getElementById('dwr-submit').addEventListener('click', async function () {
+      document.getElementById('result').textContent = 'loading';
+      const response = await fetch('/dwr/jsonrpc?slow=1', { method: 'POST' });
+      const body = await response.json();
+      document.getElementById('result').textContent = 'DWR:' + body.value;
+    });
+    document.getElementById('open-popup').addEventListener('click', function () {
+      window.open('/popup.html', 'legacy-popup', 'width=520,height=360');
+    });
+    document.getElementById('confirm').addEventListener('click', function () {
+      if (confirm('确认提交?')) document.getElementById('result').textContent = 'confirmed';
+    });
+  </script>
+</body>
+</html>

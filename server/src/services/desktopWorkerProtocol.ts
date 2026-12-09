@@ -1,70 +1,64 @@
 /**
  * 主进程 <-> agent-desktop MCP Worker 协议。
  *
- * 为什么要有独立 Worker：
- * agent-desktop 的 MCP 服务器（`agent-desktop mcp`）是 stdio 服务，背后通过
- * Windows UI Automation 直接操作真实桌面应用。它一旦卡死/半死不活（目标应用
- * 无响应、UIA 回调阻塞、CLI 子进程僵住），主进程里的 MCP Client 只会表现为
- * 「所有工具调用都超时」，既杀不掉也查不出。把整个 MCP Client + agent-desktop
- * CLI 生命周期放进独立进程后：
- * - 任何工具超时都可以直接杀掉整个进程树并重建，主进程不受影响；
- * - 子进程崩溃由 onExit 立即感知，不用等超时；
- * - 主进程只负责「监督」，不再持有 MCP 连接状态。
- *
- * 本协议与 playwrightWorkerProtocol 同构，但完全独立（不复用），避免对
- * 桌面自动化与浏览器自动化任一端的改动互相污染。
- *
- * 本文件不依赖 Electron，主进程、Worker、测试共用；消息必须可 JSON 序列化。
+ * 协议消息可 JSON 序列化，并由 Electron / child_process / 测试共用。
+ * 每个进程与每条主到 worker 请求都绑定非空 Agent sessionId/sessionDir，
+ * 防止监督器重建或共享宿主进程时跨会话复用连接。
  */
 
-export const DESKTOP_WORKER_PROTOCOL_VERSION = 1;
+import * as path from 'node:path';
+
+export const DESKTOP_WORKER_PROTOCOL_VERSION = 2;
+
+export interface DesktopWorkerSessionScope {
+    sessionId: string;
+    sessionDir: string;
+}
 
 /** Worker 内启动 agent-desktop MCP CLI 所需的参数 */
 export interface DesktopMcpLaunchConfig {
-    /** Node 可执行文件（Electron 下是 electron.exe + ELECTRON_RUN_AS_NODE=1） */
     command: string;
     args: string[];
     cwd: string;
     env: Record<string, string>;
 }
 
-export interface DesktopWorkerConnectRequest {
-    type: 'mcp.connect';
+interface DesktopWorkerRequestBase {
     requestId: string;
-    config: DesktopMcpLaunchConfig;
+    scope: DesktopWorkerSessionScope;
 }
 
-export interface DesktopWorkerCallRequest {
+export type DesktopWorkerConnectRequest = DesktopWorkerRequestBase & {
+    type: 'mcp.connect';
+    config: DesktopMcpLaunchConfig;
+};
+
+export type DesktopWorkerCallRequest = DesktopWorkerRequestBase & {
     type: 'mcp.call';
-    requestId: string;
     name: string;
     args: Record<string, unknown>;
-    /** Worker 侧工具超时；超时后 Worker 会自杀重建 MCP 子进程 */
     timeoutMs: number;
-}
+};
 
-export interface DesktopWorkerCancelRequest {
+export type DesktopWorkerCancelRequest = DesktopWorkerRequestBase & {
     type: 'mcp.cancel';
-    requestId: string;
-    /** 要取消的调用 requestId */
     targetRequestId: string;
-}
+};
 
-export interface DesktopWorkerRestartRequest {
+export type DesktopWorkerRestartRequest = DesktopWorkerRequestBase & {
     type: 'mcp.restart';
-    requestId: string;
     reason?: string;
-}
+};
 
-export interface DesktopWorkerDisposeRequest {
+export type DesktopWorkerDisposeRequest = DesktopWorkerRequestBase & {
     type: 'mcp.dispose';
-    requestId: string;
-}
+};
 
-export interface DesktopWorkerPingRequest {
+export type DesktopWorkerPingRequest = {
     type: 'worker.ping';
     seq: number;
-}
+    scope: DesktopWorkerSessionScope;
+};
 
 export type MainToWorkerMessage =
     | DesktopWorkerConnectRequest
@@ -97,7 +91,6 @@ export interface DesktopNativePromptDescriptor {
     arguments?: Array<{ name: string; description?: string; required?: boolean }>;
 }
 
-/** mcp.connect / mcp.restart 的返回数据 */
 export interface DesktopWorkerConnectResult {
     tools: DesktopNativeToolDescriptor[];
     resources: DesktopNativeResourceDescriptor[];
@@ -106,7 +99,6 @@ export interface DesktopWorkerConnectResult {
     durationMs: number;
 }
 
-/** 失败分类：决定主进程是否要重建 Worker */
 export type DesktopWorkerErrorCode =
     | 'mcp_not_connected'
     | 'mcp_connect_failed'
@@ -115,7 +107,13 @@ export type DesktopWorkerErrorCode =
     | 'tool_error';
 
 export type WorkerToMainMessage =
-    | { type: 'worker.ready'; protocolVersion: number; pid: number }
+    | {
+        type: 'worker.ready';
+        protocolVersion: number;
+        pid: number;
+        sessionId?: string;
+        sessionDir?: string;
+    }
     | { type: 'worker.pong'; seq: number }
     | {
         type: 'mcp.result';
@@ -129,7 +127,6 @@ export type WorkerToMainMessage =
     | { type: 'mcp.state'; connected: boolean; reason?: string }
     | { type: 'worker.log'; level: 'info' | 'warn' | 'error'; message: string };
 
-/** Worker 进程句柄：Electron utilityProcess 与 child_process.fork 的统一抽象 */
 export interface DesktopWorkerHandle {
     readonly pid?: number;
     postMessage(message: MainToWorkerMessage): void;
@@ -138,48 +135,101 @@ export interface DesktopWorkerHandle {
     kill(): void;
 }
 
+export interface DesktopWorkerSpawnRequest extends DesktopWorkerSessionScope {
+    userId: string;
+    workspaceRoot: string;
+}
+
 export interface DesktopWorkerSpawner {
-    spawn(): DesktopWorkerHandle;
+    spawn(request: DesktopWorkerSpawnRequest): DesktopWorkerHandle;
+}
+
+/** 每次 spawn 都重新绑定环境，不能沿用其他会话或首次启动时的身份。 */
+export function buildDesktopWorkerEnv(
+    request: DesktopWorkerSpawnRequest,
+    baseEnv: NodeJS.ProcessEnv,
+): Record<string, string> {
+    const env = Object.fromEntries(
+        Object.entries(baseEnv).filter(([, value]) => typeof value === 'string'),
+    ) as Record<string, string>;
+    const tempDir = path.join(request.sessionDir, 'tools', 'desktop', 'temp');
+    env.AGENT_SESSION_ID = request.sessionId;
+    env.AGENT_SESSION_DIR = request.sessionDir;
+    env.DESKTOP_SESSION_ID = request.sessionId;
+    env.DESKTOP_SESSION_DIR = request.sessionDir;
+    env.DESKTOP_USER_ID = request.userId;
+    env.DESKTOP_WORKSPACE_ROOT = request.workspaceRoot;
+    env.TEMP = tempDir;
+    env.TMP = tempDir;
+    return env;
+}
+
+export function desktopWorkerServiceName(prefix: string, sessionId: string): string {
+    const safeSessionId = sessionId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 48);
+    if (!safeSessionId) throw new Error('Desktop worker serviceName requires a non-empty sessionId');
+    return `${prefix}-${safeSessionId}-${process.pid}`;
+}
+
+/** 仅为完全缺失身份的旧 worker.ready 补全字段；Worker 已上报的身份必须原样交给 Client 校验。 */
+export function bindDesktopWorkerReadyScope(
+    value: unknown,
+    scope: DesktopWorkerSessionScope,
+): unknown {
+    if (!isObject(value) || value.type !== 'worker.ready') return value;
+    if (value.sessionId !== undefined || value.sessionDir !== undefined) return value;
+    return { ...value, sessionId: scope.sessionId, sessionDir: scope.sessionDir };
 }
 
 const MAIN_TO_WORKER_TYPES = new Set<MainToWorkerMessage['type']>([
-    'mcp.connect',
-    'mcp.call',
-    'mcp.cancel',
-    'mcp.restart',
-    'mcp.dispose',
-    'worker.ping',
+    'mcp.connect', 'mcp.call', 'mcp.cancel', 'mcp.restart', 'mcp.dispose', 'worker.ping',
 ]);
-
 const WORKER_TO_MAIN_TYPES = new Set<WorkerToMainMessage['type']>([
-    'worker.ready',
-    'worker.pong',
-    'mcp.result',
-    'mcp.state',
-    'worker.log',
+    'worker.ready', 'worker.pong', 'mcp.result', 'mcp.state', 'worker.log',
 ]);
 
 function isObject(value: unknown): value is Record<string, unknown> {
     return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+function hasSessionScope(value: unknown): value is DesktopWorkerSessionScope {
+    return isObject(value)
+        && typeof value.sessionId === 'string' && value.sessionId.trim().length > 0
+        && typeof value.sessionDir === 'string' && value.sessionDir.trim().length > 0;
+}
+
+/** 在 worker 内把请求身份与实际 spawn env 比对；宿主共享进程不设置 DESKTOP_SESSION_*。 */
+function matchesWorkerProcessScope(scope: DesktopWorkerSessionScope): boolean {
+    const sessionId = String(process.env.DESKTOP_SESSION_ID || '').trim();
+    const sessionDir = String(process.env.DESKTOP_SESSION_DIR || '').trim();
+    if (!sessionId && !sessionDir) return true;
+    return scope.sessionId === sessionId && scope.sessionDir === sessionDir;
+}
+
 export function isMainToWorkerMessage(value: unknown): value is MainToWorkerMessage {
-    if (!isObject(value)) return false;
+    if (!isObject(value) || typeof value.type !== 'string') return false;
     const type = value.type;
-    if (typeof type !== 'string') return false;
-    if (!MAIN_TO_WORKER_TYPES.has(type as MainToWorkerMessage['type'])) return false;
+    if (!MAIN_TO_WORKER_TYPES.has(type as MainToWorkerMessage['type']) || !hasSessionScope(value.scope)) return false;
+    if (!matchesWorkerProcessScope(value.scope)) return false;
     switch (type) {
-        case 'mcp.connect':
-            return typeof value.requestId === 'string' && isObject(value.config);
+        case 'mcp.connect': {
+            const config = isObject(value.config) ? value.config : null;
+            return typeof value.requestId === 'string' && value.requestId.length > 0
+                && Boolean(config)
+                && typeof config!.command === 'string' && config!.command.trim().length > 0
+                && Array.isArray(config!.args) && config!.args.every((arg) => typeof arg === 'string')
+                && typeof config!.cwd === 'string'
+                && isObject(config!.env);
+        }
         case 'mcp.call':
-            return typeof value.requestId === 'string'
-                && typeof value.name === 'string'
-                && isObject(value.args);
+            return typeof value.requestId === 'string' && value.requestId.length > 0
+                && typeof value.name === 'string' && isObject(value.args)
+                && typeof value.timeoutMs === 'number' && Number.isFinite(value.timeoutMs) && value.timeoutMs > 0;
         case 'mcp.cancel':
-            return typeof value.requestId === 'string' && typeof value.targetRequestId === 'string';
+            return typeof value.requestId === 'string' && value.requestId.length > 0
+                && typeof value.targetRequestId === 'string';
         case 'mcp.restart':
         case 'mcp.dispose':
-            return typeof value.requestId === 'string';
+            return typeof value.requestId === 'string' && value.requestId.length > 0;
         case 'worker.ping':
             return typeof value.seq === 'number';
         default:
@@ -188,13 +238,14 @@ export function isMainToWorkerMessage(value: unknown): value is MainToWorkerMess
 }
 
 export function isWorkerToMainMessage(value: unknown): value is WorkerToMainMessage {
-    if (!isObject(value)) return false;
+    if (!isObject(value) || typeof value.type !== 'string') return false;
     const type = value.type;
-    if (typeof type !== 'string') return false;
     if (!WORKER_TO_MAIN_TYPES.has(type as WorkerToMainMessage['type'])) return false;
     switch (type) {
         case 'worker.ready':
-            return typeof value.protocolVersion === 'number';
+            return typeof value.protocolVersion === 'number'
+                && (value.sessionId === undefined || typeof value.sessionId === 'string')
+                && (value.sessionDir === undefined || typeof value.sessionDir === 'string');
         case 'worker.pong':
             return typeof value.seq === 'number';
         case 'mcp.result':

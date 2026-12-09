@@ -5,6 +5,7 @@
  * stdout 只写协议消息；所有日志改写到 stderr，避免污染 IPC。
  */
 import { createInterface } from 'node:readline';
+import * as path from 'node:path';
 import {
     ESB_TCP_ERROR_CODES,
     ESB_TCP_MAX_MESSAGE_BYTES,
@@ -39,13 +40,35 @@ console.info = console.log;
 console.debug = console.log;
 console.warn = console.log;
 
+const agentSessionId = process.env.AGENT_SESSION_ID?.trim() ?? '';
+const rawSessionDir = process.env.AGENT_SESSION_DIR?.trim() ?? '';
+if (!agentSessionId || !rawSessionDir) {
+    process.stderr.write('[esb-tcp-worker error] AGENT_SESSION_ID and AGENT_SESSION_DIR are required\n');
+    process.exit(1);
+}
+const agentSessionDir = path.resolve(rawSessionDir);
+
 const maxSessions = Number(process.env.ESB_TCP_MAX_SESSIONS);
 const core = new EsbTcpWorkerCore({
     log: sendLog,
     maxSessions: Number.isFinite(maxSessions) && maxSessions >= 1 ? Math.trunc(maxSessions) : undefined,
 });
-const inFlight = new Map<number, { timer: NodeJS.Timeout; sessionId?: string }>();
+const inFlight = new Map<number, { timer?: NodeJS.Timeout; sessionId?: string }>();
 let closing = false;
+
+function scopeError(message: { agentSessionId?: string; agentSessionDir?: string }): EsbTcpError | undefined {
+    if (!message.agentSessionId?.trim() || !message.agentSessionDir?.trim()) {
+        return new EsbTcpError(ESB_TCP_ERROR_CODES.agentSessionRequired, '请求缺少非空 agentSessionId/agentSessionDir。');
+    }
+    if (message.agentSessionId !== agentSessionId || path.resolve(message.agentSessionDir) !== agentSessionDir) {
+        return new EsbTcpError(
+            ESB_TCP_ERROR_CODES.agentSessionMismatch,
+            `Agent session 不匹配：Worker 属于 ${agentSessionId}，请求属于 ${message.agentSessionId}。`,
+        );
+    }
+    return undefined;
+}
+
 
 /** 取消/超时只中断对应会话，避免误伤同进程内的其他 TCP 会话。 */
 function sessionIdOf(request: EsbTcpRequest): string | undefined {
@@ -85,6 +108,12 @@ async function handleLine(line: string): Promise<void> {
         return;
     }
 
+    const invalidScope = scopeError(parsed);
+    if (invalidScope) {
+        send({ id: parsed.id, ok: false, error: invalidScope.toPayload() });
+        return;
+    }
+
     if ('type' in parsed) {
         const entry = inFlight.get(parsed.id);
         if (entry) {
@@ -109,7 +138,13 @@ async function handleLine(line: string): Promise<void> {
     let response: EsbTcpResponse;
     try {
         const result = await core.handle(request.op, request.payload || {});
-        response = { id: request.id, ok: true, result };
+        response = {
+            id: request.id,
+            ok: true,
+            result: request.op === 'ping' && result && typeof result === 'object'
+                ? { ...result, agentSessionId, agentSessionDir }
+                : result,
+        };
     } catch (error) {
         const toolError = error instanceof EsbTcpError
             ? error
@@ -162,5 +197,7 @@ send({
     type: 'ready',
     protocolVersion: ESB_TCP_PROTOCOL_VERSION,
     pid: process.pid,
+    agentSessionId,
+    agentSessionDir,
     node: process.version,
 });

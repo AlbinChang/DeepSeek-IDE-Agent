@@ -53,6 +53,8 @@ function createContext(root: string): WorkflowStepExecutionContext {
         traceId: 'trace-esb-tcp',
         userId: 'workflow-esb-tcp-user',
         root,
+        sessionId: 'workflow-esb-tcp-session',
+        sessionDir: path.join(root, '.agent-session'),
         workflowName: 'tcp-smoke',
         stepPath: '/do/0/probe',
         stepName: 'probe',
@@ -308,6 +310,8 @@ describe.skipIf(!enabled)('esb-tcp workflow 编排', () => {
             traceId: 'trace-esb-tcp-run',
             userId: 'workflow-esb-tcp-user',
             root: workspaceRoot,
+            sessionId: 'workflow-esb-tcp-session',
+            sessionDir: path.join(workspaceRoot, '.agent-session'),
         });
         await runner.run();
 
@@ -361,6 +365,8 @@ describe.skipIf(!enabled)('esb-tcp workflow 编排', () => {
             traceId: 'trace-esb-tcp-tolerant',
             userId: 'workflow-esb-tcp-user',
             root: workspaceRoot,
+            sessionId: 'workflow-esb-tcp-session',
+            sessionDir: path.join(workspaceRoot, '.agent-session'),
         });
         await runner.run();
 

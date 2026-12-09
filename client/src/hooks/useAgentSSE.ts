@@ -21,6 +21,8 @@ import { createClientId } from "@/utils/id";
 import { normalizeWorkspaceKey } from "@/utils/path";
 import { electronBridge, type AgentRecoveryInfo } from "@/services/electron-bridge";
 import { rollbackCommittedAttempt, rollbackPendingAttempt } from "@/hooks/agentAttemptRollback";
+import { buildAttachmentPlaceholder } from "@/services/visionAttachments";
+import { ensureSessionPreferences, readSessionPreferences } from "@/services/sessionPreferences";
 
 export interface MessagePart {
     id: string;
@@ -293,10 +295,40 @@ const sanitizeMessageForClient = (message: any): any => ({
 
 export type AgentStreamRunOptions = {
     reattach?: import('@/services/electron-bridge').AgentEventStreamInfo;
+    /**
+     * 本轮请求已被 append 接受（通过全部前置判断、开始执行）时同步回调。
+     * 视觉理解的附件 chips 依赖它做「已发送」清空 —— append 返回的 Promise
+     * 要等整条流结束才 resolve，不能用来判断是否已接受。
+     */
+    onAccepted?: () => void;
 };
 
+/** 视觉理解模式：随用户消息一起发送的图片引用（不含字节/base64）。 */
+export type VisionAttachmentRef = import('@/services/visionAttachments').VisionAttachmentRef;
+
+type AgentUserMessage = { id: string; role: 'user'; content: string; imageAttachments?: VisionAttachmentRef[] };
+type EditorContextSnapshot = {
+    activeFile: string;
+    hasSelection: boolean;
+    startLine: number;
+    startColumn: number;
+    endLine: number;
+    endColumn: number;
+    selectedText: string;
+};
+type FrozenAgentInstruction = {
+    id: string;
+    msg: AgentUserMessage;
+    runOptions: AgentStreamRunOptions;
+    controls: ReturnType<typeof ensureSessionPreferences>;
+    editorContext: EditorContextSnapshot;
+    queuedAt: number;
+};
+export type QueuedInstructionView = { id: string; content: string; queuedAt: number; imageCount: number };
+const MAX_QUEUED_INSTRUCTIONS = 20;
+
 export function useAgentSSE(sessionId: string, active = true, workspaceRootOverride?: string) {
-    const { locale, workspaceRoot: contextWorkspaceRoot, provider, model, settings } = useAgentContext();
+    const { locale, workspaceRoot: contextWorkspaceRoot, provider: defaultProvider, model: defaultModel, settings } = useAgentContext();
     const workspaceRoot = workspaceRootOverride ?? contextWorkspaceRoot;
     const [todos, setTodos] = useState<any[]>([]);
     const { addProblems } = useProblemContext();
@@ -318,6 +350,10 @@ export function useAgentSSE(sessionId: string, active = true, workspaceRootOverr
         finish: () => void;
         flush: () => void;
     } | null>(null);
+    const pendingInstructionsRef = useRef<FrozenAgentInstruction[]>([]);
+    const [queuedInstructions, setQueuedInstructions] = useState<QueuedInstructionView[]>([]);
+    const [queueNotice, setQueueNotice] = useState<string | null>(null);
+    const startNextQueuedRef = useRef<() => void>(() => {});
     // 本轮流式对话是否已通过 error 事件渲染过错误（防止 bridge 异常路径重复追加错误消息）
     const receivedErrorRef = useRef(false);
     /**
@@ -587,26 +623,134 @@ export function useAgentSSE(sessionId: string, active = true, workspaceRootOverr
         };
     }, []);
 
+    const resolveStreamControls = useCallback(() => {
+        const selection = readSessionPreferences(sessionId, {
+            provider: defaultProvider,
+            model: defaultModel,
+        });
+        const activeProvider = settings?.providers?.find(p => p.id === selection.provider) || settings?.providers?.[0];
+        const defaultEffort: 'default' | 'low' | 'high' | 'max' =
+            activeProvider?.defaultReasoningEffort === 'max' ? 'max'
+                : activeProvider?.defaultReasoningEffort === 'low' ? 'low'
+                    : activeProvider?.defaultReasoningEffort === 'default' ? 'default'
+                        : 'high';
+        return ensureSessionPreferences(sessionId, {
+            provider: selection.provider,
+            model: selection.model,
+            reasoningEffort: defaultEffort,
+            visionEnabled: selection.visionEnabled,
+        });
+    }, [sessionId, defaultProvider, defaultModel, settings]);
+
+    const commitQueuedInstructions = useCallback((instructions: FrozenAgentInstruction[]) => {
+        pendingInstructionsRef.current = instructions;
+        setQueuedInstructions(instructions.map(instruction => ({
+            id: instruction.id,
+            content: instruction.msg.content,
+            queuedAt: instruction.queuedAt,
+            imageCount: instruction.msg.imageAttachments?.length ?? 0,
+        })));
+    }, []);
+
+    const clearQueuedInstructions = useCallback(() => {
+        commitQueuedInstructions([]);
+        setQueueNotice(null);
+        if (!currentAttemptRef.current) setIsLoading(false);
+    }, [commitQueuedInstructions]);
+
+    /** Edit only a pending instruction. Stable id and frozen execution context are preserved. */
+    const updateQueuedInstruction = useCallback((id: string, content: string): boolean => {
+        if (disposedRef.current || clearingRef.current) return false;
+        const nextContent = content.trim();
+        if (!nextContent) {
+            setQueueNotice('排队指令不能为空；如需移除，请使用删除按钮。');
+            return false;
+        }
+        const current = pendingInstructionsRef.current;
+        const index = current.findIndex(instruction => instruction.id === id);
+        if (index < 0) {
+            setQueueNotice('该指令已开始执行或已被移除，未修改队列。');
+            return false;
+        }
+        const next = current.slice();
+        next[index] = {
+            ...current[index],
+            msg: { ...current[index].msg, content: nextContent },
+        };
+        commitQueuedInstructions(next);
+        setQueueNotice(null);
+        return true;
+    }, [commitQueuedInstructions]);
+
+    /** Remove one pending instruction without stopping the active stream or reordering the rest. */
+    const removeQueuedInstruction = useCallback((id: string): boolean => {
+        if (disposedRef.current || clearingRef.current) return false;
+        const current = pendingInstructionsRef.current;
+        const index = current.findIndex(instruction => instruction.id === id);
+        if (index < 0) {
+            setQueueNotice('该指令已开始执行或已被移除，无需重复删除。');
+            return false;
+        }
+        const next = current.slice(0, index).concat(current.slice(index + 1));
+        commitQueuedInstructions(next);
+        setQueueNotice(null);
+        if (next.length === 0 && !currentAttemptRef.current) setIsLoading(false);
+        return true;
+    }, [commitQueuedInstructions]);
+
     const stop = useCallback(async () => {
         const attempt = currentAttemptRef.current;
-        if (!attempt) return;
-        attempt.controller.abort();
-        if (currentAttemptRef.current === attempt) {
-            currentAttemptRef.current = null;
-            abortControllerRef.current = null;
-            setIsLoading(false);
+        if (attempt) {
+            attempt.controller.abort();
+            if (currentAttemptRef.current === attempt) {
+                currentAttemptRef.current = null;
+                abortControllerRef.current = null;
+                setIsLoading(false);
+            }
         }
+        // 停止只终止当前指令；待执行队列仍按 FIFO 自动接续。
+        startNextQueuedRef.current();
         await persistenceRef.current?.flush();
     }, []);
 
     const append = useCallback(async (
-        msg: { id: string, role: 'user', content: string },
+        msg: AgentUserMessage,
         recovery?: Pick<AgentRecoveryInfo, 'requestIndex' | 'traceId'>,
         runOptions: AgentStreamRunOptions = {},
+        frozen?: FrozenAgentInstruction,
     ): Promise<boolean> => {
         const reattach = runOptions.reattach;
         if (!workspaceRoot || disposedRef.current || clearingRef.current) return false;
-        if (currentAttemptRef.current && !currentAttemptRef.current.controller.signal.aborted) return false;
+        const hasActiveAttempt = Boolean(currentAttemptRef.current && !currentAttemptRef.current.controller.signal.aborted);
+        const shouldQueue = !reattach && !recovery && !frozen
+            && (hasActiveAttempt || pendingInstructionsRef.current.length > 0);
+        if (shouldQueue) {
+            if (pendingInstructionsRef.current.length >= MAX_QUEUED_INSTRUCTIONS) {
+                setQueueNotice(`每个会话最多排队 ${MAX_QUEUED_INSTRUCTIONS} 条指令；请等待接续或先清空排队。`);
+                return false;
+            }
+            const queued: FrozenAgentInstruction = {
+                id: msg.id,
+                msg: {
+                    ...msg,
+                    imageAttachments: msg.imageAttachments?.map(attachment => ({ ...attachment })),
+                },
+                runOptions: { ...runOptions, onAccepted: undefined },
+                controls: resolveStreamControls(),
+                editorContext: { ...editorContextRef.current },
+                queuedAt: Date.now(),
+            };
+            commitQueuedInstructions([...pendingInstructionsRef.current, queued]);
+            setQueueNotice(null);
+            setIsLoading(true);
+            setInput("");
+            try { runOptions.onAccepted?.(); } catch { /* 回调异常不得中断入队 */ }
+            if (!hasActiveAttempt) startNextQueuedRef.current();
+            return true;
+        }
+        if (hasActiveAttempt) return false;
+        // 视觉理解附件：reattach 不重发，只有真实新用户轮次才带图片。
+        const imageAttachments = reattach ? undefined : (msg.imageAttachments && msg.imageAttachments.length > 0 ? msg.imageAttachments : undefined);
         const controller = new AbortController();
         const attemptId = ++attemptSequenceRef.current;
         let finishAttempt = () => {};
@@ -617,9 +761,13 @@ export function useAgentSSE(sessionId: string, active = true, workspaceRootOverr
         };
         currentAttemptRef.current = attempt;
         const isCurrentAttempt = () => !disposedRef.current && currentAttemptRef.current === attempt && !controller.signal.aborted;
-        
+        // 新指令在入队时已经清过附件和草稿；冻结指令开始执行时不得重复清理。
+        if (!frozen) {
+            try { runOptions.onAccepted?.(); } catch { /* 回调异常不得中断发送链路 */ }
+        }
+
         setIsLoading(true);
-        setInput("");
+        if (!frozen) setInput("");
         if (!reattach) setData([]);
         setStreamProgress(null);
         receivedErrorRef.current = false;
@@ -629,7 +777,7 @@ export function useAgentSSE(sessionId: string, active = true, workspaceRootOverr
         const currentTraceId = reattach?.traceId || recovery?.traceId || createClientId(); // 1. 前端强制生成 TraceID
 
         // 构建编辑器上下文（附加到用户消息，前端聊天窗口可见 + 后端 Agent 可感知）
-        const ctx = editorContextRef.current;
+        const ctx = frozen?.editorContext ?? editorContextRef.current;
         let editorContext = '';
         if (ctx.activeFile) {
             if (ctx.hasSelection && ctx.selectedText) {
@@ -654,9 +802,16 @@ export function useAgentSSE(sessionId: string, active = true, workspaceRootOverr
         }
         const userInstruct = reattach ? '' : (recovery ? msg.content : msg.content + (editorContext || ''));
 
-        const userVisibleContent = capRenderedText(userInstruct, '用户输入');
-        const userMsg: Message = { 
-            ...msg, 
+        // 视觉理解附件在界面上只以「[图片] 名称」占位，绝不渲染 base64；
+        // userInstruct（发给后端）保持纯文本，可以为空字符串，由后端补默认提示。
+        const attachmentPlaceholder = imageAttachments ? buildAttachmentPlaceholder(imageAttachments) : '';
+        const visibleSource = attachmentPlaceholder
+            ? (userInstruct ? `${userInstruct}\n${attachmentPlaceholder}` : attachmentPlaceholder)
+            : userInstruct;
+        const userVisibleContent = capRenderedText(visibleSource, '用户输入');
+        const { imageAttachments: _ignoredAttachments, ...msgBase } = msg;
+        const userMsg: Message = {
+            ...msgBase,
             content: userVisibleContent,
             parts: [{ id: createClientId(), type: 'text', content: userVisibleContent, timestamp: Date.now() }],
             timestamp: Date.now(),
@@ -1341,25 +1496,14 @@ export function useAgentSSE(sessionId: string, active = true, workspaceRootOverr
                     unsubscribe();
                 }
             } else {
-            const activeProvider = settings?.providers?.find(p => p.id === provider) || settings?.providers?.[0];
-            const defaultEffort: 'default' | 'low' | 'high' | 'max' =
-                activeProvider?.defaultReasoningEffort === 'max' ? 'max'
-                    : activeProvider?.defaultReasoningEffort === 'low' ? 'low'
-                    : activeProvider?.defaultReasoningEffort === 'default' ? 'default'
-                        : 'high';
+            // 普通指令读取当前会话偏好；排队指令使用入队时冻结的完整快照。
+            const controls = frozen?.controls ?? resolveStreamControls();
+            const activeProvider = settings?.providers?.find(p => p.id === controls.provider) || settings?.providers?.[0];
             const shouldEnableThinking = activeProvider?.enableThinking !== false;
+            const reasoningEffortValue = shouldEnableThinking ? controls.reasoningEffort : undefined;
 
-            const reasoningEffortValue = shouldEnableThinking
-                ? ((): 'default' | 'low' | 'high' | 'max' => {
-                    try {
-                        const v = window.localStorage.getItem('reasoning_effort');
-                        if (v === 'default' || v === 'low' || v === 'high' || v === 'max') return v;
-                        return defaultEffort;
-                    } catch {
-                        return defaultEffort;
-                    }
-                })()
-                : undefined;
+            // 视觉理解与思考强度均来自同一会话偏好；关闭时仍显式传 undefined。
+            const visionEnabledValue = controls.visionEnabled;
 
             // ═══════════════════════════════════════
             // Electron IPC 路径
@@ -1371,11 +1515,13 @@ export function useAgentSSE(sessionId: string, active = true, workspaceRootOverr
                     userInstruct,
                     root: workspaceRoot,
                     locale,
-                    provider,
-                    model,
+                    provider: controls.provider,
+                    model: controls.model,
                     traceId: currentTraceId,
                     reasoningEffort: reasoningEffortValue,
                     recoveryRequestIndex: recovery?.requestIndex,
+                    visionEnabled: visionEnabledValue ? true : undefined,
+                    imageAttachments: imageAttachments ? imageAttachments.map(attachment => ({ attachmentId: attachment.attachmentId })) : undefined,
                 },
                 (chunk) => {
                     processStreamChunk(chunk);
@@ -1425,7 +1571,7 @@ export function useAgentSSE(sessionId: string, active = true, workspaceRootOverr
             if (ownsVisibleAttempt) {
                 currentAttemptRef.current = null;
                 abortControllerRef.current = null;
-                setIsLoading(false);
+                startNextQueuedRef.current();
             }
 
 
@@ -1477,7 +1623,39 @@ export function useAgentSSE(sessionId: string, active = true, workspaceRootOverr
             attempt.finish();
         }
         return false;
-    }, [workspaceRoot, locale, provider, model, settings, sessionId]);
+    }, [workspaceRoot, locale, defaultProvider, defaultModel, settings, sessionId, resolveStreamControls, commitQueuedInstructions]);
+
+    const startNextQueued = useCallback(() => {
+        if (disposedRef.current || clearingRef.current) return;
+        if (currentAttemptRef.current) {
+            setIsLoading(true);
+            return;
+        }
+        const scheduledId = pendingInstructionsRef.current[0]?.id;
+        if (!scheduledId) {
+            setIsLoading(false);
+            return;
+        }
+        setIsLoading(true);
+        queueMicrotask(() => {
+            if (disposedRef.current || clearingRef.current || currentAttemptRef.current) return;
+            const next = pendingInstructionsRef.current[0];
+            if (!next) {
+                setIsLoading(false);
+                return;
+            }
+            // The user may have deleted the scheduled head before this microtask ran.
+            // Never mistake the new array[0] for the item that was originally scheduled.
+            if (next.id !== scheduledId) {
+                startNextQueuedRef.current();
+                return;
+            }
+            // Editing the same id before this point intentionally starts the latest text.
+            commitQueuedInstructions(pendingInstructionsRef.current.slice(1));
+            void append(next.msg, undefined, next.runOptions, next);
+        });
+    }, [append, commitQueuedInstructions]);
+    startNextQueuedRef.current = startNextQueued;
 
     const reattachLatestStream = useCallback(async (restoredMessages: Message[]) => {
         if (disposedRef.current || clearingRef.current || currentAttemptRef.current) return;
@@ -1538,6 +1716,8 @@ export function useAgentSSE(sessionId: string, active = true, workspaceRootOverr
         // 键盘焦点状态，导致输入框长时间无法聚焦（Chromium 已知 bug）。
 
         clearingRef.current = true;
+        commitQueuedInstructions([]);
+        setQueueNotice(null);
         const attempt = currentAttemptRef.current;
         currentAttemptRef.current = null;
         setIsLoading(false);
@@ -1591,6 +1771,7 @@ export function useAgentSSE(sessionId: string, active = true, workspaceRootOverr
         if (options.flush) await persistenceRef.current?.flush();
         if (disposedRef.current) return;
         disposedRef.current = true;
+        pendingInstructionsRef.current = [];
         restoreReadyRef.current = false;
         liveAssistantSnapshotRef.current = null;
         suppressPersistUntilRef.current = Number.POSITIVE_INFINITY;
@@ -1607,17 +1788,31 @@ export function useAgentSSE(sessionId: string, active = true, workspaceRootOverr
         setInput(e.target.value);
     }, []);
 
-    const handleSubmit = useCallback(async (e?: React.FormEvent) => {
+    const handleSubmit = useCallback(async (
+        e?: React.FormEvent,
+        imageAttachments: VisionAttachmentRef[] = [],
+        runOptions: AgentStreamRunOptions = {},
+    ): Promise<boolean> => {
         if (e) e.preventDefault();
-        if (!input.trim() || isLoading) return;
-        await append({ id: createClientId(), role: 'user', content: input });
-    }, [input, isLoading, append]);
+        // 视觉理解模式允许「只有图片、没有文字」：纯文本空 + 有附件同样可发送。
+        if (!input.trim() && imageAttachments.length === 0) return false;
+        return append(
+            { id: createClientId(), role: 'user', content: input, imageAttachments: imageAttachments.length > 0 ? imageAttachments : undefined },
+            undefined,
+            runOptions,
+        );
+    }, [input, append]);
 
     return {
         messages,
         input,
         setInput,
         isLoading,
+        queuedInstructions,
+        queueNotice,
+        clearQueuedInstructions,
+        updateQueuedInstruction,
+        removeQueuedInstruction,
         data,
         streamProgress,
         todos,

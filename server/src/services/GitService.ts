@@ -482,7 +482,25 @@ export class GitService {
                     const source = path.join(context.repoRoot, ...filePath.split('/'));
                     const destination = path.join(backupRoot, ...filePath.split('/'));
                     await fs.mkdir(path.dirname(destination), { recursive: true });
-                    await fs.rename(source, destination);
+                    try {
+                        await fs.rename(source, destination);
+                    } catch (error) {
+                        // 部分文件已经移入备份目录时必须回滚，避免用户看到失败但文件已消失。
+                        for (const backup of [...backups].reverse()) {
+                            try {
+                                const original = path.join(context.repoRoot, ...backup.path.split('/'));
+                                await fs.mkdir(path.dirname(original), { recursive: true });
+                                await fs.rename(backup.backupPath, original);
+                            } catch (rollbackError) {
+                                console.error('[GitService] Failed to roll back discard backup:', backup.backupPath, rollbackError);
+                                (error as any).backupPaths = [
+                                    ...((error as any).backupPaths || []),
+                                    backup.backupPath,
+                                ];
+                            }
+                        }
+                        throw error;
+                    }
                     backups.push({ path: filePath, backupPath: destination });
                 }
             }

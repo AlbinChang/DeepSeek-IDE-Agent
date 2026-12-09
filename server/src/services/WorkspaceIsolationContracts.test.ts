@@ -23,11 +23,11 @@ describe('workspace isolation contracts', () => {
             rootA ? rm(rootA, { recursive: true, force: true }) : Promise.resolve(),
             rootB ? rm(rootB, { recursive: true, force: true }) : Promise.resolve(),
         ]);
-        // 清理 Playwright MCP 连接
+        // 清理 Playwright MCP 连接（独立入口显式 standalone scope）
         const adapter = BrowserMcpAdapter.getInstance();
         await Promise.all([
-            adapter.disconnect(userId, rootA).catch(() => {}),
-            adapter.disconnect(userId, rootB).catch(() => {}),
+            adapter.disconnect(userId, rootA, { standalone: true }).catch(() => {}),
+            adapter.disconnect(userId, rootB, { standalone: true }).catch(() => {}),
         ]);
     });
 
@@ -91,18 +91,17 @@ describe('workspace isolation contracts', () => {
     it('maintains separate Playwright MCP connections per workspace', () => {
         const adapter = BrowserMcpAdapter.getInstance();
 
-        // 验证连接隔离 key 构建机制：
-        // BrowserMcpAdapter 使用 `userId\u0000workspaceRoot` 作为隔离 key，
-        // 确保同一用户在不同工作区的浏览器连接完全隔离
-        const stateBeforeA = adapter.getConnectionState(userId, rootA);
-        const stateBeforeB = adapter.getConnectionState(userId, rootB);
+        // 独立入口显式 standalone scope；生产 Agent 调用必须携带 sessionId/sessionDir。
+        const scope = { standalone: true as const };
+        const stateBeforeA = adapter.getConnectionState(userId, rootA, scope);
+        const stateBeforeB = adapter.getConnectionState(userId, rootB, scope);
 
         // 在连接之前，两个 workspace 都应为 undefined（无连接状态）
         expect(stateBeforeA).toBeUndefined();
         expect(stateBeforeB).toBeUndefined();
 
         // 验证 isConnected 对不同 workspace 返回独立结果
-        expect(adapter.isConnected(userId, rootA)).toBe(false);
-        expect(adapter.isConnected(userId, rootB)).toBe(false);
+        expect(adapter.isConnected(userId, rootA, scope)).toBe(false);
+        expect(adapter.isConnected(userId, rootB, scope)).toBe(false);
     });
 });

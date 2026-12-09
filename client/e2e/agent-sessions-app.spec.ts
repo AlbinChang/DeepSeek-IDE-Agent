@@ -43,7 +43,7 @@ async function launch(userDataDir: string, workspace: string, delayMs = 1200, st
 
 async function send(window: Page, instruction: string): Promise<void> {
   await window.getByTestId('agent-chat-input').fill(instruction);
-  await window.getByTitle('发送消息').click();
+  await window.locator('.agent-composer button[type="submit"]').click();
 }
 
 async function sessionDir(userDataDir: string, sessionId: string): Promise<string> {
@@ -61,6 +61,106 @@ async function sessionDir(userDataDir: string, sessionId: string): Promise<strin
   }
   throw new Error(`Session directory not found: ${sessionId}`);
 }
+
+test('真实 Electron 同会话连续三指令按 FIFO 自动接替且切会话不中断', async () => {
+  test.setTimeout(120_000);
+  const workspace = await mkdtemp(path.join(os.tmpdir(), 'agent-fifo-workspace-'));
+  const userDataDir = await mkdtemp(path.join(os.tmpdir(), 'agent-fifo-user-'));
+  let launched: Launched | undefined;
+  try {
+    launched = await launch(userDataDir, workspace, 1200);
+    const { window } = launched;
+    const select = window.getByTestId('session-select');
+    const firstId = await select.inputValue();
+
+    await send(window, 'first-fifo');
+    await send(window, 'second-fifo');
+    await send(window, 'third-fifo');
+    await expect(window.getByTestId('queued-instruction')).toHaveCount(2);
+    await window.getByTestId('agent-chat-input').fill('unsent-draft-must-survive');
+
+    await window.getByTestId('new-session-button').click();
+    await expect(select).not.toHaveValue(firstId);
+    const secondId = await select.inputValue();
+    expect(secondId).not.toBe(firstId);
+    await send(window, 'independent-session');
+    await expect(window.getByText(`FAKE[${secondId}] independent-session`, { exact: false }).first()).toBeVisible({ timeout: 30_000 });
+
+    await select.selectOption(firstId);
+    await expect(select).toHaveValue(firstId);
+    for (const instruction of ['first-fifo', 'second-fifo', 'third-fifo']) {
+      await expect(window.getByText(`FAKE[${firstId}] ${instruction}`, { exact: false }).first()).toBeVisible({ timeout: 30_000 });
+    }
+    const messages = await window.locator('.message-item').allInnerTexts();
+    const positions = ['first-fifo', 'second-fifo', 'third-fifo'].map(instruction =>
+      messages.findIndex(content => content.includes(`FAKE[${firstId}] ${instruction}`)),
+    );
+    expect(positions.every(position => position >= 0)).toBe(true);
+    expect(positions).toEqual([...positions].sort((left, right) => left - right));
+    await expect(window.getByTestId('queued-instruction')).toHaveCount(0);
+    await expect(window.getByTestId('agent-chat-input')).toHaveValue('unsent-draft-must-survive');
+    await expect(window.locator('.agent-composer button[type="submit"]')).toHaveAttribute('title', '发送消息');
+  } finally {
+    await launched?.app.close().catch(() => undefined);
+    await rm(workspace, { recursive: true, force: true });
+    await rm(userDataDir, { recursive: true, force: true });
+  }
+});
+
+test('真实 Electron 可修改/删除指定排队项，其余指令相对顺序不变', async () => {
+  test.setTimeout(120_000);
+  const workspace = await mkdtemp(path.join(os.tmpdir(), 'agent-queue-edit-workspace-'));
+  const userDataDir = await mkdtemp(path.join(os.tmpdir(), 'agent-queue-edit-user-'));
+  let launched: Launched | undefined;
+  try {
+    launched = await launch(userDataDir, workspace, 1800);
+    const { window } = launched;
+    const select = window.getByTestId('session-select');
+    const sessionId = await select.inputValue();
+    await window.evaluate(() => {
+      (window as any).__queueEditLongTasks = [];
+      const observer = new PerformanceObserver(list => {
+        for (const entry of list.getEntries()) (window as any).__queueEditLongTasks.push(entry.duration);
+      });
+      observer.observe({ entryTypes: ['longtask'] });
+      (window as any).__queueEditObserver = observer;
+    });
+
+    for (const instruction of ['queue-first', 'queue-second', 'queue-third', 'queue-fourth']) await send(window, instruction);
+    await expect(window.getByTestId('queued-instruction')).toHaveCount(3);
+    const originalIds = await window.getByTestId('queued-instruction').evaluateAll(items => items.map(item => item.getAttribute('data-queue-id')));
+
+    await window.getByRole('button', { name: '修改排队指令 1' }).click();
+    const editor = window.getByTestId('queued-instruction-editor');
+    await editor.fill('queue-second-edited');
+    await editor.press('Control+Enter');
+    await expect(window.getByTestId('agent-instruction-queue')).toContainText('queue-second-edited');
+    await window.getByRole('button', { name: '删除排队指令 2' }).click();
+    await expect(window.getByTestId('queued-instruction')).toHaveCount(2);
+    const remainingIds = await window.getByTestId('queued-instruction').evaluateAll(items => items.map(item => item.getAttribute('data-queue-id')));
+    expect(remainingIds).toEqual([originalIds[0], originalIds[2]]);
+
+    for (const instruction of ['queue-first', 'queue-second-edited', 'queue-fourth']) {
+      await expect(window.getByText(`FAKE[${sessionId}] ${instruction}`, { exact: false }).first()).toBeVisible({ timeout: 30_000 });
+    }
+    await expect(window.getByText('queue-third', { exact: false })).toHaveCount(0);
+    const messages = await window.locator('.message-item').allInnerTexts();
+    const positions = ['queue-first', 'queue-second-edited', 'queue-fourth'].map(instruction =>
+      messages.findIndex(content => content.includes(`FAKE[${sessionId}] ${instruction}`)),
+    );
+    expect(positions.every(position => position >= 0)).toBe(true);
+    expect(positions).toEqual([...positions].sort((left, right) => left - right));
+    const longTasks = await window.evaluate(() => {
+      (window as any).__queueEditObserver?.disconnect();
+      return (window as any).__queueEditLongTasks as number[];
+    });
+    expect(Math.max(0, ...longTasks)).toBeLessThan(500);
+  } finally {
+    await launched?.app.close().catch(() => undefined);
+    await rm(workspace, { recursive: true, force: true });
+    await rm(userDataDir, { recursive: true, force: true });
+  }
+});
 
 test('真实 Electron 两会话由不同 worker 并行执行，消息 TODO 与事件严格隔离', async () => {
   test.setTimeout(120_000);

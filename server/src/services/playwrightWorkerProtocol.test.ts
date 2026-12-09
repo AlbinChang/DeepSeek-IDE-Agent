@@ -2,11 +2,35 @@ import { describe, expect, it } from 'vitest';
 
 import {
     PLAYWRIGHT_WORKER_PROTOCOL_VERSION,
+    buildPlaywrightWorkerEnv,
     isMainToWorkerMessage,
     isWorkerToMainMessage,
 } from '@/services/playwrightWorkerProtocol.js';
 
 describe('playwrightWorkerProtocol 守卫', () => {
+    it('worker env 包含会话诊断信息，且不会继承其他会话目录', () => {
+        const env = buildPlaywrightWorkerEnv({
+            sessionId: 'session-A',
+            scopeKind: 'session',
+            userId: 'user-A',
+            workspaceRoot: '/workspace',
+        }, {
+            EXISTING: 'yes',
+            AGENT_SESSION_ID: 'old-session',
+            AGENT_SESSION_DIR: '/old-session-dir',
+        });
+
+        expect(env).toMatchObject({
+            EXISTING: 'yes',
+            AGENT_SESSION_ID: 'session-A',
+            PLAYWRIGHT_SESSION_ID: 'session-A',
+            PLAYWRIGHT_USER_ID: 'user-A',
+            PLAYWRIGHT_WORKSPACE_ROOT: '/workspace',
+        });
+        expect(env.AGENT_SESSION_DIR).toBeUndefined();
+        expect(env.PLAYWRIGHT_SESSION_DIR).toBeUndefined();
+    });
+
     it('协议版本号已固定', () => {
         expect(PLAYWRIGHT_WORKER_PROTOCOL_VERSION).toBe(1);
     });
@@ -15,6 +39,7 @@ describe('playwrightWorkerProtocol 守卫', () => {
         expect(isMainToWorkerMessage({
             type: 'mcp.call',
             requestId: 'call-1',
+            sessionId: 'session-A',
             name: 'browser_navigate',
             args: { url: 'https://example.com' },
             timeoutMs: 30_000,
@@ -25,15 +50,30 @@ describe('playwrightWorkerProtocol 守卫', () => {
         expect(isMainToWorkerMessage({
             type: 'mcp.call',
             requestId: 'call-1',
+            sessionId: 'session-A',
             name: 'browser_navigate',
             timeoutMs: 30_000,
         })).toBe(false);
+    });
+
+    it('拒绝缺失、0、负数和非有限 timeoutMs，避免 0ms 超时误杀浏览器', () => {
+        for (const timeoutMs of [undefined, 0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+            expect(isMainToWorkerMessage({
+                type: 'mcp.call',
+                requestId: 'call-1',
+                sessionId: 'session-A',
+                name: 'browser_click',
+                args: {},
+                timeoutMs,
+            })).toBe(false);
+        }
     });
 
     it('拒绝 args 为数组的消息（必须可序列化成对象）', () => {
         expect(isMainToWorkerMessage({
             type: 'mcp.call',
             requestId: 'call-1',
+            sessionId: 'session-A',
             name: 'browser_navigate',
             args: [],
             timeoutMs: 30_000,
@@ -51,18 +91,37 @@ describe('playwrightWorkerProtocol 守卫', () => {
         expect(isMainToWorkerMessage({
             type: 'mcp.connect',
             requestId: 'connect-1',
+            sessionId: 'session-A',
             config: { command: 'node', args: [], cwd: '/tmp', env: {} },
         })).toBe(true);
         expect(isMainToWorkerMessage({ type: 'mcp.connect', requestId: 'connect-1' })).toBe(false);
+        expect(isMainToWorkerMessage({
+            type: 'mcp.connect', requestId: 'connect-1', sessionId: 'session-A',
+            config: { command: '', args: [], cwd: '/tmp', env: {} },
+        })).toBe(false);
+        expect(isMainToWorkerMessage({
+            type: 'mcp.connect', requestId: 'connect-1', sessionId: 'session-A',
+            config: { command: 'node', args: 'bad', cwd: '/tmp', env: {} },
+        })).toBe(false);
     });
 
-    it('mcp.cancel 需要目标 requestId', () => {
+    it('cancel/restart/dispose 都需要目标 sessionId', () => {
         expect(isMainToWorkerMessage({
             type: 'mcp.cancel',
             requestId: 'cancel-1',
+            sessionId: 'session-A',
             targetRequestId: 'call-1',
         })).toBe(true);
-        expect(isMainToWorkerMessage({ type: 'mcp.cancel', requestId: 'cancel-1' })).toBe(false);
+        expect(isMainToWorkerMessage({
+            type: 'mcp.cancel', requestId: 'cancel-1', targetRequestId: 'call-1',
+        })).toBe(false);
+        expect(isMainToWorkerMessage({
+            type: 'mcp.restart', requestId: 'restart-1', sessionId: 'session-A',
+        })).toBe(true);
+        expect(isMainToWorkerMessage({
+            type: 'mcp.dispose', requestId: 'dispose-1', sessionId: 'session-A',
+        })).toBe(true);
+        expect(isMainToWorkerMessage({ type: 'mcp.dispose', requestId: 'dispose-1' })).toBe(false);
     });
 
     it('接受 worker 上报的 ready/result/state/log', () => {
@@ -70,6 +129,7 @@ describe('playwrightWorkerProtocol 守卫', () => {
             type: 'worker.ready',
             protocolVersion: PLAYWRIGHT_WORKER_PROTOCOL_VERSION,
             pid: 1234,
+            sessionId: 'session-A',
         })).toBe(true);
         expect(isWorkerToMainMessage({
             type: 'mcp.result',

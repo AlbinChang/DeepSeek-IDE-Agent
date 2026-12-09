@@ -30,7 +30,7 @@ describe('SyntaxCheckService — SVG 写后门禁', () => {
     });
 
     it('越界的 SVG 判为 error 并给出带行号的诊断', async () => {
-        const [result] = await SyntaxCheckService.checkFiles(workspaceRoot, ['bad.svg']);
+        const [result] = await SyntaxCheckService.checkFiles(workspaceRoot, ['bad.svg'], { sessionId: 'svg-test' });
 
         expect(result.status).toBe('error');
         expect(result.checker).toBe('svg-bounds');
@@ -40,7 +40,7 @@ describe('SyntaxCheckService — SVG 写后门禁', () => {
     });
 
     it('未越界的 SVG 通过门禁', async () => {
-        const [result] = await SyntaxCheckService.checkFiles(workspaceRoot, ['ok.svg']);
+        const [result] = await SyntaxCheckService.checkFiles(workspaceRoot, ['ok.svg'], { sessionId: 'svg-test' });
 
         expect(result.status).toBe('ok');
         expect(SyntaxCheckService.isGatePass(result)).toBe(true);
@@ -48,7 +48,7 @@ describe('SyntaxCheckService — SVG 写后门禁', () => {
     });
 
     it('写文件反馈携带首条诊断，便于模型就地修正', async () => {
-        const [result] = await SyntaxCheckService.checkFiles(workspaceRoot, ['bad.svg']);
+        const [result] = await SyntaxCheckService.checkFiles(workspaceRoot, ['bad.svg'], { sessionId: 'svg-test' });
         const feedback = SyntaxCheckService.buildWriteFeedback(result);
 
         expect(feedback.syntax).toContain('errors: 1');

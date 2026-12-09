@@ -76,6 +76,8 @@ describe('PG workflow integration', () => {
         const runner = new WorkflowRunner({
             session, definition, inputs: {}, executor, abortSignal: new AbortController().signal,
             traceId: 'trace-pg-e2e', userId: 'test', root,
+            sessionId: 'pg-workflow-test-session',
+            sessionDir: path.join(root, '.agent-session'),
         });
 
         const result = await runner.run();

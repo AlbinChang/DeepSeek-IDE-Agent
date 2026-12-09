@@ -11,8 +11,8 @@
 
 import { randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
-import * as os from 'node:os';
 import * as path from 'node:path';
+import type { OfficeSessionScope } from '@/office/officeProtocol.js';
 import { config } from '@/config/index.js';
 import { OfficeCliService, formatOfficeCliFailure, type OfficeCliRunResult } from '@/services/OfficeCliService.js';
 import { PathUtils } from '@/utils/PathUtils.js';
@@ -193,6 +193,26 @@ export function formatOfficeEditResult(result: OfficeCliRunResult, label: string
     return lines.join('\n');
 }
 
+/** 纯函数：提取 validate 的 schema 错误，避免通用 officecli_error 吞掉定位信息。 */
+export function formatOfficeSchemaErrors(result: OfficeCliRunResult, limit = 20): string[] {
+    const payload: any = result.data;
+    const list: any[] = Array.isArray(payload?.errors) ? payload.errors : [];
+    if (list.length === 0) return [];
+    const max = Number.isFinite(limit) ? Math.max(1, Math.floor(limit)) : 20;
+    const visible = list.slice(0, max);
+    const count = Number.isFinite(payload?.errorCount) ? payload.errorCount : list.length;
+    const lines = [`Schema 错误 ${count} 项${count > visible.length ? `（展示前 ${visible.length} 项）` : ''}`];
+    for (const item of visible) {
+        const detail = [
+            item?.description ?? item?.message ?? '',
+            item?.path ? `path=${item.path}` : '',
+            item?.part ? `part=${item.part}` : '',
+        ].filter(Boolean).join('｜');
+        lines.push(`- [${item?.type ?? 'Schema'}] ${detail}`);
+    }
+    return lines;
+}
+
 /** 纯函数：从多模态指令中提取纯文本，用于任务命中判断。 */
 export function extractInstructionText(instruction: unknown): string {
     if (typeof instruction === 'string') return instruction;
@@ -238,8 +258,17 @@ export function buildOfficeSystemPrompt(): string {
 
 export class OfficeTools {
     private readonly service = OfficeCliService.getInstance();
+    private readonly sessionScope: OfficeSessionScope;
 
-    constructor(private readonly workspaceRoot: string) {}
+    constructor(private readonly workspaceRoot: string, scope: OfficeSessionScope) {
+        if (!scope.sessionId?.trim() || !scope.sessionDir?.trim()) {
+            throw new Error('OfficeTools 需要非空 sessionId 和 sessionDir。');
+        }
+        this.sessionScope = {
+            sessionId: scope.sessionId.trim(),
+            sessionDir: path.resolve(scope.sessionDir),
+        };
+    }
 
     static getDefinitions() {
         return [
@@ -313,7 +342,7 @@ export class OfficeTools {
             },
             {
                 name: 'office_render',
-                description: '把 Office 文档渲染为 screenshot(png)/html/svg/pdf 并输出到工作区，用于版面自查或交付预览；pdf 需 exporter 插件，缺失时改用 md-to-pdf。',
+                description: '把 Office 文档渲染为 screenshot(png)/html/svg/pdf；默认输出到当前 session 的 tools/office/render，显式 out 仍写工作区；pdf 需 exporter 插件。',
                 parameters: {
                     type: 'object',
                     properties: {
@@ -432,8 +461,7 @@ export class OfficeTools {
             }
             const outputAbs = PathUtils.resolveWritePath(merge.output, this.workspaceRoot);
             await fs.mkdir(path.dirname(outputAbs), { recursive: true });
-            const dataFile = path.join(os.tmpdir(), `officecli-merge-${randomUUID()}.json`);
-            await fs.writeFile(dataFile, JSON.stringify(merge.data ?? {}), 'utf8');
+            const dataFile = await this.writeSessionTempFile('merge', merge.data ?? {});
             try {
                 const result = await this.service.run(
                     ['merge', file, merge.output, '--data', dataFile, ...(merge.force === true ? ['--force'] : []), '--json'],
@@ -448,8 +476,7 @@ export class OfficeTools {
         }
 
         if (operations) {
-            const batchFile = path.join(os.tmpdir(), `officecli-batch-${randomUUID()}.json`);
-            await fs.writeFile(batchFile, JSON.stringify(operations, null, 0), 'utf8');
+            const batchFile = await this.writeSessionTempFile('batch', operations);
             try {
                 const result = await this.service.run(
                     ['batch', file, '--input', batchFile, '--json', ...(params.bestEffort === true ? ['--best-effort'] : [])],
@@ -483,10 +510,13 @@ export class OfficeTools {
 
         const ext = mode === 'screenshot' ? 'png' : mode === 'html' ? 'html' : mode === 'svg' ? 'svg' : 'pdf';
         const defaultName = `${path.basename(file, path.extname(file))}-preview.${ext}`;
-        const out = typeof params?.out === 'string' && params.out.trim()
-            ? params.out.trim()
-            : path.join(path.dirname(file), defaultName);
-        const outAbs = PathUtils.resolveWritePath(out, this.workspaceRoot);
+        const explicitOut = typeof params?.out === 'string' && params.out.trim() ? params.out.trim() : '';
+        const sourceRelative = path.relative(this.workspaceRoot, absPath);
+        const out = explicitOut || path.join(
+            this.sessionScope.sessionDir,
+            'tools', 'office', 'render', path.dirname(sourceRelative), defaultName,
+        );
+        const outAbs = explicitOut ? PathUtils.resolveWritePath(explicitOut, this.workspaceRoot) : path.resolve(out);
         await fs.mkdir(path.dirname(outAbs), { recursive: true });
 
         const args = ['view', file, mode, '-o', outAbs, '--json'];
@@ -542,6 +572,10 @@ export class OfficeTools {
         } else {
             const failure = formatOfficeCliFailure(schema);
             lines.push(`[fail] ${file}：${failure}`);
+            lines.push(...formatOfficeSchemaErrors(schema, limit));
+        }
+        for (const warning of schema.warnings ?? []) {
+            lines.push(`⚠ ${warning}`);
         }
 
         if (includeIssues) {
@@ -606,6 +640,14 @@ export class OfficeTools {
     }
 
     // --------------------------------------------------------------- helpers
+
+    private async writeSessionTempFile(kind: 'merge' | 'batch', data: unknown): Promise<string> {
+        const directory = path.join(this.sessionScope.sessionDir, 'tools', 'office', 'tmp');
+        await fs.mkdir(directory, { recursive: true });
+        const file = path.join(directory, `officecli-${kind}-${randomUUID()}.json`);
+        await fs.writeFile(file, JSON.stringify(data), 'utf8');
+        return file;
+    }
 
     private warningsBlock(result: OfficeCliRunResult): string {
         const warnings = result.warnings ?? [];

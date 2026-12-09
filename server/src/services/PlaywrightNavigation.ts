@@ -131,8 +131,10 @@ const toLocalPath = (url: string): string | null => {
 };
 
 export interface NavigationPreparationOptions extends SvgViewerOptions {
-    /** 用于存放包装页的工作区根目录 */
+    /** 用于存放包装页的工作区根目录（仅 standalone 回退） */
     workspaceRoot: string;
+    /** 会话专属 Playwright 根目录；优先于工作区共享临时目录。 */
+    sessionDir?: string;
 }
 
 /**
@@ -159,7 +161,9 @@ export const prepareNavigation = async (
         }
     }
 
-    const viewDir = path.join(options.workspaceRoot, ...VIEW_DIR_SEGMENTS);
+    const viewDir = options.sessionDir
+        ? path.join(options.sessionDir, 'view')
+        : path.join(options.workspaceRoot, ...VIEW_DIR_SEGMENTS);
     const target = path.join(viewDir, svgViewerFileName(original));
     const html = buildSvgViewerHtml(original, size, options);
     await fs.mkdir(viewDir, { recursive: true });

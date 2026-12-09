@@ -9,9 +9,11 @@ import { KnowledgeGraphService } from '@/services/KnowledgeGraphService.js';
 import { KnowledgeGraphTools } from '@/tools/KnowledgeGraphTools.js';
 
 let tempRoot: string;
+let context: { sessionId: string; sessionDir: string };
 
 beforeAll(async () => {
     tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'kg-tools-test-'));
+    context = { sessionId: 'agent-a', sessionDir: path.join(tempRoot, 'agent-a') };
     await fs.mkdir(path.join(tempRoot, '.duckdb'), { recursive: true });
 });
 
@@ -79,6 +81,11 @@ describe('knowledge graph tool surface', () => {
         await expect(service.analyze({ algorithm: 'nope' })).rejects.toMatchObject({ code: 'INVALID_REQUEST' });
     });
 
+    it('requires Agent sessionId/sessionDir for Worker calls', async () => {
+        const service = new KnowledgeGraphService(tempRoot);
+        await expect(service.query({ sql: 'SELECT 1' })).rejects.toMatchObject({ code: 'AGENT_SESSION_REQUIRED' });
+    });
+
     it('appends an actionable hint to reserved-word and ambiguous-column SQL errors', async () => {
         const cases: [string, RegExp][] = [
             ['Failed to extract statements: Parser Error: syntax error at or near "asof"', /保留字/],
@@ -92,9 +99,9 @@ describe('knowledge graph tool surface', () => {
                 .mockReturnValue(fakeClient as unknown as DuckDbProcessClient);
             try {
                 const service = new KnowledgeGraphService(tempRoot);
-                await expect(service.query({ sql: 'SELECT 1' })).rejects.toThrow(hint);
+                await expect(service.query({ sql: 'SELECT 1' }, context)).rejects.toThrow(hint);
                 // 原始报错必须保留，提示只做追加
-                await expect(service.query({ sql: 'SELECT 1' })).rejects.toThrow(message.slice(0, 40));
+                await expect(service.query({ sql: 'SELECT 1' }, context)).rejects.toThrow(message.slice(0, 40));
             } finally {
                 spy.mockRestore();
             }
@@ -115,17 +122,17 @@ describe('knowledge graph tool surface', () => {
             },
         };
         const fakeClient = {
-            run: async (_root: string, op: string) => responses[op],
+            run: async (_scope: unknown, _root: string, op: string) => responses[op],
         };
         const spy = vi.spyOn(DuckDbProcessClient, 'getInstance')
             .mockReturnValue(fakeClient as unknown as DuckDbProcessClient);
         try {
             const service = new KnowledgeGraphService(tempRoot);
-            const pathText = await service.path({ from: 'a', to: 'b' });
+            const pathText = await service.path({ from: 'a', to: 'b' }, context);
             expect(pathText).toContain('{"amount":20000}');
             expect(pathText).not.toContain('[object Object]');
 
-            const findText = await service.find({ scope: 'nodes' });
+            const findText = await service.find({ scope: 'nodes' }, context);
             expect(findText).toContain('未声明属性 region');
             expect(findText).not.toContain('[object Object]');
         } finally {
@@ -139,18 +146,18 @@ describe('knowledge graph tool surface', () => {
             { check: 'node_attr_code_index_drift', value: 0, severity: 'error', hint: '属性索引行数 - 应有行数' },
             { check: 'self_loops', value: 2, severity: 'info', hint: '自环边数量（不一定是错误）' },
         ];
-        const fakeClient = { run: async (_root: string, op: string) => (op === 'validate' ? { checks, issues: [] } : {}) };
+        const fakeClient = { run: async (_scope: unknown, _root: string, op: string) => (op === 'validate' ? { checks, issues: [] } : {}) };
         const spy = vi.spyOn(DuckDbProcessClient, 'getInstance')
             .mockReturnValue(fakeClient as unknown as DuckDbProcessClient);
         try {
             const service = new KnowledgeGraphService(tempRoot);
-            const compact = await service.admin({ action: 'validate' });
+            const compact = await service.admin({ action: 'validate' }, context);
             expect(compact).toContain('✅ 合规');
             expect(compact).toContain('self_loops');
             expect(compact).not.toContain('orphan_edges_src');
             expect(compact).toContain('verbose:true');
 
-            const verbose = await service.admin({ action: 'validate', verbose: true });
+            const verbose = await service.admin({ action: 'validate', verbose: true }, context);
             expect(verbose).toContain('orphan_edges_src');
             expect(verbose).toContain('node_attr_code_index_drift');
         } finally {
@@ -160,7 +167,7 @@ describe('knowledge graph tool surface', () => {
 
     it('reports strict lint failures caused only by warnings', async () => {
         const fakeClient = {
-            run: async (_root: string, op: string) => (op === 'lint' ? {
+            run: async (_scope: unknown, _root: string, op: string) => (op === 'lint' ? {
                 ok: false,
                 errorCount: 0,
                 warningCount: 1,
@@ -179,7 +186,7 @@ describe('knowledge graph tool surface', () => {
             .mockReturnValue(fakeClient as unknown as DuckDbProcessClient);
         try {
             const service = new KnowledgeGraphService(tempRoot);
-            const text = await service.lint({ strict: true });
+            const text = await service.lint({ strict: true }, context);
             expect(text).toContain('strict 未通过');
             expect(text).not.toContain('0 类 error / 0 行受影响');
         } finally {
@@ -193,14 +200,14 @@ describe('knowledge graph tool surface', () => {
             compile: { ok: true, buildId: 'b1', diagnostics: [], capabilities: { classHierarchy: true } },
             reason: { ok: true, buildId: 'b1', cacheHit: true, types: [], triples: [], stats: {} },
         };
-        const fakeClient = { run: async (_root: string, op: string) => responses[op] };
+        const fakeClient = { run: async (_scope: unknown, _root: string, op: string) => responses[op] };
         const spy = vi.spyOn(DuckDbProcessClient, 'getInstance')
             .mockReturnValue(fakeClient as unknown as DuckDbProcessClient);
         try {
             const service = new KnowledgeGraphService(tempRoot);
-            expect(await service.model({ action: 'list' })).toEqual(responses.model);
-            expect(await service.compile({ modelId: 'm1' })).toEqual(responses.compile);
-            expect(await service.reason({ buildId: 'b1' })).toEqual(responses.reason);
+            expect(await service.model({ action: 'list' }, context)).toEqual(responses.model);
+            expect(await service.compile({ modelId: 'm1' }, context)).toEqual(responses.compile);
+            expect(await service.reason({ buildId: 'b1' }, context)).toEqual(responses.reason);
         } finally {
             spy.mockRestore();
         }
@@ -208,7 +215,7 @@ describe('knowledge graph tool surface', () => {
 
     it('does not claim an index rebuild when nothing changed', async () => {
         const fakeClient = {
-            run: async (_root: string, op: string) => (op === 'attr_define' ? {
+            run: async (_scope: unknown, _root: string, op: string) => (op === 'attr_define' ? {
                 scope: 'node', key: 'code', type: 'string', required: false,
                 indexed: true, unique: false, identity: false, domain: null,
                 enumValues: null, indexRows: 42, indexRebuilt: false, identityRows: 0, typeChanged: false,
@@ -218,7 +225,7 @@ describe('knowledge graph tool surface', () => {
             .mockReturnValue(fakeClient as unknown as DuckDbProcessClient);
         try {
             const service = new KnowledgeGraphService(tempRoot);
-            const text = await service.attrDefine({ scope: 'node', key: 'code', type: 'string', indexed: true });
+            const text = await service.attrDefine({ scope: 'node', key: 'code', type: 'string', indexed: true }, context);
             expect(text).toContain('索引未变更（现有 42 行）');
             expect(text).not.toContain('已重建属性索引');
         } finally {

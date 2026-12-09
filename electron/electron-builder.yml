@@ -6,11 +6,12 @@ npmRebuild: false
 directories:
   output: release
   buildResources: resources
+afterPack: scripts/after-pack-document-runtime.cjs
 
 files:
   # 只打包编译产物；生产依赖 node_modules 由 electron-builder 按 package.json 自动收集。
   # 注意：不能在这里写 ../server/... 之类应用目录之外的路径（electron-builder 会静默忽略），
-  # 配置/技能/.env 统一走 extraResources。
+  # 配置/技能统一走 extraResources。.env 含用户密钥，禁止打进安装包。
   - dist/**/*
   - package.json
   # 运行时不需要类型声明、sourcemap 与文档，去掉可显著缩小 asar
@@ -21,12 +22,13 @@ files:
 extraResources:
   - from: ../server/src/config
     to: config
-  - from: ../.env
-    to: .env
   - from: dist/workers
     to: workers
   - from: dist/three
     to: three
+  # PDF quality 的只读模型随包分发；生产离线环境不依赖用户缓存或联网下载。
+  - from: resources/docling-models
+    to: docling-models
 
 win:
   target:
@@ -54,3 +56,7 @@ asar: true
 asarUnpack:
   - node_modules/node-pty/**
   - node_modules/@duckdb/**
+  - node_modules/sharp/**
+  - node_modules/@img/**
+  - node_modules/docling.rs/**
+  - node_modules/docling.rs-*/**
