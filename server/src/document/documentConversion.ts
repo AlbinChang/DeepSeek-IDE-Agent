@@ -3,9 +3,9 @@
  * Agent worker 不执行解析、版面分析、表格恢复或 Markdown 序列化。
  */
 import { randomUUID } from 'node:crypto';
-import { existsSync, promises as fs } from 'node:fs';
+import { promises as fs } from 'node:fs';
 import * as path from 'node:path';
-import { createRequire } from 'node:module';
+import { createPackagedRequire } from '@/utils/RuntimeRequire.js';
 import { configureDocumentModels } from './documentModels.js';
 import { repairPdfColumnReadingOrder } from './pdfReadingOrder.js';
 import {
@@ -35,11 +35,20 @@ interface NativeDocling {
 let doclingModule: DoclingModule | undefined;
 let nativeDocling: NativeDocling | undefined;
 
+/**
+ * docling.rs 的 require 基准：生产包依赖在 resources/app.asar/node_modules
+ * （原生 .node + DLL 在 app.asar.unpacked），worker 本身在 asar 之外，
+ * ESM `import()` 既读不到 module.paths 也读不到 asar，必须走 asar 感知的 require。
+ */
+function doclingRequire() {
+    return createPackagedRequire(import.meta.url);
+}
+
 /** 延迟加载 docling.rs；ready 握手不能依赖原生模块和 Windows 运行库。 */
 async function loadDoclingModule(): Promise<DoclingModule> {
     if (doclingModule) return doclingModule;
     try {
-        doclingModule = await import('docling.rs');
+        doclingModule = doclingRequire()('docling.rs') as DoclingModule;
         return doclingModule;
     } catch (error) {
         throw new DocumentToolError(
@@ -55,7 +64,7 @@ function loadNativeDocling(): NativeDocling {
     // docling.rs 2.100.1 的高层 guard 对 textLayerOnly 也要求 layout 模型。
     // fast 明确只走无模型原生文本层；quality 仍使用标准高层 guard。
     try {
-        const require = createRequire(import.meta.url);
+        const require = doclingRequire();
         const entry = require.resolve('docling.rs');
         nativeDocling = require(path.join(path.dirname(entry), 'native.js')) as NativeDocling;
         return nativeDocling;

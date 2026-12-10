@@ -77,7 +77,7 @@ triggers:
 - 公式：`props:{formula:"SUM(B2:B3)"}`，写完用 `office_read(mode:"element", path:"/Sheet1/B4")` 看 `format.computedValue` 核对（内置公式引擎，无需打开 Excel）。
 - 格式：`numberformat:"#,##0.00"`、`"0.0%"`、`"yyyy-mm-dd"`、`"@"`（强制文本）。
 - 表头加粗 + 冻结首行 + 合理列宽；大表用 `office_read(mode:"text", range:"Sheet1!A1:C20")` 抽样，禁止一次性拉全表。
-- CSV/TSV 导入：`officecli import <file> <parent-path> <source-file>` 支持，但需经由 `run_powershell_command` 显式调用并确认 `officecli` 在 PATH 或 `.officecli/<版本>/` 下。
+- CSV/TSV 导入：`officecli import <file> <parent-path> <source-file>` 支持，但需经由 `run_powershell_command` 显式调用并确认 `officecli` 在 PATH、随包内置目录 `<resources>/officecli/<版本>/` 或缓存 `.officecli/<版本>/` 下。
 
 ## 7. 模板与批量
 
@@ -90,7 +90,7 @@ triggers:
 - `invalid_value` / `unsupported_property`：按提示改属性名或取值，别硬猜；必要时 `office_help`。
 - `file_locked`：文件被 Word/Excel/PPT 或残留进程占用，提示用户关闭后重试（工具已自动重试 2 次）。
 - 退出码 2：`success:true` + `warnings` 表示部分属性被丢弃，**必须**读 warnings 并补齐。
-- 下载失败：提示用户配置 `OFFICECLI_MIRRORS` / `OFFICECLI_PATH`（国内默认走 d.officecli.ai 与 ghproxy）。
+- 二进制缺失（仅源码工程可能发生；生产包已内置）：提示用户配置 `OFFICECLI_MIRRORS` / `OFFICECLI_PATH`（国内默认走 d.officecli.ai 与 ghproxy）。
 
 ## 9. 交付自检清单
 

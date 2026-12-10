@@ -958,10 +958,16 @@ function resolveWorkerEntry(explicit?: string): string | undefined {
     return undefined;
 }
 
-/** 原生模块在打包后位于 asar.unpacked；补一条 NODE_PATH 兜底。 */
+/**
+ * 打包后依赖分布在两处：JS 包在 asar 内，原生 .node/.dll 在 asar.unpacked。
+ * worker 入口位于 resources/workers（asar 之外），必须同时补上这两条 NODE_PATH，
+ * 否则 require('@duckdb/node-api') 在干净的生产机上会 MODULE_NOT_FOUND
+ * （开发机因为能向上走到仓库 node_modules 而恰好通过）。
+ */
 function buildNodePath(entry: string): string | undefined {
     const resourcesRoot = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
     const candidates = [
+        resourcesRoot ? path.join(resourcesRoot, 'app.asar', 'node_modules') : undefined,
         resourcesRoot ? path.join(resourcesRoot, 'app.asar.unpacked', 'node_modules') : undefined,
         path.join(path.dirname(entry), '..', '..', 'node_modules'),
         path.join(PROJECT_ROOT, 'server', 'node_modules'),

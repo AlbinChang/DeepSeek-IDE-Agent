@@ -1,10 +1,15 @@
+import { promises as fs } from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { config } from '@/config/index.js';
 import {
     buildOfficeCliAssetUrls,
     normalizeOfficeCliEnvelope,
     officeCliAssetName,
     officeCliTag,
     formatOfficeCliFailure,
+    OfficeCliService,
 } from '@/services/OfficeCliService.js';
 
 describe('officecli 平台资产与镜像地址', () => {
@@ -97,5 +102,60 @@ describe('officecli JSON 信封归一化', () => {
             suggestion: undefined,
         });
         expect((result.data as any).summary.atomicRolledBack).toBe(true);
+    });
+});
+
+describe('officecli 随包二进制解析（离线生产）', () => {
+    const binaryName = process.platform === 'win32' ? 'officecli.exe' : 'officecli';
+
+    async function withPackagedResources(
+        bundledVersions: string[],
+        run: (resources: string) => void,
+    ): Promise<void> {
+        const resources = await fs.mkdtemp(path.join(os.tmpdir(), 'officecli-packaged-'));
+        for (const version of bundledVersions) {
+            const dir = path.join(resources, 'officecli', version);
+            await fs.mkdir(dir, { recursive: true });
+            await fs.writeFile(path.join(dir, binaryName), '');
+        }
+        const hadResourcesPath = Object.prototype.hasOwnProperty.call(process, 'resourcesPath');
+        const originalResourcesPath = (process as unknown as { resourcesPath?: string }).resourcesPath;
+        const originalHome = config.officeCli.home;
+        const originalBinaryPath = config.officeCli.binaryPath;
+        // 隔离开发机缓存与 OFFICECLI_PATH，确保结论只来自随包目录
+        config.officeCli.home = path.join(resources, 'cache');
+        config.officeCli.binaryPath = '';
+        Object.defineProperty(process, 'resourcesPath', { value: resources, configurable: true, writable: true });
+        try {
+            run(resources);
+        } finally {
+            if (hadResourcesPath) {
+                Object.defineProperty(process, 'resourcesPath', {
+                    value: originalResourcesPath, configurable: true, writable: true,
+                });
+            } else {
+                delete (process as unknown as { resourcesPath?: string }).resourcesPath;
+            }
+            config.officeCli.home = originalHome;
+            config.officeCli.binaryPath = originalBinaryPath;
+            await fs.rm(resources, { recursive: true, force: true });
+        }
+    }
+
+    it('优先命中与配置版本一致的随包二进制', async () => {
+        const configured = config.officeCli.version;
+        await withPackagedResources([configured, '0.0.9-legacy'], (resources) => {
+            const status = new OfficeCliService().peekStatus();
+            expect(status).toMatchObject({ available: true, source: 'packaged', version: configured });
+            expect(status.binaryPath).toBe(path.join(resources, 'officecli', configured, binaryName));
+        });
+    });
+
+    it('配置版本缺失时回退到任意随包版本，而不是回落到下载', async () => {
+        await withPackagedResources(['9.9.9'], (resources) => {
+            const status = new OfficeCliService().peekStatus();
+            expect(status).toMatchObject({ available: true, source: 'packaged', version: '9.9.9' });
+            expect(status.binaryPath).toBe(path.join(resources, 'officecli', '9.9.9', binaryName));
+        });
     });
 });

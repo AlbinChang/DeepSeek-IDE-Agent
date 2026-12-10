@@ -5,6 +5,7 @@ import { LikeC4 } from 'likec4';
 
 import { likeC4Directory } from '@/likec4/LikeC4Assets.js';
 import { PathUtils } from '@/utils/PathUtils.js';
+import { createPackagedRequire, interopDefault } from '@/utils/RuntimeRequire.js';
 
 export type LikeC4ExportFormat = 'svg' | 'png';
 
@@ -99,7 +100,8 @@ export async function exportLikeC4Views(
 }
 
 async function convertSvgToPng(svg: string): Promise<Buffer> {
-    const { default: sharp } = await import('sharp');
+    // 生产包里 sharp 位于 app.asar；worker 在 asar 之外，动态 import() 解析不到，改用打包感知的 require。
+    const sharp = interopDefault(createPackagedRequire(import.meta.url)('sharp') as typeof import('sharp'));
     // Graphviz 默认按 72 DPI 输出；144 DPI 提供 2 倍清晰度，且无需 Chromium。
     return sharp(Buffer.from(svg, 'utf8'), { density: 144 }).png().toBuffer();
 }

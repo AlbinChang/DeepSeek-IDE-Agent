@@ -12,6 +12,7 @@ import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
+import { productionModulePathsBanner } from './production-module-paths.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ELECTRON_ROOT = path.resolve(__dirname, '..');
@@ -32,6 +33,7 @@ await build({
     define: { 'import.meta.url': '__playwrightImportMetaUrl' },
     banner: {
         js: [
+            productionModulePathsBanner(),
             "const { pathToFileURL: __playwrightPathToFileURL } = require('node:url');",
             'const __playwrightImportMetaUrl = __playwrightPathToFileURL(__filename).href;',
         ].join('\n'),

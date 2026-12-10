@@ -227,9 +227,13 @@ function probeTypescriptWorker() {
     const entry = path.join(resources, 'workers', 'typescriptProgramCheck.worker.mjs');
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'typescript-worker-probe-'));
     const fullPath = path.join(root, 'sample.ts');
+    const globalsPath = path.join(root, 'globals.ts');
     fs.writeFileSync(fullPath, 'const value: string = 123;\n', 'utf8');
+    // 标准库可用性哨兵：缺少 lib.*.d.ts 时会报 "Cannot find name 'Promise' / 'Array'" 之类误报。
+    fs.writeFileSync(globalsPath, 'const pending: Promise<number> = Promise.resolve(1);\nconst items: Array<number> = [1, 2];\n', 'utf8');
     fs.writeFileSync(path.join(root, 'tsconfig.json'), JSON.stringify({
-        compilerOptions: { noEmit: true, strict: true }, include: ['sample.ts'],
+        compilerOptions: { noEmit: true, strict: true, target: 'ES2022', lib: ['ES2022', 'DOM'] },
+        include: ['sample.ts', 'globals.ts'],
     }), 'utf8');
     const sessionId = `typescript-probe-${process.pid}`;
     const worker = new Worker(entry, { workerData: { sessionId } });
@@ -248,14 +252,36 @@ function probeTypescriptWorker() {
         worker.on('exit', (code) => {
             if (!settled) finish(new Error(`typescript worker exited early (code=${code})`));
         });
+        const verifyGlobals = () => worker.postMessage({ requestId: 2, fullPath: globalsPath, sessionId });
         worker.on('message', (message) => {
-            if (message.requestId !== 1) return;
-            if (!message.ok || message.hasTsconfig !== true || !(message.errorCount > 0)
-                || !Array.isArray(message.diagnostics) || message.diagnostics.length === 0) {
-                finish(new Error(`unexpected TypeScript diagnostics: ${JSON.stringify(message)}`));
+            if (message.requestId === 1) {
+                if (!message.ok || message.hasTsconfig !== true || !(message.errorCount > 0)
+                    || !Array.isArray(message.diagnostics) || message.diagnostics.length === 0) {
+                    finish(new Error(`unexpected TypeScript diagnostics: ${JSON.stringify(message)}`));
+                    return;
+                }
+                const stdlibNoise = message.diagnostics.find((item) => /Cannot find name|Cannot find global type/i.test(item.message || ''));
+                if (stdlibNoise) {
+                    finish(new Error(`TypeScript stdlib noise in packaged diagnostics: ${JSON.stringify(stdlibNoise)}`));
+                    return;
+                }
+                verifyGlobals();
                 return;
             }
-            finish(null, `runtime TypeScript diagnostics OK (${message.errorCount} error)`);
+            if (message.requestId !== 2) return;
+            if (!message.ok || message.errorCount !== 0) {
+                finish(new Error(`TypeScript stdlib is missing in the packaged app: ${JSON.stringify(message)}`));
+                return;
+            }
+            if (!message.defaultLib || !fs.existsSync(message.defaultLib)) {
+                finish(new Error(`TypeScript default lib is not resolvable: ${message.defaultLib}`));
+                return;
+            }
+            if (!path.resolve(message.defaultLib).startsWith(path.resolve(resources) + path.sep)) {
+                finish(new Error(`TypeScript default lib resolved outside the packaged runtime: ${message.defaultLib}`));
+                return;
+            }
+            finish(null, `runtime TypeScript ${message.typescriptVersion} diagnostics + stdlib OK`);
         });
         worker.postMessage({ requestId: 1, fullPath, sessionId });
     });
@@ -339,6 +365,95 @@ async function main() {
         return `${skills.length} skills`;
     });
 
+    check('resources:typescript-runtime', () => {
+        // electron-builder 的 excludedExts 会剔除 node_modules 下的 *.d.ts，
+        // typescript 的标准库因此单独以 extraResources 形式随包分发。
+        const libDir = path.join(resources, 'typescript-runtime', 'lib');
+        const required = ['typescript.js', 'lib.es2022.d.ts', 'lib.dom.d.ts', 'lib.esnext.d.ts', 'lib.es2022.full.d.ts'];
+        const missing = required.filter((name) => !fs.existsSync(path.join(libDir, name)));
+        if (missing.length) throw new Error(`missing TypeScript runtime files: ${missing.join(', ')}`);
+        const ts = require(path.join(libDir, 'typescript.js'));
+        if (typeof ts.createSourceFile !== 'function' || !ts.version) {
+            throw new Error('TypeScript runtime module did not expose the compiler API');
+        }
+        const defaultLib = ts.getDefaultLibFilePath({ target: ts.ScriptTarget.ES2022 });
+        if (!fs.existsSync(defaultLib)) throw new Error(`default lib is not resolvable: ${defaultLib}`);
+        const source = ts.createSourceFile('probe.ts', 'const n: number = 1;', ts.ScriptTarget.Latest, true);
+        if (!source || source.statements.length !== 1) throw new Error('TypeScript parser produced no statements');
+        return `${ts.version}: ${required.length} files + parse OK`;
+    });
+
+    check('workers:module-resolution', () => {
+        // 覆盖「声明了运行时依赖但没打进包」的回归：逐个 worker 抽取 bundle 里的裸 require，
+        // 再到生产 node_modules（app.asar / app.asar.unpacked）里解析。
+        const { createRequire } = require('node:module');
+        const builtin = new Set(require('node:module').builtinModules);
+        const unpackedModules = path.join(resources, 'app.asar.unpacked', 'node_modules');
+        const packedModules = path.join(asar, 'node_modules');
+        const searchPaths = [unpackedModules, packedModules];
+        const optionalSpecs = [/^pnpapi$/, /^pg-native$/, /^@img\/sharp-libvips-dev/];
+        const workerNames = fs.readdirSync(path.join(resources, 'workers'))
+            .filter((name) => /\.(cjs|mjs)$/.test(name));
+        const problems = [];
+        const perWorker = [];
+        for (const worker of workerNames) {
+            const entry = path.join(resources, 'workers', worker);
+            const source = fs.readFileSync(entry, 'utf8');
+            const names = new Set();
+            const pattern = /\brequire\(\s*["']([^"']+)["']\s*\)/g;
+            let match;
+            while ((match = pattern.exec(source))) {
+                const spec = match[1];
+                if (spec.startsWith('.') || spec.startsWith('/') || spec.startsWith('node:') || builtin.has(spec)) continue;
+                if (optionalSpecs.some((re) => re.test(spec))) continue;
+                names.add(spec);
+            }
+            if (names.size === 0) continue;
+            const workerRequire = createRequire(entry);
+            for (const spec of names) {
+                try {
+                    workerRequire.resolve(spec, { paths: searchPaths });
+                } catch {
+                    problems.push(`${worker}:${spec}`);
+                }
+            }
+            perWorker.push(`${worker}(${names.size})`);
+        }
+        if (problems.length) throw new Error(`unpackaged worker requires: ${problems.join(', ')}`);
+        return perWorker.join(', ');
+    });
+
+    check('workers:production-module-paths', () => {
+        // 这些 bundle 保留了 external / 动态 require，必须带生产模块解析引导
+        // （simple-git、ajv runtime 等只存在于 app.asar/node_modules）。
+        const required = ['gitDiffWorker.cjs', 'workflowWorker.cjs', 'playwrightMcpWorker.cjs', 'agentDesktopMcpWorker.cjs'];
+        const missing = required.filter((name) => {
+            const source = fs.readFileSync(path.join(resources, 'workers', name), 'utf8');
+            return !source.includes('PRODUCTION_MODULE_PATHS_BOOTSTRAP');
+        });
+        if (missing.length) throw new Error(`workers without production module-path bootstrap: ${missing.join(', ')}`);
+        return required.join(', ');
+    });
+
+    check('workers:no-esm-native-imports', () => {
+        // ESM import() 不读 module.paths / NODE_PATH，也无法解析 asar。原生依赖必须走
+        // require（createPackagedRequire）。开发机因为能沿目录向上找到仓库 node_modules，
+        // 这类写法在源码环境永远不会暴露问题，只有中立目录部署才失败。
+        const forbidden = {
+            'documentWorker.cjs': [/import\(\s*["']docling\.rs["']\s*\)/],
+            'agentWorker.cjs': [/import\(\s*["']sharp["']\s*\)/],
+        };
+        const problems = [];
+        for (const [worker, patterns] of Object.entries(forbidden)) {
+            const source = fs.readFileSync(path.join(resources, 'workers', worker), 'utf8');
+            for (const pattern of patterns) {
+                if (pattern.test(source)) problems.push(`${worker}:${pattern}`);
+            }
+        }
+        if (problems.length) throw new Error(`ESM imports of native packages: ${problems.join(', ')}`);
+        return 'native packages loaded via packaged require';
+    });
+
     check('resources:.env-absent', () => {
         const envFile = path.join(resources, '.env');
         if (fs.existsSync(envFile)) throw new Error(`secret .env must not be packaged: ${envFile}`);
@@ -384,7 +499,61 @@ async function main() {
         if (!png || png.length < 8 || png[0] !== 0x89 || png[1] !== 0x50 || png[2] !== 0x4e || png[3] !== 0x47) {
             throw new Error('sharp loaded but did not produce a valid PNG');
         }
-        return `worker require + native render OK (${sharpPath})`;
+        // Playwright MCP CLI 同样从 app.asar 解析：主进程/worker 都必须能在 worker 上下文里定位它。
+        const mcpManifest = workerRequire.resolve('@playwright/mcp/package.json');
+        if (!path.resolve(mcpManifest).startsWith(resourcesRoot + path.sep)) {
+            throw new Error(`@playwright/mcp resolved outside production resources: ${mcpManifest}`);
+        }
+        return `worker require + native render + MCP CLI OK (${sharpPath})`;
+    });
+
+    check('resources:officecli', () => {
+        // 离线生产包必须内置 OfficeCLI：直接执行随包二进制，验证它不依赖缓存/网络即可运行。
+        const root = path.join(resources, 'officecli');
+        if (!fs.existsSync(root)) throw new Error(`missing ${root}`);
+        const binaryName = process.platform === 'win32' ? 'officecli.exe' : 'officecli';
+        const versions = fs.readdirSync(root).filter((name) => fs.existsSync(path.join(root, name, binaryName)));
+        if (versions.length === 0) throw new Error(`no OfficeCLI binary packaged under ${root}`);
+        const binary = path.join(root, versions[0], binaryName);
+        const stat = fs.statSync(binary);
+        if (!stat.isFile() || stat.size < 5 * 1024 * 1024) {
+            throw new Error(`OfficeCLI binary looks invalid: ${binary} (${stat.size} bytes)`);
+        }
+        if (process.platform === 'win32') {
+            const fd = fs.openSync(binary, 'r');
+            try {
+                const header = Buffer.alloc(0x100);
+                if (fs.readSync(fd, header, 0, header.length, 0) < 0x40 || header.readUInt16LE(0) !== 0x5a4d) {
+                    throw new Error(`${binary} is not a valid PE file`);
+                }
+                const peOffset = header.readUInt32LE(0x3c);
+                const peHeader = Buffer.alloc(6);
+                if (fs.readSync(fd, peHeader, 0, peHeader.length, peOffset) !== peHeader.length
+                    || peHeader.readUInt32LE(0) !== 0x00004550) {
+                    throw new Error(`${binary} has no valid PE signature`);
+                }
+                const machine = peHeader.readUInt16LE(4);
+                if (machine !== 0x8664) {
+                    throw new Error(`${binary} PE machine is 0x${machine.toString(16)}, expected x64 0x8664`);
+                }
+            } finally {
+                fs.closeSync(fd);
+            }
+        }
+        const { execFileSync } = require('node:child_process');
+        const output = String(execFileSync(binary, ['--version'], {
+            timeout: 30_000, windowsHide: true, encoding: 'utf8',
+        })).trim();
+        if (!/\d+\.\d+/.test(output)) throw new Error(`unexpected OfficeCLI --version output: ${output}`);
+        // OfficeCliService 以 process.resourcesPath 为基准查找随包二进制：确认同一路径在
+        // 真实运行时上下文中也能命中（生产/中性目录都必须一致）。
+        if (process.resourcesPath) {
+            const runtimeRoot = path.join(process.resourcesPath, 'officecli');
+            const runtimeHit = fs.existsSync(runtimeRoot)
+                && fs.readdirSync(runtimeRoot).some((name) => fs.existsSync(path.join(runtimeRoot, name, binaryName)));
+            if (!runtimeHit) throw new Error(`OfficeCliService cannot resolve the packaged binary under ${runtimeRoot}`);
+        }
+        return `${versions.join(', ')} → ${output.split(/\r?\n/)[0]}`;
     });
 
     check('resources:docling-models', () => {
@@ -486,10 +655,122 @@ async function main() {
         }
     });
 
+    await checkAsync('runtime:duckdb-worker', async () => {
+        // DuckDB worker 从 resources/workers 启动，@duckdb 的 JS 与原生绑定都在 asar.unpacked；
+        // 这里按 DuckDbProcessClient 的真实启动方式（NODE_PATH 指向 unpacked node_modules）验证。
+        const entry = path.join(resources, 'workers', 'duckdbWorker.cjs');
+        if (!fs.existsSync(entry)) throw new Error(`missing ${entry}`);
+        const { spawn } = require('node:child_process');
+        const os = require('node:os');
+        const sessionId = `package-probe-duckdb-${process.pid}`;
+        const sessionDir = path.join(os.tmpdir(), sessionId);
+        fs.mkdirSync(sessionDir, { recursive: true });
+        const child = spawn(process.execPath, [entry], {
+            env: {
+                ...process.env,
+                ELECTRON_RUN_AS_NODE: '1',
+                NODE_PATH: [
+                    path.join(resources, 'app.asar', 'node_modules'),
+                    path.join(resources, 'app.asar.unpacked', 'node_modules'),
+                ].join(path.delimiter),
+                AGENT_SESSION_ID: sessionId,
+                AGENT_SESSION_DIR: sessionDir,
+            },
+            stdio: ['pipe', 'pipe', 'pipe'],
+            windowsHide: true,
+        });
+        let stderr = '';
+        child.stderr.setEncoding('utf8');
+        child.stderr.on('data', (chunk) => { stderr += chunk; });
+        try {
+            const pong = await new Promise((resolve, reject) => {
+                let buffer = '';
+                const timer = setTimeout(() => {
+                    reject(new Error(`duckdb worker handshake timed out; stderr=${stderr.slice(-400)}`));
+                }, 15_000);
+                child.once('exit', (code) => {
+                    clearTimeout(timer);
+                    reject(new Error(`duckdb worker exited early (code=${code}); stderr=${stderr.slice(-400)}`));
+                });
+                child.stdout.setEncoding('utf8');
+                child.stdout.on('data', (chunk) => {
+                    buffer += chunk;
+                    let index;
+                    while ((index = buffer.indexOf('\n')) >= 0) {
+                        const line = buffer.slice(0, index).trim();
+                        buffer = buffer.slice(index + 1);
+                        if (!line) continue;
+                        let message;
+                        try { message = JSON.parse(line); } catch { continue; }
+                        if (message.type === 'ready') {
+                            if (message.agentSessionId !== sessionId) {
+                                clearTimeout(timer);
+                                reject(new Error(`duckdb worker session mismatch: ${message.agentSessionId}`));
+                                return;
+                            }
+                            child.stdin.write(`${JSON.stringify({
+                                id: 1,
+                                op: 'ping',
+                                agentSessionId: sessionId,
+                                agentSessionDir: sessionDir,
+                            })}\n`);
+                        }
+                        if (message.id === 1) {
+                            clearTimeout(timer);
+                            resolve(message);
+                            return;
+                        }
+                    }
+                });
+            });
+            if (!pong.ok || !pong.result || pong.result.pong !== true
+                || pong.result.agentSessionId !== sessionId) {
+                throw new Error(`unexpected duckdb worker reply: ${JSON.stringify(pong)}`);
+            }
+            return 'NDJSON session handshake OK';
+        } finally {
+            try { child.stdin.end(); } catch { /* ignore */ }
+            try { child.kill(); } catch { /* ignore */ }
+            fs.rmSync(sessionDir, { recursive: true, force: true });
+        }
+    });
+
     await checkAsync('runtime:image-worker', () => probeWorkerPing('imageWorker.cjs', true));
     await checkAsync('runtime:document-worker', () => probeWorkerPing('documentWorker.cjs', true));
     await checkAsync('runtime:document-pdf-quality-offline', () => probeDocumentQualityOffline());
     await checkAsync('runtime:typescript-worker', () => probeTypescriptWorker());
+
+    await checkAsync('runtime:git-diff-worker-load', async () => {
+        // resources/workers 在 app.asar 之外：外部依赖必须靠 bundle 内的模块解析引导，
+        // 从生产 node_modules 解析（而不是恰好走到仓库里同名的开发依赖）。
+        const Module = require('node:module');
+        const entry = path.join(resources, 'workers', 'gitDiffWorker.cjs');
+        if (!fs.existsSync(entry)) throw new Error(`missing ${entry}`);
+        const resolved = [];
+        const originalResolve = Module._resolveFilename;
+        const previousPort = process.parentPort;
+        process.parentPort = {
+            postMessage() { /* 初始化阶段不应主动发消息 */ },
+            on() { /* 只验证加载，不注入请求 */ },
+        };
+        Module._resolveFilename = function (request, parent, isMain, options) {
+            const output = originalResolve.call(this, request, parent, isMain, options);
+            if (request === 'simple-git') resolved.push(output);
+            return output;
+        };
+        try {
+            require(entry);
+        } finally {
+            Module._resolveFilename = originalResolve;
+            if (previousPort === undefined) delete process.parentPort;
+            else process.parentPort = previousPort;
+        }
+        if (resolved.length === 0) throw new Error('gitDiffWorker did not require simple-git');
+        const expectedRoot = path.resolve(resources) + path.sep;
+        const outside = resolved.find((file) => !path.resolve(file).startsWith(expectedRoot));
+        if (outside) throw new Error(`simple-git resolved outside production resources: ${outside}`);
+        return `bundle + simple-git OK (${resolved[0]})`;
+    });
 
     await checkAsync('runtime:pg-worker', async () => {
         const entry = path.join(resources, 'workers', 'pgWorker.cjs');

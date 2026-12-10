@@ -2,8 +2,9 @@
  * OfficeCliService — OfficeCLI 二进制运行时（.docx / .xlsx / .pptx）
  *
  * 设计要点：
- * 1. **不随包分发二进制**：首次使用时按平台下载（约 33MB），缓存到 `<PROJECT_ROOT>/.officecli/<version>/`。
- *    国内网络下 GitHub 直连常不可用，因此镜像顺序为：d.officecli.ai → ghproxy → gh-proxy → GitHub。
+ * 1. **二进制随包分发**：生产包把二进制放在 `<resources>/officecli/<version>/`，离线环境直接使用；
+ *    源码/开发环境回退到 `<PROJECT_ROOT>/.officecli/<version>/` 缓存，缓存缺失时才按平台下载
+ *    （约 33MB；镜像顺序 d.officecli.ai → ghproxy → gh-proxy → GitHub）。
  * 2. **node 生态兜底**：镜像全部失败时改用 `npm i @officecli/officecli`（默认 registry.npmmirror.com）。
  * 3. **无驻留进程**：所有调用注入 `OFFICECLI_NO_AUTO_RESIDENT=1`，避免后台常驻进程长期占用文件句柄，
  *    导致用户自己的 Word/Excel 打开报「文件被占用」。批量修改走 `batch`（单次 open/save 周期）。
@@ -22,7 +23,7 @@ import { pipeline } from 'node:stream/promises';
 import { config } from '@/config/index.js';
 import { PROJECT_ROOT } from '@/utils/PathUtils.js';
 
-export type OfficeCliSource = 'env' | 'cache' | 'npm-global' | 'path';
+export type OfficeCliSource = 'env' | 'packaged' | 'cache' | 'npm-global' | 'path';
 
 export interface OfficeCliStatus {
     available: boolean;
@@ -206,13 +207,48 @@ export class OfficeCliService {
     }
 
     /**
+     * 随包分发的只读二进制：`<resources>/officecli/<version>/<binary>`。
+     * 生产离线环境优先使用它，不触发任何下载；源码运行（无 process.resourcesPath）返回 null。
+     */
+    private packagedBinaryPath(version = config.officeCli.version): string | null {
+        const resourcesPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
+        if (!resourcesPath) return null;
+        const candidate = path.join(resourcesPath, 'officecli', version, this.binaryFileName);
+        return existsSync(candidate) ? candidate : null;
+    }
+
+    private packagedBinaryPathAnyVersion(): { path: string; version: string } | null {
+        const resourcesPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
+        if (!resourcesPath) return null;
+        const root = path.join(resourcesPath, 'officecli');
+        try {
+            const versions = readdirSync(root)
+                .sort((left, right) => right.localeCompare(left, undefined, { numeric: true }));
+            for (const version of versions) {
+                const candidate = path.join(root, version, this.binaryFileName);
+                if (existsSync(candidate)) return { path: candidate, version };
+            }
+        } catch { /* 目录不存在 */ }
+        return null;
+    }
+
+    /**
      * 同步探测（不启动进程），用于系统提示词展示状态。
-     * 只覆盖 env 覆盖路径与本地缓存；npm 全局/PATH 的探测是异步的。
+     * 覆盖 env 覆盖路径、随包二进制与本地缓存；npm 全局/PATH 的探测是异步的。
      */
     public peekStatus(): OfficeCliStatus {
         const envPath = config.officeCli.binaryPath?.trim();
         if (envPath && existsSync(envPath)) {
             return { available: true, version: config.officeCli.version, binaryPath: envPath, source: 'env' };
+        }
+
+        const packaged = this.packagedBinaryPath();
+        if (packaged) {
+            return { available: true, version: config.officeCli.version, binaryPath: packaged, source: 'packaged' };
+        }
+        const packagedOther = this.packagedBinaryPathAnyVersion();
+        if (packagedOther) {
+            return { available: true, version: packagedOther.version, binaryPath: packagedOther.path, source: 'packaged' };
         }
 
         const cached = this.cacheBinaryPath();

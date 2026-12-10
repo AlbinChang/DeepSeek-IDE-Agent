@@ -13,6 +13,7 @@ import { createRequire } from 'node:module';
 import * as path from 'node:path';
 import crypto from 'node:crypto';
 import { SERVER_ROOT } from '@/utils/PathUtils.js';
+import { createPackagedRequire } from '@/utils/RuntimeRequire.js';
 import { detectSystemBrowserChannel } from '@/utils/SystemBrowser.js';
 
 export interface Scene3dRenderStats {
@@ -177,8 +178,13 @@ async function loadPlaywright(): Promise<any> {
         try {
             return createRequire(base)('playwright');
         } catch {
-            // 回退到常规 ESM 解析（开发/测试环境）
+            // 回退到打包感知的 require（resources/app.asar）或常规 ESM 解析
         }
+    }
+    try {
+        return createPackagedRequire(import.meta.url)('playwright');
+    } catch {
+        // 开发/测试环境兜底
     }
     return import('playwright');
 }

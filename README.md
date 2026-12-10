@@ -278,7 +278,7 @@ office_read(outline/element/query/issues)   →  规划 TODO
 office_edit(create + operations 原子 batch) →  office_validate → office_render(screenshot/html)
 ```
 
-- **单二进制、按需下载**：首次调用自动下载约 33MB 到 `<应用数据>/.officecli/<版本>/`，镜像顺序 `d.officecli.ai → ghproxy → gh-proxy → GitHub`，全部失败再走 `npm i @officecli/officecli`（默认 `registry.npmmirror.com`）；内网可用 `OFFICECLI_PATH` 指定离线二进制。
+- **单二进制、随包内置**：生产包把约 32MB 的二进制打进 `resources/officecli/<版本>/`，离线环境直接可用、不触发任何下载；源码工程首次调用才按需下载到 `<应用数据>/.officecli/<版本>/`，镜像顺序 `d.officecli.ai → ghproxy → gh-proxy → GitHub`，全部失败再走 `npm i @officecli/officecli`（默认 `registry.npmmirror.com`）；内网也可用 `OFFICECLI_PATH` 覆盖。
 - **确定性 JSON**：所有命令走 `--json`，失败返回 `code` + `suggestion`，模型可自我纠正；批量操作原子提交，任一失败整体回滚。
 - **自带公式引擎**：写入公式后直接读回 `computedValue`，无需打开 Excel 重算。
 - **无驻留进程**：调用统一注入 `OFFICECLI_NO_AUTO_RESIDENT=1`，不长期占用文件句柄；同文档调用自动串行。

@@ -1,5 +1,6 @@
 import { parentPort, workerData } from 'node:worker_threads';
 import { createRequire } from 'node:module';
+import * as fs from 'node:fs';
 import * as path from 'node:path';
 
 if (!parentPort) {
@@ -46,7 +47,15 @@ async function runCheck(fullPath) {
         const runtimeRequire = process.resourcesPath
             ? createRequire(path.join(process.resourcesPath, 'app.asar', 'package.json'))
             : createRequire(import.meta.url);
-        ts = runtimeRequire('typescript');
+        // asar 里的 typescript 被 electron-builder 剔除了 lib.*.d.ts（它的 excludedExts 含 d.ts），
+        // 直接 require 会缺少标准库。生产包把编译器与 lib 一起放在 resources/typescript-runtime，
+        // 优先使用该副本，让 getDefaultLibFilePath 能按同目录解析。
+        const packagedRuntime = process.resourcesPath
+            ? path.join(process.resourcesPath, 'typescript-runtime', 'lib', 'typescript.js')
+            : '';
+        ts = packagedRuntime && fs.existsSync(packagedRuntime)
+            ? runtimeRequire(packagedRuntime)
+            : runtimeRequire('typescript');
     } catch {
         return { ok: false, error: '未安装 TypeScript 运行时解析器，无法完成 TS/JS 语法门禁。' };
     }
@@ -87,6 +96,9 @@ async function runCheck(fullPath) {
         diagnostics,
         errorCount: allDiagnostics.filter((d) => d.category !== 0).length,
         warnCount: allDiagnostics.filter((d) => d.category === 0).length,
+        // 供生产自检确认打包后仍能解析 typescript 标准库（lib.*.d.ts）
+        defaultLib: ts.getDefaultLibFilePath(parsedConfig.options),
+        typescriptVersion: ts.version,
     };
 }
 

@@ -62,14 +62,17 @@ Agent 工具层
 
 ### 3.1 二进制解析顺序
 
-1. `OFFICECLI_PATH`（内网离线部署，最高优先级）
-2. 本地缓存 `<OFFICECLI_HOME>/<version>/officecli[.exe]`（默认 `<PROJECT_ROOT>/.officecli`；打包后即 `userData`）
-3. npm 全局：`%APPDATA%\npm\node_modules\@officecli\officecli\vendor\...`、`~/.npm-global/...`、`npm root -g`
-4. `PATH` 扫描（Scoop / Homebrew / 手动安装）
+1. `OFFICECLI_PATH`（内网自定义部署，最高优先级）
+2. **随包内置** `<resources>/officecli/<version>/officecli[.exe]`（生产包默认来源，离线可用，由 `electron/scripts/copy-officecli.mjs` 在构建期打入）
+3. 本地缓存 `<OFFICECLI_HOME>/<version>/officecli[.exe]`（默认 `<PROJECT_ROOT>/.officecli`；源码运行即仓库根，打包后即 `userData`）
+4. npm 全局：`%APPDATA%\npm\node_modules\@officecli\officecli\vendor\...`、`~/.npm-global/...`、`npm root -g`
+5. `PATH` 扫描（Scoop / Homebrew / 手动安装）
 
 `peekStatus()` 是同步轻量探测（只查文件存在），用于系统提示词展示状态；`resolveBinary()` 才做完整扫描并缓存。
 
 ### 3.2 下载与镜像
+
+> 生产包已内置二进制，**不触发下载**。以下流程仅用于源码工程缺失缓存、或内置副本被移除的场景。
 
 按顺序尝试，任一成功即停：
 

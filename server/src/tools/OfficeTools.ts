@@ -241,9 +241,16 @@ export function mentionsOfficeTask(instruction: unknown): boolean {
 export function buildOfficeSystemPrompt(): string {
     if (!config.officeCli.enabled) return '';
     const status = OfficeCliService.getInstance().peekStatus();
+    const sourceLabel: Record<string, string> = {
+        env: '环境变量',
+        packaged: '随包内置',
+        cache: '本地缓存',
+        'npm-global': 'npm 全局',
+        path: 'PATH',
+    };
     const state = status.available
-        ? `✅ 就绪（v${status.version}，来源 ${status.source}）`
-        : `⚙️ 未就绪：首次调用 office_* 自动下载约 33MB（镜像 d.officecli.ai → ghproxy → npm ${config.officeCli.npmRegistry}）`;
+        ? `✅ 就绪（v${status.version}，来源 ${sourceLabel[status.source || ''] || status.source}）`
+        : `⚙️ 未就绪：首次调用 office_* 自动下载约 33MB（镜像 d.officecli.ai → ghproxy → npm ${config.officeCli.npmRegistry}）；离线部署请内置二进制或用 OFFICECLI_PATH 指定`;
 
     return [
         '### Office 文档（docx / xlsx / pptx）',
