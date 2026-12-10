@@ -139,15 +139,16 @@ export const recordTokenUsage = async (record: Omit<TokenUsageRecord, 'date'>): 
   if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent(TOKEN_USAGE_UPDATED_EVENT, { detail: { workspaceRoot: record.workspaceRoot, sessionId: record.sessionId } }));
 };
 export const getWorkspaceTokenUsageSummary = async (workspaceRoot: string): Promise<WorkspaceTokenUsageSummary> => {
-  const records = await db.tokenUsage.where('workspaceRoot').equals(workspaceRoot).toArray();
   const dailyTotals = new Map<string, number>();
   let totalTokens = 0;
-  for (const record of records) {
+  // 逐行流式聚合（不把整张表实例化成数组）：用量行会随会话数长期增长，
+  // 旧实现 toArray() 每次都把全部记录读进内存，长任务期间每秒刷新一次会明显卡顿。
+  await db.tokenUsage.where('workspaceRoot').equals(workspaceRoot).each((record) => {
     const tokens = toTokenCount(record.totalTokens);
     const date = record.date || getBeijingDateKey(record.timestamp);
     dailyTotals.set(date, (dailyTotals.get(date) || 0) + tokens);
     totalTokens += tokens;
-  }
+  });
   const today = getBeijingDateKey(Date.now());
   return {
     daily: Array.from(dailyTotals, ([date, tokens]) => ({ date, totalTokens: tokens })).sort((a, b) => a.date.localeCompare(b.date)),

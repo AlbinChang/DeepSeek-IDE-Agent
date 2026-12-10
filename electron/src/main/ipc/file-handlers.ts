@@ -12,9 +12,17 @@ import { compareFileSystemEntries, sortFileEntries } from '@/utils/FileOrdering.
 import { FileIO } from '@/utils/FileIO.js';
 import {
     FILE_TREE_SKIP_RECURSION,
+    SEARCH_SKIP_DIRS,
     shouldHideInFileTree,
     shouldSkipSearchDir,
 } from '@/utils/IgnorePaths.js';
+import {
+    buildSkipGlobs,
+    compareSearchPaths,
+    isRipgrepDisabled,
+    listFilesWithRipgrep,
+    searchContentsWithRipgrep,
+} from '@/utils/RipgrepSearch.js';
 import { PROJECT_ROOT } from '../index.js';
 
 // ═══════════════════════════════════════════════════════════════
@@ -250,6 +258,25 @@ const BINARY_EXTENSIONS = new Set([
 const LOCK_FILES = new Set([
     'package-lock.json', 'pnpm-lock.yaml', 'yarn.lock', 'cargo.lock', 'composer.lock', 'poetry.lock', 'gemfile.lock'
 ]);
+
+/** 搜索面板单次检索总预算（与旧实现的 2.5s 保持一致）。 */
+const SEARCH_RG_BUDGET_MS = 2500;
+/** 内容全文扫描的单文件大小上限（与旧实现的 256KB 保持一致）。 */
+const SEARCH_RG_MAX_FILE_BYTES = 256 * 1024;
+
+/**
+ * rg 结果侧的点目录复核：复刻旧实现 `shouldSkipSearchDir` 语义
+ *（未知点目录跳过、`.workflow` 等白名单目录放行），避免 rg `--hidden` 扩大检索面。
+ */
+function isSearchableByPanel(absolutePath: string, root: string): boolean {
+    const relative = path.relative(root, absolutePath);
+    if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) return false;
+    const segments = relative.split(/[\\/]+/).filter(Boolean);
+    for (const segment of segments.slice(0, -1)) {
+        if (shouldSkipSearchDir(segment)) return false;
+    }
+    return true;
+}
 
 // 维护全局当前的搜索请求序列，用于取消过期搜索任务
 let globalActiveSearchSeq = 0;
@@ -637,14 +664,115 @@ export function registerFileIpc(ipcMain: IpcMain) {
         }
     });
 
-    // ── 搜索文件 ──
+// ── 搜索文件 ──
+    /**
+     * 搜索面板的 ripgrep 通道：文件名快速通道 + 内容首行命中。
+     *
+     * 返回 null 表示 rg 不可用（未随包分发或被禁用），由调用方回退下方原有 JS 遍历实现。
+     * 响应结构与旧实现一致：`{ success, results: [{ path, line, content }] }`，
+     * 文件名命中 line=0 且 content 为 `[文件名匹配] <name>`。
+     */
+    async function searchFilesWithRipgrep(
+        params: { pattern: string; root?: string; maxResults?: number },
+        searchSeq: number,
+    ): Promise<{ success: boolean; results?: Array<{ path: string; line: number; content: string }>; error?: string } | null> {
+        if (isRipgrepDisabled()) return null;
+
+        const searchPattern = (params.pattern || '').trim().toLowerCase();
+        if (!searchPattern) return { success: true, results: [] };
+
+        const resolvedPath = resolveSafePath(params.root || '.', params.root);
+        const maxResults = Math.min(Math.max(params.maxResults || 50, 1), 200);
+        const aborted = () => searchSeq !== globalActiveSearchSeq;
+        const deadlineAt = Date.now() + SEARCH_RG_BUDGET_MS;
+        const remaining = () => Math.max(300, deadlineAt - Date.now());
+        const negativeGlobs = [
+            ...buildSkipGlobs(SEARCH_SKIP_DIRS, BINARY_EXTENSIONS),
+            ...[...LOCK_FILES].map((name) => `!${name}`),
+        ];
+
+        const results: Array<{ path: string; line: number; content: string }> = [];
+        const seenPaths = new Set<string>();
+
+        const listed = await listFilesWithRipgrep({
+            root: resolvedPath,
+            negativeGlobs,
+            maxDepth: 15,
+            deadlineMs: remaining(),
+            abort: aborted,
+            maxFiles: 20_000,
+        });
+        if (!listed) return null;
+        if (aborted()) return { success: false, error: 'SEARCH_ABORTED' };
+
+        const nameMatches = listed.files
+            .filter((absolutePath) => isSearchableByPanel(absolutePath, resolvedPath))
+            .filter((absolutePath) => path.basename(absolutePath).toLowerCase().includes(searchPattern))
+            .sort(compareSearchPaths);
+        for (const absolutePath of nameMatches) {
+            if (results.length >= maxResults) break;
+            if (seenPaths.has(absolutePath)) continue;
+            seenPaths.add(absolutePath);
+            results.push({ path: absolutePath, line: 0, content: `[文件名匹配] ${path.basename(absolutePath)}` });
+        }
+
+        // 单字符查询不做全盘内容扫描（与旧实现一致，避免噪音与耗时）
+        if (results.length < maxResults && searchPattern.length >= 2) {
+            const contentOutcome = await searchContentsWithRipgrep({
+                root: resolvedPath,
+                query: searchPattern,
+                regex: false,
+                caseSensitive: false,
+                negativeGlobs,
+                maxFileBytes: SEARCH_RG_MAX_FILE_BYTES,
+                maxDepth: 15,
+                perFileLimit: 1,
+                deadlineMs: remaining(),
+                abort: aborted,
+            });
+            if (!contentOutcome) return null;
+            if (aborted()) return { success: false, error: 'SEARCH_ABORTED' };
+
+            const matchedFiles = [...contentOutcome.files.keys()]
+                .filter((absolutePath) => isSearchableByPanel(absolutePath, resolvedPath))
+                .sort(compareSearchPaths);
+            for (const absolutePath of matchedFiles) {
+                if (results.length >= maxResults) break;
+                if (seenPaths.has(absolutePath)) continue;
+                const firstLine = (contentOutcome.files.get(absolutePath) ?? [])[0];
+                if (!firstLine) continue;
+                let decoded: string;
+                try {
+                    const stat = await fs.promises.stat(absolutePath);
+                    if (!stat.isFile() || stat.size === 0 || stat.size > SEARCH_RG_MAX_FILE_BYTES) continue;
+                    decoded = await fs.promises.readFile(absolutePath, 'utf-8');
+                } catch {
+                    continue;
+                }
+                // 二进制哨兵：前 512 字符含 NUL 直接跳过（与旧实现一致）
+                if (decoded.substring(0, 512).includes('\0')) continue;
+                const lines = decoded.split('\n');
+                const line = lines[firstLine - 1];
+                if (typeof line !== 'string' || !line.toLowerCase().includes(searchPattern)) continue;
+                seenPaths.add(absolutePath);
+                results.push({ path: absolutePath, line: firstLine, content: line.trim().substring(0, 200) });
+            }
+        }
+
+        return { success: true, results };
+    }
+
     ipcMain.handle('file:search', async (_event, params: {
         pattern: string;
         root?: string;
         maxResults?: number;
     }) => {
-        const searchSeq = ++globalActiveSearchSeq;
+const searchSeq = ++globalActiveSearchSeq;
         try {
+            // 优先 ripgrep 通道（底层引擎）；返回 null 表示 rg 不可用，继续走下方 JS 回退实现。
+            const viaRipgrep = await searchFilesWithRipgrep(params, searchSeq);
+            if (viaRipgrep) return viaRipgrep;
+
             const resolvedPath = resolveSafePath(params.root || '.', params.root);
             const maxResults = Math.min(Math.max(params.maxResults || 50, 1), 200);
             const searchPattern = (params.pattern || '').trim().toLowerCase();

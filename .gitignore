@@ -89,6 +89,9 @@ release/
 # 忽略构建期拷入的 OfficeCLI 随包副本（由 scripts/copy-officecli.mjs 生成）
 electron/resources/officecli/
 
+# 忽略构建期拷入的 ripgrep 随包副本（由 scripts/copy-ripgrep.mjs 生成）
+electron/resources/ripgrep/
+
 # 忽略 DuckDB 知识图谱数据目录（数据库文件只能通过 kg_* 工具访问）
 .duckdb/
 

@@ -105,4 +105,33 @@ describe('McpService real stdio session isolation', () => {
         await expect(service.connectAll('u', root, { sessionId: 'partial-only' }))
             .rejects.toThrow('provided together');
     });
+
+    it('reuses unchanged MCP servers instead of restarting them on every chat turn', async () => {
+        await service.connectAll('u', root, scopeA);
+        const readPid = async () => {
+            const [definition] = service.getBridgeToolDefinitions('u', root, scopeA);
+            const parsed = JSON.parse(String(await definition.execute({}, { userId: 'u', workspaceRoot: root, ...scopeA })));
+            return parsed.pid as number;
+        };
+        const firstPid = await readPid();
+
+        // 每轮对话都会再次调用 connectAll；配置未变时必须复用同一个子进程。
+        await service.connectAll('u', root, scopeA);
+        expect(await readPid()).toBe(firstPid);
+
+        // 配置变化（这里给 env 增加一个变量）后必须重建，确保新配置生效。
+        await writeFile(path.join(root, '.mcp', 'probe.json'), JSON.stringify({
+            mcpServers: {
+                probe: {
+                    command: process.execPath,
+                    args: ['-e', MCP_PROBE_SOURCE],
+                    env: { PROBE_VARIANT: 'b' },
+                    description: 'real stdio session probe',
+                },
+            },
+        }), 'utf8');
+        service.invalidateConfigCache(root);
+        await service.connectAll('u', root, scopeA);
+        expect(await readPid()).not.toBe(firstPid);
+    });
 });

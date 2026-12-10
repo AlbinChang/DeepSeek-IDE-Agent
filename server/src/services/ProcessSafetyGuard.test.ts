@@ -8,7 +8,41 @@
  * - 跨平台 kill 命令模式识别
  */
 import { describe, expect, it, beforeEach, vi } from 'vitest';
-import { ProcessSafetyGuard } from '@/services/ProcessSafetyGuard.js';
+import { detectKillCommandPattern, isPosixKillCommand, ProcessSafetyGuard } from '@/services/ProcessSafetyGuard.js';
+
+describe('ProcessSafetyGuard — kill command position', () => {
+    it('treats kill in command position as a kill intent', () => {
+        expect(isPosixKillCommand('kill -9 1234')).toBe(true);
+        expect(isPosixKillCommand('kill 4321')).toBe(true);
+        expect(isPosixKillCommand('sudo kill -TERM 99')).toBe(true);
+        expect(isPosixKillCommand('/bin/kill 12')).toBe(true);
+        expect(isPosixKillCommand('ps aux | grep node; kill -9 4242')).toBe(true);
+        expect(isPosixKillCommand('ps aux | awk \'{print $2}\' | xargs kill -9')).toBe(true);
+        // 内联脚本里的 kill 仍必须被识别（否则会绕过 PID / 端口 / 系统进程校验）
+        expect(isPosixKillCommand('sh -c "kill -9 1234"')).toBe(true);
+        // 分号分隔的语句同样按命令位置判定
+        expect(isPosixKillCommand('bash -lc "npm test; kill 1"')).toBe(true);
+        expect(isPosixKillCommand('powershell -Command "Stop-Process -Id 5"')).toBe(false);
+        expect(detectKillCommandPattern('kill -9 4242')?.toolName).toBe('kill');
+    });
+
+    it('ignores the word kill when it is only text or part of a path', () => {
+        expect(isPosixKillCommand('grep -rn "kill" src')).toBe(false);
+        expect(isPosixKillCommand('Select-String -Pattern kill -Path app.log')).toBe(false);
+        expect(isPosixKillCommand('Get-Content docs/kill.md')).toBe(false);
+        expect(isPosixKillCommand('node scripts/kill-check.js')).toBe(false);
+        expect(detectKillCommandPattern('grep -rn "kill" src')).toBeUndefined();
+        expect(detectKillCommandPattern('Get-Content docs/kill.md')).toBeUndefined();
+    });
+
+    it('keeps the distinctive kill tools detectable', () => {
+        expect(detectKillCommandPattern('taskkill /PID 1234 /F')?.toolName).toBe('taskkill');
+        expect(detectKillCommandPattern('killall node')?.toolName).toBe('killall');
+        expect(detectKillCommandPattern('pkill -f vite')?.toolName).toBe('pkill');
+        expect(detectKillCommandPattern('Stop-Process -Id 4321')?.toolName).toBe('Stop-Process');
+        expect(detectKillCommandPattern('killall node')?.isMassKillRisk).toBe(true);
+    });
+});
 
 describe('ProcessSafetyGuard — command hot path', () => {
     it('does not enumerate the process tree for non-kill commands', async () => {
@@ -102,7 +136,11 @@ describe('ProcessSafetyGuard — Kill intent parsing', () => {
     it('does NOT flag non-kill commands', async () => {
         expect(await guard.parseKillIntent('echo hello')).toBeNull();
         expect(await guard.parseKillIntent('npm run build')).toBeNull();
-        expect(await guard.parseKillIntent('git commit -m "kill the bug"')).not.toBeNull(); // contains "kill" word
+        // 只是文本里出现 kill 字样（提交信息 / 检索 / 路径）不是杀进程命令：
+        // 旧实现会把这类命令当成「无 PID 的 kill」整条拦截。
+        expect(await guard.parseKillIntent('git commit -m "kill the bug"')).toBeNull();
+        expect(await guard.parseKillIntent('grep -rn "kill" src')).toBeNull();
+        expect(await guard.parseKillIntent('Get-Content docs/kill.md')).toBeNull();
     });
 
     it('does NOT flag "skill" / "overkill" words', async () => {

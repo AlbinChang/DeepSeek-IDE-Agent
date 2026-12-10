@@ -10,6 +10,7 @@ import { isWorkspaceSkillPath } from '@/utils/WorkspaceSkillPaths.js';
 import { assertAgentStatePathWritable } from '@/utils/AgentSystemPaths.js';
 import { sanitizeLoneSurrogates } from '@/utils/UnicodeUtils.js';
 import { AGENT_INTERNAL_DIRS, SEARCH_SKIP_DIRS, WORKSPACE_VISIBLE_DOT_DIRS } from '@/utils/IgnorePaths.js';
+import { buildSkipGlobs, compareSearchPaths, searchContentsWithRipgrep } from '@/utils/RipgrepSearch.js';
 import { resolveAgentStateRoot } from '@/utils/AgentSessionState.js';
 
 /**
@@ -1377,13 +1378,205 @@ export class FileTools {
         return { status: 'success' };
     }
 
-    /**
+/**
      * 全工作区内容搜索（替代 Select-String / Get-Content 管道）。
      *
-     * 真实日志里 32% 的 run_powershell_command 是 `Select-String`（87 次）+ `Get-Content`（59 次），
-     * 既吃编码探测又容易被 PS 的错误记录样板污染；这里直接做二进制跳过 + 编码探测 + 结果截断。
+     * 底层优先交给 ripgrep 引擎（见 `utils/RipgrepSearch.ts`）：文件发现、忽略规则、
+     * 编码通道由 rg 完成，命中文件再按原有语义逐行复核。rg 不可用（或参数不被接受）时
+     * 回退 `searchInFilesViaJs`，对外返回结构与错误码保持不变。
      */
     static async searchInFiles(workspaceRoot: string, options: {
+        query: string;
+        path?: string;
+        glob?: string;
+        regex?: boolean;
+        caseSensitive?: boolean;
+        maxResults?: number;
+        contextLines?: number;
+    }) {
+        const query = String(options?.query ?? '');
+        if (!query) {
+            return { status: 'error', error: 'EMPTY_QUERY', message: 'query 不能为空：传要搜索的文本（regex:true 时为正则）。' };
+        }
+
+        let fullPath: string;
+        try {
+            fullPath = resolveAgentReadPath(options.path && options.path.trim() ? options.path : '.', workspaceRoot);
+        } catch {
+            return { status: 'error', error: 'PATH_SECURITY_VIOLATION', message: `路径 "${options.path}" 非法或无法解析。` };
+        }
+
+        let needStat: import('fs').Stats;
+        try {
+            needStat = await fs.stat(fullPath);
+        } catch (e: any) {
+            return { status: 'error', error: 'PATH_NOT_FOUND', message: `路径不存在："${options.path ?? '.'}"（${e.code ?? e.message}）。` };
+        }
+
+        let test: (line: string) => boolean;
+        if (options.regex) {
+            let re: RegExp;
+            try {
+                re = new RegExp(query, options.caseSensitive ? '' : 'i');
+            } catch (e: any) {
+                return { status: 'error', error: 'INVALID_REGEX', message: `正则无效：${e.message}。可改用 regex:false 做字面搜索。` };
+            }
+            test = (line) => re.test(line);
+        } else {
+            const needle = options.caseSensitive ? query : query.toLowerCase();
+            test = (line) => (options.caseSensitive ? line : line.toLowerCase()).includes(needle);
+        }
+
+        const globRe = options.glob && options.glob.trim() ? globToRegExp(options.glob) : null;
+        if (options.glob && options.glob.trim() && !globRe) {
+            return { status: 'error', error: 'INVALID_GLOB', message: `glob 无效："${options.glob}"，示例：*.md / **/*.ts。` };
+        }
+
+        const maxResults = Math.max(1, Math.min(options.maxResults ?? 100, 400));
+        const contextLines = Math.max(0, Math.min(options.contextLines ?? 0, 5));
+
+        const viaRipgrep = await FileTools.searchInFilesWithRipgrep({
+            workspaceRoot,
+            query,
+            fullPath,
+            needStat,
+            test,
+            globRe,
+            regex: options.regex === true,
+            caseSensitive: options.caseSensitive === true,
+            maxResults,
+            contextLines,
+        });
+        if (viaRipgrep) return viaRipgrep;
+
+        return FileTools.searchInFilesViaJs(workspaceRoot, options);
+    }
+
+    /**
+     * ripgrep 通道：rg 负责文件级预筛，命中文件再按原语义逐行复核。
+     * 返回 null 表示 rg 不可用，需要回退 JS 通道。
+     */
+    private static async searchInFilesWithRipgrep(ctx: {
+        workspaceRoot: string;
+        query: string;
+        fullPath: string;
+        needStat: import('fs').Stats;
+        test: (line: string) => boolean;
+        globRe: RegExp | null;
+        regex: boolean;
+        caseSensitive: boolean;
+        maxResults: number;
+        contextLines: number;
+    }) {
+        const { workspaceRoot, query, fullPath, needStat, test, globRe, maxResults, contextLines } = ctx;
+        const isSingleFile = needStat.isFile();
+        const emptyResult = { status: 'success' as const, query, matchedFiles: 0, scannedFiles: 0, truncated: false, matches: [] };
+
+        if (isSingleFile) {
+            const relativeTarget = resolveAgentReadRelativePath(fullPath, workspaceRoot);
+            if (FileTools.isAgentSystemDirPath(relativeTarget)) return emptyResult;
+            if (BINARY_EXTENSIONS.has(path.extname(fullPath).toLowerCase())) return emptyResult;
+            if (needStat.size > FileTools.SEARCH_MAX_FILE_BYTES) return emptyResult;
+            if (globRe && !globRe.test(relativeTarget)) return emptyResult;
+        }
+
+        const outcome = await searchContentsWithRipgrep({
+            root: fullPath,
+            query,
+            regex: ctx.regex,
+            caseSensitive: ctx.caseSensitive,
+            negativeGlobs: isSingleFile ? [] : buildSkipGlobs(SEARCH_SKIP_DIRS, BINARY_EXTENSIONS),
+            maxFileBytes: isSingleFile ? undefined : FileTools.SEARCH_MAX_FILE_BYTES,
+            maxDepth: isSingleFile ? undefined : 12,
+            maxScannedFiles: FileTools.SEARCH_MAX_SCAN_FILES,
+            maxMatchedFiles: Math.max(64, maxResults * 8),
+            deadlineMs: 25_000,
+        });
+        if (!outcome) return null;
+
+        const candidates: Array<{ absolutePath: string; relativePath: string }> = [];
+        for (const absolutePath of outcome.files.keys()) {
+            const relativePath = resolveAgentReadRelativePath(absolutePath, workspaceRoot);
+            if (FileTools.isAgentSystemDirPath(relativePath)) continue;
+            if (BINARY_EXTENSIONS.has(path.extname(absolutePath).toLowerCase())) continue;
+            if (globRe && !globRe.test(relativePath)) continue;
+            candidates.push({ absolutePath, relativePath });
+        }
+        candidates.sort((left, right) => compareSearchPaths(left.relativePath, right.relativePath));
+
+        const hits: { path: string; line: number; text: string; isMatch: boolean }[] = [];
+        let scannedFiles = 0;
+        let matchedFiles = 0;
+        let truncated = outcome.truncated || outcome.timedOut;
+
+        for (const candidate of candidates) {
+            if (hits.length >= maxResults) {
+                truncated = true;
+                break;
+            }
+            let stat: import('fs').Stats;
+            try {
+                stat = await fs.stat(candidate.absolutePath);
+            } catch {
+                continue;
+            }
+            if (!stat.isFile() || stat.size > FileTools.SEARCH_MAX_FILE_BYTES) continue;
+            scannedFiles += 1;
+            if (scannedFiles > FileTools.SEARCH_MAX_SCAN_FILES) {
+                truncated = true;
+                break;
+            }
+            let content: string;
+            try {
+                const raw = await fs.readFile(candidate.absolutePath);
+                if (raw.includes(0)) continue; // 二进制哨兵：含 NUL 直接跳过（与旧实现一致）
+                content = FileIO.decodeBuffer(raw).content;
+            } catch {
+                continue;
+            }
+            const lines = content.split(/\r?\n/);
+            const matchedIndexes: number[] = [];
+            for (let i = 0; i < lines.length; i += 1) {
+                if (test(lines[i])) matchedIndexes.push(i);
+            }
+            if (!matchedIndexes.length) continue;
+            matchedFiles += 1;
+            const printed = new Set<number>();
+            for (const index of matchedIndexes) {
+                const from = Math.max(0, index - contextLines);
+                const to = Math.min(lines.length - 1, index + contextLines);
+                for (let i = from; i <= to; i += 1) {
+                    if (printed.has(i)) continue;
+                    printed.add(i);
+                    hits.push({
+                        path: candidate.relativePath,
+                        line: i + 1,
+                        text: lines[i].length > 400 ? `${lines[i].slice(0, 400)}…` : lines[i],
+                        isMatch: i === index,
+                    });
+                    if (hits.length >= maxResults) {
+                        truncated = true;
+                        break;
+                    }
+                }
+                if (hits.length >= maxResults) break;
+            }
+        }
+
+        return {
+            status: 'success' as const,
+            query,
+            matchedFiles,
+            // 与旧实现口径对齐：以 rg 实际检索过的文件数为主（含未命中文件），
+            // 复核阶段读过的候选文件数作为下界。
+            scannedFiles: Math.max(scannedFiles, outcome.scannedFiles),
+            truncated,
+            matches: hits,
+        };
+    }
+
+    /** 纯 JS 回退通道（rg 不可用时使用），语义与历史实现完全一致。 */
+    private static async searchInFilesViaJs(workspaceRoot: string, options: {
         query: string;
         path?: string;
         glob?: string;

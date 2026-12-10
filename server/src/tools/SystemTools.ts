@@ -930,7 +930,10 @@ export class SystemTools {
 
                 // 极速熔断：防止恶意/坏死进程无限输出冲毁内存 (OOM 保护)
                 if (totalLength > PROCESS_HARD_LIMIT) {
-                    if (!child.killed) {
+                    // 用 isHardKilled 而不是 child.killed 做闸门：Windows 上 killProc() 走
+                    // taskkill 子进程，child.killed 永远保持 false，旧写法会对后续每个
+                    // 数据块都再 spawn 一次 taskkill（进程创建风暴）。
+                    if (!isHardKilled) {
                         isHardKilled = true;
                         killProc();
                         console.error(`[SystemTools] Hard limit (5MB) reached for command execution. Process killed.`);

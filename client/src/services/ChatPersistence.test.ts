@@ -83,4 +83,34 @@ describe('chat persistence revisions and retries', () => {
     expect(mocks.putChatMessages).toHaveBeenCalledTimes(2);
     await persistence.dispose();
   });
+
+  it('retries once after the backoff budget is exhausted instead of stranding the snapshot', async () => {
+    mocks.putChatMessages.mockRejectedValue(new Error('disk full'));
+    const persistence = new ChatPersistence('s');
+    persistence.scheduleMessage(row('keep-me'), { immediate: true });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(mocks.putChatMessages).toHaveBeenCalledTimes(1);
+    // 每次退避结束后会重新排一个 0ms 定时器，需要额外推进 1ms 才会计入下一次提交。
+    await vi.advanceTimersByTimeAsync(250);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(mocks.putChatMessages).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(500);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(mocks.putChatMessages).toHaveBeenCalledTimes(3);
+    await vi.advanceTimersByTimeAsync(1_000);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(mocks.putChatMessages).toHaveBeenCalledTimes(4);
+
+    // 预算用尽后安排一次延迟兜底：磁盘短暂不可用恢复后，快照必须自动补写。
+    mocks.putChatMessages.mockResolvedValue(undefined);
+    await vi.advanceTimersByTimeAsync(5_000);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(mocks.putChatMessages).toHaveBeenCalledTimes(5);
+    expect(mocks.putChatMessages.mock.calls[4][0]).toEqual([expect.objectContaining({ content: 'keep-me' })]);
+
+    // 成功之后不再有残留重试。
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(mocks.putChatMessages).toHaveBeenCalledTimes(5);
+    await persistence.dispose();
+  });
 });

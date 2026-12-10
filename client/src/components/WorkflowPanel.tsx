@@ -88,6 +88,11 @@ export const WorkflowPanel: React.FC = () => {
     const [collapsedScenarios, setCollapsedScenarios] = useState<Set<string>>(new Set());
     const refreshTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
     const selectionVersion = useRef(0);
+    /** 工作区切换后，旧工作区尚未返回的刷新结果必须丢弃，不能覆盖新工作区列表。 */
+    const refreshSequence = useRef(0);
+    const runsSequence = useRef(0);
+    const workspaceRootRef = useRef(workspaceRoot);
+    workspaceRootRef.current = workspaceRoot;
 
     const selected = useMemo(
         () => workflows.find((workflow) => workflow.path === selectedPath) || null,
@@ -100,20 +105,25 @@ export const WorkflowPanel: React.FC = () => {
 
     const loadRuns = useCallback(async () => {
         if (!workspaceRoot || !workspaceReady) return;
+        const sequence = ++runsSequence.current;
+        const requestedRoot = workspaceRoot;
         try {
-            const result = await workflowBridge.listRuns({ userId: USER_ID, root: workspaceRoot });
+            const result = await workflowBridge.listRuns({ userId: USER_ID, root: requestedRoot });
+            if (sequence !== runsSequence.current || workspaceRootRef.current !== requestedRoot) return;
             if (result.success) {
                 setRuns(result.runs || []);
             } else {
                 setError(result.error || '加载运行记录失败');
             }
         } catch (caught) {
+            if (sequence !== runsSequence.current || workspaceRootRef.current !== requestedRoot) return;
             setError(caught instanceof Error ? caught.message : String(caught));
         }
     }, [workspaceRoot, workspaceReady]);
 
     const refresh = useCallback(async () => {
         if (!workspaceRoot) {
+            refreshSequence.current += 1;
             setWorkflows([]);
             setRuns([]);
             setSelectedPath(null);
@@ -121,21 +131,26 @@ export const WorkflowPanel: React.FC = () => {
             return;
         }
         if (!workspaceReady) return;
+        const sequence = ++refreshSequence.current;
+        const requestedRoot = workspaceRoot;
+        const isStale = () => sequence !== refreshSequence.current || workspaceRootRef.current !== requestedRoot;
         setLoading(true);
         setError(null);
         try {
             const [list, runList] = await Promise.all([
-                workflowBridge.list({ userId: USER_ID, root: workspaceRoot }),
-                workflowBridge.listRuns({ userId: USER_ID, root: workspaceRoot }),
+                workflowBridge.list({ userId: USER_ID, root: requestedRoot }),
+                workflowBridge.listRuns({ userId: USER_ID, root: requestedRoot }),
             ]);
+            if (isStale()) return;
             if (list.success) setWorkflows(list.workflows || []);
             else setError(list.error || '加载工作流失败');
             if (runList.success) setRuns(runList.runs || []);
             else setError(runList.error || '加载运行记录失败');
         } catch (caught: any) {
+            if (isStale()) return;
             setError(caught?.message || String(caught));
         } finally {
-            setLoading(false);
+            if (!isStale()) setLoading(false);
         }
     }, [workspaceRoot, workspaceReady]);
 

@@ -175,13 +175,15 @@ const fakeDiffModifiedEditor = {
   focus: vi.fn(),
 };
 
-import { FileEditor } from './FileEditor';
+import { FileEditor, clearEditorWorkspaceCaches } from './FileEditor';
 import { electronBridge } from '@/services/electron-bridge';
 
 describe('FileEditor performance regressions', () => {
   afterEach(() => cleanup());
   beforeEach(() => {
     vi.clearAllMocks();
+    // 路径缓存是模块级共享状态：不清空会让用例互相污染（顺序一变就出现假失败）。
+    clearEditorWorkspaceCaches();
     harness.models.clear();
     harness.contentListener = null;
     harness.editorMounts = 0;
@@ -204,6 +206,40 @@ describe('FileEditor performance regressions', () => {
       scope: 'worktree', path: 'file.txt', original: { content: 'original', truncated: false },
       modified: { content: 'saved', truncated: false }, binary: false, revision: 'r1',
     });
+  });
+
+  it('外部写入不会丢弃未保存的编辑，改为提示磁盘内容已更新', async () => {
+    render(<FileEditor activeFile="dirty.txt" isLocked={false} />);
+    await waitFor(() => expect(harness.contentListener).not.toBeNull());
+    const model = await waitFor(() => {
+      const found = harness.models.get('file:///dirty.txt');
+      expect(found).toBeDefined();
+      expect(found.getValue()).toBe('saved');
+      return found;
+    });
+
+    // 用户输入后缓冲区变为未保存状态
+    act(() => {
+      model.setValue('user typing');
+      harness.contentListener!({ isFlush: true });
+    });
+    expect(screen.getByTestId('editor-unsaved-indicator')).toBeInTheDocument();
+
+    // Agent（或外部进程）写入同一文件：不能覆盖用户正在编辑的缓冲区
+    vi.mocked(electronBridge.readFile).mockResolvedValue({ success: true, content: 'agent version', encoding: 'utf8' } as any);
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent('ui:file:changed', { detail: { path: 'dirty.txt' } }));
+    });
+
+    await waitFor(() => expect(screen.getByTestId('editor-disk-change-notice')).toBeInTheDocument());
+    expect(model.getValue()).toBe('user typing');
+    expect(screen.getByTestId('editor-unsaved-indicator')).toBeInTheDocument();
+
+    // 用户主动接受磁盘内容后才覆盖本地编辑
+    act(() => { fireEvent.click(screen.getByText('放弃本地并重新加载')); });
+    await waitFor(() => expect(model.getValue()).toBe('agent version'));
+    expect(screen.queryByTestId('editor-disk-change-notice')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('editor-unsaved-indicator')).not.toBeInTheDocument();
   });
 
   it('普通输入不读取全文、不创建隐藏 DiffEditor，无关 render 复用 options', async () => {

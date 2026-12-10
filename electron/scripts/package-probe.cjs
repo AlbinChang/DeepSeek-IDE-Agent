@@ -556,6 +556,46 @@ async function main() {
         return `${versions.join(', ')} → ${output.split(/\r?\n/)[0]}`;
     });
 
+    check('resources:ripgrep', () => {
+        // 离线生产包必须内置 ripgrep：不仅校验文件存在，还要真实执行一次检索。
+        const root = path.join(resources, 'ripgrep');
+        if (!fs.existsSync(root)) throw new Error(`missing ${root}`);
+        const binaryName = process.platform === 'win32' ? 'rg.exe' : 'rg';
+        const suffix = `${process.platform}-${process.arch}`;
+        const binary = [path.join(root, suffix, binaryName), path.join(root, binaryName)]
+            .find((candidate) => fs.existsSync(candidate));
+        if (!binary) throw new Error(`no ripgrep binary packaged under ${root}`);
+        const stat = fs.statSync(binary);
+        if (!stat.isFile() || stat.size < 1_000_000) {
+            throw new Error(`ripgrep binary looks invalid: ${binary} (${stat.size} bytes)`);
+        }
+
+        const { execFileSync } = require('node:child_process');
+        const version = String(execFileSync(binary, ['--version'], {
+            timeout: 30_000, windowsHide: true, encoding: 'utf8',
+        })).trim();
+        if (!/ripgrep\s+\d+\.\d+/i.test(version)) {
+            throw new Error(`unexpected rg --version output: ${version.split(/\r?\n/)[0]}`);
+        }
+
+        const sandbox = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'rg-probe-'));
+        try {
+            fs.writeFileSync(path.join(sandbox, 'probe.txt'), 'packaged ripgrep probe token\n', 'utf8');
+            fs.mkdirSync(path.join(sandbox, 'node_modules', 'dep'), { recursive: true });
+            fs.writeFileSync(path.join(sandbox, 'node_modules', 'dep', 'x.js'), 'packaged ripgrep probe token\n', 'utf8');
+            const output = String(execFileSync(binary, [
+                '--no-ignore', '--hidden', '-F',
+                '-g', '!node_modules/',
+                '-e', 'packaged ripgrep probe token', sandbox,
+            ], { timeout: 30_000, windowsHide: true, encoding: 'utf8' }));
+            if (!output.includes('probe.txt')) throw new Error(`rg did not find expected match: ${output.slice(0, 160)}`);
+            if (output.includes('node_modules')) throw new Error('rg did not honor the negative glob');
+        } finally {
+            fs.rmSync(sandbox, { recursive: true, force: true });
+        }
+        return `${version.split(/\r?\n/)[0]} → real search OK`;
+    });
+
     check('resources:docling-models', () => {
         const models = path.join(resources, 'docling-models');
         const required = [

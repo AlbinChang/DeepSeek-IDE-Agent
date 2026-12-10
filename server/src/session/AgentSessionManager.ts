@@ -42,6 +42,8 @@ interface ActiveStream {
     terminal: boolean;
     startedAt: number;
     updatedAt?: number;
+    /** 反向引用：每个文本增量都要用它写事件，避免在热路径上遍历 streams Map。 */
+    streamId: string;
     eventSeq: number;
 }
 
@@ -295,6 +297,7 @@ export class AgentSessionManager {
             terminal: false,
             startedAt,
             updatedAt: startedAt,
+            streamId,
             eventSeq: 0,
         };
         this.streams.set(streamId, active);
@@ -697,9 +700,9 @@ export class AgentSessionManager {
     }
 
     private emit(active: ActiveStream, event: Record<string, unknown>, persist = true): void {
-        const entries = [...this.streams.entries()].find(([, value]) => value === active);
-        if (!entries) return;
-        const [streamId] = entries;
+        // 热路径（每个文本增量一次）：直接取反向引用，避免每帧遍历 streams Map。
+        if (this.streams.get(active.streamId) !== active) return;
+        const streamId = active.streamId;
         active.eventSeq++;
         const timestamp = Number(event.timestamp) || Date.now();
         active.updatedAt = timestamp;

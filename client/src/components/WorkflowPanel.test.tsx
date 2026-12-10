@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, act } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
@@ -106,6 +106,35 @@ describe('WorkflowPanel workspace readiness', () => {
 
     fireEvent.change(screen.getByLabelText('筛选工作流'), { target: { value: '不存在' } });
     expect(screen.getByTestId('workflow-filter-empty')).toBeInTheDocument();
+  });
+
+  it('drops a stale workspace response instead of overwriting the new workspace', async () => {
+    mocks.context.workspaceReady = true;
+    const pending: Array<{ root: string; resolve: (value: any) => void }> = [];
+    mocks.list.mockImplementation(({ root }: any) => new Promise(resolve => {
+      pending.push({ root, resolve });
+    }));
+    const view = render(<WorkflowPanel />);
+    await waitFor(() => expect(pending).toHaveLength(1));
+
+    // 切换工作区：旧请求仍在飞行中
+    mocks.context.workspaceRoot = 'C:\\other-workspace';
+    view.rerender(<WorkflowPanel />);
+    await waitFor(() => expect(pending).toHaveLength(2));
+    expect(pending[1].root).toBe('C:\\other-workspace');
+
+    // 新工作区结果先落地
+    await act(async () => {
+      pending[1].resolve({ success: true, workflows: [{ ...workflow, name: 'new-ws', title: '新工作区工作流' }] });
+    });
+    expect(await screen.findByRole('button', { name: /新工作区工作流/ })).toBeInTheDocument();
+
+    // 旧工作区的迟到响应必须被丢弃
+    await act(async () => {
+      pending[0].resolve({ success: true, workflows: [{ ...workflow, name: 'old-ws', title: '旧工作区工作流' }] });
+    });
+    expect(screen.queryByRole('button', { name: /旧工作区工作流/ })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /新工作区工作流/ })).toBeInTheDocument();
   });
 
   it('shows initialization failure and exposes a retry without calling workflow IPC', () => {

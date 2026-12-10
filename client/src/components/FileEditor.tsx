@@ -53,6 +53,24 @@ const fileSavedContentCache = new Map<string, string>();
 const fileSavedVersionCache = new Map<string, number>();
 
 /**
+ * 判断打开的 Monaco 模型相对「最后一次保存/加载点」是否有未保存修改。
+ * 版本号优先（支持撤销回到保存点），没有版本记录时回退到内容比较。
+ */
+const isMonacoModelDirtyAgainstSaved = (
+  modelPath: string,
+  model: monaco.editor.ITextModel,
+  effectiveRoot: string,
+): boolean => {
+  const cacheKey = normalizeEditorCacheKey(modelPath, effectiveRoot);
+  const savedVersion = fileSavedVersionCache.get(cacheKey);
+  if (savedVersion !== undefined) {
+    return isModelDirtyAtSavedVersion(model.getAlternativeVersionId(), savedVersion);
+  }
+  const savedSnapshot = fileSavedContentCache.get(cacheKey);
+  return savedSnapshot !== undefined && savedSnapshot !== model.getValue();
+};
+
+/**
  * 文件编码缓存
 
  */
@@ -225,6 +243,11 @@ export const FileEditor: React.FC<FileEditorProps> = ({
   });
   const [isDirty, setIsDirty] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
+  /**
+   * 磁盘内容已更新、但本地缓冲区有未保存修改时暂存的新内容。
+   * 旧实现直接 setValue 覆盖模型，用户正在输入的内容会被静默丢弃。
+   */
+  const [pendingDiskUpdate, setPendingDiskUpdate] = useState<{ filePath: string; content: string; encoding: string } | null>(null);
   const [originalContent, setOriginalContent] = useState<string>('');
   const [readonlyDiffContent, setReadonlyDiffContent] = useState<string>('');
   const [diffBinary, setDiffBinary] = useState(false);
@@ -248,6 +271,8 @@ export const FileEditor: React.FC<FileEditorProps> = ({
   // 彻底消除跨 Tab 切换时的 1 帧陈旧数据传递（解决 md 预览切回其他文件时的内容错乱）
   if (activeFile !== prevActiveFile) {
     setPrevActiveFile(activeFile);
+    // 切换到其他文件后，当前文件不再适用「磁盘已更新」提示。
+    setPendingDiskUpdate(null);
     const targetViewMode = resolveTargetViewMode(activeFile, mode);
     setViewMode(targetViewMode);
 
@@ -283,6 +308,8 @@ export const FileEditor: React.FC<FileEditorProps> = ({
   const diffEditorRef = useRef<any>(null);
   const savedContentRef = useRef('');
   const modelBindRafRef = useRef<number | null>(null);
+  /** 最近一次成功绑定到 DiffEditor 的「文件+模式+范围」，用于避免重复置灰导航按钮。 */
+  const diffBindingKeyRef = useRef<string | null>(null);
 
   const fileName = useMemo(() => activeFile.split(/[/\\]/).pop() || activeFile, [activeFile]);
   const pathSegments = useMemo(() => {
@@ -512,6 +539,8 @@ export const FileEditor: React.FC<FileEditorProps> = ({
       // have continued typing while the asynchronous file write was in flight.
       if (activeFileRef.current === filePath) {
         setSavedContent(contentToSave);
+        // 用户已保存自己的版本：磁盘上的旧外部内容不再是待处理项。
+        setPendingDiskUpdate(null);
         setIsDirty(modelAtSave && versionAtSave !== undefined
           ? isModelDirtyAtSavedVersion(modelAtSave.getAlternativeVersionId(), versionAtSave)
           : getCurrentEditorContent() !== contentToSave);
@@ -530,6 +559,28 @@ export const FileEditor: React.FC<FileEditorProps> = ({
   useEffect(() => {
     saveFileRef.current = handleSaveFile;
   });
+
+  /** 接受磁盘上的新内容（丢弃本地未保存修改）。 */
+  const reloadPendingDiskUpdate = () => {
+    const pending = pendingDiskUpdate;
+    if (!pending) return;
+    const effectiveRoot = workspaceRoot || new URLSearchParams(window.location.search).get('root');
+    if (!effectiveRoot) return;
+    const cacheKey = normalizeEditorCacheKey(pending.filePath, effectiveRoot);
+    const model = monaco.editor.getModels().find(candidate => candidate.uri.scheme === 'file'
+      && isSameFilePath(getMonacoModelFilePath(candidate.uri), pending.filePath, effectiveRoot));
+    if (model && model.getValue() !== pending.content) model.setValue(pending.content);
+    if (model) fileSavedVersionCache.set(cacheKey, model.getAlternativeVersionId());
+    fileContentCache.set(cacheKey, pending.content);
+    fileSavedContentCache.set(cacheKey, pending.content);
+    fileEncodingCache.set(pending.filePath, pending.encoding);
+    setFileContent(pending.content);
+    setSavedContent(pending.content);
+    setFileEncoding(pending.encoding);
+    setIsDirty(false);
+    setPendingDiskUpdate(null);
+    if (viewMode === 'diff') setDiffRefreshToken(token => token + 1);
+  };
 
   // 0. 语言运行态感知
   const languageId = useMemo(() => {
@@ -1198,8 +1249,13 @@ export const FileEditor: React.FC<FileEditorProps> = ({
   useEffect(() => {
     if (!activeFile || !editorReady) return;
     const targetFile = activeFile;
-    // Diff actions must not accept input until the bound model is actually attached.
-    setDiffModelReady(false);
+    // 绑定身份（文件 + 模式 + diff 范围）没变时不要重置 ready：
+    // 内容刷新会重复触发本 effect，旧实现每次都先置 false，
+    // 导致「还原此块 / 上一处变更 / 下一处变更」在每帧内短暂变灰、点击无效。
+    const bindingKey = `${targetFile}\u0000${viewMode}\u0000${diffScope}`;
+    if (diffBindingKeyRef.current !== bindingKey) {
+      setDiffModelReady(false);
+    }
 
     const mainUri = getFixedUri(targetFile, 'file');
     const originalUri = getFixedUri(targetFile, 'git-original');
@@ -1261,6 +1317,7 @@ export const FileEditor: React.FC<FileEditorProps> = ({
 
         try {
           if (viewMode !== 'diff') {
+            diffBindingKeyRef.current = null;
             if (diffEditorRef.current?.getModel()) {
               diffEditorRef.current.setModel(null);
             }
@@ -1291,6 +1348,7 @@ export const FileEditor: React.FC<FileEditorProps> = ({
             }
             diffEditorRef.current.setModel({ original: originalModel, modified: modifiedModel });
             setDiffModelReady(true);
+            diffBindingKeyRef.current = bindingKey;
           } else {
             // 进入非编辑模式（preview/pdf/image/table 等）前保存当前光标位置
             if (viewMode !== lastModeRef.current && editorRef.current && editorRef.current.getModel()) {
@@ -1388,17 +1446,20 @@ export const FileEditor: React.FC<FileEditorProps> = ({
                 editorViewStateCache.delete(key);
               }
             }
-            // 同步已存在的模型
-            const allModels = monaco.editor.getModels();
-            for (const model of allModels) {
-              if (model.uri.scheme === 'file') {
-                const modelPath = getMonacoModelFilePath(model.uri);
-                if (isSameFilePath(modelPath, targetPath, effectiveRoot)) {
-                  model.setValue(`/** [DELETED_FILE] ${targetPath} */`);
-                }
+            // 同步已存在的模型（有未保存修改的缓冲区保留用户输入，不能覆盖成删除标记）
+            const activeModel = editorRef.current?.getModel() ?? null;
+            let activeBufferDirty = false;
+            for (const model of monaco.editor.getModels()) {
+              if (model.uri.scheme !== 'file') continue;
+              const modelPath = getMonacoModelFilePath(model.uri);
+              if (!isSameFilePath(modelPath, targetPath, effectiveRoot)) continue;
+              if (isMonacoModelDirtyAgainstSaved(modelPath, model, effectiveRoot)) {
+                if (model === activeModel) activeBufferDirty = true;
+                continue;
               }
+              model.setValue(`/** [DELETED_FILE] ${targetPath} */`);
             }
-            if (isSameFilePath(activeFileRef.current || '', targetPath, effectiveRoot)) {
+            if (!activeBufferDirty && isSameFilePath(activeFileRef.current || '', targetPath, effectiveRoot)) {
               setFileContent(`/** [DELETED_FILE] ${targetPath} */`);
               setSavedContent(`/** [DELETED_FILE] ${targetPath} */`);
               setIsDirty(false);
@@ -1411,47 +1472,65 @@ export const FileEditor: React.FC<FileEditorProps> = ({
         const newContent = result.content;
         const encoding = result.encoding || 'utf8';
 
+        // 0. 先判定哪些打开中的缓冲区有未保存修改。这些模型的缓存在下面全部跳过：
+        //    否则切换 Tab / 计算 dirty 时会读到磁盘内容，用户输入仍然会被间接丢弃。
+        const matchingModels: Array<{ modelPath: string; model: monaco.editor.ITextModel }> = [];
+        const dirtyPaths: string[] = [];
+        for (const model of monaco.editor.getModels()) {
+          if (model.uri.scheme !== 'file') continue;
+          const modelPath = getMonacoModelFilePath(model.uri);
+          if (!isSameFilePath(modelPath, targetPath, effectiveRoot)) continue;
+          matchingModels.push({ modelPath, model });
+          if (isMonacoModelDirtyAgainstSaved(modelPath, model, effectiveRoot)) dirtyPaths.push(modelPath);
+        }
+        const isDirtyPath = (candidate: string) => dirtyPaths.some(path => isSameFilePath(path, candidate, effectiveRoot));
+
         // 1. 同步更新所有匹配的内存缓存项（无论是相对路径、绝对路径还是不同斜杠格式）
         for (const key of Array.from(fileContentCache.keys())) {
-          if (isSameFilePath(key, targetPath, effectiveRoot)) {
+          if (isSameFilePath(key, targetPath, effectiveRoot) && !isDirtyPath(key)) {
             fileContentCache.set(key, newContent);
             fileSavedContentCache.set(key, newContent);
             fileEncodingCache.set(key, encoding);
           }
         }
-        if (detail.path) {
+        if (detail.path && !isDirtyPath(String(detail.path))) {
           fileContentCache.set(normalizeEditorCacheKey(detail.path, effectiveRoot), newContent);
           fileSavedContentCache.set(normalizeEditorCacheKey(detail.path, effectiveRoot), newContent);
           fileEncodingCache.set(detail.path, encoding);
         }
-        if (detail.absolutePath) {
+        if (detail.absolutePath && !isDirtyPath(String(detail.absolutePath))) {
           fileContentCache.set(normalizeEditorCacheKey(detail.absolutePath, effectiveRoot), newContent);
           fileSavedContentCache.set(normalizeEditorCacheKey(detail.absolutePath, effectiveRoot), newContent);
           fileEncodingCache.set(detail.absolutePath, encoding);
         }
-        if (activeFileRef.current && isSameFilePath(activeFileRef.current, targetPath, effectiveRoot)) {
+        if (activeFileRef.current && isSameFilePath(activeFileRef.current, targetPath, effectiveRoot) && !isDirtyPath(activeFileRef.current)) {
           fileContentCache.set(normalizeEditorCacheKey(activeFileRef.current, effectiveRoot), newContent);
           fileSavedContentCache.set(normalizeEditorCacheKey(activeFileRef.current, effectiveRoot), newContent);
           fileEncodingCache.set(activeFileRef.current, encoding);
         }
 
         // 2. 同步更新所有已存在的 Monaco 模型（覆盖当前激活和后台已打开的 Tab）
-        const allModels = monaco.editor.getModels();
-        for (const model of allModels) {
-          if (model.uri.scheme === 'file') {
-            const modelPath = getMonacoModelFilePath(model.uri);
-            if (isSameFilePath(modelPath, targetPath, effectiveRoot)) {
-              if (model.getValue() !== newContent) {
-                model.setValue(newContent);
-              }
-              fileSavedVersionCache.set(normalizeEditorCacheKey(modelPath, effectiveRoot), model.getAlternativeVersionId());
-
-            }
+        //    有未保存修改的缓冲区必须保留用户输入：磁盘内容暂存为「待重新加载」，
+        //    否则用户的编辑会被 Agent/外部进程的写入静默覆盖（数据丢失）。
+        const dirtyPending: { filePath: string; content: string; encoding: string }[] = [];
+        for (const { modelPath, model } of matchingModels) {
+          if (isDirtyPath(modelPath)) {
+            dirtyPending.push({ filePath: modelPath, content: newContent, encoding });
+            continue;
           }
+          if (model.getValue() !== newContent) {
+            model.setValue(newContent);
+          }
+          fileSavedVersionCache.set(normalizeEditorCacheKey(modelPath, effectiveRoot), model.getAlternativeVersionId());
         }
 
         // 3. 若变更的文件为当前正处于激活状态的文件，立即更新 React 状态与视图
         const currentActive = activeFileRef.current || '';
+        const activeIsDirty = dirtyPending.some(item => isSameFilePath(item.filePath, currentActive, effectiveRoot));
+        if (activeIsDirty) {
+          setPendingDiskUpdate(dirtyPending.find(item => isSameFilePath(item.filePath, currentActive, effectiveRoot)) || null);
+          return;
+        }
         if (isSameFilePath(currentActive, targetPath, effectiveRoot)) {
           // 确保当前编辑器绑定的模型内容最新
           const currentEditorModel = editorRef.current?.getModel();
@@ -1467,6 +1546,7 @@ export const FileEditor: React.FC<FileEditorProps> = ({
           setSavedContent(newContent);
           setIsDirty(false);
           setFileContent(newContent);
+          setPendingDiskUpdate(null);
 
           if (viewMode === 'diff') setDiffRefreshToken((token) => token + 1);
         }
@@ -1883,6 +1963,23 @@ export const FileEditor: React.FC<FileEditorProps> = ({
                 className="ml-1 inline-block h-1.5 w-1.5 shrink-0 rounded-full bg-amber-400"
                 title="当前文件有未保存修改"
               />
+            )}
+            {pendingDiskUpdate && (
+              <span
+                data-testid="editor-disk-change-notice"
+                role="status"
+                className="ml-2 flex shrink-0 items-center gap-1.5 rounded bg-amber-500/15 px-1.5 py-0.5 text-[8px] text-amber-200"
+                title="磁盘上的文件已被外部修改。为保护你未保存的编辑，编辑器保留了本地内容。"
+              >
+                磁盘内容已更新
+                <button
+                  type="button"
+                  onClick={reloadPendingDiskUpdate}
+                  className="rounded bg-amber-500/20 px-1 py-0.5 text-[8px] text-amber-100 hover:bg-amber-500/30"
+                >
+                  放弃本地并重新加载
+                </button>
+              </span>
             )}
             {viewMode === 'diff' && (
               <>

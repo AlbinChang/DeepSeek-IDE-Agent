@@ -186,6 +186,12 @@ export class McpService {
         return { configs, errors };
     }
 
+    /** 配置缓存（10s TTL）在用户编辑 .mcp/*.json 后需要立即失效。 */
+    invalidateConfigCache(workspaceRoot?: string): void {
+        if (workspaceRoot) this.configCache.delete(workspaceRoot);
+        else this.configCache.clear();
+    }
+
     /**
      * 获取已缓存的配置（不扫描文件系统）
      */
@@ -200,6 +206,10 @@ export class McpService {
     /**
      * 为指定用户+workspace 连接所有 MCP 服务器
      * 应在 workspace 初始化 / 切换时调用
+     *
+     * 每轮对话开始前 AgentService.registerMcpTools 都会调用本方法：如果配置没变就直接复用
+     * 已连接的子进程。旧实现无条件 disconnectAll + 逐个重连，等于每条用户消息都杀掉并重启
+     * 全部 MCP 服务器（npx 类服务器启动需数秒），对话明显变慢，服务器侧会话状态也会丢失。
      */
     async connectAll(
         userId: string,
@@ -209,6 +219,13 @@ export class McpService {
     ): Promise<void> {
         const scope = McpService.resolveScope(options, sessionDir);
         const { configs } = await this.loadWorkspaceMcpConfigs(workspaceRoot);
+        const key = McpService.sessionKey(scope, userId, workspaceRoot);
+        const existing = this.sessionClients.get(key) ?? [];
+
+        if (this.isReusableSession(existing, configs)) {
+            console.log(`${getTS()} [McpService] Reusing ${existing.length} connected MCP servers for user ${userId} @ ${workspaceRoot}`);
+            return;
+        }
 
         // 只断开当前 session，不影响同 user/workspace 的其他 session。
         await this.disconnectAll(userId, workspaceRoot, scope);
@@ -220,10 +237,33 @@ export class McpService {
             const state = await this.connectOne(config, scope);
             states.push(state);
         }
-        this.sessionClients.set(McpService.sessionKey(scope, userId, workspaceRoot), states);
+        this.sessionClients.set(key, states);
 
         const connectedCount = states.filter((s) => s.connected).length;
         console.log(`${getTS()} [McpService] Connected ${connectedCount}/${states.length} MCP servers for user ${userId} @ ${workspaceRoot}`);
+    }
+
+    /** 已连接的 session 只有在「配置完全一致且全部存活」时才可复用。 */
+    private isReusableSession(states: McpClientState[], configs: McpServerConfig[]): boolean {
+        if (states.length === 0 || states.length !== configs.length) return false;
+        for (let index = 0; index < configs.length; index++) {
+            const state = states[index];
+            if (!state?.connected) return false;
+            if (McpService.configFingerprint(state.config) !== McpService.configFingerprint(configs[index])) return false;
+        }
+        return true;
+    }
+
+    private static configFingerprint(config: McpServerConfig): string {
+        const env = Object.entries(config.env || {}).sort(([left], [right]) => left.localeCompare(right));
+        return JSON.stringify([
+            config.name,
+            config.command,
+            config.args || [],
+            env,
+            config.timeout ?? null,
+            config.autoApprove || [],
+        ]);
     }
 
     /**

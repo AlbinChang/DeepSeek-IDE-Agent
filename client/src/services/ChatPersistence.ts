@@ -3,6 +3,8 @@ import { putChatMessages, saveChatUiState, type ChatMessage, type ChatUiState } 
 const MESSAGE_FLUSH_INTERVAL_MS = 800;
 const UI_STATE_FLUSH_INTERVAL_MS = 1200;
 const MAX_RETRY_DELAYS_MS = [250, 500, 1000] as const;
+/** 重试预算用尽后的兜底重试间隔：避免失败快照一直躺在内存里等到下次新消息。 */
+const EXHAUSTED_RETRY_DELAY_MS = 5_000;
 
 interface MessageCommit {
   rows: ChatMessage[];
@@ -15,6 +17,7 @@ export class ChatPersistence {
   private pendingMessages = new Map<string, ChatMessage>();
   private messageCommit: MessageCommit | null = null;
   private messageRetryAttempt = 0;
+  private messageRetryExhausted = false;
   private messageTimer: ReturnType<typeof setTimeout> | null = null;
   private pendingUiState: ChatUiState | null = null;
   private uiTimer: ReturnType<typeof setTimeout> | null = null;
@@ -27,6 +30,8 @@ export class ChatPersistence {
   scheduleMessage(message: ChatMessage, options: { immediate?: boolean; onCommitted?: () => void } = {}): void {
     if (this.disposed || !message?.id || !message.workspaceRoot) return;
     if (!this.messageCommit) this.messageRetryAttempt = 0;
+    // 新消息代表新的用户操作：允许重新使用完整重试预算。
+    this.messageRetryExhausted = false;
     if (this.sessionId && message.sessionId !== this.sessionId) return;
     const previous = this.pendingMessages.get(message.id);
     const previousCallback = (previous as (ChatMessage & { __onCommitted?: () => void }) | undefined)?.__onCommitted;
@@ -119,6 +124,13 @@ export class ChatPersistence {
         for (const row of commit.rows) this.pendingMessages.delete(row.id);
         this.pendingMessages = new Map([...commit.rows.map(row => [row.id, row] as const), ...this.pendingMessages]);
         this.armMessageTimer(0);
+      } else if (!this.messageRetryExhausted && !this.disposed) {
+        // 重试预算用尽后仍安排一次延迟兜底：否则这批快照会一直留在内存里，
+        // 直到下一条新消息或页面卸载才再次落库（期间进程崩溃即等于丢数据）。
+        // 只兜底一次，持续失败（如配额不足）时不进入无限重试循环。
+        this.messageRetryExhausted = true;
+        this.messageRetryAttempt = 0;
+        this.armMessageTimer(EXHAUSTED_RETRY_DELAY_MS);
       }
     }
   }

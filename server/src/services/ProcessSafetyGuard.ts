@@ -131,11 +131,68 @@ const LINUX_SYSTEM_PID_THRESHOLD = 1000;
 // Kill 命令检测模式
 // ============================================================================
 
+/** 允许出现在 kill 之前的 shell 包装器（`sudo kill -9 1234`）。 */
+const POSIX_COMMAND_WRAPPERS = new Set([
+    'sudo', 'doas', 'command', 'exec', 'nohup', 'time', 'builtin', 'xargs', 'env', 'busybox',
+]);
+
+/** 通过 `-c` / `-Command` 执行内联脚本的 shell：需要递归检查其脚本参数。 */
+const SHELL_COMMAND_WRAPPERS = new Set([
+    'sh', 'bash', 'zsh', 'dash', 'ksh', 'powershell', 'powershell.exe', 'pwsh', 'pwsh.exe', 'cmd', 'cmd.exe',
+]);
+const SHELL_COMMAND_FLAGS = new Set(['-c', '/c', '-command', '/command', '-encodedcommand']);
+
+const stripOuterQuotes = (value: string): string => value.replace(/^["']+|["']+$/g, '').trim();
+
+/**
+ * 判断命令里是否存在「命令位置上的 kill」。
+ *
+ * `kill` 是一个普通英文单词，检索/回显类命令（`grep kill src`、`Select-String -Pattern kill`、
+ * `Get-Content docs/kill.md`）都会命中 `\bkill\b`；旧实现直接按正则判定杀进程意图，
+ * 随后又因为「未显式给出 PID」把整条普通命令拦下，属于误拦截。
+ * 只有语句头（允许 sudo/nohup 等包装器）确实是 kill 可执行文件时才算杀进程意图；
+ * `sh -c "kill -9 1"` / `powershell -Command "..."` 这类内联脚本会递归检查。
+ */
+export function isPosixKillCommand(command: string, depth = 0): boolean {
+    if (depth > 3) return false;
+    const statements = String(command || '')
+        .split(/[\r\n;|&()`{}]+/)
+        .map((part) => part.trim())
+        .filter(Boolean);
+    for (const statement of statements) {
+        const tokens = statement.split(/\s+/).filter(Boolean);
+        let index = 0;
+        while (index < tokens.length) {
+            const token = tokens[index];
+            const isWrapper = POSIX_COMMAND_WRAPPERS.has(token.toLowerCase());
+            // 跳过 `VAR=value kill ...` 形式的前置环境变量赋值
+            const isEnvAssignment = /^[A-Za-z_][A-Za-z0-9_]*=/.test(token);
+            if (!isWrapper && !isEnvAssignment) break;
+            index += 1;
+        }
+        const head = stripOuterQuotes(tokens[index] || '');
+        if (!head) continue;
+        const base = head.replace(/\\/g, '/').split('/').pop()?.toLowerCase() || '';
+        if (base === 'kill' || base === 'kill.exe') return true;
+
+        if (SHELL_COMMAND_WRAPPERS.has(base)) {
+            const flagIndex = tokens.findIndex((token, tokenIndex) => (
+                tokenIndex > index && SHELL_COMMAND_FLAGS.has(token.toLowerCase())
+            ));
+            if (flagIndex >= 0) {
+                const inlineScript = stripOuterQuotes(tokens.slice(flagIndex + 1).join(' '));
+                if (inlineScript && isPosixKillCommand(inlineScript, depth + 1)) return true;
+            }
+        }
+    }
+    return false;
+}
+
 /**
  * Kill 相关命令的正则模式库
  * 覆盖 Windows / Linux / macOS 上常见的进程终止方式
  */
-const KILL_COMMAND_PATTERNS: Array<{ pattern: RegExp; toolName: string; isMassKillRisk: boolean }> = [
+const KILL_COMMAND_PATTERNS: Array<{ pattern: RegExp; toolName: string; isMassKillRisk: boolean; validate?: (command: string) => boolean }> = [
     // Windows
     { pattern: /\b(taskkill)\b/i,                    toolName: 'taskkill',           isMassKillRisk: true },
     { pattern: /\b(tskill)\b/i,                      toolName: 'tskill',             isMassKillRisk: true },
@@ -145,7 +202,7 @@ const KILL_COMMAND_PATTERNS: Array<{ pattern: RegExp; toolName: string; isMassKi
     { pattern: /\binvoke-cimmethod\b/i,              toolName: 'Invoke-CimMethod',   isMassKillRisk: true },
     { pattern: /\bremove-process\b/i,                toolName: 'Remove-Process',     isMassKillRisk: true },
     // Linux / macOS
-    { pattern: /\b(kill)\b/i,                        toolName: 'kill',               isMassKillRisk: false },
+    { pattern: /\b(kill)\b/i,                        toolName: 'kill',               isMassKillRisk: false, validate: isPosixKillCommand },
     { pattern: /\b(killall)\b/i,                     toolName: 'killall',            isMassKillRisk: true },
     { pattern: /\b(pkill)\b/i,                       toolName: 'pkill',              isMassKillRisk: true },
     { pattern: /\bfuser\s+-k\b/i,                    toolName: 'fuser -k',           isMassKillRisk: true },
@@ -154,6 +211,11 @@ const KILL_COMMAND_PATTERNS: Array<{ pattern: RegExp; toolName: string; isMassKi
     // 通过 /proc 直接杀进程（Linux）
     { pattern: /\/proc\/\d+\/[^\s]*\b(kill|oom|term)\b/i, toolName: '/proc kill', isMassKillRisk: false },
 ];
+
+/** 命中杀进程模式（含语义校验）时返回该模式，否则返回 undefined。 */
+export function detectKillCommandPattern(command: string) {
+    return KILL_COMMAND_PATTERNS.find(p => p.pattern.test(command) && (!p.validate || p.validate(command)));
+}
 
 /**
  * 按进程名批量杀进程的模式（极度危险）
@@ -688,7 +750,7 @@ export class ProcessSafetyGuard {
         let isMassKill = false;
 
         // 检测是否包含 kill 命令
-        const matchedPattern = KILL_COMMAND_PATTERNS.find(p => p.pattern.test(command));
+        const matchedPattern = detectKillCommandPattern(command);
         if (!matchedPattern) return null;
 
         matchedTool = matchedPattern.toolName;

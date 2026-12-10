@@ -71,8 +71,10 @@ const USER_GESTURE_WINDOW_MS = 150;
 const MAX_FOLLOW_ATTEMPTS = 3;
 // FOLLOW_MIN_INTERVAL_MS：两次自动跟随之间的最小间隔。
 // scrollToIndex 会触发 Virtuoso 重新测量并重排，超长任务里每次流式提交都跟随
-// 会让「测量 → 重排 → 再测量」占满主线程；120ms 的节流对视觉跟随几乎无感。
-const FOLLOW_MIN_INTERVAL_MS = 120;
+// 会让「测量 → 重排 → 再测量」占满主线程；但跟随太稀疏时，最新文字会先落在视口外
+// 再整块跳上去，观感上等同于「打字变慢」。提交已经按帧（16ms）进行，这里取 60ms：
+// 约 16 次/秒的跟随既不会打满测量，也不会让正文明显滞后于光标。
+const FOLLOW_MIN_INTERVAL_MS = 60;
 
 const ChatMessageItem: React.FC<ChatMessageItemProps> = React.memo(({
     message,
@@ -1238,16 +1240,17 @@ const AgentChatInner: React.FC<AgentChatProps> = ({ sessionId, controller, onTit
                     // 抖动（TodoList 高度变化 / isFinal markdown 转换）产生的非底部
                     // scroll 事件结合，会把用户误标为「已滚离」，导致流结束后的
                     // 最终答复永远不被自动跟随显示。
-                    el.addEventListener('pointerdown', (ev: PointerEvent) => {
+                    const onPointerDown = (ev: PointerEvent) => {
                         const rect = el.getBoundingClientRect();
                         const onScrollbar = ev.clientX >= rect.right - 26 || ev.clientY >= rect.bottom - 26;
                         if (onScrollbar) markUserGesture();
-                    });
+                    };
+                    el.addEventListener('pointerdown', onPointerDown);
                     return () => {
                         el.removeEventListener('scroll', onScroll);
                         el.removeEventListener('wheel', markUserGesture);
                         el.removeEventListener('touchmove', markUserGesture);
-                        el.removeEventListener('pointerdown', markUserGesture);
+                        el.removeEventListener('pointerdown', onPointerDown);
                     };
                 }, []);
 

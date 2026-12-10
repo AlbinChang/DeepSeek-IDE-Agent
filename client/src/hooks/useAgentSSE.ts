@@ -21,6 +21,7 @@ import { createClientId } from "@/utils/id";
 import { normalizeWorkspaceKey } from "@/utils/path";
 import { electronBridge, type AgentRecoveryInfo } from "@/services/electron-bridge";
 import { rollbackCommittedAttempt, rollbackPendingAttempt } from "@/hooks/agentAttemptRollback";
+import { StreamFlushScheduler } from "@/hooks/streamFlushScheduler";
 import { buildAttachmentPlaceholder } from "@/services/visionAttachments";
 import { ensureSessionPreferences, readSessionPreferences } from "@/services/sessionPreferences";
 
@@ -60,12 +61,26 @@ export interface StreamProgress {
 
 const MAX_HISTORY_MESSAGES = 80;
 const MAX_STAGE_ITEMS = 120;
-// 流式 UI 提交节流间隔（毫秒）。
-// 此前每个 rAF（约 16ms / 60fps）都会把整条消息提交给 React；超长任务下单条消息
-// 会累积上万个 part，60fps 的全量协调会直接吃满主线程（表现为对话越久越卡）。
-// 模型 token 的到达速率远低于 20fps，50ms（约 20fps）既看不出停顿，又把渲染开销降到 1/3。
-    const STREAM_FLUSH_INTERVAL_MS = 50;
-    const BACKGROUND_STREAM_FLUSH_INTERVAL_MS = 250;
+/**
+ * 交互会话中两次流式提交的最小间隔（≈60fps）。
+ *
+ * 历史：早期每次 rAF 都提交，超长任务下整条消息协调成本高 → 改成 50ms 定时器节流（20fps）。
+ * 但「50ms 定时器 + rAF」是两级等待：一个增量最坏要等 50ms 再等一帧才上屏（≈66ms，约 15fps），
+ * 打字观感明显落后于按帧提交的其它 Agent。现在改为单跳帧调度（见 StreamFlushScheduler）：
+ * 可见会话按帧提交，后台会话仍按 250ms 降频；同时把「落库扫描」从提交路径里移出去
+ * （见 PERSIST_SCAN_INTERVAL_MS），所以无需再用低帧率换取主线程余量。
+ */
+const STREAM_FLUSH_INTERVAL_MS = 16;
+const BACKGROUND_STREAM_FLUSH_INTERVAL_MS = 250;
+/**
+ * 落库扫描的最小间隔。
+ *
+ * 旧实现每次 messages 变化（即每次流式提交）都会对整条消息做持久化指纹
+ * （stableSerialize + FNV 遍历全文，O(内容长度)）。渲染提到 ~60fps 后，这一步会成为
+ * 主线程瓶颈并产生大量临时字符串。落库本身由 ChatPersistence 以 800ms 合并写入，
+ * 因此把「指纹扫描」节流到 400ms 不改变恢复能力（终态消息仍立即落库）。
+ */
+const PERSIST_SCAN_INTERVAL_MS = 400;
 const INLINE_STRING_LIMIT = 1200;
 const RENDERED_TEXT_LIMIT = 200_000;
 const LIVE_TEXT_PART_LIMIT = 120_000;
@@ -384,6 +399,10 @@ export function useAgentSSE(sessionId: string, active = true, workspaceRootOverr
     const liveAssistantSnapshotRef = useRef<Message | null>(null);
     /** 已落库消息的内容指纹，避免同一条消息在每个流式分片都重复写库。 */
     const persistedSignatureRef = useRef<Map<string, string>>(new Map());
+    /** 最近一次 messages 快照：落库扫描节流后仍使用最新内容。 */
+    const latestMessagesRef = useRef<Message[]>([]);
+    /** 落库指纹扫描的去抖定时器（与渲染提交解耦）。 */
+    const persistScanTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     /** 从 IndexedDB 恢复出来的消息：已是落库快照，不再回写（否则每次重启都会被二次清洗，内容逐次退化）。 */
     const restoredMessageIdsRef = useRef<Set<string>>(new Set());
     const reattachLatestStreamRef = useRef<(messages: Message[]) => Promise<void>>(async () => {});
@@ -556,14 +575,17 @@ export function useAgentSSE(sessionId: string, active = true, workspaceRootOverr
     // 不再只写「最后一条」——否则一旦末尾追加了提示/错误气泡，正在产出的
     // assistant 消息就再也写不进 IndexedDB（重启后表现为该轮内容丢失）。
     // 队列按 800ms 合并落库；isFinal 时立即 flush。
-    useEffect(() => {
-        if (!workspaceRoot || messages.length === 0 || disposedRef.current) return;
+    // 指纹扫描与渲染提交解耦：渲染可以跑到 ~60fps，但「整条消息做稳定序列化 + FNV」
+    // 是 O(内容长度) 的操作，不能跟着每一帧跑，否则主线程会被持久化计算吃掉。
+    const persistMessagesNow = useCallback(() => {
+        if (disposedRef.current) return;
         if (Date.now() < suppressPersistUntilRef.current) return;
-
         const persistence = persistenceRef.current;
         if (!persistence) return;
+        const snapshot = latestMessagesRef.current;
+        if (!workspaceRoot || snapshot.length === 0) return;
 
-        const { rows, finalized, rowSignatures } = selectMessagesToPersist(messages, {
+        const { rows, finalized, rowSignatures } = selectMessagesToPersist(snapshot, {
             sessionId,
             workspaceRoot,
             workspaceKey: normalizeWorkspaceKey(workspaceRoot),
@@ -582,7 +604,35 @@ export function useAgentSSE(sessionId: string, active = true, workspaceRootOverr
         if (finalized) {
             void persistence.flush();
         }
-    }, [messages, workspaceRoot]);
+    }, [sessionId, workspaceRoot]);
+
+    useEffect(() => {
+        latestMessagesRef.current = messages;
+        if (!workspaceRoot || messages.length === 0 || disposedRef.current) return;
+
+        // 终态消息必须立刻落库（重启恢复的最后一道保障），不受节流窗口影响。
+        if (messages[messages.length - 1]?.isFinal) {
+            if (persistScanTimerRef.current !== null) {
+                clearTimeout(persistScanTimerRef.current);
+                persistScanTimerRef.current = null;
+            }
+            persistMessagesNow();
+            return;
+        }
+
+        if (persistScanTimerRef.current !== null) return;
+        persistScanTimerRef.current = setTimeout(() => {
+            persistScanTimerRef.current = null;
+            persistMessagesNow();
+        }, PERSIST_SCAN_INTERVAL_MS);
+    }, [messages, workspaceRoot, persistMessagesNow]);
+
+    useEffect(() => () => {
+        if (persistScanTimerRef.current !== null) {
+            clearTimeout(persistScanTimerRef.current);
+            persistScanTimerRef.current = null;
+        }
+    }, []);
 
     // 任务流水线 / 阶段提示 / 输入草稿与消息分开保存，重启后一并恢复。
     useEffect(() => {
@@ -931,11 +981,6 @@ export function useAgentSSE(sessionId: string, active = true, workspaceRootOverr
 
         const pendingBufferRef: { current: PendingChunk[] } = { current: [] };
         let currentStreamSeq: number | undefined;
-        let rafId: number | null = null;
-        // 与 rafId 配合的节流定时器：保证两次 React 提交之间至少间隔
-        // STREAM_FLUSH_INTERVAL_MS，避免高频 chunk 驱动 60fps 全量重渲染。
-        let flushTimerId: ReturnType<typeof setTimeout> | null = null;
-        let lastFlushAt = 0;
         // 目录树刷新去抖计时器：命令类工具（如下载图片的 run_powershell_command）
         // 会在文件写入工具集之外创建/修改文件，需在工具结果流式到达期间
         // 批量收敛为少量 ui:file-tree:refresh 事件，避免高频触发 listFiles
@@ -954,9 +999,6 @@ export function useAgentSSE(sessionId: string, active = true, workspaceRootOverr
                 window.dispatchEvent(new CustomEvent('ui:file-tree:refresh'));
             }, 1200);
         };
-        // 标记是否需要在本次 flush 前取消已有 rAF（用于 terminal 事件立即刷新）
-        let needsImmediateFlush = false;
-
         // 相邻同类增量合并：节流/后台（rAF 停摆）期间 pending 缓冲区可能堆积数万个
         // token 级 chunk。相邻 text/reasoning 直接拼成一个 chunk，progress/todo 只保留
         // 最后一条，既保持事件顺序，又让缓冲区大小与「类型切换次数」而非 token 数相关。
@@ -977,26 +1019,9 @@ export function useAgentSSE(sessionId: string, active = true, workspaceRootOverr
             buffer.push(chunk);
         };
 
-        const cancelScheduledFlush = () => {
-            if (rafId !== null) {
-                cancelAnimationFrame(rafId);
-                rafId = null;
-            }
-            if (flushTimerId !== null) {
-                clearTimeout(flushTimerId);
-                flushTimerId = null;
-            }
-        };
-
-        const flushAllPending = () => {
-            rafId = null;
-            if (flushTimerId !== null) {
-                clearTimeout(flushTimerId);
-                flushTimerId = null;
-            }
-            lastFlushAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
+        const flushAllPending = (): boolean => {
             const buffer = pendingBufferRef.current;
-            if (buffer.length === 0) return;
+            if (buffer.length === 0) return false;
             pendingBufferRef.current = [];
             const renderStartedAt = performance.now();
 
@@ -1218,34 +1243,18 @@ export function useAgentSSE(sessionId: string, active = true, workspaceRootOverr
                 addProblems(diagnosticsEntries);
             }
             measureAgentStage('agent.stream.react-flush', renderStartedAt);
+            return true;
         };
 
-        // 窗口隐藏或非活动会话都走有界定时器，不依赖 rAF，也不高频提交 React。
+        // 提交调度：交互会话按帧提交（首帧同步上屏），后台会话/隐藏窗口降频。
+        const flushScheduler = new StreamFlushScheduler({
+            flush: flushAllPending,
+            isInteractive: () => activeRef.current,
+            minIntervalMs: STREAM_FLUSH_INTERVAL_MS,
+            backgroundIntervalMs: BACKGROUND_STREAM_FLUSH_INTERVAL_MS,
+        });
         attempt.flush = () => {
-            cancelScheduledFlush();
-            flushAllPending();
-        };
-        const scheduleFlushFrame = () => {
-            if (!activeRef.current || (typeof document !== 'undefined' && document.visibilityState === 'hidden')) {
-                flushAllPending();
-                return;
-            }
-            rafId = requestAnimationFrame(flushAllPending);
-        };
-
-        const scheduleFlush = () => {
-            if (rafId !== null || flushTimerId !== null || needsImmediateFlush) return;
-            const interval = activeRef.current ? STREAM_FLUSH_INTERVAL_MS : BACKGROUND_STREAM_FLUSH_INTERVAL_MS;
-            const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
-            const elapsed = now - lastFlushAt;
-            if (elapsed >= interval) {
-                scheduleFlushFrame();
-            } else {
-                flushTimerId = setTimeout(() => {
-                    flushTimerId = null;
-                    scheduleFlushFrame();
-                }, interval - elapsed);
-            }
+            flushScheduler.flushNow();
         };
 
         // ── 统一的 Chunk 处理器（Electron IPC 和 Web SSE 共用） ──
@@ -1254,11 +1263,6 @@ export function useAgentSSE(sessionId: string, active = true, workspaceRootOverr
             currentStreamSeq = eventSeq;
             // terminal 事件：init / error / done → 立即刷新所有 pending + 本次数据
             const isTerminal = chunk.type === 'init' || chunk.type === 'error' || chunk.type === 'done';
-
-            if (isTerminal) {
-                cancelScheduledFlush();
-                needsImmediateFlush = true;
-            }
 
             // ── 路由到 pending buffer ──
             if (chunk.type === 'stage') {
@@ -1388,11 +1392,10 @@ export function useAgentSSE(sessionId: string, active = true, workspaceRootOverr
             // ── 刷新策略 ──
             if (isTerminal) {
                 // terminal 事件：立即刷新
-                flushAllPending();
-                needsImmediateFlush = false;
+                flushScheduler.flushNow();
             } else {
-                // 非 terminal 事件：通过 rAF 延迟批量刷新
-                scheduleFlush();
+                // 非 terminal 事件：按帧（或后台降频）批量刷新
+                flushScheduler.schedule();
             }
         };
 
@@ -1532,13 +1535,11 @@ export function useAgentSSE(sessionId: string, active = true, workspaceRootOverr
             // A newer attempt owns all visible state; old stream errors cannot overwrite it.
             if (currentAttemptRef.current && currentAttemptRef.current !== attempt) return false;
             // 流结束后刷新 pending
-            cancelScheduledFlush();
-            if (!currentAttemptRef.current || currentAttemptRef.current === attempt) flushAllPending();
+            if (!currentAttemptRef.current || currentAttemptRef.current === attempt) flushScheduler.flushNow();
             }
         } catch (e: any) { 
             // 异常时也刷新剩余的 pending
-            cancelScheduledFlush();
-            flushAllPending();
+            flushScheduler.flushNow();
             // 异常终止同样兜底刷新目录树
             scheduleTreeRefresh(true);
 
@@ -1566,7 +1567,7 @@ export function useAgentSSE(sessionId: string, active = true, workspaceRootOverr
             }
             return false;
         } finally { 
-            cancelScheduledFlush();
+            flushScheduler.cancel();
             const ownsVisibleAttempt = currentAttemptRef.current === attempt;
             if (ownsVisibleAttempt) {
                 currentAttemptRef.current = null;
@@ -1729,6 +1730,11 @@ export function useAgentSSE(sessionId: string, active = true, workspaceRootOverr
         persistedSignatureRef.current = new Map();
         const persistence = persistenceRef.current;
         if (persistence) persistence.clearPending();
+        if (persistScanTimerRef.current !== null) {
+            clearTimeout(persistScanTimerRef.current);
+            persistScanTimerRef.current = null;
+        }
+        latestMessagesRef.current = [];
         await attempt?.done;
         if (persistence) await persistence.idle();
 
@@ -1771,6 +1777,10 @@ export function useAgentSSE(sessionId: string, active = true, workspaceRootOverr
         if (options.flush) await persistenceRef.current?.flush();
         if (disposedRef.current) return;
         disposedRef.current = true;
+        if (persistScanTimerRef.current !== null) {
+            clearTimeout(persistScanTimerRef.current);
+            persistScanTimerRef.current = null;
+        }
         pendingInstructionsRef.current = [];
         restoreReadyRef.current = false;
         liveAssistantSnapshotRef.current = null;
