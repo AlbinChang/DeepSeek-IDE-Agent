@@ -72,7 +72,11 @@ async function ensureAgentLoaded(): Promise<void> {
     agentService = AgentService.getInstance();
     agentChatComponent = AgentChatComponent.getInstance();
     if (session && process.env.AGENT_E2E_FAKE_WORKER !== '1') {
-        let workflowService: { setEngineUnavailableReason(reason: string | null): void } | undefined;
+        let workflowService: {
+            getEngine(): unknown;
+            setEngine(engine: unknown): void;
+            setEngineUnavailableReason(reason: string | null): void;
+        } | undefined;
         try {
             const [
                 { WorkflowService },
@@ -100,7 +104,7 @@ async function ensureAgentLoaded(): Promise<void> {
                     env: {
                         ...process.env,
                         AGENT_SESSION_ID: session.sessionId,
-                        AGENT_SESSION_DIR: process.env.AGENT_SESSION_DIR,
+                        ...(process.env.AGENT_SESSION_DIR ? { AGENT_SESSION_DIR: process.env.AGENT_SESSION_DIR } : {}),
                     },
                 }));
             }
@@ -245,7 +249,7 @@ async function runFakeChat(params: AgentChatParams, streamId: string, signal: Ab
             const { ImageProcessClient } = await import('@/image/ImageProcessClient.js');
             const imageWorkerPid = ImageProcessClient.getInstance({
                 sessionId: session!.sessionId,
-                sessionDir: process.env.AGENT_SESSION_DIR,
+                sessionDir: sessionDirFromInit || process.env.AGENT_SESSION_DIR || '',
             }).currentPid();
             visionSummary = ` [vision:${vision.batch.items.length}/${vision.batch.totalSlices}]`;
             sendEvent(streamId, {
@@ -262,7 +266,7 @@ async function runFakeChat(params: AgentChatParams, streamId: string, signal: Ab
                         typeof block?.image_url?.url === 'string'
                         && block.image_url.url.startsWith('data:image/webp;base64,')),
                     agentPid: process.pid,
-                    imageWorkerPid,
+                    imageWorkerPid: imageWorkerPid ?? undefined,
                 },
             });
         }

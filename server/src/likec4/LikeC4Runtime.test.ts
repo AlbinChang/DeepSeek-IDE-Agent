@@ -93,4 +93,20 @@ describe('LikeC4Runtime', () => {
         expect(window.webContents.send).toHaveBeenCalledWith('likec4:snapshot', snapshot);
         expect(runtime.getSnapshot('/workspace')).toEqual(snapshot);
     });
+
+    it('does not fork an orphan worker when the preview window closes during loadURL', async () => {
+        const { runtime, window, fork } = createRuntime();
+        window.loadURL = vi.fn(async () => {
+            window.emit('closed');
+        });
+        await runtime.openPreview('/workspace-race');
+        expect(fork).not.toHaveBeenCalled();
+    });
+
+    it.skipIf(process.platform !== 'win32')('treats case-only Windows workspace paths as one preview window', async () => {
+        const { runtime, createWindow } = createRuntime();
+        await runtime.openPreview('D:\\WorkspaceCase');
+        await runtime.openPreview('d:\\workspacecase');
+        expect(createWindow).toHaveBeenCalledTimes(1);
+    });
 });

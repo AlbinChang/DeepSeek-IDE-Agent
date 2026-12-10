@@ -103,11 +103,13 @@ export class DiagnosticsWorkerClient {
             return;
         }
         if (this.shuttingDown || this.active || this.queue.length === 0 || !this.child) return;
-        this.active = this.queue.shift();
+        const next = this.queue.shift();
+        if (!next) return;
+        this.active = next;
         this.child.postMessage({
             type: 'diagnostics.analyze',
-            requestId: this.active.requestId,
-            params: this.active.params,
+            requestId: next.requestId,
+            params: next.params,
         });
     }
 

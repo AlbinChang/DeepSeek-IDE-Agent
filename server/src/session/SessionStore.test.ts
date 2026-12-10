@@ -269,4 +269,15 @@ describe('SessionStore', () => {
         await expect(store.create({ userId: 'user', root: tempDir, sessionId: '../bad' })).rejects.toThrow('Invalid sessionId');
         await expect(store.create({ userId: 'user', root: 'relative' })).rejects.toThrow('absolute');
     });
+
+    it('serializes concurrent get() and update()/create() without Windows EPERM rename conflicts', async () => {
+        const store = new SessionStore({ rootDir: path.join(tempDir, 'state') });
+        await store.create({ userId: 'user', root: tempDir, sessionId: 'concurrent-a' });
+        const ops = Array.from({ length: 40 }, (_, i) => (
+            i % 2 === 0
+                ? store.get('concurrent-a')
+                : store.update('concurrent-a', { status: i % 4 === 1 ? 'running' : 'idle' })
+        ));
+        await expect(Promise.all(ops)).resolves.toBeDefined();
+    });
 });

@@ -177,7 +177,8 @@ export class GitService {
     }
 
     private static repositoryKey(root: string): string {
-        return path.resolve(root).replace(/^([a-zA-Z]):/, (_match, drive: string) => `${drive.toUpperCase()}:`);
+        const resolved = path.resolve(root).replace(/^([a-zA-Z]):/, (_match, drive: string) => `${drive.toUpperCase()}:`);
+        return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
     }
 
     private static async serialized<T>(root: string, action: (context: RepoContext) => Promise<T>): Promise<T> {

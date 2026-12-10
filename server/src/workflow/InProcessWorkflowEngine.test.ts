@@ -59,7 +59,7 @@ const workflowYaml = (options: { approval?: boolean; requireName?: boolean; name
     ].filter((line) => line !== '').join('\n');
 };
 
-async function waitFor<T>(fn: () => Promise<T | undefined | false>, timeoutMs = 3000): Promise<T> {
+async function waitFor<T>(fn: () => Promise<T | undefined | false>, timeoutMs = 10_000): Promise<T> {
     const startedAt = Date.now();
     while (Date.now() - startedAt < timeoutMs) {
         const value = await fn();

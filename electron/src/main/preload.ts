@@ -55,6 +55,7 @@ export interface ElectronAPI {
     writeFile: (params: FileWriteParams) => Promise<FileWriteResult>;
     createFile: (params: FileCreateParams) => Promise<FileCreateResult>;
     listFiles: (params: ListFilesParams) => Promise<ListFilesResult>;
+    computeFileTree: (params: FileTreeComputeRequest) => Promise<{ success: boolean; result?: FileTreeComputeResult; error?: string }>;
     searchFiles: (params: SearchFilesParams) => Promise<SearchFilesResult>;
     getFileMd5: (params: { filePath: string }) => Promise<{ md5: string }>;
     fileExists: (params: { filePath: string; root?: string }) => Promise<{ success: boolean; exists?: boolean; resolvedPath?: string; error?: string }>;

@@ -75,6 +75,12 @@ export function clearEditorWorkspaceCaches(): void {
   fileSavedVersionCache.clear();
   fileEncodingCache.clear();
   fileViewModeCache.clear();
+  for (const model of monaco.editor.getModels()) {
+    const scheme = model.uri?.scheme;
+    if (scheme === 'file' || scheme === 'git-original' || scheme === 'git-modified') {
+      try { model.dispose(); } catch { /* ignore */ }
+    }
+  }
 }
 
 const MODEL_3D_EXTENSIONS = new Set(['glb', 'gltf', 'obj', 'stl']);

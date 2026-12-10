@@ -51,6 +51,55 @@ describe('FileIO encoding inference', () => {
     });
 });
 
+describe('FileIO.normalizeWithMapping', () => {
+    // 参考实现（旧版逐字符实现），用于确认分段版语义完全一致
+    const reference = (raw: string) => {
+        const normChars: string[] = [];
+        const map: number[] = [];
+        let i = 0;
+        while (i < raw.length) {
+            if (raw[i] === '\r' && i + 1 < raw.length && raw[i + 1] === '\n') {
+                normChars.push('\n');
+                map.push(i);
+                i += 2;
+            } else {
+                normChars.push(raw[i]);
+                map.push(i);
+                i += 1;
+            }
+        }
+        map.push(raw.length);
+        return { normContent: normChars.join(''), normToRawMap: map };
+    };
+
+    it('matches the per-character reference for mixed CRLF/LF content', () => {
+        const samples = [
+            '',
+            'a',
+            'a\r\nb',
+            'a\nb\r\n',
+            '\r\n\r\n',
+            'line1\r\nline2\nline3\r\n\r\nline5',
+            'trailing\n',
+            '\r\n',
+        ];
+        for (const raw of samples) {
+            const actual = FileIO.normalizeWithMapping(raw);
+            const expected = reference(raw);
+            expect(actual.normContent, JSON.stringify(raw)).toBe(expected.normContent);
+            expect(actual.normToRawMap, JSON.stringify(raw)).toEqual(expected.normToRawMap);
+        }
+    });
+
+    it('maps replacement ranges back to the original CRLF offsets', () => {
+        const raw = 'head\r\nTARGET\r\ntail';
+        const { normContent, normToRawMap } = FileIO.normalizeWithMapping(raw);
+        const start = normContent.indexOf('TARGET');
+        const range = FileIO.getRawRange(raw, normToRawMap, start, start + 'TARGET'.length);
+        expect(raw.slice(range.rawStart, range.rawEnd)).toBe('TARGET');
+    });
+});
+
 describe('FileIO.createPath', () => {
     const tempDirs: string[] = [];
 

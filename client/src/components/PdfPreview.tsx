@@ -19,12 +19,12 @@ interface PdfPreviewProps {
  * ERR_BLOCKED_BY_CLIENT。Blob 内容来自自有 base64 数据，无 XSS 风险。
  */
 const PdfPreview: React.FC<PdfPreviewProps> = ({ base64 }) => {
-    const [error, setError] = useState<string | null>(null);
+    const [renderError, setRenderError] = useState<string | null>(null);
     const [iframeReady, setIframeReady] = useState(false);
     const iframeRef = useRef<HTMLIFrameElement>(null);
 
     // 将 Base64 转换为 Blob URL（浏览器原生 PDF 阅读器可直接加载 Blob URL）
-    const pdfUrl = useMemo(() => {
+    const { pdfUrl, decodeError } = useMemo<{ pdfUrl: string | null; decodeError: string | null }>(() => {
         try {
             const binaryStr = atob(base64);
             const bytes = new Uint8Array(binaryStr.length);
@@ -32,10 +32,9 @@ const PdfPreview: React.FC<PdfPreviewProps> = ({ base64 }) => {
                 bytes[i] = binaryStr.charCodeAt(i);
             }
             const blob = new Blob([bytes], { type: 'application/pdf' });
-            return URL.createObjectURL(blob);
+            return { pdfUrl: URL.createObjectURL(blob), decodeError: null };
         } catch (e: any) {
-            setError(e.message || 'PDF Base64 解码失败');
-            return null;
+            return { pdfUrl: null, decodeError: e?.message || 'PDF Base64 解码失败' };
         }
     }, [base64]);
 
@@ -51,8 +50,10 @@ const PdfPreview: React.FC<PdfPreviewProps> = ({ base64 }) => {
     // base64 变化时重置加载状态
     useEffect(() => {
         setIframeReady(false);
-        setError(null);
+        setRenderError(null);
     }, [base64]);
+
+    const error = decodeError || renderError;
 
     // 错误状态
     if (error) {
@@ -93,7 +94,7 @@ const PdfPreview: React.FC<PdfPreviewProps> = ({ base64 }) => {
                 title="PDF 预览"
                 onLoad={() => setIframeReady(true)}
                 onError={() => {
-                    setError('PDF 预览加载失败（可能是浏览器不支持原生 PDF 阅读器）');
+                    setRenderError('PDF 预览加载失败（可能是浏览器不支持原生 PDF 阅读器）');
                 }}
             />
         </div>

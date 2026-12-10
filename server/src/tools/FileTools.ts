@@ -480,6 +480,8 @@ export class FileTools {
         lineCount?: number,
         force: boolean = false,
         encodingOverride?: string,
+        /** 读取者（会话）标识：重复读取去重只在同一会话内生效，避免跨会话吞掉别人的首次读取内容。 */
+        readerKey?: string,
     ) {
         let fullPath: string;
         try {
@@ -506,19 +508,30 @@ export class FileTools {
             const isSegmentedRead = startLine > 1 || lineCount !== undefined;
             const stats = await fs.stat(fullPath);
             const MAX_SIZE = readFileConfig.maxFileSizeBytes;
+            const MAX_LINE_COUNT_BYTES = 10 * 1024 * 1024;
             if (!isSegmentedRead && stats.size > MAX_SIZE) {
-                // 尝试获取总行数，方便 LLM 规划分段读取的 startLine/lineCount
+                // 尝试获取总行数，方便 LLM 规划分段读取的 startLine/lineCount（大文件限 10MB 防止 OOM）
                 let fileTotalLines: number | null = null;
-                try {
-                    const rawBuf = await fs.readFile(fullPath);
-                    const { content: rawText } = FileIO.decodeBuffer(rawBuf, encodingOverride);
-                    fileTotalLines = rawText.split(/\r?\n|\r|\u2028|\u2029/).length;
-                } catch {}
+                if (stats.size <= MAX_LINE_COUNT_BYTES) {
+                    try {
+                        const rawBuf = await fs.readFile(fullPath);
+                        const { content: rawText } = FileIO.decodeBuffer(rawBuf, encodingOverride);
+                        fileTotalLines = rawText.split(/\r?\n|\r|\u2028|\u2029/).length;
+                    } catch {}
+                }
                 return {
                     status: 'error',
                     error: 'FILE_TOO_LARGE',
                     totalLines: fileTotalLines,
-                    message: `文件大小为 ${(stats.size / 1024).toFixed(1)}KB，超过 ${(MAX_SIZE / 1024).toFixed(0)}KB 上限。请使用 read_file 配合 startLine 和 lineCount 参数分段读取（总行数：${fileTotalLines ?? '未知'}）。`
+                    message: `文件大小为 ${(stats.size / 1024).toFixed(1)}KB，超过 ${(MAX_SIZE / 1024).toFixed(0)}KB 上限。请使用 read_file 配合 startLine 和 lineCount 参数分段读取（总行数：${fileTotalLines ?? '未知，文件过大'}）。`
+                };
+            }
+            const MAX_SEGMENTED_READ_BYTES = 50 * 1024 * 1024;
+            if (stats.size > MAX_SEGMENTED_READ_BYTES) {
+                return {
+                    status: 'error',
+                    error: 'FILE_TOO_LARGE',
+                    message: `文件大小为 ${(stats.size / 1024 / 1024).toFixed(1)}MB，超过分段读取物理上限 (50MB)，请改用 read_file_by_byte 按字节读取。`
                 };
             }
 
@@ -578,7 +591,7 @@ export class FileTools {
                 truncated,
                 hasMore: (startIdx + selectedLines.length) < totalLines,
             };
-            const signature = `${fullPath}\u0000${startLine}\u0000${lineCount ?? 'all'}`;
+            const signature = `${readerKey ?? ''}\u0000${fullPath}\u0000${startLine}\u0000${lineCount ?? 'all'}\u0000${encodingOverride ?? ''}`;
             // hash = 整篇内容（判断「文件整体是否变化」），rangeHash = 本次返回区间（去重判定）
             const digest = crypto.createHash('sha256').update(rawContent).digest('hex').slice(0, 12);
             const rangeDigest = crypto.createHash('sha256').update(content).digest('hex').slice(0, 12);
@@ -626,12 +639,43 @@ export class FileTools {
      * 仅在 readFile 因为单行过长被截断时，或需要精确字节对齐时使用。
      */
     static async readFileByByte(workspaceRoot: string, unsafePath: string, offset: number = 0, length: number = 2500) {
-        const fullPath = resolveAgentReadPath(unsafePath, workspaceRoot);
-        const handle = await fs.open(fullPath, 'r');
+        const normalizedOffset = Number.isFinite(offset) ? Math.floor(offset) : NaN;
+        const normalizedLength = Number.isFinite(length) ? Math.floor(length) : NaN;
+        if (!Number.isInteger(normalizedOffset) || normalizedOffset < 0) {
+            return { status: 'error', error: 'RANGE_INVALID',
+                message: `offset(${offset}) 必须是从 0 开始的非负整数。` };
+        }
+        if (!Number.isInteger(normalizedLength) || normalizedLength < 1) {
+            return { status: 'error', error: 'RANGE_INVALID',
+                message: `length(${length}) 必须是 >= 1 的整数（单次最多 2560 字节）。` };
+        }
+
+        let fullPath: string;
+        try {
+            fullPath = resolveAgentReadPath(unsafePath, workspaceRoot);
+        } catch {
+            return { status: 'error', error: 'PATH_SECURITY_VIOLATION',
+                message: `路径 "${unsafePath}" 非法或无法解析。` };
+        }
+
+        let handle: import('fs/promises').FileHandle;
+        try {
+            handle = await fs.open(fullPath, 'r');
+        } catch (err: any) {
+            if (err?.code === 'ENOENT') {
+                return { status: 'error', error: 'FILE_NOT_FOUND',
+                    message: `文件不存在："${unsafePath}"，请先通过 list_files 确认路径后重试。` };
+            }
+            if (err?.code === 'EACCES' || err?.code === 'EPERM') {
+                return { status: 'error', error: 'PERMISSION_DENIED',
+                    message: `无法读取 "${unsafePath}"：权限不足。` };
+            }
+            return { status: 'error', error: 'READ_ERROR', message: err?.message ?? String(err) };
+        }
         try {
             const { size } = await handle.stat();
-            const rawBuf = Buffer.alloc(Math.min(length, 2560)); // 最大允许一次读 2.5KB
-            const { bytesRead } = await handle.read(rawBuf, 0, rawBuf.length, offset);
+            const rawBuf = Buffer.alloc(Math.min(normalizedLength, 2560)); // 最大允许一次读 2.5KB
+            const { bytesRead } = await handle.read(rawBuf, 0, rawBuf.length, normalizedOffset);
             const sliced = rawBuf.slice(0, bytesRead);
 
             // 接入动态编解码，避免 GBK 等本地化编码超长行读取乱码
@@ -641,10 +685,10 @@ export class FileTools {
 
             return {
                 content,
-                offset,
+                offset: normalizedOffset,
                 bytesRead,
                 totalSize: size,
-                hasMore: (offset + bytesRead) < size,
+                hasMore: (normalizedOffset + bytesRead) < size,
                 boundaryWarning: hasBoundaryIssue
                     ? '首/末字节可能处于多字节字符边界，请调整 offset 以对齐字符边界后重试。'
                     : undefined
@@ -1246,15 +1290,21 @@ export class FileTools {
                 };
             }
 
-            // 计算包含行号信息（基于 normContent 计算极其精确）
-            const normLines = normContent.split('\n');
-            const replacementLineNumbers: number[] = normOccurrences.map(offset => {
-                let charCount = 0;
-                for (let i = 0; i < normLines.length; i++) {
-                    charCount += normLines[i].length + 1; // +1 for \n
-                    if (charCount > offset) return i + 1;
+            // 预计算每行起始偏移量 + 二分查找，O(L + occurrences * log L)
+            const normLineStarts: number[] = [0];
+            for (let i = 0; i < normContent.length; i++) {
+                if (normContent[i] === '\n') {
+                    normLineStarts.push(i + 1);
                 }
-                return normLines.length;
+            }
+            const replacementLineNumbers: number[] = normOccurrences.map(offset => {
+                let lo = 0, hi = normLineStarts.length - 1;
+                while (lo < hi) {
+                    const mid = (lo + hi + 1) >>> 1;
+                    if (normLineStarts[mid] <= offset) lo = mid;
+                    else hi = mid - 1;
+                }
+                return lo + 1;
             });
 
             const crlfCount = (rawContent.match(/\r\n/g) || []).length;

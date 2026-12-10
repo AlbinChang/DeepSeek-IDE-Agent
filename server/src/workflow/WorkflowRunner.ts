@@ -658,8 +658,8 @@ export class WorkflowRunner {
             throw error;
         } finally {
             await usageWrites;
-            if (usageFailed) throw usageFailure;
-            // 已失败时保留原始错误，不用预算错误覆盖
+            // 已失败时保留原始错误，不用用量写入错误覆盖它（finally 中抛错会替换原异常）
+            if (usageFailed && !stepFailed) throw usageFailure;
             if (!step.signal.aborted && !stepFailed) verifyTokenBudget();
         }
     }

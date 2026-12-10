@@ -776,23 +776,25 @@ export class SystemTools {
                 sessionId: String(process.env.AGENT_SESSION_ID || ''),
                 sessionDir: String(process.env.AGENT_SESSION_DIR || ''),
             };
-            if (sessionManager.isReady(resolvedSessionScope)) {
-                const sessionResult = await this.executePowerShellViaSession(
-                    command,
-                    cwd,
-                    userId,
-                    finalTimeout,
-                    javaEncoding,
-                    workspaceRoot,
-                    extraEnv,
-                    abortSignal,
-                    resolvedSessionScope,
-                );
-                if (sessionResult) return sessionResult;
-            } else {
-                void sessionManager.prewarm(resolvedSessionScope).catch((error) => {
-                    console.warn('[SystemTools] PowerShell session prewarm failed:', error);
-                });
+            if (resolvedSessionScope.sessionId.trim() && resolvedSessionScope.sessionDir.trim()) {
+                if (sessionManager.isReady(resolvedSessionScope)) {
+                    const sessionResult = await this.executePowerShellViaSession(
+                        command,
+                        cwd,
+                        userId,
+                        finalTimeout,
+                        javaEncoding,
+                        workspaceRoot,
+                        extraEnv,
+                        abortSignal,
+                        resolvedSessionScope,
+                    );
+                    if (sessionResult) return sessionResult;
+                } else {
+                    void sessionManager.prewarm(resolvedSessionScope).catch((error) => {
+                        console.warn('[SystemTools] PowerShell session prewarm failed:', error);
+                    });
+                }
             }
         }
 
@@ -951,18 +953,31 @@ export class SystemTools {
                 extraStderr: string,
                 output: FinalizedCommandOutput,
             ) => {
-                const result = await this.buildCommandResult({
-                    command,
-                    shell,
-                    exitCode,
-                    status,
-                    extraStderr,
-                    workspaceRoot,
-                    output,
-                    hardKilled: isHardKilled,
-                    durationMs: Date.now() - commandStartTime,
-                });
-                resolve(result);
+                try {
+                    const result = await this.buildCommandResult({
+                        command,
+                        shell,
+                        exitCode,
+                        status,
+                        extraStderr,
+                        workspaceRoot,
+                        output,
+                        hardKilled: isHardKilled,
+                        durationMs: Date.now() - commandStartTime,
+                    });
+                    resolve(result);
+                } catch (error: any) {
+                    // 组装结果/持久化意外失败时也必须 resolve：调用方在超时与 close 路径
+                    // 都已把 resolved 置位，再抛错会让工具调用永久挂起。
+                    console.error(`[${toolName}] Failed to finalize command result:`, error);
+                    resolve({
+                        stdout: output.stdoutFinal,
+                        stderr: `${output.stderrFinal}${extraStderr}\n[错误] 组装命令结果失败：${error?.message ?? String(error)}`,
+                        status: 'error',
+                        ok: false,
+                        code: exitCode,
+                    });
+                }
             };
 
             timer = setTimeout(() => {

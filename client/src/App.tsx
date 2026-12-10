@@ -120,7 +120,6 @@ function App() {
     window.dispatchEvent(new CustomEvent('ui:file:close', { detail: { filePath } }));
     if (newFiles.length === 0) {
       setActiveFileIndex(-1);
-      setEditorMode('editor');
     } else if (index < activeFileIndex) {
       // 关闭了当前激活文件之前的 Tab → 索引左移一位
       setActiveFileIndex(activeFileIndex - 1);
@@ -143,10 +142,10 @@ function App() {
   const [activeSidebarView, setActiveSidebarView] = useState<'explorer' | 'git' | 'search' | 'extensions' | 'todo' | 'workflow'>('explorer');
   const [bottomPanelTab, setBottomPanelTab] = useState<'terminal' | 'problems'>('terminal');
   const [lockedFiles, setLockedFiles] = useState<Record<string, string>>({}); // path -> toolCallId
-  const [editorMode, setEditorMode] = useState<'editor' | 'diff'>('editor');
   const [tabStates, setTabStates] = useState<Record<string, EditorTabState>>({});
   const [commitReview, setCommitReview] = useState<CommitReviewState | null>(null);
   const activeTabState = activeFile ? tabStates[activeFile] : undefined;
+  const editorMode: 'editor' | 'diff' = activeTabState?.mode || 'editor';
   const { workspaceRoot, setWorkspaceRoot } = useAgentContext();
   const { problems } = useProblemContext();
   const workspaceRootRef = useRef<string | null>(workspaceRoot);
@@ -215,6 +214,12 @@ function App() {
   }, [navigateToFile]);
 
   const activeFileRef = useRef(activeFile);
+  const closeActiveFileRef = useRef(closeActiveFile);
+  closeActiveFileRef.current = closeActiveFile;
+  const navigateToFileRef = useRef(navigateToFile);
+  navigateToFileRef.current = navigateToFile;
+  const setWorkspaceRootRef = useRef(setWorkspaceRoot);
+  setWorkspaceRootRef.current = setWorkspaceRoot;
 
   const handleFileSelect = useCallback((file: string) => {
     setCommitReview(null);
@@ -222,15 +227,13 @@ function App() {
       ...current,
       [file]: { mode: 'editor', diffScope: current[file]?.diffScope || 'worktree' },
     }));
-    setEditorMode('editor');
     navigateToFile(file);
   }, [navigateToFile]);
 
   useEffect(() => {
     activeFileRef.current = activeFile;
-    setEditorMode(activeFile ? tabStates[activeFile]?.mode || 'editor' : 'editor');
     window.dispatchEvent(new CustomEvent('ui:file:active', { detail: { activeFile } }));
-  }, [activeFile, tabStates]);
+  }, [activeFile]);
 
   // 监听 Problems 面板的文件跳转请求
   useEffect(() => {
@@ -297,7 +300,7 @@ function App() {
           case 'system:ready':
             if (payload && payload.initialized && payload.workspaceRoot) {
               if (payload.workspaceRoot !== workspaceRootRef.current) {
-                setWorkspaceRoot(payload.workspaceRoot);
+                setWorkspaceRootRef.current(payload.workspaceRoot);
               }
             }
             break;
@@ -341,15 +344,14 @@ function App() {
       setCommitReview(null);
       if (typeof payload === 'string') {
         if (!payload) {
-          closeActiveFile();
+          closeActiveFileRef.current();
           return;
         }
         setTabStates((current) => ({
           ...current,
           [payload]: { mode: 'editor', diffScope: current[payload]?.diffScope || 'worktree' },
         }));
-        setEditorMode('editor');
-        navigateToFile(payload);
+        navigateToFileRef.current(payload);
       } else if (payload?.path) {
         const mode = payload.mode === 'diff' ? 'diff' : 'editor';
         const diffScope: GitDiffScope = payload.diffScope || 'worktree';
@@ -361,8 +363,7 @@ function App() {
             ...(mode === 'diff' && payload.commitHash ? { commitHash: payload.commitHash } : {}),
           },
         }));
-        setEditorMode(mode);
-        navigateToFile(payload.path);
+        navigateToFileRef.current(payload.path);
       }
     };
     const onCommitReview = (e: Event) => {
@@ -383,7 +384,7 @@ function App() {
       window.removeEventListener('ui:file:select', onFileSelectRequest);
       window.removeEventListener('ui:git:commit-review', onCommitReview);
     }
-  }, [closeActiveFile, navigateToFile, workspaceRoot]);
+  }, []);
 
   const isCurrentFileLocked = !!lockedFiles[activeFile];
   // const supportedLspLanguages = ['java', 'python', 'typescript', 'javascript'];
@@ -432,7 +433,6 @@ function App() {
                 setActiveFileIndex(-1);
                 setTabStates({});
                 setCommitReview(null);
-                setEditorMode('editor');
               } catch (e: any) {
                 const errMsg = e?.message || String(e || '未知错误');
                 console.error('[WorkspaceSwitch] 切换失败:', errMsg);
@@ -907,11 +907,14 @@ function App() {
                             throw new Error('工作区切换未返回有效结果');
                           }
                           setWorkspaceSwitchModal('hidden');
+                          const { clearEditorWorkspaceCaches } = await import('@/components/FileEditor');
+                          clearEditorWorkspaceCaches();
                           setWorkspaceRoot(result.workspaceRoot);
                           // 切换工作空间时清空所有打开的文件 Tab
                           setOpenFiles([]);
                           setActiveFileIndex(-1);
-                          setEditorMode('editor');
+                          setTabStates({});
+                          setCommitReview(null);
                         } catch (e: any) {
                           const errMsg = e?.message || String(e || '未知错误');
                           console.error('[WorkspaceSwitch] 切换失败:', errMsg);

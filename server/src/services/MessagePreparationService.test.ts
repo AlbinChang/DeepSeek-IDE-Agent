@@ -560,4 +560,46 @@ describe("MessagePreparationService.buildMessages — Qwen 中途 system 兼容"
         const directiveMsgs = result.filter((m) => m.role === "user" && String(m.content) === directive);
         expect(directiveMsgs).toHaveLength(1);
     });
+
+    it("用户重复发送同一句指令时以最后一次为准，本轮指令不会被旧副本去重丢弃", () => {
+        // 第二轮用户又发了一次同样的「继续」：历史里同时存在上一轮与本轮的同文指令，
+        // 后面还跟着本轮的 assistant(tool_calls)/tool。旧实现用 findIndex 命中第一条，
+        // 循环里的去重又把真正的本轮指令删掉，请求遂以 tool 消息结尾且丢失本轮指令。
+        const messages = [
+            { role: "system", content: SYSTEM_PROMPT },
+            { role: "user", content: PINNED_USER },
+            { role: "assistant", content: "上一轮答复" },
+            { role: "user", content: PINNED_USER },
+            assistantToolCall([{ id: "call_1", name: "read_file" }]),
+            toolResult("call_1"),
+        ];
+
+        const result = build(messages);
+
+        const pinnedUserTurns = result.filter((m) => m.role === "user" && m.content === PINNED_USER);
+        expect(pinnedUserTurns).toHaveLength(2);
+        // 本轮指令必须保留在工具链之前，且请求不能以 assistant 结尾
+        const pinnedIndex = result.findIndex(
+            (m) => m.role === "user" && m.content === PINNED_USER && result[result.indexOf(m) + 1]?.role === "assistant",
+        );
+        expect(pinnedIndex).toBeGreaterThan(0);
+        expect(result[result.length - 1].role).toBe("tool");
+        expect(result.some((m) => m.role === "assistant" && Array.isArray(m.tool_calls))).toBe(true);
+    });
+
+    it("pinnedUserIndex > 0 且首条输入消息不是 system 时，不丢弃第 0 条历史消息", () => {
+        const messages = [
+            { role: "user", content: "历史首条问题" },
+            { role: "assistant", content: "历史首条回答" },
+            { role: "user", content: PINNED_USER },
+            { role: "assistant", content: "本轮中间答复" },
+        ];
+
+        const result = build(messages);
+
+        expect(result[0]).toEqual({ role: "system", content: SYSTEM_PROMPT });
+        expect(result[1]).toEqual({ role: "user", content: "历史首条问题" });
+        expect(result[2]).toEqual({ role: "assistant", content: "历史首条回答" });
+        expect(result[3]).toEqual({ role: "user", content: PINNED_USER });
+    });
 });

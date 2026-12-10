@@ -583,4 +583,82 @@ describe('read_file 内容上限按 UTF-8 字节计', () => {
             await fs.rm(dir, { recursive: true, force: true });
         }
     });
+
+    it('readFile 在 encodingOverride 变化时不命中旧编码的去重缓存', async () => {
+        const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'deepseek-ide-agent-read-enc-'));
+        try {
+            const file = path.join(dir, 'sample.txt');
+            await fs.writeFile(file, iconv.encode('第一行中文测试\n第二行中文测试', 'gbk'));
+
+            const first: any = await FileTools.readFile(dir, 'sample.txt', 1, 10, false, 'utf-8');
+            const second: any = await FileTools.readFile(dir, 'sample.txt', 1, 10, false, 'gbk');
+
+            expect(second.deduplicated).toBeUndefined();
+            expect(second.content).toContain('第一行中文测试');
+            expect(first.encoding).toBe('utf-8');
+            expect(second.encoding).toBe('gbk');
+        } finally {
+            await fs.rm(dir, { recursive: true, force: true });
+        }
+    });
+
+    it('replaceAllInFile 对多行文本批量替换准确返回行号（二分查找路径）', async () => {
+        const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'deepseek-ide-agent-replace-all-lines-'));
+        try {
+            const file = path.join(dir, 'lines.txt');
+            const content = Array.from({ length: 500 }, (_, i) => (i % 100 === 9 ? 'TARGET_TOKEN' : `row-${i + 1}`)).join('\n');
+            await fs.writeFile(file, content, 'utf8');
+
+            const result: any = await FileTools.replaceAllInFile(dir, 'lines.txt', 'TARGET_TOKEN', 'REPLACED_TOKEN');
+
+            expect(result.status).toBe('success');
+            expect(result.occurrences).toBe(5);
+            expect(result.replacedLines).toEqual([10, 110, 210, 310, 410]);
+        } finally {
+            await fs.rm(dir, { recursive: true, force: true });
+        }
+    });
+
+    it('readFile 的去重缓存按读取者隔离，另一会话首次读取不会被省略', async () => {
+        const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'deepseek-ide-agent-read-reader-'));
+        try {
+            await fs.writeFile(path.join(dir, 'shared.txt'), 'alpha\nbeta\ngamma', 'utf8');
+
+            const sessionA: any = await FileTools.readFile(dir, 'shared.txt', 1, 3, false, undefined, 'session-a');
+            expect(sessionA.content).toContain('1: alpha');
+
+            const sessionB: any = await FileTools.readFile(dir, 'shared.txt', 1, 3, false, undefined, 'session-b');
+            expect(sessionB.deduplicated).toBeUndefined();
+            expect(sessionB.content).toContain('1: alpha');
+
+            const sessionAAgain: any = await FileTools.readFile(dir, 'shared.txt', 1, 3, false, undefined, 'session-a');
+            expect(sessionAAgain.deduplicated).toBe(true);
+        } finally {
+            await fs.rm(dir, { recursive: true, force: true });
+        }
+    });
+
+    it('readFileByByte 对非法 offset/length 返回结构化错误而不是抛异常或返回空内容', async () => {
+        const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'deepseek-ide-agent-read-byte-range-'));
+        try {
+            await fs.writeFile(path.join(dir, 'bytes.txt'), 'abcdef', 'utf8');
+
+            const negativeOffset: any = await FileTools.readFileByByte(dir, 'bytes.txt', -1, 10);
+            expect(negativeOffset.status).toBe('error');
+            expect(negativeOffset.error).toBe('RANGE_INVALID');
+
+            const zeroLength: any = await FileTools.readFileByByte(dir, 'bytes.txt', 0, 0);
+            expect(zeroLength.status).toBe('error');
+            expect(zeroLength.error).toBe('RANGE_INVALID');
+
+            const missing: any = await FileTools.readFileByByte(dir, 'nope.txt', 0, 10);
+            expect(missing.status).toBe('error');
+            expect(missing.error).toBe('FILE_NOT_FOUND');
+
+            const ok: any = await FileTools.readFileByByte(dir, 'bytes.txt', 2, 3);
+            expect(ok.content).toBe('cde');
+        } finally {
+            await fs.rm(dir, { recursive: true, force: true });
+        }
+    });
 });

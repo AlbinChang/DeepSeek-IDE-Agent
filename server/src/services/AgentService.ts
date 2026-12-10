@@ -409,8 +409,10 @@ export class AgentService extends EventEmitter {
                 const encodingOverride = typeof params.encoding === 'string' && params.encoding.trim()
                     ? params.encoding.trim()
                     : undefined;
+                const readerKey = String(context?.sessionId || process.env.AGENT_SESSION_ID || '').trim() || undefined;
                 const result = await FileTools.readFile(
                     root, params.path, readArgs.startLine ?? 1, readArgs.lineCount, params.force === true, encodingOverride,
+                    readerKey,
                 );
                 // 【Token 优化】将结构化 JSON 对象扁平化为纯文本字符串。
                 // 消除 JSON.stringify 导致的 \n → \\n 和 \" → \\\" 双重转义（实测节省 10-15% token）。

@@ -85,11 +85,13 @@ export class FileTreeWorkerClient {
             return;
         }
         if (this.shuttingDown || this.active || this.queue.length === 0 || !this.child) return;
-        this.active = this.queue.shift();
+        const next = this.queue.shift();
+        if (!next) return;
+        this.active = next;
         this.child.postMessage({
             type: 'filetree.compute',
-            requestId: this.active.requestId,
-            params: this.active.params,
+            requestId: next.requestId,
+            params: next.params,
         });
     }
 
@@ -145,7 +147,12 @@ export class FileTreeWorkerClient {
                 this.startupReject = undefined;
                 this.rejectPending(error);
             });
-            child.on('error', error => this.options.onError?.(error.message));
+            child.on('error', (type: unknown, location?: unknown, report?: unknown) => {
+                const detail = type instanceof Error
+                    ? type.message
+                    : [type, location, report].filter(Boolean).join(': ');
+                this.options.onError?.(detail || 'File tree worker error');
+            });
         }).finally(() => { this.starting = undefined; });
         return await this.starting;
     }

@@ -29,13 +29,25 @@ export async function readJsonState(filePath: string): Promise<unknown> {
     }
 }
 
+const RENAME_RETRY_DELAYS_MS = [15, 30, 60, 120];
+
 export async function writeJsonStateAtomic(filePath: string, value: unknown): Promise<void> {
     await fs.mkdir(path.dirname(filePath), { recursive: true });
     const temporary = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
     try {
         await fs.writeFile(temporary, JSON.stringify(value, null, 2), 'utf8');
-        await fs.rename(temporary, filePath);
+        for (let attempt = 0; attempt <= RENAME_RETRY_DELAYS_MS.length; attempt++) {
+            try {
+                await fs.rename(temporary, filePath);
+                break;
+            } catch (error: any) {
+                if (!['EPERM', 'EBUSY', 'EACCES'].includes(error?.code) || attempt === RENAME_RETRY_DELAYS_MS.length) {
+                    throw error;
+                }
+                await new Promise((resolve) => setTimeout(resolve, RENAME_RETRY_DELAYS_MS[attempt]));
+            }
+        }
     } finally {
-        await fs.unlink(temporary).catch((error: any) => { if (error?.code !== 'ENOENT') throw error; });
+        await fs.unlink(temporary).catch(() => undefined);
     }
 }

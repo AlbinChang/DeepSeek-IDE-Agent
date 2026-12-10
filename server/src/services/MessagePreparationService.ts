@@ -370,10 +370,17 @@ export class MessagePreparationService {
 
         let msgsToProcess = [...incomingMessages];
 
-        // 找到 pinnedUserMsg 在 incomingMessages 中的索引
-        const pinnedUserIndex = msgsToProcess.findIndex(
-            (m) => m.role === "user" && contentComparable(m.content) === pinnedComparable
-        );
+        // 找到 pinnedUserMsg 在 incomingMessages 中的索引。
+        // 必须取「最后一次」出现：用户可能重复发送同一句指令（如「继续」「重试」），
+        // 若命中较早的旧副本，循环内的同文去重会把真正的本轮指令删掉，请求遂丢失当前意图。
+        let pinnedUserIndex = -1;
+        for (let index = msgsToProcess.length - 1; index >= 0; index -= 1) {
+            const candidate = msgsToProcess[index];
+            if (candidate?.role === "user" && contentComparable(candidate.content) === pinnedComparable) {
+                pinnedUserIndex = index;
+                break;
+            }
+        }
 
         // 历史中没有本轮指令（用户刚开始新一轮对话）：先按原序处理历史，
         // 最后再把本轮指令追加到末尾，保证请求以 user 消息收尾；
@@ -384,13 +391,14 @@ export class MessagePreparationService {
         if (pinnedUserIndex > 0) {
             // Qwen 兼容：该区间内若存在中途 system 指令（非首条系统提示词），
             // 降级为 user 消息并加前缀，避免 Qwen 网关拒绝中途 system。
+            const sliceStart = msgsToProcess[0]?.role === "system" ? 1 : 0;
             result.push(
-                ...msgsToProcess.slice(1, pinnedUserIndex + 1).map((m: any) =>
+                ...msgsToProcess.slice(sliceStart, pinnedUserIndex + 1).map((m: any) =>
                     m.role === "system" && m.content !== systemPrompt
                         ? AIProviderFactory.buildMidConversationDirective(options.provider, m.content)
                         : m
                 )
-            ); //1是因为第0条是system消息，已经加入result了
+            ); // 若第0条是system消息则跳过（已加入result），否则保留首条历史消息
             msgsToProcess = msgsToProcess.slice(pinnedUserIndex+1);
         }
         else if (pinnedUserIndex === 0)

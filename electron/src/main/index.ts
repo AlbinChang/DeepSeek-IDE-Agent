@@ -235,30 +235,42 @@ function createMainWindow(): BrowserWindow {
 }
 
 // ── 应用生命周期 ──
-app.whenReady().then(async () => {
-    console.log('[Electron] App ready, creating main window...');
-
-    // 隐藏默认菜单栏（File/Edit/View 等对 IDE 无意义）
-    Menu.setApplicationMenu(null);
-    
-    mainWindow = createMainWindow();
-    
-    // 注册所有 IPC 处理器
-    await registerIpcHandlers();
-    
-    // macOS: 点击 dock 图标时重新创建窗口
-    app.on('activate', () => {
-        if (BrowserWindow.getAllWindows().length === 0) {
-            mainWindow = createMainWindow();
+const gotSingleInstanceLock = Boolean(process.env.ELECTRON_E2E_URL) || app.requestSingleInstanceLock();
+if (!gotSingleInstanceLock) {
+    app.quit();
+} else {
+    app.on('second-instance', () => {
+        if (mainWindow) {
+            if (mainWindow.isMinimized()) mainWindow.restore();
+            mainWindow.focus();
         }
     });
-}).catch((error) => {
-    // 初始化失败时窗口可能已经显示，但所有 IPC 都未注册。必须显式退出并提示，
-    // 否则应用会以“界面可点但完全无响应”的状态继续运行。
-    console.error('[Electron] Fatal initialization error:', error);
-    dialog.showErrorBox('应用初始化失败', error instanceof Error ? error.message : String(error));
-    app.exit(1);
-});
+
+    app.whenReady().then(async () => {
+        console.log('[Electron] App ready, creating main window...');
+
+        // 隐藏默认菜单栏（File/Edit/View 等对 IDE 无意义）
+        Menu.setApplicationMenu(null);
+
+        mainWindow = createMainWindow();
+
+        // 注册所有 IPC 处理器
+        await registerIpcHandlers();
+
+        // macOS: 点击 dock 图标时重新创建窗口
+        app.on('activate', () => {
+            if (BrowserWindow.getAllWindows().length === 0) {
+                mainWindow = createMainWindow();
+            }
+        });
+    }).catch((error) => {
+        // 初始化失败时窗口可能已经显示，但所有 IPC 都未注册。必须显式退出并提示，
+        // 否则应用会以“界面可点但完全无响应”的状态继续运行。
+        console.error('[Electron] Fatal initialization error:', error);
+        dialog.showErrorBox('应用初始化失败', error instanceof Error ? error.message : String(error));
+        app.exit(1);
+    });
+}
 
 let normalShutdownStarted = false;
 let normalShutdownMarked = false;
@@ -350,15 +362,3 @@ app.on('window-all-closed', () => {
         app.quit();
     }
 });
-
-// 防止多实例
-if (!process.env.ELECTRON_E2E_URL && !app.requestSingleInstanceLock()) {
-    app.quit();
-} else {
-    app.on('second-instance', () => {
-        if (mainWindow) {
-            if (mainWindow.isMinimized()) mainWindow.restore();
-            mainWindow.focus();
-        }
-    });
-}

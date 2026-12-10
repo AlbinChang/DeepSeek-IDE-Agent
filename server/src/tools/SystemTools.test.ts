@@ -322,6 +322,23 @@ describe('SystemTools.executePowerShellCommand runtime options', () => {
         expect(result.code).toBe(5);
     });
 
+    it.skipIf(process.platform !== 'win32')('falls back to one-shot spawn when session scope is omitted', async () => {
+        const prevId = process.env.AGENT_SESSION_ID;
+        const prevDir = process.env.AGENT_SESSION_DIR;
+        delete process.env.AGENT_SESSION_ID;
+        delete process.env.AGENT_SESSION_DIR;
+        try {
+            const result = await SystemTools.executePowerShellCommand(
+                'Write-Output "one-shot-ok"', process.cwd(), undefined, 30_000, null,
+            );
+            expect(result.status).toBe('success');
+            expect(result.stdout).toContain('one-shot-ok');
+        } finally {
+            if (prevId !== undefined) process.env.AGENT_SESSION_ID = prevId;
+            if (prevDir !== undefined) process.env.AGENT_SESSION_DIR = prevDir;
+        }
+    });
+
     it.skipIf(process.platform !== 'win32')('does not report a pipeline cut by Select-Object -First as a failure', async () => {
         // 真实故障（2026-11-28）：`git status --short | Select-Object -First N` 结束后
         // $LASTEXITCODE 是 -1（原生进程被提前关闭），旧实现据此报 code=-1 假失败。

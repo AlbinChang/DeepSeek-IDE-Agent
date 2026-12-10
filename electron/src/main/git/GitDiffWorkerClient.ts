@@ -121,7 +121,12 @@ export class GitDiffWorkerClient {
                 this.startupReject = undefined;
                 this.rejectAll(error);
             });
-            child.on('error', error => this.options.onError?.(error.message));
+            child.on('error', (type: unknown, location?: unknown, report?: unknown) => {
+                const detail = type instanceof Error
+                    ? type.message
+                    : [type, location, report].filter(Boolean).join(': ');
+                this.options.onError?.(detail || 'Git diff worker error');
+            });
         }).finally(() => { this.starting = undefined; this.startupReject = undefined; });
         return this.starting;
     }

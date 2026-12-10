@@ -145,6 +145,20 @@ describe('WorkflowRunner', () => {
         ]));
     });
 
+    it('keeps the original step error when a usage write fails afterwards', async () => {
+        const executor = new FakeExecutor();
+        executor.handler = async (_kind, _definition, ctx) => {
+            ctx.recordUsage?.({ inputTokens: 3, outputTokens: 2, totalTokens: 5 });
+            throw new Error('step blew up');
+        };
+        vi.spyOn(session, 'addUsage').mockRejectedValue(new Error('disk full'));
+        const runner = createRunner([
+            { plan: { call: 'agent', with: { prompt: 'Plan' } } },
+        ], executor);
+
+        await expect(runner.run()).rejects.toThrow('step blew up');
+    });
+
     it('passes the raw tool output to later steps while persisting a sanitized preview', async () => {
         const executor = new FakeExecutor();
         executor.handler = async (kind) => kind === 'tool'

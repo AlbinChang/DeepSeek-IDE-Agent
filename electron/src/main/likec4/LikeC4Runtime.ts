@@ -24,12 +24,19 @@ export interface LikeC4RuntimeOptions {
 export class LikeC4Runtime {
     private readonly previews = new Map<string, PreviewEntry>();
     private refreshSequence = 0;
+    private workerSequence = 0;
 
     constructor(private readonly options: LikeC4RuntimeOptions) {}
 
-    async openPreview(root: string): Promise<void> {
+    private keyFor(root: string): { normalized: string; key: string } {
         const normalized = path.resolve(root);
-        let entry = this.previews.get(normalized);
+        const key = process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+        return { normalized, key };
+    }
+
+    async openPreview(root: string): Promise<void> {
+        const { normalized, key } = this.keyFor(root);
+        let entry = this.previews.get(key);
         if (entry && !entry.window.isDestroyed()) {
             this.ensureWorker(normalized, entry);
             entry.window.show();
@@ -37,7 +44,7 @@ export class LikeC4Runtime {
             this.refresh(normalized);
             return;
         }
-        this.previews.delete(normalized);
+        this.previews.delete(key);
         const createWindow = this.options.createWindow ?? ((options) => new BrowserWindow(options));
         const window = createWindow({
             width: 1280,
@@ -56,10 +63,16 @@ export class LikeC4Runtime {
             },
         });
         entry = { window };
-        this.previews.set(normalized, entry);
+        this.previews.set(key, entry);
         window.webContents.setWindowOpenHandler(({ url }) => {
             if (/^https?:/i.test(url)) void shell.openExternal(url);
             return { action: 'deny' };
+        });
+        window.webContents.on?.('will-navigate', (event, url) => {
+            const devOrigin = this.options.devUrl ? new URL(this.options.devUrl).origin : '';
+            if (url.startsWith('file://') || (devOrigin && url.startsWith(devOrigin))) return;
+            event.preventDefault();
+            if (/^https?:/i.test(url)) void shell.openExternal(url);
         });
         window.once('ready-to-show', () => window.show());
         window.on('closed', () => { void this.closeWorkspace(normalized, false); });
@@ -74,27 +87,29 @@ export class LikeC4Runtime {
                 query: { window: 'likec4-preview', root: normalized },
             });
         }
+        // loadURL/loadFile 期间用户可能已关闭窗口，此时不得再启动孤儿 worker。
+        if (window.isDestroyed() || this.previews.get(key) !== entry) return;
         this.ensureWorker(normalized, entry);
         window.webContents.send('likec4:watch', { root: normalized });
     }
 
     refresh(root: string): void {
-        const normalized = path.resolve(root);
-        const entry = this.previews.get(normalized);
+        const { normalized, key } = this.keyFor(root);
+        const entry = this.previews.get(key);
         if (!entry || entry.window.isDestroyed()) return;
         this.ensureWorker(normalized, entry);
         entry.worker?.postMessage({ type: 'likec4.refresh', requestId: `refresh-${++this.refreshSequence}` });
     }
 
     getSnapshot(root: string): LikeC4Snapshot | undefined {
-        return this.previews.get(path.resolve(root))?.snapshot;
+        return this.previews.get(this.keyFor(root).key)?.snapshot;
     }
 
     async closeWorkspace(root: string, closeWindow = true): Promise<void> {
-        const normalized = path.resolve(root);
-        const entry = this.previews.get(normalized);
+        const { key } = this.keyFor(root);
+        const entry = this.previews.get(key);
         if (!entry) return;
-        this.previews.delete(normalized);
+        this.previews.delete(key);
         if (entry.worker) {
             try { entry.worker.postMessage({ type: 'likec4.shutdown' }); } catch { /* already exited */ }
             entry.worker.kill();
@@ -103,14 +118,14 @@ export class LikeC4Runtime {
     }
 
     async shutdown(): Promise<void> {
-        await Promise.all([...this.previews.keys()].map((root) => this.closeWorkspace(root)));
+        await Promise.all([...this.previews.keys()].map((key) => this.closeWorkspace(key)));
     }
 
     private ensureWorker(root: string, entry: PreviewEntry): void {
         if (entry.worker) return;
         const fork = this.options.fork ?? utilityProcess.fork;
         const worker = fork(this.options.workerEntry, [], {
-            serviceName: `likec4-preview-${process.pid}`,
+            serviceName: `likec4-preview-${process.pid}-${++this.workerSequence}`,
             stdio: 'pipe',
             env: process.env,
         });

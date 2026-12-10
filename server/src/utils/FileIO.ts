@@ -465,23 +465,28 @@ export class FileIO {
      * 保证在屏蔽换行符差异（如 \r\n vs \n）的前提下，能够将归一化后的匹配区间 [normStart, normEnd] 还原回原始文本区间 [rawStart, rawEnd]。
      */
     public static normalizeWithMapping(rawContent: string): { normContent: string; normToRawMap: number[] } {
-        const normChars: string[] = [];
-        const normToRawMap: number[] = [];
-        let i = 0;
-        while (i < rawContent.length) {
-            if (rawContent[i] === '\r' && i + 1 < rawContent.length && rawContent[i + 1] === '\n') {
-                normChars.push('\n');
-                normToRawMap.push(i);
-                i += 2;
-            } else {
-                normChars.push(rawContent[i]);
-                normToRawMap.push(i);
-                i += 1;
+        // 分段拼接 + 预分配映射表：避免旧实现逐字符 push 到字符串数组再 join
+        // （5MB 文件会产生 500 万个元素的中间数组）。
+        const normToRawMap = new Array<number>(rawContent.length + 1);
+        const segments: string[] = [];
+        let normIndex = 0;
+        let rawIndex = 0;
+        while (rawIndex < rawContent.length) {
+            const crlf = rawContent.indexOf('\r\n', rawIndex);
+            if (crlf === -1) {
+                for (let i = rawIndex; i < rawContent.length; i += 1) normToRawMap[normIndex++] = i;
+                segments.push(rawContent.slice(rawIndex));
+                break;
             }
+            for (let i = rawIndex; i < crlf; i += 1) normToRawMap[normIndex++] = i;
+            normToRawMap[normIndex++] = crlf;
+            segments.push(rawContent.slice(rawIndex, crlf), '\n');
+            rawIndex = crlf + 2;
         }
-        normToRawMap.push(rawContent.length);
+        normToRawMap[normIndex] = rawContent.length;
+        normToRawMap.length = normIndex + 1;
         return {
-            normContent: normChars.join(''),
+            normContent: segments.join(''),
             normToRawMap
         };
     }

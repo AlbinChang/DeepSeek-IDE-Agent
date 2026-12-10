@@ -310,9 +310,11 @@ export class SessionStore {
 
     public async get(sessionIdValue: string): Promise<AgentSessionInfo | null> {
         const sessionId = assertSessionId(sessionIdValue);
-        const userId = await this.findUserId(sessionId);
-        if (!userId) return null;
-        return (await this.readSessions(userId)).find((session) => session.sessionId === sessionId) || null;
+        return this.exclusive(async () => {
+            const userId = await this.findUserId(sessionId);
+            if (!userId) return null;
+            return (await this.readSessions(userId)).find((session) => session.sessionId === sessionId) || null;
+        });
     }
 
     public async update(sessionIdValue: string, patch: { title?: string; status?: AgentSessionStatus }): Promise<AgentSessionInfo> {
@@ -638,9 +640,19 @@ export class SessionStore {
         const temp = `${file}.${process.pid}.${randomUUID()}.tmp`;
         try {
             await fs.writeFile(temp, `${JSON.stringify(sessions.sort(compareSessions), null, 2)}\n`, 'utf8');
-            await fs.rename(temp, file);
+            for (let attempt = 0; attempt <= REMOVE_RETRY_DELAYS_MS.length; attempt++) {
+                try {
+                    await fs.rename(temp, file);
+                    break;
+                } catch (error: any) {
+                    if (!['EPERM', 'EBUSY', 'EACCES'].includes(error?.code) || attempt === REMOVE_RETRY_DELAYS_MS.length) {
+                        throw error;
+                    }
+                    await new Promise((resolve) => setTimeout(resolve, REMOVE_RETRY_DELAYS_MS[attempt]));
+                }
+            }
         } finally {
-            await fs.unlink(temp).catch((error: any) => { if (error?.code !== 'ENOENT') throw error; });
+            await fs.unlink(temp).catch(() => undefined);
         }
     }
 
