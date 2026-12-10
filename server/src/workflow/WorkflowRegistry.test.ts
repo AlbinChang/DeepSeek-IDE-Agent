@@ -116,6 +116,63 @@ describe('WorkflowRegistry', () => {
         expect((await registry.list())[0].path).toBe('.workflow/team/nested.yaml');
     });
 
+    it('classifies topic/scenario assets and keeps legacy layouts addressable', async () => {
+        await mkdir(path.join(root, '.workflow', 'data-analysis', 'daily-report'), { recursive: true });
+        await mkdir(path.join(root, '.workflow', 'examples'), { recursive: true });
+        await writeFile(path.join(root, '.workflow', 'data-analysis', 'daily-report', 'build-report.workflow.yaml'), validWorkflow);
+        await writeFile(path.join(root, '.workflow', 'examples', 'legacy.yaml'), validWorkflow);
+        await writeFile(path.join(root, '.workflow', 'root-legacy.yaml'), validWorkflow);
+
+        const registry = new WorkflowRegistry(root);
+        const workflows = await registry.list();
+        expect(workflows.find(item => item.path.includes('build-report'))).toMatchObject({
+            topic: 'data-analysis', scenario: 'daily-report', layout: 'hierarchical',
+        });
+        expect(workflows.find(item => item.path === '.workflow/examples/legacy.yaml')).toMatchObject({
+            topic: 'examples', scenario: '默认场景', layout: 'legacy-directory',
+        });
+        expect(workflows.find(item => item.path === '.workflow/root-legacy.yaml')).toMatchObject({
+            topic: '未分类', scenario: '默认场景', layout: 'legacy-root',
+        });
+
+        const detail = await registry.get('data-analysis/daily-report/build-report');
+        expect(detail?.summary.path).toBe('.workflow/data-analysis/daily-report/build-report.workflow.yaml');
+        expect(detail?.summary.topic).toBe('data-analysis');
+        expect(detail?.summary.scenario).toBe('daily-report');
+        expect((await registry.loadDefinition('data-analysis/daily-report/build-report'))?.steps).toHaveLength(2);
+        expect((await registry.get('examples/legacy.yaml'))?.summary.layout).toBe('legacy-directory');
+        expect((await registry.get('root-legacy'))?.summary.layout).toBe('legacy-root');
+    });
+
+    it('rejects ambiguous bare document names across topics instead of running the first asset', async () => {
+        await mkdir(path.join(root, '.workflow', 'topic-a', 'scene'), { recursive: true });
+        await mkdir(path.join(root, '.workflow', 'topic-b', 'scene'), { recursive: true });
+        await writeFile(path.join(root, '.workflow', 'topic-a', 'scene', 'one.yaml'), validWorkflow);
+        await writeFile(path.join(root, '.workflow', 'topic-b', 'scene', 'two.yaml'), validWorkflow);
+
+        const registry = new WorkflowRegistry(root);
+        await expect(registry.get('feature-delivery')).rejects.toThrow('对应多个资产');
+        expect((await registry.get('topic-b/scene/two'))?.summary.path).toBe('.workflow/topic-b/scene/two.yaml');
+    });
+
+    it('lists 150 hierarchical assets and resolves a direct path within the performance budget', async () => {
+        for (let index = 0; index < 150; index += 1) {
+            const directory = path.join(root, '.workflow', `topic-${index % 10}`, `scene-${index % 15}`);
+            await mkdir(directory, { recursive: true });
+            await writeFile(path.join(directory, `asset-${index}.yaml`), validWorkflow.replace('feature-delivery', `asset-${index}`));
+        }
+        const registry = new WorkflowRegistry(root);
+        const startedAt = performance.now();
+        const workflows = await registry.list();
+        const detail = await registry.get('topic-9/scene-9/asset-99');
+        const durationMs = performance.now() - startedAt;
+
+        expect(workflows).toHaveLength(150);
+        expect(workflows.every(item => item.layout === 'hierarchical')).toBe(true);
+        expect(detail?.summary.path).toBe('.workflow/topic-9/scene-9/asset-99.yaml');
+        expect(durationMs).toBeLessThan(10_000);
+    }, 20_000);
+
     it('keeps reserved asset directories out of workflow discovery', async () => {
         await mkdir(path.join(root, '.workflow', 'tools'), { recursive: true });
         await mkdir(path.join(root, '.workflow', 'assets'), { recursive: true });

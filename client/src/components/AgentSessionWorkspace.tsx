@@ -11,6 +11,7 @@ import { AgentChat } from '@/components/AgentChat';
 import { createClientId } from '@/utils/id';
 import { normalizeWorkspaceKey } from '@/utils/path';
 import { removeSessionPreferences } from '@/services/sessionPreferences';
+import { clearAgentActivityRegistry, setAgentSessionRunning } from '@/services/agentActivityRegistry';
 
 type RuntimeDispose = (options?: { flush?: boolean }) => Promise<void>;
 interface RuntimeProps {
@@ -27,6 +28,10 @@ const AgentSessionRuntime: React.FC<RuntimeProps> = ({ session, active, register
     const running = controller.isLoading;
     useEffect(() => registerDispose(session.sessionId, dispose), [session.sessionId, dispose, registerDispose]);
     useEffect(() => { onRunningChange(session.sessionId, running); }, [session.sessionId, running, onRunningChange]);
+    useEffect(() => {
+        setAgentSessionRunning(session, running);
+        return () => setAgentSessionRunning(session, false);
+    }, [session, running]);
     if (!active) return null;
             return <AgentChat key={session.sessionId} sessionId={session.sessionId} controller={controller} onTitleChange={onTitleChange} />;
 };
@@ -204,6 +209,7 @@ export const AgentSessionWorkspace: React.FC = () => {
         workspaceEpochRef.current++;
         for (const dispose of disposersRef.current.values()) void dispose({ flush: true });
         disposersRef.current.clear();
+        clearAgentActivityRegistry();
     }, []);
 
     return (

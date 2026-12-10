@@ -30,9 +30,9 @@ test('真实 Electron 重启后恢复工作区，工作流可列出、选择并�
   const rendererUrl = pathToFileURL(rendererIndex).href;
   const workspace = await mkdtemp(path.join(os.tmpdir(), 'workflow-restore-workspace-'));
   const userDataDir = await mkdtemp(path.join(os.tmpdir(), 'workflow-restore-user-'));
-  await mkdir(path.join(workspace, '.workflow', 'examples'), { recursive: true });
+  await mkdir(path.join(workspace, '.workflow', 'e2e', 'restore'), { recursive: true });
   await writeFile(
-    path.join(workspace, '.workflow', 'examples', 'workspace-restore-smoke.workflow.yaml'),
+    path.join(workspace, '.workflow', 'e2e', 'restore', 'workspace-restore-smoke.workflow.yaml'),
     workflowSource,
     'utf8',
   );
@@ -61,6 +61,8 @@ test('真实 Electron 重启后恢复工作区，工作流可列出、选择并�
     app = first.instance;
     const firstWindow = await app.firstWindow();
     await openWorkflowPanel(firstWindow);
+    await expect(firstWindow.getByTitle('主题：e2e', { exact: true })).toBeVisible();
+    await expect(firstWindow.getByTitle('场景：restore', { exact: true })).toBeVisible();
     await expect(firstWindow.getByRole('button', { name: new RegExp(workflowTitle) })).toBeVisible({ timeout: 15_000 });
     await firstWindow.evaluate((root) => localStorage.setItem('agent-workspace-root', root), workspace);
     await app.close();

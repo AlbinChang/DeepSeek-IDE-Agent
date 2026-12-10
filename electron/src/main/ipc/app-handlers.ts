@@ -9,6 +9,21 @@ import * as fs from 'fs';
 import { WorkspaceRegistry } from '@/services/WorkspaceRegistry.js';
 import { PROJECT_ROOT, ELECTRON_ROOT } from '../index.js';
 import { WorkflowRuntime } from '../workflow/workflow-runtime.js';
+import {
+    isSameWorkspaceRoot,
+    WorkspaceAgentRunningError,
+} from '@/services/WorkspaceSwitchGuard.js';
+
+async function assertWorkspaceSwitchAllowed(userId: string, nextRoot: string | null): Promise<void> {
+    const currentRoot = WorkspaceRegistry.getInstance().get(userId);
+    // 同根初始化/恢复不是切换；启动时没有当前工作区也不需要检查。
+    if (!currentRoot || (nextRoot && isSameWorkspaceRoot(currentRoot, nextRoot))) return;
+    const { peekAgentSessionManager } = await import('../agent/agent-runtime.js');
+    const manager = peekAgentSessionManager();
+    if (!manager) return;
+    const activeSessionIds = await manager.listActiveSessionIdsForWorkspace(userId, currentRoot);
+    if (activeSessionIds.length > 0) throw new WorkspaceAgentRunningError(activeSessionIds.length);
+}
 
 export function registerAppIpc(ipcMain: IpcMain, mainWindow: BrowserWindow) {
     
@@ -38,6 +53,7 @@ export function registerAppIpc(ipcMain: IpcMain, mainWindow: BrowserWindow) {
             }
 
             // 记录用户工作区（与 AgentService/Workflow 共用同一真值源）
+            await assertWorkspaceSwitchAllowed(userId, root);
             await WorkspaceRegistry.getInstance().switchWorkspace(userId, root);
             await WorkflowRuntime.getInstance().getService().activateTriggers(userId, root);
             const { LLMRequestJournal } = await import('@/services/LLMRequestJournal.js');
@@ -60,7 +76,7 @@ export function registerAppIpc(ipcMain: IpcMain, mainWindow: BrowserWindow) {
             console.log(`[AppIPC] Workspace initialized: userId=${userId}, root=${root}`);
             return { success: true, root };
         } catch (err: any) {
-            return { success: false, error: err?.message || String(err) };
+            return { success: false, error: err?.message || String(err), code: err?.code };
         }
     });
 
@@ -112,7 +128,7 @@ export function registerAppIpc(ipcMain: IpcMain, mainWindow: BrowserWindow) {
             return { success: true };
         } catch (err: any) {
             console.error(`[AppIPC] revealInExplorer error:`, err);
-            return { success: false, error: err?.message || String(err) };
+            return { success: false, error: err?.message || String(err), code: err?.code };
         }
     });
 
@@ -154,8 +170,13 @@ export function registerAppIpc(ipcMain: IpcMain, mainWindow: BrowserWindow) {
 
     // ── 重置工作区 ──
     ipcMain.handle('workspace:reset', async (_event, params: { userId: string }) => {
-        await WorkspaceRegistry.getInstance().reset(params.userId);
-        return { success: true };
+        try {
+            await assertWorkspaceSwitchAllowed(params.userId, null);
+            await WorkspaceRegistry.getInstance().reset(params.userId);
+            return { success: true };
+        } catch (err: any) {
+            return { success: false, error: err?.message || String(err), code: err?.code };
+        }
     });
 
     console.log('[AppIPC] App IPC handlers registered');

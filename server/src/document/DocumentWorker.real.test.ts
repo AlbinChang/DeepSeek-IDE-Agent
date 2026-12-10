@@ -5,6 +5,7 @@ import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
+import sharp from 'sharp';
 import { DocumentProcessClient, resolveDocumentWorkerEntry } from '@/document/DocumentProcessClient.js';
 import type { DocumentConvertPayload } from '@/document/documentProtocol.js';
 
@@ -50,6 +51,56 @@ function payload(
         inputPath: path.join(fixtures, file),
         outputPath: path.join(sessionDir, `${mode}-${file}.md`),
     };
+}
+
+/** 生成一份只含标题和大幅图片的真实 PDF，避免把二进制测试夹具提交进仓库。 */
+async function createImagePdf(): Promise<string> {
+    const jpeg = await sharp({
+        create: { width: 480, height: 240, channels: 3, background: { r: 30, g: 120, b: 210 } },
+    }).composite([{
+        input: Buffer.from('<svg width="480" height="240"><rect width="480" height="240" fill="#1e78d2"/><circle cx="240" cy="120" r="80" fill="#ffd54f"/></svg>'),
+        top: 0, left: 0,
+    }]).jpeg().toBuffer();
+    const encoder = new TextEncoder();
+    const text = 'BT /F1 20 Tf 50 790 Td (PDF image fixture) ET\nq 480 0 0 240 50 480 cm /Im1 Do Q\n';
+    const objects: Array<string | null> = [
+        null,
+        '<< /Type /Catalog /Pages 2 0 R >>',
+        '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+        '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 842] /Resources << /Font << /F1 5 0 R >> /XObject << /Im1 4 0 R >> >> /Contents 6 0 R >>',
+        null,
+        '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+        null,
+    ];
+    const bodies = objects.map(value => value === null ? null : encoder.encode(value));
+    bodies[4] = Buffer.concat([
+        encoder.encode(`<< /Type /XObject /Subtype /Image /Width 480 /Height 240 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${jpeg.length} >>\nstream\n`),
+        jpeg,
+        encoder.encode('\nendstream'),
+    ]);
+    bodies[6] = Buffer.concat([
+        encoder.encode(`<< /Length ${encoder.encode(text).length} >>\nstream\n`),
+        encoder.encode(text),
+        encoder.encode('endstream'),
+    ]);
+    const chunks: Uint8Array[] = [encoder.encode('%PDF-1.4\n')];
+    const offsets = [0];
+    let offset = chunks[0].length;
+    for (let index = 1; index < bodies.length; index += 1) {
+        offsets.push(offset);
+        const head = encoder.encode(`${index} 0 obj\n`);
+        const tail = encoder.encode('\nendobj\n');
+        chunks.push(head, bodies[index]!, tail);
+        offset += head.length + bodies[index]!.length + tail.length;
+    }
+    const xref = offset;
+    chunks.push(encoder.encode(
+        `xref\n0 8\n0000000000 65535 f \n${offsets.slice(1).map(value => `${String(value).padStart(10, '0')} 00000 n \n`).join('')}`
+        + `trailer\n<< /Size 8 /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`,
+    ));
+    const filePath = path.join(root, 'image-fixture.pdf');
+    await fs.writeFile(filePath, Buffer.concat(chunks));
+    return filePath;
 }
 
 describe('DocumentWorker real process', () => {
@@ -167,6 +218,29 @@ describe('DocumentWorker real process', () => {
         expect(repeated.status).toBe('success');
         expect(repeated.durationMs).toBeGreaterThan(0);
         expect(await fs.readFile(repeated.outputPath, 'utf8')).toBe(markdown);
+    }, 30_000);
+
+    it('exports PDF pictures as referenced assets beside the Markdown output', async () => {
+        const { client, sessionDir } = await createClient('pdf-image');
+        const inputPath = await createImagePdf();
+        const outputPath = path.join(sessionDir, 'tools', 'document-markdown', 'report-abc.md');
+        const result = await client.convert({
+            sessionId: 'pdf-image', sessionDir, inputPath, outputPath, mode: 'quality',
+        });
+
+        expect(result.imageCount).toBe(1);
+        expect(result.imageBytes).toBeGreaterThan(100);
+        expect(result.imagePlaceholders).toBe(0);
+        expect(result.assetsDir).toBe(path.join(path.dirname(outputPath), 'report-abc-assets'));
+        const markdown = await fs.readFile(outputPath, 'utf8');
+        expect(markdown).not.toContain('<!-- image -->');
+        const reference = markdown.match(/!\[[^\]]*\]\(([^)]+)\)/);
+        expect(reference).not.toBeNull();
+        const imagePath = path.resolve(path.dirname(outputPath), reference![1]);
+        expect(imagePath).toBe(path.join(result.assetsDir!, 'image_000000.png'));
+        const bytes = await fs.readFile(imagePath);
+        expect(bytes.subarray(0, 4)).toEqual(Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+        expect(bytes.length).toBe(result.imageBytes);
     }, 30_000);
 
     it('isolates concurrent sessions and disposing A does not affect B', async () => {

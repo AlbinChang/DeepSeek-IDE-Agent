@@ -25,6 +25,8 @@ import {
     type WorkflowSummary,
 } from '@/services/electron-bridge';
 
+import { buildWorkflowAssetTree, filterWorkflowAssets } from '@/components/workflowAssetTree';
+
 const Mermaid = lazy(() => import('@/components/Mermaid').then((module) => ({ default: module.Mermaid })));
 
 const STATUS_STYLE: Record<WorkflowRunStatus, string> = {
@@ -81,6 +83,9 @@ export const WorkflowPanel: React.FC = () => {
     const [error, setError] = useState<string | null>(null);
     const [graphOpen, setGraphOpen] = useState(false);
     const [resumeInputs, setResumeInputs] = useState<Record<string, string>>({});
+    const [assetQuery, setAssetQuery] = useState('');
+    const [collapsedTopics, setCollapsedTopics] = useState<Set<string>>(new Set());
+    const [collapsedScenarios, setCollapsedScenarios] = useState<Set<string>>(new Set());
     const refreshTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
     const selectionVersion = useRef(0);
 
@@ -88,6 +93,10 @@ export const WorkflowPanel: React.FC = () => {
         () => workflows.find((workflow) => workflow.path === selectedPath) || null,
         [workflows, selectedPath],
     );
+    const filteredWorkflows = useMemo(() => filterWorkflowAssets(workflows, assetQuery), [workflows, assetQuery]);
+    const workflowTree = useMemo(() => buildWorkflowAssetTree(filteredWorkflows), [filteredWorkflows]);
+    const hasCollapsedGroups = collapsedTopics.size > 0 || collapsedScenarios.size > 0;
+    const searching = assetQuery.trim().length > 0;
 
     const loadRuns = useCallback(async () => {
         if (!workspaceRoot || !workspaceReady) return;
@@ -141,6 +150,9 @@ export const WorkflowPanel: React.FC = () => {
         setResumeInputs({});
         setGraphOpen(false);
         setExpandedRun(null);
+        setAssetQuery('');
+        setCollapsedTopics(new Set());
+        setCollapsedScenarios(new Set());
     }, [workspaceRoot]);
 
     useEffect(() => {
@@ -300,6 +312,34 @@ export const WorkflowPanel: React.FC = () => {
         }
     }, [workspaceRoot, loadRuns, resumeInputs]);
 
+    const toggleTopic = (topic: string) => {
+        setCollapsedTopics((previous) => {
+            const next = new Set(previous);
+            if (next.has(topic)) next.delete(topic);
+            else next.add(topic);
+            return next;
+        });
+    };
+    const toggleScenario = (topic: string, scenario: string) => {
+        const key = `${topic}/${scenario}`;
+        setCollapsedScenarios((previous) => {
+            const next = new Set(previous);
+            if (next.has(key)) next.delete(key);
+            else next.add(key);
+            return next;
+        });
+    };
+    const toggleAllGroups = () => {
+        if (hasCollapsedGroups) {
+            setCollapsedTopics(new Set());
+            setCollapsedScenarios(new Set());
+            return;
+        }
+        setCollapsedTopics(new Set(workflowTree.map(group => group.topic)));
+        setCollapsedScenarios(new Set(workflowTree.flatMap(group =>
+            group.scenarios.map(scenario => `${group.topic}/${scenario.scenario}`))));
+    };
+
     const workspaceInitializing = !!workspaceRoot && !workspaceReady && !workspaceInitError;
     const displayError = workspaceInitError || error;
 
@@ -317,7 +357,9 @@ export const WorkflowPanel: React.FC = () => {
             <div className="flex items-center gap-1 px-2 h-[26px] border-b border-white/10 bg-black/30 shrink-0">
                 <WorkflowIcon size={11} className="text-white/60" />
                 <span className="text-[8px] font-black uppercase tracking-[0.18em] text-white/60">工作流</span>
-                <span className="ml-1 text-[7px] font-mono text-white/30">{workflows.length}</span>
+                <span className="ml-1 text-[7px] font-mono text-white/30">
+                    {searching ? `${filteredWorkflows.length}/${workflows.length}` : workflows.length}
+                </span>
                 <div className="ml-auto flex items-center gap-1">
                     <button
                         onClick={() => workspaceReady ? void refresh() : retryWorkspaceInitialization()}
@@ -346,29 +388,89 @@ export const WorkflowPanel: React.FC = () => {
 
             <div className="flex-1 min-h-0 overflow-y-auto scrollbar-thin scrollbar-thumb-white/10">
                 <div className="px-2 py-1.5 border-b border-white/5">
-                    <div className="text-[7px] font-black uppercase tracking-[0.2em] text-white/35 mb-1">可用工作流</div>
+                    <div className="flex items-center gap-1 mb-1">
+                        <div className="text-[7px] font-black uppercase tracking-[0.2em] text-white/35">可用工作流</div>
+                        {workflowTree.length > 0 && (
+                            <button
+                                onClick={toggleAllGroups}
+                                className="ml-auto text-[7px] text-white/35 hover:text-white/70"
+                                title={hasCollapsedGroups ? '展开全部分组' : '折叠全部分组'}
+                            >
+                                {hasCollapsedGroups ? '全部展开' : '全部折叠'}
+                            </button>
+                        )}
+                    </div>
+                    {workspaceReady && workflows.length > 0 && (
+                        <input
+                            aria-label="筛选工作流"
+                            value={assetQuery}
+                            onChange={(event) => setAssetQuery(event.target.value)}
+                            placeholder="按主题、场景、名称或路径筛选"
+                            className="w-full h-[20px] mb-1.5 bg-black border border-white/10 rounded-sm px-1.5 text-[8px] text-white outline-none focus:border-white/35 placeholder:text-white/20"
+                        />
+                    )}
                     {!workspaceReady ? (
                         <div className="text-[8px] text-white/30 py-2" data-testid="workflow-workspace-status">
                             {workspaceInitError ? '工作区初始化失败，请点击上方刷新重试' : '正在恢复工作区…'}
                         </div>
                     ) : workflows.length === 0 ? (
                         <div className="text-[8px] text-white/30 py-2">工作区 `.workflow/` 下没有工作流</div>
+                    ) : workflowTree.length === 0 ? (
+                        <div className="text-[8px] text-white/30 py-2" data-testid="workflow-filter-empty">没有匹配的工作流</div>
                     ) : (
-                        <div className="flex flex-col gap-[1px]">
-                            {workflows.map((workflow) => (
-                                <button
-                                    key={workflow.path}
-                                    onClick={() => void selectWorkflow(workflow)}
-                                    className={`w-full text-left px-1.5 py-1 rounded-sm flex items-center gap-1.5 transition-colors ${
-                                        selectedPath === workflow.path ? 'bg-white/[0.08] text-white' : 'hover:bg-white/[0.04] text-white/60'
-                                    }`}
-                                    title={workflow.path}
-                                >
-                                    <span className="w-1 h-1 rounded-full bg-white/30 shrink-0" />
-                                    <span className="text-[8px] font-medium truncate">{workflow.title || workflow.name}</span>
-                                    <span className="ml-auto text-[7px] font-mono text-white/25 shrink-0">{workflow.stepCount} 步</span>
-                                </button>
-                            ))}
+                        <div className="flex flex-col gap-[2px]" data-testid="workflow-asset-tree">
+                            {workflowTree.map((topicGroup) => {
+                                const topicCollapsed = !searching && collapsedTopics.has(topicGroup.topic);
+                                return (
+                                    <div key={topicGroup.topic} data-testid="workflow-topic" data-topic={topicGroup.topic}>
+                                        <button
+                                            onClick={() => toggleTopic(topicGroup.topic)}
+                                            aria-expanded={!topicCollapsed}
+                                            className="w-full text-left px-1 py-1 rounded-sm flex items-center gap-1.5 hover:bg-white/[0.04] text-white/70"
+                                            title={`主题：${topicGroup.topic}`}
+                                        >
+                                            {topicCollapsed ? <ChevronRight size={9} /> : <ChevronDown size={9} />}
+                                            <span className="text-[8px] font-bold truncate">{topicGroup.topic}</span>
+                                            <span className="ml-auto text-[7px] font-mono text-white/25">{topicGroup.count}</span>
+                                        </button>
+                                        {!topicCollapsed && topicGroup.scenarios.map((scenarioGroup) => {
+                                            const scenarioKey = `${topicGroup.topic}/${scenarioGroup.scenario}`;
+                                            const scenarioCollapsed = !searching && collapsedScenarios.has(scenarioKey);
+                                            return (
+                                                <div key={scenarioKey} className="ml-1.5" data-testid="workflow-scenario" data-scenario={scenarioKey}>
+                                                    <button
+                                                        onClick={() => toggleScenario(topicGroup.topic, scenarioGroup.scenario)}
+                                                        aria-expanded={!scenarioCollapsed}
+                                                        className="w-full text-left px-1 py-[3px] rounded-sm flex items-center gap-1.5 hover:bg-white/[0.03] text-white/45"
+                                                        title={`场景：${scenarioGroup.scenario}`}
+                                                    >
+                                                        {scenarioCollapsed ? <ChevronRight size={8} /> : <ChevronDown size={8} />}
+                                                        <span className="text-[7px] truncate">{scenarioGroup.scenario}</span>
+                                                        <span className="ml-auto text-[7px] font-mono text-white/20">{scenarioGroup.workflows.length}</span>
+                                                    </button>
+                                                    {!scenarioCollapsed && scenarioGroup.workflows.map((workflow) => (
+                                                        <button
+                                                            key={workflow.path}
+                                                            onClick={() => void selectWorkflow(workflow)}
+                                                            className={`w-full text-left ml-2 px-1.5 py-1 rounded-sm flex items-center gap-1.5 transition-colors ${
+                                                                selectedPath === workflow.path ? 'bg-white/[0.08] text-white' : 'hover:bg-white/[0.04] text-white/60'
+                                                            }`}
+                                                            title={workflow.path}
+                                                        >
+                                                            <span className="w-1 h-1 rounded-full bg-white/30 shrink-0" />
+                                                            <span className="text-[8px] font-medium truncate">{workflow.title || workflow.name}</span>
+                                                            {workflow.layout && workflow.layout !== 'hierarchical' && (
+                                                                <span className="text-[6px] text-white/25 shrink-0">旧布局</span>
+                                                            )}
+                                                            <span className="ml-auto text-[7px] font-mono text-white/25 shrink-0">{workflow.stepCount} 步</span>
+                                                        </button>
+                                                    ))}
+                                                </div>
+                                            );
+                                        })}
+                                    </div>
+                                );
+                            })}
                         </div>
                     )}
                 </div>

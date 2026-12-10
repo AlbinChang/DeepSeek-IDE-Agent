@@ -20,6 +20,11 @@ export function resolveAgentWorkerEntry(): string | null {
     return candidates.find((candidate) => fs.existsSync(candidate)) || null;
 }
 
+export function peekAgentSessionManager(): AgentSessionManager | undefined {
+    // 工作区切换门禁不得为了“检查任务”而创建新的 Agent runtime/worker。
+    return manager;
+}
+
 export function getAgentSessionManager(): AgentSessionManager {
     if (manager) return manager;
     const entry = resolveAgentWorkerEntry();

@@ -33,6 +33,12 @@ export interface WorkflowSummary {
     summary?: string;
     version?: string;
     namespace?: string;
+    /** 第一层资产主题；旧根目录资产归入“未分类”。 */
+    topic?: string;
+    /** 第二层场景；旧布局使用“默认场景”，不改变原路径。 */
+    scenario?: string;
+    /** 新三层结构或旧布局标记，供 UI 做兼容展示。 */
+    layout?: 'hierarchical' | 'legacy-directory' | 'legacy-root';
     inputs: WorkflowInputDefinition[];
     stepCount: number;
 }

@@ -40,6 +40,7 @@ vi.mock('@/components/AgentChat', () => ({
 import { AgentSessionWorkspace } from '@/components/AgentSessionWorkspace';
 import { activeSessionStorageKey, selectSessionsToEvict } from '@/services/AgentSessionManager';
 import { USER_ID } from '@/config';
+import { clearAgentActivityRegistry, getRunningAgentTasks } from '@/services/agentActivityRegistry';
 import { db, loadSessionChatHistory, putChatMessages } from '@/services/db';
 import {
     resetSessionPreferencesMemory,
@@ -115,7 +116,7 @@ describe('AgentSessionWorkspace', () => {
         resetSessionPreferencesMemory();
         installApi();
     });
-    afterEach(() => cleanup());
+    afterEach(() => { cleanup(); clearAgentActivityRegistry(); });
 
     it('isolates events, history, TODO, draft and clear; switching never stops background runtime', async () => {
         render(<AgentSessionWorkspace />);
@@ -177,6 +178,19 @@ describe('AgentSessionWorkspace', () => {
         await new Promise(resolve => setTimeout(resolve, 20));
         expect(await loadSessionChatHistory('s0')).toEqual([]);
         expect(localStorage.getItem(sessionPreferencesStorageKey('s0'))).toBeNull();
+    });
+
+    it('publishes real running state to the workspace switch guard until the stream finishes', async () => {
+        render(<AgentSessionWorkspace />);
+        const select = await screen.findByTestId('session-select');
+        await waitFor(() => expect(select).toHaveValue('b'));
+        fireEvent.click(screen.getByText('send'));
+        await waitFor(() => expect(state.starts).toHaveLength(1));
+
+        expect(getRunningAgentTasks('d:/workspace/')).toEqual([{ sessionId: 'b', title: 'b' }]);
+        expect(getRunningAgentTasks('D:/other')).toEqual([]);
+        act(() => emit('b', { type: 'done' }));
+        await waitFor(() => expect(getRunningAgentTasks('D:/workspace')).toEqual([]));
     });
 
     it('allows send immediately after stop without old finally clearing the new attempt', async () => {

@@ -86,7 +86,7 @@ export class WorkflowTools {
         return [
             {
                 name: 'list_workflows',
-                description: '列出工作区 .workflow 下的声明式工作流；编写/修改前先 read_skill("workflow") 获取 DSL/schema。',
+                description: '列出工作区 .workflow 下的声明式工作流，返回 topic/scenario/layout 分类与完整路径；新资产按 主题/场景/文件 三层创建，旧布局保持兼容。编写/修改前先 read_skill("workflow")。',
                 parameters: {
                     type: 'object',
                     properties: {},

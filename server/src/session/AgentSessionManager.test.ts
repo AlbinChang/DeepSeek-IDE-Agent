@@ -253,6 +253,29 @@ describe('AgentSessionManager', () => {
         await manager.shutdown();
     });
 
+    it('lists only active sessions in the target workspace and removes them after terminal events', async () => {
+        const { manager, spawner, events } = setup();
+        const rootA = path.join(tempDir, 'workspace-a');
+        const rootB = path.join(tempDir, 'workspace-b');
+        await manager.createSession({ userId: 'u', root: rootA, sessionId: 'a' });
+        await manager.createSession({ userId: 'u', root: rootA, sessionId: 'idle-a' });
+        await manager.createSession({ userId: 'u', root: rootB, sessionId: 'b' });
+        const streamA = manager.startChat({ sessionId: 'a', userId: 'u', userInstruct: 'run-a', traceId: 'a' });
+        const streamB = manager.startChat({ sessionId: 'b', userId: 'u', userInstruct: 'run-b', traceId: 'b' });
+        await waitFor(() => spawner.active.has(streamA) && spawner.active.has(streamB));
+
+        await expect(manager.listActiveSessionIdsForWorkspace('u', rootA)).resolves.toEqual(['a']);
+        await expect(manager.listActiveSessionIdsForWorkspace('u', rootB)).resolves.toEqual(['b']);
+        await expect(manager.listActiveSessionIdsForWorkspace('u', tempDir)).resolves.toEqual([]);
+
+        spawner.active.get(streamA)!.complete(streamA);
+        await waitFor(() => events.some(event => event.streamId === streamA && event.type === 'done'));
+        await expect(manager.listActiveSessionIdsForWorkspace('u', rootA)).resolves.toEqual([]);
+        spawner.active.get(streamB)!.complete(streamB);
+        await waitFor(() => events.some(event => event.streamId === streamB && event.type === 'done'));
+        await manager.shutdown();
+    });
+
     it('serializes chats in one session and isolates cancel/clear/eviction to the target', async () => {
         const { manager, spawner, store, events } = setup(1);
         const root = path.join(tempDir, 'workspace');

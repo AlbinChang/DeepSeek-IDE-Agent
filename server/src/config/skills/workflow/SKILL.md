@@ -20,7 +20,7 @@ triggers:
 
 ## 0. 最短路径
 
-1. 在 `.workflow/<name>.workflow.yaml` 写定义（结构见 §2）。
+1. 新资产必须在 `.workflow/<资产主题>/<场景>/<name>.workflow.yaml` 写定义（结构见 §2），例如 `.workflow/data-analysis/daily-report/build-report.workflow.yaml`；不要新建根目录或单层目录资产。
 2. `validate_workflow { name, strict: true, deep: true }`，`ok:true` 才继续。
 3. `run_workflow { name, inputs }` → 用返回的 `runId` 调 `get_workflow_run`。
 4. 审批暂停用 `resume_workflow { runId, decision: "approve" | "reject" }`；`interrupted` 可省略 decision。
@@ -29,8 +29,9 @@ triggers:
 
 ## 1. 目录与硬约束
 
-- 定义放 `.workflow/`，推荐 `.workflow/<name>.workflow.yaml`；兼容 `.yaml` / `.yml`。
-- 单文件 ≤256 KB；最多扫描 3 层；`.workflow/tools/`、`.workflow/assets/` 是保留资产目录，不参与工作流扫描。
+- 新定义固定采用 `.workflow/<资产主题>/<场景>/<name>.workflow.yaml`：第一层按业务主题分类，第二层按使用场景分类，第三层才是 YAML 资产。主题与场景使用简短、稳定、可复用的目录名，不为每个工作流单独创建主题。
+- 既有 `.workflow/<name>.workflow.yaml` 与 `.workflow/<目录>/<name>.workflow.yaml` 继续可读、校验、执行和恢复；不要为适配新结构擅自移动旧文件。调用统一优先传 `.workflow` 下完整相对路径；裸 `document.name` 若命中多个资产会报歧义错误。
+- 单文件 ≤256 KB；最多扫描 3 层目录；`.workflow/tools/`、`.workflow/assets/` 是顶层保留资产目录，不参与工作流扫描，不能用作主题名。
 - `.workflow/.runs/` 由系统管理，只读，禁止写入。
 - shell 步骤 cwd 是工作区根目录；脚本放 `.workflow/tools/`，用相对路径或 `$env:WORKFLOW_DIR` 引用；禁止在工作区根新建 `tools/`、`scripts/`。
 - 顶层 `do` 必须是非空数组，每项是**单键对象**：`- 步骤名: { ...步骤定义 }`。

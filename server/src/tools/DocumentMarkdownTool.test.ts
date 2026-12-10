@@ -17,6 +17,7 @@ function result(outputPath: string): DocumentConversionResult {
         format: 'docx', engine: 'docling.rs', engineVersion: '2.100.1', mode: 'quality',
         status: 'success', degraded: false, warnings: [], inputBytes: 10, outputBytes: 20,
         chars: 6, lines: 1, headings: 1, tableRows: 0, durationMs: 1,
+        imageCount: 0, imageBytes: 0, imagePlaceholders: 0,
         preview: 'abcdef', previewTruncated: false,
     };
 }

@@ -188,6 +188,9 @@ export interface WorkflowSummary {
     summary?: string;
     version?: string;
     namespace?: string;
+    topic?: string;
+    scenario?: string;
+    layout?: 'hierarchical' | 'legacy-directory' | 'legacy-root';
     inputs: WorkflowInputDefinition[];
     stepCount: number;
 }

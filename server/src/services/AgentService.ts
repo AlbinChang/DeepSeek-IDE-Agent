@@ -351,14 +351,14 @@ export class AgentService extends EventEmitter {
         // 默认模式由 AgentChatComponent 过滤，避免任何行为变化。
         this.toolManager.registerTool({
             name: 'view_image',
-            description: '查看工作区内的图片。传入一个或多个图片路径（png/jpg/jpeg/gif/webp）。图片会以紧随其后的 user 消息提供，不要重复查看同一图片。',
+            description: '查看工作区或当前会话目录内的图片（含 document_to_markdown 导出的 assets）。传入一个或多个 png/jpg/jpeg/gif/webp 路径。图片会以紧随其后的 user 消息提供，不要重复查看同一图片。',
             parameters: {
                 type: 'object',
                 properties: {
                     paths: {
                         type: 'array',
                         items: { type: 'string' },
-                        description: '工作区内图片路径列表（相对工作区或绝对路径），单次最多 10 张。',
+                        description: '工作区或当前会话目录内图片路径列表（相对工作区、相对会话目录或绝对路径），单次最多 10 张。',
                     },
                     path: {
                         type: 'string',

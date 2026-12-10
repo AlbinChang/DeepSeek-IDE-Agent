@@ -13,6 +13,7 @@ import {
   Loader2, Lock, FolderPlus, Compass, Copy, Trash2, AlertTriangle, Pencil, Clock, X, FolderOpen, Box, FilePlus
 } from 'lucide-react';
 import { switchWorkspace } from '@/services/WorkspaceSwitchService';
+import { isWorkspaceAgentRunningError } from '@/services/workspaceSwitchGuard';
 import { useAgentContext } from '@/providers/AgentContext';
 import { GATEWAY_EVENT } from '@/config';
 import { electronBridge } from '@/services/electron-bridge';
@@ -662,6 +663,11 @@ export const FileTree: React.FC<FileTreeProps> = ({ onFileSelect, activeFile, is
         }
     } catch (e: any) {
         console.error('Failed to init workspace:', e);
+        if (isWorkspaceAgentRunningError(e)) {
+            // 用户主动取消的切换不是初始化失败：必须保留当前工作区与文件树现场。
+            setInitError(e.message);
+            return;
+        }
         // 对齐 3.4 节：失败时回退至锁定状态，确保系统安全
         setWorkspaceRoot(null);
         setNodes([]);

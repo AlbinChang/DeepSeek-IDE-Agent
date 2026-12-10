@@ -31,6 +31,13 @@ export interface DocumentConversionResult {
     headings: number;
     tableRows: number;
     durationMs: number;
+    /** 已落盘的图片数量/字节数；不包含仍无法导出的占位符。 */
+    imageCount: number;
+    imageBytes: number;
+    /** 图片资产目录（绝对路径）；无图片时缺省。 */
+    assetsDir?: string;
+    /** 仍保留的正文图片占位符数量；大于 0 表示部分图片无法导出。 */
+    imagePlaceholders: number;
     preview: string;
     previewTruncated: boolean;
 }
@@ -81,6 +88,7 @@ export const DOCUMENT_ERROR_CODES = {
     inputTooLarge: 'INPUT_TOO_LARGE',
     outputOutsideSession: 'OUTPUT_OUTSIDE_SESSION',
     modelDependenciesMissing: 'MODEL_DEPENDENCIES_MISSING',
+    imageExportFailed: 'IMAGE_EXPORT_FAILED',
     conversionFailed: 'CONVERSION_FAILED',
 } as const;
 

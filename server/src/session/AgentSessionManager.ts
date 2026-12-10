@@ -3,6 +3,7 @@ import { promises as fs } from 'node:fs';
 import * as path from 'node:path';
 import { SessionStore } from './SessionStore.js';
 import { isWorkflowToolForbidden, normalizeWorkflowToolName } from '@/workflow/workflowToolPolicy.js';
+import { isSameWorkspaceRoot } from '@/services/WorkspaceSwitchGuard.js';
 import type {
     AgentMainToWorkerMessage,
     AgentWorkerHandle,
@@ -137,6 +138,17 @@ export class AgentSessionManager {
 
     public listSessions(userId: string): Promise<AgentSessionInfo[]> {
         return this.store.list(userId);
+    }
+
+    /** 工作区切换最终门禁使用：只返回当前工作区真实非终态会话，不读可能过期的 status。 */
+    public async listActiveSessionIdsForWorkspace(userId: string, workspaceRoot: string): Promise<string[]> {
+        const sessions = await this.store.list(userId);
+        const workspaceSessionIds = new Set(sessions
+            .filter(session => isSameWorkspaceRoot(session.workspaceRoot, workspaceRoot))
+            .map(session => session.sessionId));
+        return [...new Set([...this.streams.values()]
+            .filter(active => !active.terminal && workspaceSessionIds.has(active.sessionId))
+            .map(active => active.sessionId))];
     }
 
     public async listEventStreams(sessionId: string): Promise<AgentEventStreamInfo[]> {

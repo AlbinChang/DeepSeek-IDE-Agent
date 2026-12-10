@@ -15,7 +15,7 @@ const SUPPORTED_EXTENSIONS = new Set(['.pdf', '.docx', '.pptx']);
 
 export const DocumentMarkdownTool = {
     name: 'document_to_markdown',
-    description: '将标准数字版 PDF、DOCX、PPTX 转为适合大模型阅读的 UTF-8 Markdown。默认 quality：Office 原生结构解析，PDF 使用版面与表格模型；fast 仅用于 PDF 文本层快速降级，不保证标题、表格和多栏顺序。输出保存到当前 session 的 tools/document-markdown 目录，返回路径、统计和有限预览。结构化编辑仍使用 office_* 工具。',
+    description: '将标准数字版 PDF、DOCX、PPTX 转为适合大模型阅读的 UTF-8 Markdown。默认 quality：Office 原生结构解析，PDF 使用版面与表格模型；fast 仅用于 PDF 文本层快速降级。输出保存到当前 session 的 tools/document-markdown 目录；正文图片以相对路径引用同目录的 *-assets 资产，imageCount/assetsDir 给出导出结果，可用 view_image 查看当前会话图片。结构化编辑仍使用 office_* 工具。',
     parameters: {
         type: 'object',
         properties: {

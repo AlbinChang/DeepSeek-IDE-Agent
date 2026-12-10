@@ -13,6 +13,7 @@ import { FileTree } from '@/components/FileTree';
 import { Header } from '@/components/Header';
 import { StatusBar } from '@/components/StatusBar';
 import { switchWorkspace } from '@/services/WorkspaceSwitchService';
+import { isWorkspaceAgentRunningError } from '@/services/workspaceSwitchGuard';
 import { useAgentContext, useProblemContext } from '@/providers/AgentContext';
 import { GATEWAY_EVENT } from '@/config';
 import { electronBridge } from '@/services/electron-bridge';
@@ -437,7 +438,7 @@ function App() {
                 const errMsg = e?.message || String(e || '未知错误');
                 console.error('[WorkspaceSwitch] 切换失败:', errMsg);
                 setWorkspaceSwitchModal('input');
-                setWorkspaceSwitchError(`切换失败: ${errMsg}`);
+                setWorkspaceSwitchError(isWorkspaceAgentRunningError(e) ? errMsg : `切换失败: ${errMsg}`);
               } finally {
                 setIsSwitchingWorkspace(false);
               }
@@ -920,7 +921,7 @@ function App() {
                           console.error('[WorkspaceSwitch] 切换失败:', errMsg);
                           // 回到输入步骤，显示错误，不把 workspaceRoot 置 null
                           setWorkspaceSwitchModal('input');
-                          setWorkspaceSwitchError(`切换失败: ${errMsg}`);
+                          setWorkspaceSwitchError(isWorkspaceAgentRunningError(e) ? errMsg : `切换失败: ${errMsg}`);
                         } finally {
                           setIsSwitchingWorkspace(false);
                         }

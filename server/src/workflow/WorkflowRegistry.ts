@@ -7,6 +7,7 @@ import { PathUtils } from '@/utils/PathUtils.js';
 import { buildWorkflowGraph } from '@/workflow/WorkflowGraph.js';
 import { lintWorkflowDocument } from '@/workflow/workflowLint.js';
 import { parseWorkflowTriggers } from '@/workflow/WorkflowTriggers.js';
+import { withWorkflowAssetClassification } from '@/workflow/workflowAssetLayout.js';
 import type {
     WorkflowDefinition,
     WorkflowDetail,
@@ -87,16 +88,16 @@ export class WorkflowRegistry {
             try {
                 const raw = await this.readWorkflowFile(file);
                 const parsed = this.parseDocument(raw, fallbackName);
-                summaries.push({ ...parsed.summary, path: relativePath });
+                summaries.push(withWorkflowAssetClassification(parsed.summary, relativePath));
             } catch (error: any) {
-                summaries.push({
+                summaries.push(withWorkflowAssetClassification({
                     name: fallbackName,
                     path: relativePath,
                     title: fallbackName,
                     summary: `无法读取：${error?.message || String(error)}`,
                     inputs: [],
                     stepCount: 0,
-                });
+                }, relativePath));
             }
         }
         return summaries;
@@ -112,7 +113,7 @@ export class WorkflowRegistry {
         const parsed = this.parseDocument(raw, fallbackName);
         const { issues, infos } = await this.collectIssues(parsed, relativePath, false);
         return {
-            summary: { ...parsed.summary, path: relativePath },
+            summary: withWorkflowAssetClassification(parsed.summary, relativePath),
             yaml: raw,
             validation: this.buildValidation(issues, infos),
             ...(parsed.steps ? { graph: buildWorkflowGraph(parsed.steps) } : {}),
@@ -310,21 +311,24 @@ export class WorkflowRegistry {
             }
         }
 
-        // 允许用 document.name 引用（文件路径与流程名不一致时）
+        // 允许用 document.name 引用（文件路径与流程名不一致时）。
+        // 分层后同名资产可能位于不同主题/场景，必须全量确认唯一性，禁止静默执行第一个。
+        const matches: string[] = [];
         for (const file of await this.scanFiles(directory, 0)) {
             try {
-                const raw = await fs.readFile(file, 'utf8');
+                const raw = await this.readWorkflowFile(file);
                 const parsed: any = yaml.load(raw);
                 const name = parsed?.document?.name;
-                if (typeof name === 'string' && name.trim() === relative) {
-                    return file;
-                }
+                if (typeof name === 'string' && name.trim() === relative) matches.push(file);
             } catch {
                 // 忽略无法解析的文件，继续按名称匹配
             }
         }
-
-        return undefined;
+        if (matches.length > 1) {
+            const paths = matches.map(file => PathUtils.getRelativePath(file, this.root)).join('、');
+            throw new Error(`工作流名称 "${relative}" 对应多个资产：${paths}。请使用 .workflow 下的完整相对路径。`);
+        }
+        return matches[0];
     }
 
     private sanitizeTarget(target: string): string {

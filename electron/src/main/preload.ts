@@ -109,7 +109,7 @@ export interface ElectronAPI {
     selectWorkspace: () => Promise<string | null>;
     getWorkspaceRoot: (userId: string) => Promise<string | null>;
     getWorkspaceStatus: (params: { userId: string }) => Promise<{ initialized: boolean; workspaceRoot: string | null }>;
-    resetWorkspace: (params: { userId: string }) => Promise<{ success: boolean }>;
+    resetWorkspace: (params: { userId: string }) => Promise<{ success: boolean; error?: string; code?: string }>;
 
     // 应用
     getAppInfo: () => Promise<AppInfo>;
@@ -242,7 +242,7 @@ interface CompletionResult {
 }
 
 interface WorkspaceInitParams { userId: string; root: string; }
-interface WorkspaceInitResult { success: boolean; root: string; }
+interface WorkspaceInitResult { success: boolean; root?: string; error?: string; code?: string; }
 
 interface AppInfo {
     version: string;

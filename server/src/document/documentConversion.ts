@@ -8,6 +8,7 @@ import * as path from 'node:path';
 import { createPackagedRequire } from '@/utils/RuntimeRequire.js';
 import { configureDocumentModels } from './documentModels.js';
 import { repairPdfColumnReadingOrder } from './pdfReadingOrder.js';
+import { documentArtifactsDirName, writeDocumentImageArtifacts, type DocumentImageInput } from './documentImages.js';
 import {
     DOCUMENT_ERROR_CODES,
     DocumentToolError,
@@ -24,12 +25,20 @@ const SUPPORTED = new Map<string, 'pdf' | 'docx' | 'pptx'>([
 
 type DoclingModule = typeof import('docling.rs');
 
+interface NativeDoclingImage { path: string; data: Uint8Array }
+interface NativeDoclingResult {
+    content: string;
+    status?: string;
+    errors?: unknown[];
+    images?: NativeDoclingImage[];
+}
+
 interface NativeDocling {
-    convertFileAsync(inputPath: string, options: Record<string, unknown>): Promise<{
-        content: string;
-        status?: string;
-        errors?: unknown[];
-    }>;
+    convertFileAsync(inputPath: string, options: Record<string, unknown>): Promise<NativeDoclingResult>;
+}
+
+interface ConversionOutput extends NativeDoclingResult {
+    readingOrderRepairs?: number;
 }
 
 let doclingModule: DoclingModule | undefined;
@@ -105,15 +114,32 @@ async function missingQualityDependencies(): Promise<string[]> {
     return [...new Set(missing)];
 }
 
+function toImageInputs(images: unknown): DocumentImageInput[] {
+    if (!Array.isArray(images)) return [];
+    // 畸形项交给写入层统一拒绝，不能静默丢弃后让 Markdown 留下断链。
+    return images.map((image) => {
+        const value = image as { path?: unknown; data?: unknown };
+        return {
+            path: typeof value?.path === 'string' ? value.path : '',
+            data: value?.data instanceof Uint8Array ? value.data : new Uint8Array(),
+        };
+    });
+}
+
 async function convertWithDocling(
     payload: DocumentConvertPayload,
     format: 'pdf' | 'docx' | 'pptx',
     timeoutMs?: number,
-): Promise<{ content: string; status?: string; errors?: unknown[]; readingOrderRepairs?: number }> {
+): Promise<ConversionOutput> {
+    // 不使用默认 placeholder：referenced 让 docling 返回图片字节和正文相对链接，
+    // 由 worker 写入 outputPath 同级的独立 assets 目录，正文引用位置保持不变。
+    const artifactsDir = documentArtifactsDirName(payload.outputPath);
     if (format === 'pdf' && payload.mode === 'fast') {
-        return loadNativeDocling().convertFileAsync(payload.inputPath, {
+        const result = await loadNativeDocling().convertFileAsync(payload.inputPath, {
             to: 'markdown', textLayerOnly: true, noOcr: true, compactTables: true,
+            imageMode: 'referenced', artifactsDir,
         });
+        return { ...result, images: toImageInputs(result.images) };
     }
     if (format === 'pdf') {
         const missing = await missingQualityDependencies();
@@ -146,20 +172,24 @@ async function convertWithDocling(
             name: `${path.basename(payload.inputPath)}.json`,
             data: Buffer.from(JSON.stringify(document), 'utf8'),
             format: 'json_docling',
-        }, { to: 'markdown', compactTables: true, pictureAltText: true });
+        }, { to: 'markdown', compactTables: true, pictureAltText: true, imageMode: 'referenced', artifactsDir });
         return {
             content: rendered.content,
             status: layoutResult.status === 'partial_success' ? layoutResult.status : rendered.status,
             errors: [...(layoutResult.errors || []), ...(rendered.errors || [])],
             readingOrderRepairs,
+            images: toImageInputs(rendered.images),
         };
     }
     const { convertFileAsync } = await loadDoclingModule();
-    return convertFileAsync(payload.inputPath, {
+    const result = await convertFileAsync(payload.inputPath, {
         to: 'markdown',
         compactTables: true,
         pictureAltText: true,
+        imageMode: 'referenced',
+        artifactsDir,
     });
+    return { ...result, images: toImageInputs(result.images) };
 }
 
 export async function convertDocumentToMarkdown(
@@ -205,15 +235,23 @@ export async function convertDocumentToMarkdown(
     }
 
     await fs.mkdir(path.dirname(payload.outputPath), { recursive: true });
+    const imageArtifacts = await writeDocumentImageArtifacts(payload.outputPath, result.images || []);
     const temporaryPath = `${payload.outputPath}.${process.pid}.${randomUUID()}.tmp`;
     try {
         await fs.writeFile(temporaryPath, content, 'utf8');
         await fs.rename(temporaryPath, payload.outputPath);
+    } catch (error) {
+        // Markdown 没有就绪时不能留下“正文已引用但文件不存在”的 assets。
+        if (imageArtifacts.assetsDir) {
+            await fs.rm(imageArtifacts.assetsDir, { recursive: true, force: true }).catch(() => undefined);
+        }
+        throw error;
     } finally {
         await fs.rm(temporaryPath, { force: true }).catch(() => undefined);
     }
 
     const warnings: string[] = [];
+    const imagePlaceholders = (content.match(/<!--\s*image\s*-->/gi) || []).length;
     const degraded = format === 'pdf' && payload.mode === 'fast';
     if (degraded) {
         warnings.push('fast 仅读取 PDF 文本层，不保证标题、表格结构和多栏阅读顺序；需要高质量结构时请使用 quality。');
@@ -223,6 +261,9 @@ export async function convertDocumentToMarkdown(
     }
     if ((result.readingOrderRepairs || 0) > 0) {
         warnings.push(`已按页面几何修正 ${result.readingOrderRepairs} 个双栏区块的阅读顺序。`);
+    }
+    if (imagePlaceholders > 0) {
+        warnings.push(`仍有 ${imagePlaceholders} 个图片区域无法导出为图片文件，正文保留占位符。`);
     }
     return {
         sessionId: payload.sessionId,
@@ -237,6 +278,10 @@ export async function convertDocumentToMarkdown(
         warnings,
         inputBytes: stat.size,
         durationMs: Date.now() - startedAt,
+        imageCount: imageArtifacts.imageCount,
+        imageBytes: imageArtifacts.imageBytes,
+        ...(imageArtifacts.assetsDir ? { assetsDir: imageArtifacts.assetsDir } : {}),
+        imagePlaceholders,
         ...computeMarkdownStats(content),
     };
 }

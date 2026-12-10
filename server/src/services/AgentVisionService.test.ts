@@ -127,6 +127,39 @@ describe('视觉模式工具与首条 user 消息', () => {
         expect(mockedPrepare).toHaveBeenCalledTimes(1);
     });
 
+    it('view_image 可读取当前会话文档图片，但拒绝其他会话目录', async () => {
+        const workspaceRoot = path.join(tempDir, 'workspace');
+        const sessionDir = path.join(tempDir, 'sessions', 'session-a');
+        const otherSessionDir = path.join(tempDir, 'sessions', 'session-b');
+        const relativeAsset = path.join('tools', 'document-markdown', 'report-assets', 'image.png');
+        const sessionImage = path.join(sessionDir, relativeAsset);
+        const otherImage = path.join(otherSessionDir, 'other.png');
+        await fs.mkdir(path.dirname(sessionImage), { recursive: true });
+        await fs.mkdir(path.dirname(otherImage), { recursive: true });
+        await fs.mkdir(workspaceRoot, { recursive: true });
+        await fs.writeFile(sessionImage, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+        await fs.writeFile(otherImage, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+        mockedPrepare.mockImplementation(async ({ inputs }: any) => fakeBatch('batch-session', inputs[0].path));
+
+        const result = await prepareToolVisionImages({
+            args: { paths: [relativeAsset.replace(/\\/g, '/')] },
+            workspaceRoot,
+            state: createVisionTurnState(),
+            sessionDir,
+        });
+        expect((result as any).__dumate_image_batch).toBe(true);
+        expect(mockedPrepare).toHaveBeenCalledWith(expect.objectContaining({
+            inputs: [expect.objectContaining({ path: await fs.realpath(sessionImage) })],
+        }));
+
+        await expect(prepareToolVisionImages({
+            args: { paths: [otherImage] },
+            workspaceRoot,
+            state: createVisionTurnState(),
+            sessionDir,
+        })).rejects.toThrow('工作区或当前会话目录');
+    });
+
     it('恢复模式按原请求 payload 判定，不使用恢复时的 UI 开关', () => {
         const visionTools = [{ type: 'function' as const, function: { name: 'view_image' } }];
         const defaultTools = [{ type: 'function' as const, function: { name: 'read_file' } }];

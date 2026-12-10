@@ -265,11 +265,53 @@ export async function prepareInitialVisionImages(options: {
     };
 }
 
-function ensureInsideWorkspace(workspaceRoot: string, candidate: string): void {
-    const relative = path.relative(workspaceRoot, candidate);
-    if (relative.startsWith('..') || path.isAbsolute(relative)) {
-        throw new Error(`view_image 只允许读取工作区内的图片：${candidate}`);
+function isInsideDirectory(parent: string, candidate: string): boolean {
+    const relative = path.relative(parent, candidate);
+    return relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative));
+}
+
+/** 工作区保持原行为；document_to_markdown 等会话资产仅允许读取当前 sessionDir。 */
+async function validateAccessibleImage(
+    workspaceRoot: string,
+    sessionDir: string | undefined,
+    requested: string,
+): Promise<string> {
+    const roots = [...new Set([workspaceRoot, sessionDir]
+        .filter((value): value is string => Boolean(value?.trim()))
+        .map(value => path.resolve(value)))];
+    const absolute = path.isAbsolute(requested);
+    let rejectedOutside = false;
+    let notAFile = false;
+
+    for (const root of roots) {
+        const candidate = absolute ? path.resolve(requested) : path.resolve(root, requested);
+        if (!isInsideDirectory(root, candidate)) {
+            rejectedOutside = true;
+            continue;
+        }
+        let realRoot: string;
+        let realCandidate: string;
+        try {
+            realRoot = await fs.realpath(root);
+            realCandidate = await fs.realpath(candidate);
+        } catch {
+            continue;
+        }
+        // 真实路径再次校验，阻止 symlink/junction 逃离允许根目录。
+        if (!isInsideDirectory(realRoot, realCandidate)) {
+            rejectedOutside = true;
+            continue;
+        }
+        const stat = await fs.stat(realCandidate);
+        if (stat.isFile()) return realCandidate;
+        notAFile = true;
     }
+
+    if (rejectedOutside) {
+        throw new Error(`view_image 只允许读取工作区或当前会话目录内的图片：${requested}`);
+    }
+    if (notAFile) throw new Error(`不是有效图片文件：${requested}`);
+    throw new Error(`图片文件不存在或不可读：${requested}`);
 }
 
 function normalizeRequestedPaths(args: any): string[] {
@@ -294,28 +336,16 @@ function normalizeRequestedPaths(args: any): string[] {
     return paths;
 }
 
-async function validateWorkspaceImage(workspaceRoot: string, requested: string): Promise<string> {
+/** docling 导出的当前会话图片也走同一 realpath/文件类型校验。 */
+async function validateWorkspaceImage(
+    workspaceRoot: string,
+    requested: string,
+    sessionDir?: string,
+): Promise<string> {
     if (!isImagePath(requested)) {
         throw new Error(`view_image 只支持 png/jpg/jpeg/gif/webp 图片：${requested}`);
     }
-    const resolvedRoot = path.resolve(workspaceRoot);
-    const candidate = path.isAbsolute(requested)
-        ? path.resolve(requested)
-        : path.resolve(resolvedRoot, requested);
-    ensureInsideWorkspace(resolvedRoot, candidate);
-
-    let realRoot: string;
-    let realCandidate: string;
-    try {
-        realRoot = await fs.realpath(resolvedRoot);
-        realCandidate = await fs.realpath(candidate);
-    } catch {
-        throw new Error(`图片文件不存在或不可读：${requested}`);
-    }
-    ensureInsideWorkspace(realRoot, realCandidate);
-    const stat = await fs.stat(realCandidate);
-    if (!stat.isFile()) throw new Error(`不是有效图片文件：${requested}`);
-    return realCandidate;
+    return validateAccessibleImage(workspaceRoot, sessionDir, requested);
 }
 
 function compactBatchItems(batch: VisionImageBatch): ViewImageToolBatchResult['items'] {
@@ -343,7 +373,7 @@ export async function prepareToolVisionImages(options: {
     const requested = normalizeRequestedPaths(options.args);
     const validated: string[] = [];
     for (const entry of requested) {
-        validated.push(await validateWorkspaceImage(options.workspaceRoot, entry));
+        validated.push(await validateWorkspaceImage(options.workspaceRoot, entry, options.sessionDir));
     }
 
     const inputs: VisionImageInput[] = [];
