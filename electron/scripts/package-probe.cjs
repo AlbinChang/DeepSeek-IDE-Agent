@@ -338,10 +338,91 @@ async function main() {
     });
 
     check('resources:workers', () => {
-        const names = ['agentWorker.cjs', 'agentWorkerModulePaths.cjs', 'imageWorker.cjs', 'documentWorker.cjs', 'officeWorker.cjs', 'workflowWorker.cjs', 'duckdbWorker.cjs', 'pgWorker.cjs', 'esbTcpWorker.cjs', 'playwrightMcpWorker.cjs', 'agentDesktopMcpWorker.cjs', 'terminalWorker.cjs', 'diagnosticsWorker.cjs', 'fileTreeWorker.cjs', 'gitDiffWorker.cjs', 'typescriptProgramCheck.worker.mjs', 'likec4Worker.cjs', 'blenderWorker.cjs'];
+        const names = ['agentWorker.cjs', 'agentWorkerModulePaths.cjs', 'imageWorker.cjs', 'documentWorker.cjs', 'officeWorker.cjs', 'workflowWorker.cjs', 'duckdbWorker.cjs', 'pgWorker.cjs', 'esbTcpWorker.cjs', 'playwrightMcpWorker.cjs', 'agentDesktopMcpWorker.cjs', 'terminalWorker.cjs', 'diagnosticsWorker.cjs', 'fileTreeWorker.cjs', 'gitDiffWorker.cjs', 'typescriptProgramCheck.worker.mjs', 'likec4Worker.cjs', 'blenderWorker.cjs', 'opencv4Worker.cjs'];
         const missing = names.filter((name) => !fs.existsSync(path.join(resources, 'workers', name)));
-        if (missing.length) throw new Error(`missing workers: ${missing.join(', ')}`);
+if (missing.length) throw new Error(`missing workers: ${missing.join(', ')}`);
         return names.join(', ');
+    });
+
+    // 打包态真跑一次 OpenCV worker：验证 resources/workers 下的 bundle 能启动、
+    // 能从 app.asar/node_modules 解析 external 的 opencv-wasm、并成功加载 opencv.wasm。
+    // 只读探测（probe 不写文件），完成后主动 kill，不对其他 worker 发 shutdown。
+    await checkAsync('opencv:worker-runtime', async () => {
+        const { spawn } = require('node:child_process');
+        const os = require('node:os');
+        const workerPath = path.join(resources, 'workers', 'opencv4Worker.cjs');
+        if (!fs.existsSync(workerPath)) throw new Error(`missing ${workerPath}`);
+        const sessionId = 'package-probe-ocv';
+        const sessionDir = os.tmpdir();
+        const started = Date.now();
+        const child = spawn(process.execPath, [workerPath], {
+            env: {
+                ...process.env,
+                ELECTRON_RUN_AS_NODE: '1',
+                OPENCV_SESSION_ID: sessionId,
+                OPENCV_SESSION_DIR: sessionDir,
+            },
+            stdio: ['pipe', 'pipe', 'pipe'],
+            windowsHide: true,
+        });
+
+        const result = await new Promise((resolve, reject) => {
+            let buffer = '';
+            let stderrTail = '';
+            let sent = false;
+            const timer = setTimeout(() => {
+                cleanup();
+                reject(new Error(`opencv worker 未在 60s 内完成 probe；stderr=${stderrTail.slice(-500)}`));
+            }, 60_000);
+            const cleanup = () => {
+                clearTimeout(timer);
+                child.stdout.removeAllListeners();
+                child.stderr.removeAllListeners();
+                try { child.kill(); } catch { /* 已退出 */ }
+            };
+            child.stderr.setEncoding('utf8');
+            child.stderr.on('data', (chunk) => { stderrTail = `${stderrTail}${chunk}`.slice(-2000); });
+            child.on('error', (error) => { cleanup(); reject(error); });
+            child.on('exit', (code) => {
+                if (!sent && buffer.trim() === '') {
+                    cleanup();
+                    reject(new Error(`opencv worker 启动即退出（code=${code}）：${stderrTail.slice(-800)}`));
+                }
+            });
+            child.stdout.setEncoding('utf8');
+            child.stdout.on('data', (chunk) => {
+                buffer += chunk;
+                let index;
+                while ((index = buffer.indexOf('\n')) !== -1) {
+                    const line = buffer.slice(0, index).trim();
+                    buffer = buffer.slice(index + 1);
+                    if (!line) continue;
+                    let message;
+                    try { message = JSON.parse(line); } catch { continue; }
+                    if (message.type === 'ready' && !sent) {
+                        sent = true;
+                        child.stdin.write(`${JSON.stringify({ sessionId, sessionDir, id: 1, op: 'probe', payload: {} })}\n`);
+                        continue;
+                    }
+                    if (message.id === 1) {
+                        cleanup();
+                        if (!message.ok) {
+                            reject(new Error(`probe 失败：${JSON.stringify(message.error)}`));
+                            return;
+                        }
+                        resolve(message.result);
+                        return;
+                    }
+                }
+            });
+        });
+
+        const caps = result && result.capabilities ? result.capabilities : {};
+        if (caps.Mat !== true || caps.ellipse !== true || caps.resize !== true) {
+            throw new Error(`打包态 OpenCV 能力缺失：${JSON.stringify(caps)}`);
+        }
+        const ffmpegNote = result.ffmpeg && result.ffmpeg.available ? 'ffmpeg 可用' : 'ffmpeg 缺失（视频换脸不可用，符合预期）';
+        return `pid=${result.pid} ${Date.now() - started}ms, wasm OK, ${ffmpegNote}`;
     });
 
 check('resources:three', () => {

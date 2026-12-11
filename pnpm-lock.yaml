@@ -189,6 +189,9 @@ importers:
       openai:
         specifier: ^6.25.0
         version: 6.49.0(zod@4.4.3)
+      opencv-wasm:
+        specifier: 4.3.0-10
+        version: 4.3.0-10
       playwright:
         specifier: 1.58.2
         version: 1.58.2
@@ -265,6 +268,9 @@ importers:
       openai:
         specifier: ^6.25.0
         version: 6.49.0(zod@4.4.3)
+      opencv-wasm:
+        specifier: 4.3.0-10
+        version: 4.3.0-10
       pg:
         specifier: ^8.23.1
         version: 8.23.1
@@ -5053,6 +5059,9 @@ packages:
         optional: true
       zod:
         optional: true
+
+  opencv-wasm@4.3.0-10:
+    resolution: {integrity: sha512-EWmWLUzp2suoc6N44Y4ouWT85QwvShx23Q430R+lp6NyS828bjQn6mCgA3NJ6Z/S59aaTeeu+RhqPQIJIYld1w==}
 
   optionator@0.9.4:
     resolution: {integrity: sha512-6IpQ7mKUxRcZNLIObR0hz7lxsapSSIYNZJwXPGeF0mTVqGKFIXj1DQcMoT22S3ROcLyY/rz0PWaWZ9ayWmad9g==}
@@ -11772,6 +11781,8 @@ snapshots:
   openai@6.49.0(zod@4.4.3):
     optionalDependencies:
       zod: 4.4.3
+
+  opencv-wasm@4.3.0-10: {}
 
   optionator@0.9.4:
     dependencies:

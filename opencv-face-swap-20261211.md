@@ -30,16 +30,55 @@
 
 ### 当前计划
 
-- [ ] T1 可行性取证：opencv4nodejs 安装可行性（npm 现状 / 预编译 / Node 22）+ 现有 worker/ffmpeg/sharp 能力边界。
-- [ ] T2 方案定稿：可行则集成 opencv4nodejs；不可行则给等价替代并说明取舍。
-- [ ] T3 实施：worker + 工具 + 协议 + 打包。
-- [ ] T4 测试与验证：单测 + worker 实测 + 短视频端到端 + 全量回归。
+- [x] T1 可行性取证：`opencv4nodejs` 两版均需 OpenCV SDK 编译，离线不可复刻 → 弃用；改 `opencv-wasm`。
+- [x] T2 方案定稿：`opencv-wasm` + `sharp` + 既有 ffmpeg；计算全部在独立 worker，不做自动检测。
+- [x] T3 实施：`opencvProtocol.ts`（NDJSON/错误码）、`swapEngine.ts`（OpenCV resize+椭圆羽化遮罩，raw 像素 alpha 融合）、`videoFaceSwap.ts`（ffmpeg 抽帧→逐帧→重编码保音轨）、`opencvWorkerMain.ts`、`OpenCvProcessClient.ts`（单 scope 池/串行队列/取消回收/进度回报）、`OpenCv4Tools.ts`（4 个工具：inspect_opencv / swap_face_image / swap_face_batch / swap_face_video）、`build-opencv-worker.mjs`、AgentService 注册、`package.json` 脚本。
+- [x] T4 测试与验证：引擎 6/6；worker 真实进程 10/10（含视频链路）；server 全量 1691 通过（2 个并发 flaky 文件单独跑 27/27）。
+- [x] T5 打包与探针：`resources/workers/opencv4Worker.cjs` 已入包；新增 `opencv:worker-runtime` 实测 wasm 加载；探针 35/35；生产包已重建。
+- [ ] T6（待用户决策）：自动人脸检测（Haar XML / ONNX / tfjs-node 三选一）、ffmpeg 是否随包分发、长视频性能与画质调参。
 
 ### 未解决项与下一步
 
-- 待 T1：opencv4nodejs 能否在 Node 22 + 离线 Windows 落地（决定整个方案走向）。
+- 生产包已重建：`electron/release/win-unpacked`，探针 35/35。
+- 目标机若无 ffmpeg，`swap_face_video` 返回 `FFMPEG_UNAVAILABLE`（图片/批量换脸不受影响）；ffmpeg 不随包分发，是否分发待运维决策。
+- 已消除疑虑：asar 打包态 `opencv-wasm` 的 `opencv.wasm` 定位实测可用（探针 `opencv:worker-runtime` 真启动 worker：pid=61368、2864ms、wasm OK）。
+- 未做 GUI 手工冒烟：本轮无 renderer/preload 改动；探针已覆盖 worker 启动、wasm 加载、browser/WebGL、agent-worker 模块解析。
+- 视频换脸适用模型：**固定机位 + 单一人脸框**；移动镜头需分段调用，多人可用 `swap_face_batch`（同一框）或多次调用（不同框）。
+- 全量回归存在并发 flaky：`GitService.test.ts` / `AgentWorkerNodeE2E.test.ts` 在 182 文件并发时偶发失败，单独串行 27/27 通过，属测试资源竞争（视频用例会 spawn ffmpeg 子进程）。
 
 ## 关键证据及证据分析
+
+### T2 方案定稿（实测后）
+
+**结论：不能直接装 opencv4nodejs，改用纯 wasm 的 `opencv-wasm` + 既有 sharp + 既有 ffmpeg，计算全部在独立 worker。**
+
+实测对照（探针目录 `C:\Users\zhang\AppData\Local\Temp\ocv-probe-233858`）：
+
+| 候选 | Node 22 实测 | 结论 |
+|---|---|---|
+| `opencv4nodejs@5.6.0` | 需 OpenCV SDK 或 auto-build；本机无 SDK；停更 2022-05 | 弃用（离线不可复刻） |
+| `@u4/opencv4nodejs@7.1.2` | 同上，需 OPENCV_*_DIR + node-gyp | 弃用 |
+| `@techstark/opencv-js@5.0.0` | 浏览器构建，Node 下 90s 未触发 `onRuntimeInitialized` | 弃用 |
+| **`opencv-wasm`** | **require 119ms 同步就绪**，`Mat/cvtColor/warpAffine/getRotationMatrix2D/CascadeClassifier/resize/ellipse/GaussianBlur/addWeighted/matchTemplate` 均可用 | **采用** |
+
+**检测链路取证（决定能否自动找脸）——最终结论：不做自动检测，改由调用方给 faceBox**：
+- `CascadeClassifier` 需外部 Haar XML，8 个镜像全部失败（最好 326704/930127 字节，其余 502/SSL/截断）→ 包内无数据、离线不可靠。
+- `@vladmandic/face-api@1.7.15` 包内确实自带权重（tiny_face_detector / face_landmark_68 / ssd_mobilenetv1），但两条入口在 Node 22 下均崩：node 入口 `Cannot find module '@tensorflow/tfjs-node'`（原生 libtensorflow 缺失），esm 入口 `this.util.TextEncoder is not a constructor`。装 `@tensorflow/tfjs` 纯 JS 后端后 `tf.tensor3d` 可用，但 face-api 尚未验证跑通。
+- 因此**不把自动检测作为依赖**：`faceBox` 由 Agent/用户/上游检测结果给出。这是如实的能力边界，避免"看起来能自动找脸、实际跑不起来"。
+- 检测若日后要做，三条可选路径（需用户决策）：① 随包分发 Haar XML（体积 ~930KB，需解决获取）；② 引入 onnxruntime + 人脸检测 ONNX 模型；③ 补齐 tfjs-node 原生构建。
+
+**实现定稿（已落地）**：OpenCV 负责 `resize`（目标脸缩放）+ `ellipse`/`GaussianBlur`（羽化遮罩），`sharp` 负责编解码，融合在 raw 像素上做 alpha 混合（不依赖 `Mat.roi` 共享语义，实测虽共享但不必赌）。
+
+**能力边界（必须写进文档与工具描述）**：
+- `seamlessClone` = **undefined**（photo 模块未编入 wasm）→ 用“椭圆 mask + 高斯羽化 + `addWeighted`”手动融合，边缘会有可见接缝，属“换脸贴图”而非 deepfake。
+- `imwrite` = **undefined** → 编解码全部交给 `sharp`（已有依赖，basecolor 已验证可用），OpenCV 只处理 raw 像素 `Mat`。
+- `CascadeClassifier` 需外部 Haar XML（包内不带）→ 构建期获取一份随包分发（离线可用）。
+- 无 GPU：全部 CPU/wasm，720p 单帧预计百毫秒级，视频需逐帧 + ffmpeg 合成。
+
+### T1/T2 之外的实现证据
+- `Mat` 实例方法 `copyTo/roi/convertTo/clone` 均为 function；`roi` 与父 Mat **共享内存**（写入父 Mat 同步可见，实测 200/200/200）；`resize` 输出 4 通道正常；`ellipse + GaussianBlur` 生成软边遮罩（2000 像素中 1169 非零、1058 处于软边区间）。
+- 引擎单测 6/6 通过（含羽化过渡像素统计、scale 放大覆盖、越界框 clamp、过小图报错）。
+- worker bundle `electron/dist/workers/opencv4Worker.cjs` 31.2KB（`opencv-wasm`/`sharp` external），`node --check` 通过。
 
 ### T1 可行性取证（一部分）
 - `opencv4nodejs@5.6.0` 最后发布 `2022-05-12`（`npm view`），已停更 4 年；社区 fork 为 `@u4/opencv4nodejs@7.1.2`。
@@ -50,8 +89,24 @@
 
 ## 工具使用与问题反馈
 
-（暂无。）
+- **已修的真实 bug（视频链路）**：抽帧产物是 `.jpg`，而 `swapFaceOnImage` 固定输出 PNG；直接按原文件名写回导致 ffmpeg 按扩展名用 mjpeg 解码器读 PNG 数据，报 `bits ... is invalid` / `Decode error rate 1 exceeds maximum` → 重编码阶段失败。修法：写回前用 `sharp(...).jpeg({quality:92})` 转回 JPEG。教训：跨模块传递编码格式必须看扩展名与内容是否一致。
+- 首轮 worker 真实进程测试 9/10 通过，唯一失败即上述视频用例。
+- `opencv4nodejs` 无法离线落地：需 OpenCV SDK / node-gyp 编译，生产无网络无 SDK。
+- face-api 两条 Node 入口均崩（`@tensorflow/tfjs-node` 缺失 / `TextEncoder` 构造失败），不作为依赖。
+- Git Bash heredoc 在 CRLF 下不会正确终止（`warning: here-document ... wanted 'TSEOF'`），会写出一半文件；长 TS 文件改用 write/edit 工具。
 
 ## 中间产物与文档
 
-（待补充。）
+新增源码（server/src/opencv/）：`opencvProtocol.ts`、`swapEngine.ts`、`swapEngine.test.ts`、`videoFaceSwap.ts`、`opencvWorkerMain.ts`、`OpenCvProcessClient.ts`、`OpenCvWorker.real.test.ts`；工具 `server/src/tools/OpenCv4Tools.ts`；构建 `electron/scripts/build-opencv-worker.mjs`；产物 `electron/dist/workers/opencv4Worker.cjs`（31.3KB，`opencv-wasm`/`sharp` external）。
+
+验证数据：
+| 项 | 结果 |
+|---|---|
+| 引擎单测 | 6/6 |
+| worker 真实进程 | 10/10（含 10 帧视频换脸、临时帧清理、jpeg 输出、批量容错、异 scope PID 隔离） |
+| server 全量 | 1691 通过 / 47 跳过 / 2 并发 flaky（单独 27/27） |
+| client `tsc -b` | 0 错 |
+| 打包探针 | **35/35**（新增 `opencv:worker-runtime`） |
+| worker 裸依赖解析 | `opencv4Worker.cjs(2)` 全部可解析 |
+
+工具能力：`inspect_opencv`（自检）、`swap_face_image`、`swap_face_batch`（≤50 张，单张失败不中断）、`swap_face_video`（crf/maxFrames、保音轨、帧目录自清理）。

@@ -17,6 +17,7 @@ import { Scene3dTools } from '@/tools/Scene3dTools.js';
 import { BlenderTools } from '@/tools/BlenderTools.js';
 import { LikeC4Tools } from '@/tools/LikeC4Tools.js';
 import { OfficeTools, buildOfficeSystemPrompt } from '@/tools/OfficeTools.js';
+import { OpenCv4Tools } from '@/tools/OpenCv4Tools.js';
 import { OfficeProcessClient } from '@/office/OfficeProcessClient.js';
 import type { OfficeToolName } from '@/office/officeProtocol.js';
 import { DocumentMarkdownTool } from '@/tools/DocumentMarkdownTool.js';
@@ -969,8 +970,31 @@ export class AgentService extends EventEmitter {
                     },
                 });
             }
-        } else {
+} else {
             console.log('[AgentService] officecli disabled (OFFICECLI_ENABLED=false); skipping OfficeTools registration.');
+        }
+
+        // OpenCV 换脸工具：像素运算全部在 opencv4Worker 独立进程内，Agent 只调度
+        console.log('[AgentService] Registering OpenCv4Tools (face swap via opencv4Worker)...');
+        for (const def of OpenCv4Tools.getDefinitions()) {
+            const toolName = def.name;
+            this.toolManager.registerTool({
+                ...def,
+                execute: async (params, context) => {
+                    const root = this.resolveWorkspaceRootFromContext(context);
+                    if (!root) throw new Error('Workspace not initialized');
+                    const tools = new OpenCv4Tools(root);
+                    const ctx = context as any;
+                    const args = (params || {}) as Record<string, any>;
+                    switch (toolName) {
+                        case 'inspect_opencv': return await tools.inspect(args, ctx);
+                        case 'swap_face_image': return await tools.swapImage(args, ctx);
+                        case 'swap_face_batch': return await tools.swapBatch(args, ctx);
+                        case 'swap_face_video': return await tools.swapVideo(args, ctx);
+                        default: throw new Error(`Unknown opencv tool: ${toolName}`);
+                    }
+                },
+            });
         }
 
         console.log('[AgentService] Registering DocumentMarkdownTool (session-isolated docling worker)...');
