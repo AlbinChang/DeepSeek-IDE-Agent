@@ -252,7 +252,7 @@ function preserveScale(value: unknown): [number, number, number] {
     return [1, 1, 1];
 }
 
-function matrixToQuaternion(m: number[]): [number, number, number, number] {
+export function matrixToQuaternion(m: number[]): [number, number, number, number] {
     const [m00, m01, m02, m10, m11, m12, m20, m21, m22] = m;
     const trace = m00 + m11 + m22;
     if (trace > 0) {
@@ -323,6 +323,12 @@ export function buildGlbFromObjects(objects: GlbObjectSpec[]): GlbBuildResult {
         const vertexCount = geometry.positions.length / 3;
         const transformed = new Float32Array(vertexCount * 3);
         const normals = new Float32Array(vertexCount * 3);
+        // 0 缩放轴会让 1/scale 变成 Infinity，法线随即变 NaN 写进 BIN 块（导入器直接拒收）。
+        const invScale: [number, number, number] = [
+            Math.abs(scale[0]) < 1e-6 ? 1 : 1 / scale[0],
+            Math.abs(scale[1]) < 1e-6 ? 1 : 1 / scale[1],
+            Math.abs(scale[2]) < 1e-6 ? 1 : 1 / scale[2],
+        ];
         for (let i = 0; i < vertexCount; i += 1) {
             const px = matrix[0] * geometry.positions[i * 3] + matrix[1] * geometry.positions[i * 3 + 1] + matrix[2] * geometry.positions[i * 3 + 2];
             const py = matrix[3] * geometry.positions[i * 3] + matrix[4] * geometry.positions[i * 3 + 1] + matrix[5] * geometry.positions[i * 3 + 2];
@@ -337,9 +343,9 @@ export function buildGlbFromObjects(objects: GlbObjectSpec[]): GlbBuildResult {
             max[0] = Math.max(max[0], wx); max[1] = Math.max(max[1], wy); max[2] = Math.max(max[2], wz);
             const n = mat3MulVec(matrix, [geometry.normals[i * 3], geometry.normals[i * 3 + 1], geometry.normals[i * 3 + 2]]);
             // 法线按缩放做逆缩放，避免非均匀缩放时法线方向失真
-            const nx = (n[0] / scale[0]);
-            const ny = (n[1] / scale[1]);
-            const nz = (n[2] / scale[2]);
+            const nx = n[0] * invScale[0];
+            const ny = n[1] * invScale[1];
+            const nz = n[2] * invScale[2];
             const len = Math.hypot(nx, ny, nz) || 1;
             normals[i * 3] = nx / len;
             normals[i * 3 + 1] = ny / len;
@@ -375,7 +381,9 @@ export function buildGlbFromObjects(objects: GlbObjectSpec[]): GlbBuildResult {
         const emissive = object.emission
             ? colorFactor(object.emission, [1, 1, 1])
                 .slice(0, 3)
-                .map((value) => value * Math.max(0, Math.min(1000, Number(object.emissionStrength ?? 1))))
+                // glTF 规范要求 emissiveFactor 落在 [0,1]，乘强度后必须截断，否则导入器会整文件拒收。
+                .map((value) => Math.max(0, Math.min(1,
+                    value * Math.max(0, Math.min(1000, Number(object.emissionStrength ?? 1))))))
             : [0, 0, 0];
         const material = {
             name: `${object.name || object.type}-mat`,
@@ -397,13 +405,11 @@ export function buildGlbFromObjects(objects: GlbObjectSpec[]): GlbBuildResult {
                 material: materialIndex,
             }],
         });
-        const quaternion = matrixToQuaternion(matrix);
+        // 顶点已按 location/rotation/scale 烘焙进世界坐标（见上方 transformed 计算），
+        // 节点上不能再挂一次同样的变换，否则导出后位置翻倍、旋转叠加、缩放平方。
         nodes.push({
             name: object.name || object.type,
             mesh: meshes.length - 1,
-            translation: location,
-            rotation: quaternion,
-            scale,
         });
     }
 

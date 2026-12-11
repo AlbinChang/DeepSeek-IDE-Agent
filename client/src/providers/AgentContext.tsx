@@ -1,4 +1,4 @@
-﻿import React, { createContext, useContext, useState, useEffect, useCallback, useRef } from 'react';
+﻿import React, { createContext, useContext, useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import type { ReactNode } from 'react';
 import { USER_ID } from '@/config';
 import { electronBridge } from '@/services/electron-bridge';
@@ -423,6 +423,14 @@ export const AgentProvider: React.FC<{ children: ReactNode }> = ({ children }) =
         setSettings(prev => normalizeSettings({ ...normalizeSettings(prev), locale: l === 'en-US' ? 'en-US' : 'zh-CN' }));
     };
 
+    // Provider value 每次渲染都是新对象，会让 28 个消费方跟着任意状态变化重渲染；
+    // 这里只 memo 低频的 todos/problems（AgentContext 的字段含不稳定回调，留待单独收拾）。
+    const todoValue = useMemo(() => ({ todos, setTodos }), [todos]);
+    const problemValue = useMemo(
+        () => ({ problems, setProblems, addProblems, replaceFileProblems, removeFileProblems, clearProblems }),
+        [problems, setProblems, addProblems, replaceFileProblems, removeFileProblems, clearProblems],
+    );
+
     return (
         <AgentContext.Provider value={{
             provider, setProvider,
@@ -432,8 +440,8 @@ export const AgentProvider: React.FC<{ children: ReactNode }> = ({ children }) =
             workspaceRoot, setWorkspaceRoot,
             workspaceReady, workspaceInitError, retryWorkspaceInitialization,
         }}>
-            <TodoContext.Provider value={{ todos, setTodos }}>
-                <ProblemContext.Provider value={{ problems, setProblems, addProblems, replaceFileProblems, removeFileProblems, clearProblems }}>
+            <TodoContext.Provider value={todoValue}>
+                <ProblemContext.Provider value={problemValue}>
                     {children}
                 </ProblemContext.Provider>
             </TodoContext.Provider>

@@ -132,7 +132,9 @@ async function registerIpcHandlers() {
 }
 
 // ── 创建主窗口 ──
-function createMainWindow(): BrowserWindow {
+let pendingWindowLoad: (() => void) | null = null;
+
+function createMainWindow(options: { deferLoad?: boolean } = {}): BrowserWindow {
     const win = new BrowserWindow({
         width: 1400,
         height: 900,
@@ -183,7 +185,8 @@ function createMainWindow(): BrowserWindow {
         if (/^https?:/i.test(url)) void shell.openExternal(url);
     });
 
-    // 加载页面
+    // 加载页面（可延后到 IPC 注册完成，避免首屏请求打到尚未注册的 handler）
+    const performLoad = () => {
     if (e2eUrl) {
         console.log(`[Electron] E2E mode: loading ${e2eUrl}`);
         win.loadURL(e2eUrl);
@@ -214,10 +217,25 @@ function createMainWindow(): BrowserWindow {
         if (fs.existsSync(indexPath)) {
             console.log(`[Electron] Production mode: loading ${indexPath}`);
             win.loadFile(indexPath);
+        } else if (app.isPackaged) {
+            // 打包态缺前端资源就是打包缺陷：静默回退 localhost 只会留下一个连不上的白窗口。
+            dialog.showErrorBox(
+                '安装包不完整',
+                `未找到前端资源：${indexPath}
+请重新构建生产包（pnpm run build && pnpm run pack）。`,
+            );
+            app.exit(1);
+            return;
         } else {
             console.error(`[Electron] Build not found at ${indexPath}, falling back to dev`);
             win.loadURL('http://localhost:5174');
         }
+    }
+    };
+    if (options.deferLoad) {
+        pendingWindowLoad = performLoad;
+    } else {
+        performLoad();
     }
 
     // 就绪后显示窗口
@@ -252,10 +270,17 @@ if (!gotSingleInstanceLock) {
         // 隐藏默认菜单栏（File/Edit/View 等对 IDE 无意义）
         Menu.setApplicationMenu(null);
 
-        mainWindow = createMainWindow();
+        // 先建窗口但先不加载页面：registerIpcHandlers 里有一串动态 import + WorkflowRuntime.start，
+        // 渲染进程若抢先发 workspace:status 之类请求，会撞上 "No handler registered"。
+        mainWindow = createMainWindow({ deferLoad: true });
 
         // 注册所有 IPC 处理器
         await registerIpcHandlers();
+
+        // IPC 就绪后再加载页面
+        const loadPendingPage = pendingWindowLoad;
+        pendingWindowLoad = null;
+        loadPendingPage?.();
 
         // macOS: 点击 dock 图标时重新创建窗口
         app.on('activate', () => {

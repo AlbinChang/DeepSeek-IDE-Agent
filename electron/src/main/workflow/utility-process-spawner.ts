@@ -62,8 +62,13 @@ export class UtilityProcessWorkflowSpawner implements WorkflowWorkerSpawner {
     }
 
     public async shutdown(): Promise<void> {
-        for (const handle of Array.from(this.handles)) {
-            handle.kill();
+        const handles = Array.from(this.handles);
+        for (const handle of handles) handle.kill();
+        // kill() 在 Windows 上是异步的 taskkill：不等它落地，before-quit 的 app.quit()
+        // 会抢在前面，退出后留下 workflow worker 进程树。
+        const deadline = Date.now() + 2_000;
+        while (Date.now() < deadline && handles.some((handle) => !handle.hasExited)) {
+            await new Promise((resolve) => setTimeout(resolve, 50));
         }
         this.handles.clear();
     }
@@ -134,6 +139,10 @@ class UtilityProcessWorkerHandle implements WorkflowWorkerHandle {
 
     public postMessage(message: MainToWorkerMessage): void {
         this.child.postMessage(message);
+    }
+
+    public get hasExited(): boolean {
+        return this.exitCode !== undefined;
     }
 
     public kill(): void {

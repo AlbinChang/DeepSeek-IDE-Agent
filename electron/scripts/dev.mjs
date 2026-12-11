@@ -379,7 +379,7 @@ function buildMainProcess() {
                 '--external:dotenv',
                 '--external:@modelcontextprotocol/*',
                 '--external:@playwright/*',
-                '--external:@fastify/*',
+                '--external:@duckdb/*',
             ].join(' '),
             { cwd: ELECTRON_ROOT, stdio: 'pipe' }
         );

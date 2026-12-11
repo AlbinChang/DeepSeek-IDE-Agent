@@ -1623,7 +1623,9 @@ export function useAgentSSE(sessionId: string, active = true, workspaceRootOverr
             }
             attempt.finish();
         }
-        return false;
+        // 走到这里说明流式输出正常跑完（错误/被抢占的路径已在 catch 内提前 return false）。
+        // 之前这里恒返回 false，导致「继续恢复」即使成功也弹「恢复未能完成」。
+        return true;
     }, [workspaceRoot, locale, defaultProvider, defaultModel, settings, sessionId, resolveStreamControls, commitQueuedInstructions]);
 
     const startNextQueued = useCallback(() => {

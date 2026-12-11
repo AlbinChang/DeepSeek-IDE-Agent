@@ -15,6 +15,8 @@ files:
   - dist/**/*
   # worker 产物统一走 extraResources(workers)，asar 内不再重复一份（约 61MB）
   - "!dist/workers/**"
+  # three runtime 已经通过 extraResources 落到 resources/three，asar 内不再留第二份
+  - "!dist/three/**"
   - package.json
   # 运行时不需要 sourcemap 与文档，去掉可显著缩小 asar
   - "!**/*.map"

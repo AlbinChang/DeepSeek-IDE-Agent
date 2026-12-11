@@ -57,12 +57,74 @@ const getMermaidRuntime = async (): Promise<MermaidRuntime> => {
  * 以保留 <br/> 等既有排版，但必须剥掉脚本类节点、事件属性与 javascript: URL，
  * 否则图内的 HTML 标签就是一条可执行载荷。
  */
-function sanitizeMermaidSvg(svg: string): string {
-    return svg
-        .replace(/<script[\s\S]*?<\/script>/gi, '')
-        .replace(/<(iframe|object|embed|link|meta)\b[\s\S]*?>/gi, '')
-        .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
-        .replace(/(?:href|src|xlink:href)\s*=\s*(?:"|')?\s*javascript:[^"'>\s]*(?:"|')?/gi, '');
+const MERMAID_ALLOWED_TAGS = new Set([
+    'svg', 'g', 'defs', 'symbol', 'use', 'marker', 'pattern', 'mask', 'clippath',
+    'lineargradient', 'radialgradient', 'stop', 'filter', 'fegaussianblur', 'feoffset',
+    'femerge', 'femergenode', 'fecolormatrix', 'feflood', 'fecomposite', 'feblend',
+    'fedropshadow', 'fediffuselighting', 'fespecularlighting', 'fedisplacementmap',
+    'feturbulence', 'fetile', 'feimage', 'path', 'rect', 'circle', 'ellipse', 'line',
+    'polyline', 'polygon', 'text', 'tspan', 'textpath', 'image', 'a',
+    'foreignobject', 'div', 'span', 'p', 'br', 'b', 'i', 'em', 'strong', 'code', 'pre',
+    'ul', 'ol', 'li', 'u', 's', 'sub', 'sup', 'font', 'hr',
+    'table', 'thead', 'tbody', 'tr', 'td', 'th',
+]);
+
+const UNSAFE_URL = /^(?:javascript|vbscript|data:text\/html)/i;
+
+function sanitizeMermaidAttributes(el: Element): void {
+    for (const attr of Array.from(el.attributes)) {
+        const name = attr.name.toLowerCase();
+        const value = attr.value;
+        if (name.startsWith('on')) {
+            el.removeAttribute(attr.name);
+            continue;
+        }
+        if (name === 'style') {
+            if (/url\s*\(\s*['"]?\s*(?:javascript|data):|expression\s*\(|behavior\s*:/i.test(value)) {
+                el.removeAttribute(attr.name);
+            }
+            continue;
+        }
+        if (name === 'href' || name === 'xlink:href' || name === 'src' || name === 'xlink:src') {
+            // 去掉控制字符/空白后再判断：浏览器解析 URL 时同样忽略它们（java\tscript: 仍是 javascript:）
+            const compact = value.replace(/[\u0000-\u0020\u00a0\u1680\u180e\u2000-\u200f\u2028\u2029\u202f\u205f\u3000\ufeff]/g, '');
+            if (UNSAFE_URL.test(compact)) el.removeAttribute(attr.name);
+        }
+    }
+}
+
+export function sanitizeMermaidSvg(svg: string): string {
+    // securityLevel=loose 下节点标签里的 HTML 会原样进 SVG，而 CSP 放行了 'unsafe-inline'
+    // （内联事件处理器照常执行），所以这条清理是唯一防线。正则挡不住 <svg/onload=、
+    // 实体编码和制表符分隔的 javascript:，因此优先用 DOM 白名单遍历。
+    try {
+        const doc = new DOMParser().parseFromString(svg, 'image/svg+xml');
+        const root = doc.documentElement;
+        if (!root || doc.getElementsByTagName('parsererror').length > 0) throw new Error('parse-error');
+        if (root.tagName.toLowerCase() !== 'svg') throw new Error('not-svg');
+        const walk = (el: Element): void => {
+            for (const child of Array.from(el.children)) {
+                if (!MERMAID_ALLOWED_TAGS.has(child.tagName.toLowerCase())) {
+                    child.remove();
+                    continue;
+                }
+                sanitizeMermaidAttributes(child);
+                walk(child);
+            }
+        };
+        sanitizeMermaidAttributes(root);
+        walk(root);
+        return new XMLSerializer().serializeToString(root);
+    } catch {
+        // 解析失败（例如 loose 输出里有未自闭合的 HTML 标签）时回退到加强版正则，
+        // 宁可少一段排版也不能留下可执行载荷。
+        return svg
+            .replace(/<script[\s\S]*?<\/script>/gi, '')
+            .replace(/<(iframe|object|embed|link|meta|base|form)\b[\s\S]*?>/gi, '')
+            .replace(/\/(on[a-z]+)\s*=/gi, ' $1=')
+            .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
+            .replace(/(?:href|src|xlink:href)\s*=\s*(?:"|')?[\s\u0000-\u0020]*(?:javascript|vbscript|data:text\/html)[^"'>\s]*(?:"|')?/gi, '');
+    }
 }
 
 /**

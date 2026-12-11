@@ -181,7 +181,12 @@ export class FileTreeWorkerClient {
         if (this.active !== pending) return;
         this.active = undefined;
         pending.reject(new Error('File tree compute request timed out'));
-        if (this.child) this.killChild(this.child);
+        const stuck = this.child;
+        // 先复位再杀：taskkill 失败或收不到 exit 事件时不会把已死句柄留在 this.child 上，
+        // 否则后续每个请求都 postMessage 给卡死的 worker，只能一路超时到重启应用。
+        this.child = undefined;
+        this.ready = false;
+        if (stuck) this.killChild(stuck);
     }
 
     private rejectPending(error: Error): void {
@@ -201,6 +206,9 @@ export class FileTreeWorkerClient {
             this.options.kill(child);
             return;
         }
+        // taskkill 非 0 退出、权限不足或收不到 exit 时不会再有任何兜底，这里挂一个 1s 无条件 kill。
+        const fallback = setTimeout(() => { try { child.kill(); } catch { /* 已退出 */ } }, 1_000);
+        fallback.unref?.();
         const pid = child.pid;
         if (pid && process.platform === 'win32') {
             try {

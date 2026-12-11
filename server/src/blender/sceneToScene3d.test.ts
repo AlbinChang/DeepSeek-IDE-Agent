@@ -99,6 +99,27 @@ describe('sceneToScene3d（光栅预览转换）', () => {
         expect(validation.errors).toEqual([]);
     });
 
+    it('材质落在 object.material 下（顶层 color 会被 scene-runtime 忽略）', () => {
+        const { spec } = blenderSceneToScene3d({
+            objects: [{
+                type: 'cube',
+                color: [1, 0.2, 0.2],
+                metallic: 0.2,
+                roughness: 0.6,
+                emission: [1, 0, 0],
+                emissionStrength: 5,
+            }],
+        }, undefined, { width: 64, height: 64 });
+        const cube = (spec.objects as any[])[0];
+        expect(cube.color).toBeUndefined();
+        expect(cube.metalness).toBeUndefined();
+        expect(String(cube.material?.color).toLowerCase()).toBe('#ff3333');
+        expect(String(cube.material?.emissive).toLowerCase()).toBe('#ff0000');
+        expect(cube.material?.metalness).toBe(0.2);
+        expect(cube.material?.roughness).toBe(0.6);
+        expect(cube.material?.emissiveIntensity).toBe(5);
+    });
+
     it('每种图元单独转换后都能通过校验', () => {
         for (const type of ['cube', 'sphere', 'cylinder', 'cone', 'plane', 'torus']) {
             const { spec } = blenderSceneToScene3d({ objects: [{ type }] }, undefined, { width: 128, height: 128 });

@@ -73,6 +73,9 @@ export const FileTree: React.FC<FileTreeProps> = ({ onFileSelect, activeFile, is
   const nodesRef = useRef<FileNode[]>([]);
   /** 各目录最近一次已知版本；命中时 file:list 只返回 unchanged，避免重复传输/重渲染 */
   const directoryVersionsRef = useRef<Map<string, string>>(new Map());
+  // 根目录刷新连续失败次数：单次失败可能只是 worker 重启或瞬时 IO，
+  // 连续失败才说明工作区已不可访问（被删除/移动）。
+  const rootFailureRef = useRef(0);
   /** 同目录刷新节流，避免轮询与 Agent 事件同时触发重复 IPC */
   const refreshStartedAtRef = useRef<Map<string, number>>(new Map());
   /** 工作区/组件代次：旧 Worker 结果不得覆盖新工作区状态。 */
@@ -711,6 +714,7 @@ export const FileTree: React.FC<FileTreeProps> = ({ onFileSelect, activeFile, is
         knownVersion,
       });
       if (result.success === false) throw new Error(result.error || 'List files failed');
+      if (parentPath === '.') rootFailureRef.current = 0;
       // 目录版本未变化：不重新传文件列表、不 setState，避免整棵树重渲染。
       if (result.unchanged) return;
       if (!Array.isArray(result.files)) return;
@@ -735,7 +739,17 @@ export const FileTree: React.FC<FileTreeProps> = ({ onFileSelect, activeFile, is
       // 根目录刷新失败也不清空工作区：worker 重启/瞬时 IO 错误会把对话、
       // localStorage 里的工作区记录一起丢掉，用户只能重新打开目录。
       if (parentPath === '.' && workspaceRootRef.current === workspaceRoot) {
-          console.error(`Root directory load failed: ${error?.message || '未知错误'}`);
+          // 单次失败保留树（上轮已修：避免瞬时错误把对话和 localStorage 里的工作区记录一起丢掉），
+          // 但连续 3 次（约 45s 轮询）都失败就必须有终点，否则工作区被删后 UI 永远停在旧树上。
+          const attempts = rootFailureRef.current + 1;
+          rootFailureRef.current = attempts;
+          console.error(`Root directory load failed (${attempts}/3): ${error?.message || '未知错误'}`);
+          if (attempts >= 3) {
+              rootFailureRef.current = 0;
+              workspaceRootRef.current = null;
+              setWorkspaceRoot(null);
+              setNodes([]);
+          }
       }
     } finally {
       if (!silent && workspaceRootRef.current === workspaceRoot) setIsLoading(false);

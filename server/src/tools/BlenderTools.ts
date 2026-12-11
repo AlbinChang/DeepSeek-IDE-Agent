@@ -233,7 +233,7 @@ export class BlenderTools {
                             gltfExporterAvailable: true,
                             capabilitiesSource: 'static',
                             sceneObjects: null,
-                            hint: '静态探测：未启动 Python。需要运行态确认（真实 Cycles/EEVEE 探测、场景对象数）传 runtime=true；GPU 探测传 probeGpu=true。',
+                            hint: '静态探测：未启动 Python，cyclesAvailable/gltfExporterAvailable 只是预期值而非实测结果；需要运行态确认（真实 Cycles/EEVEE 探测、场景对象数）传 runtime=true；GPU 探测传 probeGpu=true。',
                         };
                     }
                     const result = await BlenderProcessClient.getInstance().info({
@@ -367,7 +367,10 @@ export class BlenderTools {
                             height,
                         });
                         await fs.mkdir(path.dirname(outputPath), { recursive: true });
-                        await fs.writeFile(outputPath, rendered.png);
+                        // 先写临时文件再 rename：并发写同一路径不会互相截断，失败也不会留下半张图。
+                        const pngTmp = `${outputPath}.${process.pid}.tmp`;
+                        await fs.writeFile(pngTmp, rendered.png);
+                        await fs.rename(pngTmp, outputPath);
                         return {
                             outputPath,
                             relativePath: PathUtils.getRelativePath(outputPath, root),
@@ -446,7 +449,9 @@ export class BlenderTools {
                             );
                         }
                         await fs.mkdir(path.dirname(outputPath), { recursive: true });
-                        await fs.writeFile(outputPath, built.glb);
+                        const glbTmp = `${outputPath}.${process.pid}.tmp`;
+                        await fs.writeFile(glbTmp, built.glb);
+                        await fs.rename(glbTmp, outputPath);
                         const warnings: string[] = [];
                         if (built.skipped.length) warnings.push(`已跳过不支持的图元：${built.skipped.join(', ')}`);
                         if (args?.selectedOnly || args?.applyModifiers !== undefined) {

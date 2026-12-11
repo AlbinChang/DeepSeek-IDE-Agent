@@ -49,12 +49,15 @@ describe('glbBuilder（纯 JS glb 导出）', () => {
         expect(built.bbox.max).toEqual([0.5, 0.5, 0.5]);
     });
 
-    it('位置偏移反映到包围盒与 node translation', () => {
+    it('位置偏移只烘焙进顶点，node 不得再挂一次变换', () => {
         const built = buildGlbFromObjects([{ type: 'cube', location: [1, 2, 3] }]);
         expect(built.bbox.min).toEqual([0.5, 1.5, 2.5]);
         expect(built.bbox.max).toEqual([1.5, 2.5, 3.5]);
         const parsed = parseGlb(built.glb);
-        expect(parsed.json.nodes[0].translation).toEqual([1, 2, 3]);
+        // 顶点已经是世界坐标；node 再写 translation 会让导入后的位置翻倍。
+        expect(parsed.json.nodes[0].translation).toBeUndefined();
+        expect(parsed.json.nodes[0].rotation).toBeUndefined();
+        expect(parsed.json.nodes[0].scale).toBeUndefined();
     });
 
     it('sphere 三角形数与 bpy 的 32x16 分段一致（1024）', () => {

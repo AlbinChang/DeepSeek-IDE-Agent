@@ -286,6 +286,11 @@ export class McpService {
             errorCount: 0,
         };
 
+        // connect 成功但 listTools 失败时 state 还没赋值，catch 里的 state.transport?.close() 是空操作，
+        // 已经 spawn 并握手的 MCP 子进程就会无人关闭。用局部句柄兜住任何一步的失败。
+        let pendingClient: any = null;
+        let pendingTransport: any = null;
+
         try {
             const transport = new StdioClientTransport({
                 command: config.command,
@@ -302,6 +307,8 @@ export class McpService {
                 { capabilities: {} },
             );
 
+            pendingClient = client;
+            pendingTransport = transport;
             await client.connect(transport);
 
             // 获取工具列表
@@ -333,9 +340,11 @@ export class McpService {
             state.lastError = String(err?.message || err);
             console.error(`${getTS()} [McpService] ❌ Failed to connect "${config.name}": ${state.lastError}`);
 
-            // 尝试清理
-            try { await state.transport?.close(); } catch {}
-            try { await state.client?.close(); } catch {}
+            // 尝试清理：state 尚未赋值，必须用局部句柄，否则子进程无人关闭。
+            try { await pendingClient?.close(); } catch { /* 已退出 */ }
+            try { await pendingTransport?.close(); } catch { /* 已退出 */ }
+            pendingClient = null;
+            pendingTransport = null;
         }
 
         return state;
@@ -510,6 +519,9 @@ export class McpService {
             // 尝试重连
             if (state.errorCount < CIRCUIT_BREAKER_THRESHOLD) {
                 console.log(`${getTS()} [McpService] Attempting reconnect for "${serverName}"...`);
+                // 覆盖前先关掉旧连接：否则每次重连都漏一个 MCP 子进程。
+                try { await state.client?.close(); } catch { /* 已断开 */ }
+                try { await state.transport?.close(); } catch { /* 已断开 */ }
                 const newState = await this.connectOne(state.config, scope);
                 // 替换旧状态
                 const key = McpService.sessionKey(scope, userId, workspaceRoot);

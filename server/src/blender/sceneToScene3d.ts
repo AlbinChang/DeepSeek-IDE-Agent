@@ -178,16 +178,20 @@ export function blenderSceneToScene3d(
             // Y-up：scale 也要跟着换轴
             object.scale = [scale[0], scale[2], scale[1]];
         }
+        // scene-runtime 只读 object.material.*，材质写在对象顶层会被静默忽略（预览退化成默认灰蓝）。
+        const material: Record<string, any> = {};
         const color = rgbToHex(raw?.color);
-        if (color) object.color = color;
-        if (raw?.metallic !== undefined) object.metalness = Math.max(0, Math.min(1, Number(raw.metallic)));
-        if (raw?.roughness !== undefined) object.roughness = Math.max(0, Math.min(1, Number(raw.roughness)));
+        if (color) material.color = color;
+        if (raw?.metallic !== undefined) material.metalness = Math.max(0, Math.min(1, Number(raw.metallic)));
+        if (raw?.roughness !== undefined) material.roughness = Math.max(0, Math.min(1, Number(raw.roughness)));
         const emissive = rgbToHex(raw?.emission);
         if (emissive) {
-            object.emissive = emissive;
+            material.emissive = emissive;
             const strength = Number(raw?.emissionStrength);
-            object.emissiveIntensity = Number.isFinite(strength) && strength > 0 ? Math.min(50, strength) : 1;
+            // 与 scene-runtime 的 emissiveIntensity 上限保持一致（0–10）
+            material.emissiveIntensity = Number.isFinite(strength) && strength > 0 ? Math.min(10, strength) : 1;
         }
+        if (Object.keys(material).length > 0) object.material = material;
         objects.push(object);
     }
 
