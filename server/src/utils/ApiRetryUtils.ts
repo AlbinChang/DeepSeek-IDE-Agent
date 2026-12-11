@@ -4,8 +4,11 @@
  * 统一管理「服务限流 / 服务过载 / 网络层故障」三类可重试错误的识别、退避与重试：
  * - 服务限流：HTTP 429（并发/配额限制），按 AGENT_API_RATE_LIMIT_RETRY_LIMIT（默认 10）重试；
  *   对话侧在累计限流超过阈值后还会主动压缩上下文到低水位
- * - 服务过载：HTTP 408/409/425/500/502/503/504（含 DeepSeek 的
+ * - 服务过载：HTTP 408/409/425/500/502/503/504/524（含 DeepSeek 的
  *   「503 Service is too busy」），按 AGENT_API_SERVICE_BUSY_RETRY_LIMIT（默认 100）重试
+ * - 网关超时：HTTP 524（Cloudflare「A timeout occurred」，源站 120s 内未回响应头）。
+ *   它与 5xx 一样属于「请求未必被处理」的临时故障，且失败时通常一个 token 都没收到，
+ *   重试是安全的；归入 service_busy 后还能复用「累计过载则压缩上下文」的既有解药。
  * - 网络层：未收到 HTTP 响应（DNS / 连接 / TLS / 流中断等），按 AGENT_API_RETRY_LIMIT（默认 3）重试
  *
  * 供 AgentTurnEngine（流式对话）/ CompletionService（补全）/ HistoryOptimizerService（历史修复）共用，
@@ -13,7 +16,7 @@
  */
 
 /** 服务过载/临时故障类 HTTP 状态码（值得自动重试） */
-export const SERVICE_BUSY_HTTP_STATUS = new Set([408, 409, 425, 429, 500, 502, 503, 504]);
+export const SERVICE_BUSY_HTTP_STATUS = new Set([408, 409, 425, 429, 500, 502, 503, 504, 524]);
 
 /** 常见 Node.js/undici 网络层错误码（未收到 HTTP 响应） */
 const NETWORK_ERROR_CODES = new Set([
@@ -28,6 +31,29 @@ const NETWORK_ERROR_CODES = new Set([
     'EADDRINFO',
     'EPIPE',
 ]);
+
+/**
+ * 给用户可见的错误文案补一句人话解释。
+ * 只覆盖“看到裸状态码会困惑”的几类；其余返回 null，保持原文不臆测。
+ */
+export function describeHttpStatusHint(status: number): string | null {
+    if (!Number.isFinite(status) || status <= 0) return null;
+    switch (status) {
+        case 524:
+            return '上游网关在 120 秒内没有返回任何内容（524，网关等待超时）。系统已按服务过载自动重试；'
+                + '若仍失败，通常是本轮输入过大或模型思考过久——可重新发送，或先缩小上下文 / 把任务拆小再试。';
+        case 504:
+            return '上游网关等待超时（504 Gateway Timeout）。可重新发送；若反复出现请缩小单轮输入。';
+        case 502:
+            return '上游网关收到无效响应（502 Bad Gateway）。可重新发送重试。';
+        case 503:
+            return '上游服务暂时过载（503）。系统会自动重试；若持续出现请稍后再试。';
+        case 429:
+            return '上游触发限流（429）。系统会自动重试并压缩上下文；若持续出现请稍后再试。';
+        default:
+            return null;
+    }
+}
 
 export type RetryCategory = 'rate_limited' | 'service_busy' | 'network' | 'non_retryable';
 

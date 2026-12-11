@@ -4,6 +4,7 @@ import {
     classifyRetryableError,
     computeRetryDelayMs,
     withApiRetry,
+    describeHttpStatusHint,
     SERVICE_BUSY_HTTP_STATUS,
 } from "./ApiRetryUtils.js";
 
@@ -20,6 +21,20 @@ describe("classifyRetryableError", () => {
         expect(verdict.retryable).toBe(true);
         expect(verdict.category).toBe("rate_limited");
         expect(verdict.status).toBe(429);
+    });
+
+    it("treats HTTP 524 (gateway timeout, no body) as retryable service_busy", () => {
+        const verdict = classifyRetryableError({ status: 524, message: "524 status code (no body)" });
+        expect(verdict.retryable).toBe(true);
+        expect(verdict.category).toBe("service_busy");
+        expect(verdict.status).toBe(524);
+    });
+
+    it("infers 524 from the message text when the status field is missing", () => {
+        const verdict = classifyRetryableError({ message: "524 status code (no body)" });
+        expect(verdict.retryable).toBe(true);
+        expect(verdict.category).toBe("service_busy");
+        expect(verdict.status).toBe(524);
     });
 
     it("treats 500/502/504 as retryable service_busy", () => {
@@ -182,6 +197,58 @@ describe("withApiRetry", () => {
 
 describe("SERVICE_BUSY_HTTP_STATUS", () => {
     it("includes the transient overload status codes", () => {
-        expect([...SERVICE_BUSY_HTTP_STATUS].sort((a, b) => a - b)).toEqual([408, 409, 425, 429, 500, 502, 503, 504]);
+        expect([...SERVICE_BUSY_HTTP_STATUS].sort((a, b) => a - b)).toEqual([408, 409, 425, 429, 500, 502, 503, 504, 524]);
+    });
+});
+
+describe("withApiRetry（524 网关超时）", () => {
+    it("重试一次 524 后成功返回", async () => {
+        vi.useFakeTimers();
+        try {
+            let calls = 0;
+            const fn = vi.fn(async () => {
+                calls += 1;
+                if (calls === 1) {
+                    throw Object.assign(new Error("524 status code (no body)"), { status: 524 });
+                }
+                return "ok";
+            });
+            const promise = withApiRetry(fn, { serviceBusyRetries: 2 });
+            await vi.advanceTimersByTimeAsync(5_000);
+            await expect(promise).resolves.toBe("ok");
+            expect(fn).toHaveBeenCalledTimes(2);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it("耗尽 service_busy 次数后原样抛出 524 错误", async () => {
+        vi.useFakeTimers();
+        try {
+            const err = Object.assign(new Error("524 status code (no body)"), { status: 524 });
+            const fn = vi.fn(async () => { throw err; });
+            const run = withApiRetry(fn, { serviceBusyRetries: 1 }).catch((e: any) => e);
+            const tick = vi.advanceTimersByTimeAsync(10_000);
+            const result = await run;
+            await tick;
+            expect(result).toBe(err);
+            expect(fn).toHaveBeenCalledTimes(2); // 1 次原始 + 1 次重试
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+});
+
+describe("describeHttpStatusHint", () => {
+    it("524 给出可操作的解释", () => {
+        const hint = describeHttpStatusHint(524);
+        expect(hint).toContain("120 秒");
+        expect(hint).toContain("重试");
+    });
+
+    it("无解释的状态码返回 null（不臆测）", () => {
+        expect(describeHttpStatusHint(400)).toBeNull();
+        expect(describeHttpStatusHint(0)).toBeNull();
+        expect(describeHttpStatusHint(Number.NaN)).toBeNull();
     });
 });

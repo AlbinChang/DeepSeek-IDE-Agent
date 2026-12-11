@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { describeHttpStatusHint } from '@/utils/ApiRetryUtils.js';
 import { AgentService } from "@/services/AgentService.js";
 import { AIProviderFactory } from "@/services/AIProviderFactory.js";
 import type { ModelProviderConfig } from "@/services/SettingsService.js";
@@ -877,8 +878,12 @@ export class AgentChatComponent {
                 console.log(`${getTS()} [AgentChat] Operation aborted for user: ${userId}`);
                 return;
             }
-            // 注意：error 事件使用 content 字段（与 SSE 契约一致，前端与 IPC 桥均按 content 渲染）
-            emit({ type: "error", content: visionEnabled ? formatVisionErrorMessage(err) : (err.message || "未知错误") });
+            // 注意：error 事件使用 content 字段（与 SSE 契约一致，前端与 IPC 桥均按 content 渲染）。
+            // 裸状态码（如 "524 status code (no body)"）对用户没有可操作性，这里补一句人话解释。
+            const rawErrorMessage = visionEnabled ? formatVisionErrorMessage(err) : (err.message || '未知错误');
+            const statusMatch = rawErrorMessage.match(/^(?:HTTP\s*)?(\d{3})\b/);
+            const statusHint = statusMatch ? describeHttpStatusHint(Number.parseInt(statusMatch[1], 10)) : null;
+            emit({ type: 'error', content: statusHint ? `${rawErrorMessage}\n${statusHint}` : rawErrorMessage });
             console.log(`${getTS()} [AgentChat] Error for user ${userId}:`, err);
         } finally {
             journal.clearTraceActive(root, currentTraceId);

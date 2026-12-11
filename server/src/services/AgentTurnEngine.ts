@@ -1627,7 +1627,9 @@ if (outputGuardEnabled && !substitutionAccepted
                         const attemptInCategory = retryCategory ? retryAttempts[retryCategory] : 0;
                         const label = retryCategory === 'rate_limited'
                             ? '请求限流'
-                            : retryCategory === 'service_busy' ? '服务过载' : '网络异常';
+                            : retryCategory === 'service_busy'
+                                ? (verdict.status === 524 ? '网关超时' : '服务过载')
+                                : '网络异常';
 
                         if (verdict.retryable && retryCategory && attemptInCategory < maxRetries
                             && retryCount < MAX_ALLOWED_RETRIES) {
