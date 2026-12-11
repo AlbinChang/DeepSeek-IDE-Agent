@@ -14,6 +14,7 @@ import { PgTools } from '@/pg/PgTools.js';
 import { EsbTcpTools } from '@/esbtcp/EsbTcpTools.js';
 import { FileTools, normalizeReadFileArgs } from '@/tools/FileTools.js';
 import { Scene3dTools } from '@/tools/Scene3dTools.js';
+import { BlenderTools } from '@/tools/BlenderTools.js';
 import { LikeC4Tools } from '@/tools/LikeC4Tools.js';
 import { OfficeTools, buildOfficeSystemPrompt } from '@/tools/OfficeTools.js';
 import { OfficeProcessClient } from '@/office/OfficeProcessClient.js';
@@ -909,6 +910,7 @@ export class AgentService extends EventEmitter {
                         case 'create_3d_scene': return await tools.createScene(params);
                         case 'render_3d_preview': return await tools.renderPreview(params);
                         case 'render_3d_animation': return await tools.renderAnimation(params);
+                        case 'render_3d_keyframes': return await tools.renderKeyframes(params);
                         case 'render_3d_audio': return await tools.renderAudio(params);
                         case 'inspect_3d_asset': return await tools.inspectAsset(params);
                         case 'check_3d_asset': return await tools.checkAsset(params);
@@ -917,6 +919,18 @@ export class AgentService extends EventEmitter {
                         default: throw new Error(`Unknown scene3d tool: ${toolName}`);
                     }
                 }
+            });
+        }
+
+        // Blender 工具自带 execute：只补工作区根，失败一律返回结构化错误，不阻断 Agent
+        console.log('[AgentService] Registering BlenderTools (embedded bpy worker: info / python / render / glb)...');
+        for (const def of BlenderTools.getDefinitions()) {
+            this.toolManager.registerTool({
+                ...def,
+                execute: async (params, context) => def.execute(params, {
+                    ...context,
+                    workspaceRoot: this.resolveWorkspaceRootFromContext(context),
+                }),
             });
         }
 

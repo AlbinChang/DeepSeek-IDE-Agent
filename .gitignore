@@ -197,3 +197,6 @@ secret/
 # 忽略 ONNX 模型权重（大体积二进制文件，通过 electron/scripts/install-document-models.mjs 下载）
 *.onnx
 *.onnx.data
+
+# 忽略内嵌 Blender（bpy）专用 Python 环境（体积约 750MB，按需创建，不入库）
+tools/blender-venv/

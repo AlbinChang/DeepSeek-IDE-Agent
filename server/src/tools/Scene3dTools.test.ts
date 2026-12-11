@@ -4,6 +4,7 @@ import * as path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { Scene3dTools } from './Scene3dTools.js';
 import { readScene3dManifest } from '@/scene3d/manifest.js';
+import { renderScene3dAnimation } from '@/scene3d/previewRenderer.js';
 
 const RUN_RENDER = process.env.RUN_3D_RENDER_TEST === '1';
 
@@ -467,6 +468,145 @@ describe('3D 工具集', () => {
         expect(result).toContain('animation');
         expect(result).toContain('apng');
     }, 180_000);
+
+    it('render_3d_keyframes 拒绝非场景文件与缺 path', async () => {
+        await expect(tools.renderKeyframes({})).rejects.toThrow(/path/);
+        await expect(tools.renderKeyframes({ path: '.3d/models/x.glb' })).rejects.toThrow(/scene3d\.json/);
+    });
+
+    it.skipIf(!RUN_RENDER)('多镜头 + 后期 + 粒子/光束：分段出帧、字幕旁挂与关键帧质检', async () => {
+        await tools.createScene({
+            name: 'scifi-shots',
+            render: false,
+            spec: {
+                background: '#05070c',
+                render: {
+                    grid: false,
+                    environment: 'none',
+                    fog: { color: '#05070c', density: 0.03 },
+                    post: {
+                        bloom: { strength: 0.9, radius: 0.5, threshold: 0.6 },
+                        grain: 0.1,
+                        vignette: 0.3,
+                        aa: 'smaa',
+                        colorGrade: { contrast: 1.1, saturation: 1.1 },
+                    },
+                },
+                camera: { position: [0, 2, 8], target: [0, 1, 0], fov: 45 },
+                lights: [
+                    { type: 'ambient', intensity: 1.2 },
+                    { type: 'directional', intensity: 2, position: [4, 6, 3] },
+                ],
+                objects: [
+                    { type: 'box', name: 'core', size: [1.2, 1.2, 1.2], position: [0, 1, 0], material: { color: '#4f9cff', emissive: '#1b4fff', emissiveIntensity: 2 } },
+                    { type: 'particles', count: 300, spread: 5, size: 0.06, drift: 0.4, twinkle: 0.5, color: '#9fd0ff' },
+                    { type: 'beam', position: [0, 6, 0], length: 6, width: 0.4, angle: 10, color: '#bfe3ff', opacity: 0.2 },
+                ],
+                animation: { duration: 2, tracks: [{ target: 'core', property: 'rotation.y', keys: [[0, 0], [2, 180]] }] },
+                shots: [
+                    { name: 'wide', duration: 1, transition: 'fade', transitionDuration: 0.3, camera: { motion: { type: 'orbit', angle: 60, radius: 8, height: 2 } } },
+                    { name: 'push', duration: 1, camera: { motion: { type: 'dolly', distance: 3 } } },
+                ],
+                subtitles: [{ text: '第一镜', start: 0, end: 1.5 }],
+            },
+        });
+
+        const result = await tools.renderAnimation({
+            path: '.3d/scenes/scifi-shots.scene3d.json',
+            width: 240,
+            height: 160,
+            fps: 5,
+        });
+
+        expect(result).toContain('shots=2');
+        expect(result).toContain('= 10 frames');
+        expect(result).toContain('subtitles:');
+        const frame = await readFile(path.join(workspaceRoot, '.3d', 'renders', 'scifi-shots', 'frame-0009.png'));
+        expect(frame.subarray(0, 8).toString('hex')).toBe('89504e470d0a1a0a');
+        const srt = await readFile(path.join(workspaceRoot, '.3d', 'renders', 'scifi-shots', 'subtitles.srt'), 'utf8');
+        expect(srt).toContain('第一镜');
+
+        const keyframes = await tools.renderKeyframes({
+            path: '.3d/scenes/scifi-shots.scene3d.json',
+            width: 200,
+            height: 140,
+        });
+        expect(keyframes).toContain('keyframes=2');
+        expect(keyframes).toContain('keyframe-0001.png');
+        expect(keyframes).toContain('view_image');
+    }, 240_000);
+
+    it.skipIf(!RUN_RENDER)('后期链 + 粒子 + 手持运镜：同一 t 两次渲染字节一致', async () => {
+        await tools.createScene({
+            name: 'determinism',
+            render: false,
+            spec: {
+                background: '#05070c',
+                render: {
+                    grid: false,
+                    environment: 'none',
+                    post: { bloom: { strength: 0.7 }, grain: 0.2, vignette: 0.2, aa: 'smaa' },
+                },
+                camera: { position: [0, 2, 8], target: [0, 1, 0], motion: { type: 'handheld', amplitude: 0.2, frequency: 2, seed: 9 } },
+                lights: [{ type: 'ambient', intensity: 1.5 }],
+                objects: [
+                    { type: 'sphere', radius: 1, position: [0, 1, 0], material: { color: '#ff8844', emissive: '#ff4400', emissiveIntensity: 1.5 } },
+                    { type: 'particles', count: 200, spread: 4, drift: 0.5, twinkle: 0.6 },
+                ],
+                animation: { duration: 2 },
+            },
+        });
+
+        await tools.renderPreview({ path: '.3d/scenes/determinism.scene3d.json', width: 200, height: 150, time: 0.5, output: '.3d/renders/det-a.png' });
+        await tools.renderPreview({ path: '.3d/scenes/determinism.scene3d.json', width: 200, height: 150, time: 0.5, output: '.3d/renders/det-b.png' });
+        await tools.renderPreview({ path: '.3d/scenes/determinism.scene3d.json', width: 200, height: 150, time: 1.5, output: '.3d/renders/det-c.png' });
+
+        const a = await readFile(path.join(workspaceRoot, '.3d', 'renders', 'det-a.png'));
+        const b = await readFile(path.join(workspaceRoot, '.3d', 'renders', 'det-b.png'));
+        const c = await readFile(path.join(workspaceRoot, '.3d', 'renders', 'det-c.png'));
+        expect(a.equals(b)).toBe(true);
+        expect(a.equals(c)).toBe(false);
+    }, 240_000);
+
+    it.skipIf(!RUN_RENDER)('后期链性能：720p 下相对直出的额外耗时在上限内', async () => {
+        const objects = Array.from({ length: 40 }, (_, index) => ({
+            type: 'box',
+            size: [0.5, 0.5, 0.5],
+            position: [(index % 8) - 3.5, Math.floor(index / 8) * 0.6, 0],
+            material: { color: '#4f9cff', emissive: '#1b4fff', emissiveIntensity: 1.2 },
+        }));
+        const base = (post?: Record<string, unknown>) => ({
+            background: '#05070c',
+            render: { grid: false, environment: 'none', ...(post ? { post } : {}) },
+            camera: { position: [0, 2, 9], target: [0, 1, 0], fov: 45 },
+            lights: [{ type: 'ambient', intensity: 1.2 }, { type: 'directional', intensity: 2, position: [4, 6, 3] }],
+            objects,
+            animation: { duration: 1, fps: 10 },
+        });
+        const post = { bloom: { strength: 0.8, radius: 0.5, threshold: 0.6 }, grain: 0.12, vignette: 0.3, aa: 'smaa' };
+        const measure = async (spec: ReturnType<typeof base>) => (await renderScene3dAnimation({
+            workspaceRoot,
+            spec,
+            baseDir: '.3d/scenes',
+            width: 1280,
+            height: 720,
+            fps: 10,
+            from: 0,
+            to: 1,
+            frames: false,
+        })).durationMs;
+
+        // 先跑一次直出预热浏览器，避免把启动开销算进后期链
+        await measure(base());
+        const plain = await measure(base());
+        const withPost = await measure(base(post));
+        const withDof = await measure(base({ ...post, dof: { aperture: 0.02, maxBlur: 0.01 } }));
+        // eslint-disable-next-line no-console
+        console.log(`[3d perf] 720p plain=${plain}ms post=${withPost}ms post+dof=${withDof}ms`);
+
+        expect(withPost - plain).toBeLessThan(30_000);
+        expect(withDof - plain).toBeLessThan(45_000);
+    }, 300_000);
 
     it.skipIf(!RUN_RENDER)('render_3d_preview 的 time 参数定格动画帧', async () => {
         await tools.createScene({

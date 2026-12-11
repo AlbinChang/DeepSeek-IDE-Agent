@@ -727,15 +727,15 @@ export const FileTree: React.FC<FileTreeProps> = ({ onFileSelect, activeFile, is
       applyTreeMutation(await runTreeCompute(currentNodes => ({
         type: 'refresh', nodes: currentNodes, parentPath, children: filesData,
       })));
-    } catch (error: any) {
+} catch (error: any) {
       console.error(`Failed to refresh path ${parentPath}:`, error);
-      // 旧工作区的请求失败不得关闭已经切换成功的新工作区。
+      // 丢弃该目录的版本号，下一次轮询会真正重试（否则 unchanged 分支会把重试吞掉）。
+      directoryVersionsRef.current.delete(parentPath);
+      // 旧工作区的请求失败不得关闭已经切换成功的新工作区；
+      // 根目录刷新失败也不清空工作区：worker 重启/瞬时 IO 错误会把对话、
+      // localStorage 里的工作区记录一起丢掉，用户只能重新打开目录。
       if (parentPath === '.' && workspaceRootRef.current === workspaceRoot) {
-          // 如果根目录加载失败，强制回退至锁定状态
-          setWorkspaceRoot(null);
-          setNodes([]);
-          const errorMsg = error?.message || '未知错误';
-          console.error(`Root directory load failed: ${errorMsg}`);
+          console.error(`Root directory load failed: ${error?.message || '未知错误'}`);
       }
     } finally {
       if (!silent && workspaceRootRef.current === workspaceRoot) setIsLoading(false);

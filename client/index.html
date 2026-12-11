@@ -4,6 +4,12 @@
     <meta charset="UTF-8" />
     <link rel="icon" type="image/svg+xml" href="/vite.svg" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <!-- 渲染进程此前没有任何 CSP：文档/远程页面里的外部脚本与对象插件可直接加载。
+         放行必要项（Vite HMR 的 ws、Monaco 的 blob worker、远程图片），拦住对象/框架注入。 -->
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data:; connect-src 'self' ws: wss: http: https:; worker-src 'self' blob:; frame-src 'self' file: data: blob:; object-src 'none'"
+    />
     <title>DeepSeek-IDE-Agent</title>
   </head>
   <body>

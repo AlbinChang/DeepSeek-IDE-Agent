@@ -13,6 +13,8 @@ files:
   # 注意：不能在这里写 ../server/... 之类应用目录之外的路径（electron-builder 会静默忽略），
   # 配置/技能统一走 extraResources。.env 含用户密钥，禁止打进安装包。
   - dist/**/*
+  # worker 产物统一走 extraResources(workers)，asar 内不再重复一份（约 61MB）
+  - "!dist/workers/**"
   - package.json
   # 运行时不需要 sourcemap 与文档，去掉可显著缩小 asar
   - "!**/*.map"

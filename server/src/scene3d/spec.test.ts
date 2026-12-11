@@ -283,3 +283,160 @@ describe('scene3d 规范校验', () => {
         expect(result.errors.some((issue) => issue.path === 'audio.cues')).toBe(true);
     });
 });
+
+describe('scene3d 科幻增强校验（后期/雾/HDRI/运镜/粒子/光束/镜头/字幕）', () => {
+    const withObjects = (extra: Record<string, unknown>) => ({ ...minimalSpec(), ...extra });
+
+    it('接受后期处理链、雾、HDRI 与运镜预设', () => {
+        const result = validateScene3dSpec(withObjects({
+            camera: { position: [0, 2, 8], target: [0, 0, 0], motion: { type: 'orbit', angle: 120, radius: 8, ease: 'inOut' } },
+            render: {
+                environment: 'hdr',
+                hdr: { src: '../textures/studio.hdr', intensity: 1.2, background: true },
+                fog: { color: '#0b0d12', density: 0.03 },
+                post: {
+                    bloom: { strength: 0.8, radius: 0.5, threshold: 0.7 },
+                    dof: { aperture: 0.02, maxBlur: 0.01 },
+                    vignette: 0.4,
+                    grain: 0.15,
+                    aa: 'smaa',
+                    colorGrade: {
+                        exposure: 0.2, contrast: 1.1, saturation: 1.2, temperature: 0.3, tint: -0.1,
+                        lift: [0, 0, 0.02], gain: [1, 1, 1],
+                    },
+                },
+            },
+        }));
+
+        expect(result.ok).toBe(true);
+        expect(result.errors).toEqual([]);
+    });
+
+    it('拒绝越界的后期参数、未知 aa、缺 src 的 HDR、非法运镜', () => {
+        const result = validateScene3dSpec(withObjects({
+            camera: { motion: { type: 'flyby' } },
+            render: {
+                environment: 'hdr',
+                post: { bloom: { strength: 99 }, grain: 5, aa: 'msaa', colorGrade: { contrast: 9 } },
+            },
+        }));
+
+        expect(result.ok).toBe(false);
+        const paths = result.errors.map((issue) => issue.path);
+        expect(paths).toContain('camera.motion.type');
+        expect(paths).toContain('render.post.bloom.strength');
+        expect(paths).toContain('render.post.grain');
+        expect(paths).toContain('render.post.aa');
+        expect(paths).toContain('render.post.colorGrade.contrast');
+        expect(paths).toContain('render.hdr.src');
+    });
+
+    it('HDR 引用计入缺失引用检查，且只接受 .hdr/.exr', () => {
+        const ok = validateScene3dSpec(withObjects({ render: { hdr: { src: 'env/studio.hdr' } } }));
+        expect(ok.ok).toBe(true);
+        expect(collectScene3dRefs(ok.spec!)).toContain('env/studio.hdr');
+
+        const bad = validateScene3dSpec(withObjects({ render: { hdr: { src: 'env/studio.png' } } }));
+        expect(bad.ok).toBe(false);
+        expect(bad.errors.some((issue) => issue.path === 'render.hdr.src')).toBe(true);
+    });
+
+    it('particles / beam 校验必填与范围', () => {
+        const ok = validateScene3dSpec({
+            objects: [
+                { type: 'particles', count: 500, seed: 2, drift: 0.3, twinkle: 0.5, spread: 4, size: 0.05, color: '#9fd0ff', opacity: 0.8 },
+                { type: 'beam', length: 6, width: 0.5, angle: 12, color: '#ffffff', opacity: 0.2 },
+            ],
+        });
+        expect(ok.ok).toBe(true);
+
+        const bad = validateScene3dSpec({
+            objects: [
+                { type: 'particles' },
+                { type: 'particles', count: 999_999 },
+                { type: 'beam', angle: 120 },
+                { type: 'particles', count: 10, size: [1, 2, 3] },
+            ],
+        });
+        expect(bad.ok).toBe(false);
+        const paths = bad.errors.map((issue) => issue.path);
+        expect(paths).toContain('objects[0].count');
+        expect(paths).toContain('objects[1].count');
+        expect(paths).toContain('objects[2].angle');
+        expect(paths).toContain('objects[3].size');
+    });
+
+    it('camera 轨道：支持 position/target/fov；场景内同名对象保持 v1 语义', () => {
+        const cameraTracks = validateScene3dSpec(withObjects({
+            animation: {
+                duration: 4,
+                tracks: [
+                    { target: 'camera', property: 'position', keys: [[0, [0, 2, 8]], [4, [4, 3, 8]]], ease: 'inOut' },
+                    { target: 'camera', property: 'target.y', keys: [[0, 0], [4, 1]] },
+                    { target: 'camera', property: 'fov', keys: [[0, 40], [4, 60]] },
+                ],
+            },
+        }));
+        expect(cameraTracks.ok).toBe(true);
+        expect(cameraTracks.warnings.some((issue) => issue.message.includes('未匹配'))).toBe(false);
+        expect(cameraTracks.animation?.tracks).toBe(3);
+
+        const badCamera = validateScene3dSpec(withObjects({
+            animation: {
+                duration: 4,
+                tracks: [
+                    { target: 'camera', property: 'rotation', keys: [[0, [0, 0, 0]]] },
+                    { target: 'camera', property: 'fov', keys: [[0, 400]] },
+                    { target: 'camera', property: 'fov.x', keys: [[0, 40]] },
+                ],
+            },
+        }));
+        expect(badCamera.ok).toBe(false);
+        const paths = badCamera.errors.map((issue) => issue.path);
+        expect(paths).toContain('animation.tracks[0].property');
+        expect(paths).toContain('animation.tracks[1].keys[0][1]');
+        expect(paths).toContain('animation.tracks[2].property');
+
+        // 兼容：对象名为 camera 时，轨道仍作用于对象，不按相机轨道校验
+        const legacy = validateScene3dSpec({
+            objects: [{ type: 'box', name: 'camera', size: 1 }],
+            animation: { duration: 2, tracks: [{ target: 'camera', property: 'rotation', keys: [[0, [0, 0, 0]], [2, [0, 90, 0]]] }] },
+        });
+        expect(legacy.ok).toBe(true);
+        expect(legacy.warnings.some((issue) => issue.message.includes('未匹配'))).toBe(false);
+    });
+
+    it('shots / subtitles 校验并写入摘要', () => {
+        const ok = validateScene3dSpec(withObjects({
+            shots: [
+                { name: 'wide', duration: 2, transition: 'fade', transitionDuration: 0.5, camera: { fov: 30 } },
+                { duration: 3 },
+            ],
+            subtitles: [{ text: '开场', start: 0, end: 1.5 }],
+        }));
+        expect(ok.ok).toBe(true);
+        expect(ok.summary).toContain('shots=2');
+        expect(ok.summary).toContain('subtitles=1');
+
+        const bad = validateScene3dSpec(withObjects({
+            shots: [{ duration: 0 }, { duration: 1, transition: 'wipe' }],
+            subtitles: [{ text: '', start: 1, end: 0 }],
+        }));
+        expect(bad.ok).toBe(false);
+        expect(bad.errors.some((issue) => issue.path === 'shots')).toBe(true);
+        expect(bad.errors.some((issue) => issue.path === 'subtitles')).toBe(true);
+    });
+
+    it('旧资产保持兼容：不带新字段的场景无新增告警', () => {
+        const result = validateScene3dSpec({
+            background: '#101418',
+            camera: { position: [0, 2, 6], target: [0, 0, 0], fov: 45 },
+            render: { environment: 'studio', grid: true },
+            objects: [{ type: 'box', size: [1, 1, 1] }],
+            animation: { duration: 2, tracks: [{ target: 'box', property: 'position.x', keys: [[0, 0], [2, 1]] }] },
+        });
+
+        expect(result.ok).toBe(true);
+        expect(result.warnings.some((issue) => ['shots', 'subtitles', 'render.post', 'render.fog', 'render.hdr', 'camera.motion'].includes(issue.path))).toBe(false);
+    });
+});

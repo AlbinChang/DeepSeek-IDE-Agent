@@ -51,6 +51,19 @@ import {
 } from '@/scene3d/audio.js';
 import { encodeApng } from '@/scene3d/apng.js';
 import {
+    buildConcatFilter,
+    buildShotSegments,
+    buildSrt,
+    buildXfadePlan,
+    normalizeShots,
+    normalizeSubtitles,
+    pickKeyframeTimes,
+    totalShotDuration,
+    type Scene3dShot,
+    type Scene3dSubtitle,
+    type ShotSegment,
+} from '@/scene3d/cinematics.js';
+import {
     checkScene3dContent,
     checkScene3dDirectory,
     checkScene3dFile,
@@ -224,6 +237,128 @@ function encodeVideoFrames(
                 try {
                     const stat = await fs.stat(absoluteOutput);
                     finish({ ok: true, bytes: stat.size, muxedAudio: Boolean(audioCodec) });
+                } catch (statError: any) {
+                    finish({ ok: false, error: String(statError?.message || statError), missing: false });
+                }
+            }).on('error', (error: any) => {
+                finish({ ok: false, error: String(error?.message || error), missing: error?.code === 'ENOENT' });
+            });
+        };
+        attempt(0);
+    });
+}
+
+/** ffmpeg filter 里的路径转义：统一正斜杠，转义冒号与单引号 */
+function escapeFilterPath(absolutePath: string): string {
+    return absolutePath.replace(/\\/g, '/').replace(/:/g, '\\:').replace(/'/g, "\\'");
+}
+
+/**
+ * 多镜头 PNG 序列 → 视频：每个镜头一个输入，xfade 做转场，subtitles 滤镜烧录字幕。
+ * 字幕滤镜不可用（缺 libass）时自动回退为不烧录；SRT 旁挂文件始终保留。
+ */
+function encodeShotsVideo(
+    workspaceRoot: string,
+    framesDir: string,
+    outputPath: string,
+    fps: number,
+    container: 'mp4' | 'webm',
+    segments: ShotSegment[],
+    audioPath?: string,
+    subtitlePath?: string,
+): Promise<{ ok: true; bytes: number; muxedAudio: boolean; subtitlesBurned: boolean } | { ok: false; error: string; missing: boolean }> {
+    return new Promise((resolve) => {
+        let absoluteOutput = '';
+        let absoluteFrames = '';
+        let absoluteAudio = '';
+        let absoluteSubtitle = '';
+        try {
+            absoluteOutput = PathUtils.resolveWritePath(outputPath, workspaceRoot);
+            absoluteFrames = PathUtils.resolveReadPath(framesDir, workspaceRoot);
+            if (audioPath) absoluteAudio = PathUtils.resolveReadPath(audioPath, workspaceRoot);
+            if (subtitlePath) absoluteSubtitle = PathUtils.resolveReadPath(subtitlePath, workspaceRoot);
+        } catch (error: any) {
+            resolve({ ok: false, error: String(error?.message || error), missing: false });
+            return;
+        }
+
+        const plan = buildXfadePlan(segments);
+        const encoder = container === 'mp4'
+            ? ['-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-movflags', '+faststart']
+            : ['-c:v', 'libvpx-vp9', '-b:v', '0', '-crf', '32', '-pix_fmt', 'yuv420p'];
+        const audioCodecs: Array<string | null> = absoluteAudio
+            ? (container === 'mp4' ? ['aac'] : ['libopus', 'libvorbis'])
+            : [null];
+        const subtitleModes = absoluteSubtitle ? [true, false] : [false];
+        const attempts: Array<{ burnSubtitles: boolean; audioCodec: string | null }> = [];
+        for (const burnSubtitles of subtitleModes) {
+            for (const audioCodec of audioCodecs) attempts.push({ burnSubtitles, audioCodec });
+        }
+
+        type EncodeResult = { ok: true; bytes: number; muxedAudio: boolean; subtitlesBurned: boolean } | { ok: false; error: string; missing: boolean };
+        let settled = false;
+        const finish = (value: EncodeResult) => {
+            if (settled) return;
+            settled = true;
+            resolve(value);
+        };
+
+        const attempt = (index: number) => {
+            const { burnSubtitles, audioCodec } = attempts[index];
+            const inputs: string[] = [];
+            for (const segment of segments) {
+                inputs.push(
+                    '-framerate', String(fps),
+                    '-start_number', String(segment.startFrame),
+                    '-t', (segment.frameCount / fps).toFixed(4),
+                    '-i', path.join(absoluteFrames, 'frame-%04d.png'),
+                );
+            }
+            const audioInputIndex = segments.length;
+            if (audioCodec) inputs.push('-i', absoluteAudio);
+
+            const parts: string[] = [];
+            let label: string;
+            if (plan) {
+                parts.push(plan.filter);
+                label = `v${segments.length - 2}`;
+            } else {
+                parts.push(buildConcatFilter(segments.length));
+                label = 'vout';
+            }
+            if (burnSubtitles) {
+                parts.push(`[${label}]subtitles=filename='${escapeFilterPath(absoluteSubtitle)}'[vsub]`);
+                label = 'vsub';
+            }
+            parts.push(`[${label}]pad=ceil(iw/2)*2:ceil(ih/2)*2[vpad]`);
+            label = 'vpad';
+
+            const args = [
+                '-y',
+                '-loglevel', 'error',
+                ...inputs,
+                '-filter_complex', parts.join(';'),
+                '-map', `[${label}]`,
+                ...(audioCodec
+                    ? ['-map', `${audioInputIndex}:a:0`, '-c:a', audioCodec, '-b:a', container === 'mp4' ? '192k' : '128k', '-shortest']
+                    : []),
+                ...encoder,
+                absoluteOutput,
+            ];
+            execFile('ffmpeg', args, { timeout: 300_000, windowsHide: true }, async (error, _stdout, stderr) => {
+                if (error) {
+                    const missing = (error as any)?.code === 'ENOENT';
+                    if (!missing && index + 1 < attempts.length) {
+                        attempt(index + 1);
+                        return;
+                    }
+                    const detail = String(stderr || '').trim().split(/\r?\n/).pop() || error.message;
+                    finish({ ok: false, error: detail, missing });
+                    return;
+                }
+                try {
+                    const stat = await fs.stat(absoluteOutput);
+                    finish({ ok: true, bytes: stat.size, muxedAudio: Boolean(audioCodec), subtitlesBurned: burnSubtitles });
                 } catch (statError: any) {
                     finish({ ok: false, error: String(statError?.message || statError), missing: false });
                 }
@@ -422,6 +557,9 @@ export class Scene3dTools {
         const { validation } = await loadSceneSpec(this.workspaceRoot, relPath);
         if (!validation.ok) throw new Error(`场景规范校验失败：\n${formatScene3dIssues(validation)}`);
         const spec = validation.spec!;
+        if (spec.shots !== undefined) {
+            return await this.renderShots(spec, relPath, params);
+        }
         let animation = spec.animation;
         if (!animation || typeof animation.duration !== 'number') {
             if (!hasScene3dMotion(spec.objects)) {
@@ -874,6 +1012,223 @@ export class Scene3dTools {
         return formatScene3dCheckReport(report, maxIssues ?? 20);
     }
 
+    /** 单镜头场景规范：叠加镜头相机覆盖与运镜时间窗 */
+    private buildShotSpec(spec: Record<string, any>, segment: ShotSegment, total: number): Record<string, any> {
+        const shotCamera: Record<string, any> = { ...(spec.camera ?? {}), ...(segment.camera ?? {}) };
+        if (shotCamera.motion) {
+            shotCamera.motionFrom = segment.startTime;
+            shotCamera.motionTo = segment.startTime + segment.duration;
+        }
+        return {
+            ...spec,
+            camera: shotCamera,
+            animation: { ...(spec.animation ?? {}), duration: Math.max(total, Number(spec.animation?.duration) || 0) },
+            shots: undefined,
+            subtitles: undefined,
+        };
+    }
+
+    /** 多镜头：按 shots[] 分段出帧，ffmpeg xfade 转场 + 字幕烧录 */
+    private async renderShots(spec: Record<string, any>, relPath: string, params: any): Promise<string> {
+        const normalized = normalizeShots(spec.shots);
+        if (normalized.errors.length > 0) throw new Error(`shots 校验失败：${normalized.errors.join('；')}`);
+        const normalizedSubtitles = normalizeSubtitles(spec.subtitles);
+        if (normalizedSubtitles.errors.length > 0) {
+            throw new Error(`subtitles 校验失败：${normalizedSubtitles.errors.join('；')}`);
+        }
+        const shots: Scene3dShot[] = normalized.shots;
+        const subtitles: Scene3dSubtitle[] = normalizedSubtitles.subtitles;
+        const total = totalShotDuration(shots);
+        if (total > 60) throw new Error(`多镜头总时长 ${total}s 超过 60s 上限`);
+
+        const baseDir = path.posix.dirname(normalizeAssetPath(relPath));
+        const slug = assetIdFromPath(relPath) || 'animation';
+        const outputDir = normalizeAssetPath(String(params?.output ?? `${SCENE3D_RENDERS_DIR}/${slug}`).replace(/\/+$/, ''));
+        const fps = Math.max(1, Math.min(60, Math.round(params?.fps ?? spec.animation?.fps ?? 30)));
+        const segments = buildShotSegments(shots, fps);
+        const warnings: string[] = [];
+
+        let frameBytes = 0;
+        let coverageMin = Number.POSITIVE_INFINITY;
+        let coverageMax = 0;
+        for (const segment of segments) {
+            const shotSpec = this.buildShotSpec(spec, segment, total);
+            const result = await renderScene3dAnimation({
+                workspaceRoot: this.workspaceRoot,
+                spec: shotSpec,
+                baseDir,
+                width: params?.width,
+                height: params?.height,
+                fps,
+                from: segment.startTime,
+                to: segment.startTime + segment.duration,
+                frames: true,
+                onFrame: async ({ index, png }) => {
+                    frameBytes += png.length;
+                    await writeBinaryFile(
+                        this.workspaceRoot,
+                        `${outputDir}/frame-${String(segment.startFrame + index).padStart(4, '0')}.png`,
+                        png,
+                    );
+                },
+            });
+            if (result.coverage) {
+                coverageMin = Math.min(coverageMin, result.coverage.min);
+                coverageMax = Math.max(coverageMax, result.coverage.max);
+            }
+            for (const warning of result.warnings) warnings.push(`${segment.name}: ${warning}`);
+        }
+
+        // 音轨：与单时间轴一致，显式 cues/bed 优先，否则按时间轴自动推导
+        let audioPath = '';
+        const audioSpec = spec.audio && typeof spec.audio === 'object' && !Array.isArray(spec.audio)
+            ? spec.audio as Scene3dAudioSpec
+            : null;
+        const hasExplicitCues = Array.isArray(audioSpec?.cues) && audioSpec!.cues!.length > 0;
+        const hasBed = Boolean(audioSpec?.bed);
+        if (params?.audio !== false && audioSpec?.enabled !== false) {
+            const autoAllowed = audioSpec?.auto !== false;
+            const derived = hasExplicitCues || hasBed || !autoAllowed ? 0 : deriveScene3dAudioCues(spec).length;
+            if (hasExplicitCues || hasBed || derived > 0) {
+                const rendered = renderScene3dAudio({
+                    audio: audioSpec,
+                    spec,
+                    duration: Math.max(0.05, total),
+                    offset: 0,
+                    sampleRate: Number.isFinite(Number(params?.sampleRate)) ? Number(params.sampleRate) : undefined,
+                    auto: autoAllowed && !hasExplicitCues && !hasBed,
+                });
+                if (!rendered.stats.silence || hasExplicitCues || hasBed) {
+                    audioPath = `${outputDir}/animation.wav`;
+                    await writeBinaryFile(this.workspaceRoot, audioPath, rendered.wav);
+                } else {
+                    warnings.push('推导出的音轨为静音：时间轴没有可发声的事件');
+                }
+            }
+        }
+
+        // 字幕：SRT 旁挂文件始终产出，烧录成功与否如实回报
+        let srtPath = '';
+        if (subtitles.length > 0) {
+            srtPath = `${outputDir}/subtitles.srt`;
+            await writeUtf8File(this.workspaceRoot, srtPath, buildSrt(subtitles));
+        }
+
+        let videoPath = '';
+        let videoBytes = 0;
+        let videoHasAudio = false;
+        let subtitlesBurned = false;
+        if (params?.video !== false) {
+            const requestedFormat = String(params?.format ?? 'auto');
+            const candidates: Array<'mp4' | 'webm'> = requestedFormat === 'webm'
+                ? ['webm']
+                : requestedFormat === 'mp4'
+                    ? ['mp4']
+                    : ['mp4', 'webm'];
+            for (const container of candidates) {
+                const encoded = await encodeShotsVideo(
+                    this.workspaceRoot,
+                    outputDir,
+                    `${outputDir}/animation.${container}`,
+                    fps,
+                    container,
+                    segments,
+                    audioPath || undefined,
+                    srtPath || undefined,
+                );
+                if (encoded.ok) {
+                    videoPath = `${outputDir}/animation.${container}`;
+                    videoBytes = encoded.bytes;
+                    videoHasAudio = encoded.muxedAudio;
+                    subtitlesBurned = encoded.subtitlesBurned;
+                    break;
+                }
+                warnings.push(encoded.missing
+                    ? '未找到 ffmpeg，已跳过 MP4/WebM（PNG 序列可直接使用）'
+                    : `${container.toUpperCase()} 编码失败：${encoded.error}`);
+                if (encoded.missing) break;
+            }
+        }
+        if (srtPath && !subtitlesBurned) {
+            warnings.push('字幕未烧录进视频（ffmpeg 缺 libass 或未生成视频）：已保留 subtitles.srt 旁挂文件');
+        }
+
+        const totalFrames = segments.reduce((sum, segment) => sum + segment.frameCount, 0);
+        const lines = [
+            `[3d] shots=${segments.length} total=${total}s @${fps}fps = ${totalFrames} frames`,
+            `frames: ${outputDir}/frame-0000.png … (${formatBytes(frameBytes)})`,
+            segments
+                .map((segment) => `- ${segment.name}: ${segment.duration}s frames=${segment.frameCount} transition=${segment.transition}${segment.transitionDuration > 0 ? `(${segment.transitionDuration}s)` : ''}`)
+                .join('\n'),
+            audioPath ? `audio: ${audioPath}` : '',
+            srtPath ? `subtitles: ${srtPath}${subtitlesBurned ? '（已烧录进视频）' : ''}` : '',
+            videoPath ? `video: ${videoPath} (${formatBytes(videoBytes)}${videoHasAudio ? '，含音轨' : ''})` : '',
+            Number.isFinite(coverageMin)
+                ? `coverage min=${(coverageMin * 100).toFixed(1)}% max=${(coverageMax * 100).toFixed(1)}%`
+                : 'coverage=n/a',
+        ].filter(Boolean);
+        for (const warning of warnings.slice(0, 6)) lines.push(`⚠ ${warning}`);
+        lines.push('质检：用 render_3d_keyframes 抽关键帧后调用 view_image 逐张检查构图与曝光。');
+        return lines.join('\n');
+    }
+
+    /** 关键帧缩略图：供 Agent 用 view_image 做画面质检 */
+    async renderKeyframes(params: any) {
+        const relPath = String(params?.path ?? '').trim();
+        if (!relPath) throw new Error('render_3d_keyframes 需要 path 参数（.scene3d.json）');
+        if (detectScene3dFormat(relPath) !== 'scene3d') throw new Error('render_3d_keyframes 只支持 .scene3d.json');
+        const { validation } = await loadSceneSpec(this.workspaceRoot, relPath);
+        if (!validation.ok) throw new Error(`场景规范校验失败：\n${formatScene3dIssues(validation)}`);
+        const spec = validation.spec!;
+        const baseDir = path.posix.dirname(normalizeAssetPath(relPath));
+        const slug = assetIdFromPath(relPath) || 'keyframes';
+        const outputDir = normalizeAssetPath(String(params?.output ?? `${SCENE3D_RENDERS_DIR}/${slug}/keyframes`).replace(/\/+$/, ''));
+        const width = Number.isFinite(Number(params?.width)) ? Number(params.width) : 640;
+        const height = Number.isFinite(Number(params?.height)) ? Number(params.height) : 360;
+
+        const normalizedShots = normalizeShots(spec.shots);
+        const shots = normalizedShots.errors.length === 0 ? normalizedShots.shots : [];
+        const frames: Array<{ time: number; spec: Record<string, any>; label: string }> = [];
+        if (shots.length > 0) {
+            const total = totalShotDuration(shots);
+            for (const segment of buildShotSegments(shots, 30)) {
+                frames.push({
+                    time: segment.startTime + segment.duration / 2,
+                    spec: this.buildShotSpec(spec, segment, total),
+                    label: `${segment.name}@${(segment.startTime + segment.duration / 2).toFixed(2)}s`,
+                });
+            }
+        } else {
+            const duration = typeof spec.animation?.duration === 'number' && Number.isFinite(spec.animation.duration)
+                ? Math.max(0, spec.animation.duration)
+                : 0;
+            const requestedCount = Number.isFinite(Number(params?.count)) ? Math.round(Number(params.count)) : 4;
+            const count = duration > 0 ? Math.max(1, Math.min(12, requestedCount)) : 1;
+            for (const time of pickKeyframeTimes(duration, count)) {
+                frames.push({ time, spec, label: `t=${time.toFixed(2)}s` });
+            }
+        }
+
+        const lines: string[] = [];
+        let bytes = 0;
+        for (let index = 0; index < frames.length; index += 1) {
+            const frame = frames[index];
+            const rendered = await this.renderSceneSpec(frame.spec, baseDir, { width, height, time: frame.time });
+            const output = `${outputDir}/keyframe-${String(index).padStart(4, '0')}.png`;
+            await writeBinaryFile(this.workspaceRoot, output, rendered.png);
+            bytes += rendered.png.length;
+            const coverage = rendered.pixelStats ? `${(rendered.pixelStats.coverage * 100).toFixed(1)}%` : 'n/a';
+            const luma = rendered.pixelStats ? rendered.pixelStats.meanLuma.toFixed(3) : 'n/a';
+            const empty = rendered.pixelStats && rendered.pixelStats.coverage < 0.005;
+            lines.push(`- ${output} ${frame.label} coverage=${coverage} meanLuma=${luma}${empty ? ' ⚠ 画面几乎为空' : ''}`);
+        }
+        return [
+            `[3d] keyframes=${frames.length} (${formatBytes(bytes)}) dir=${outputDir}`,
+            ...lines,
+            '下一步：对每张关键帧调用 view_image 检查主体是否在画面内、曝光与构图是否达标。',
+        ].join('\n');
+    }
+
     private async renderSceneSpec(spec: Record<string, any>, baseDir: string, params: any): Promise<Scene3dRenderResult> {
         return renderScene3dPreview({
             workspaceRoot: this.workspaceRoot,
@@ -925,7 +1280,7 @@ export class Scene3dTools {
             },
             {
                 name: 'render_3d_animation',
-                description: '把场景的动画导出为动画：逐帧 PNG（确定性，每帧由 setTime 计算）+ APNG（零依赖、浏览器可直接播放），装了 ffmpeg 还会合成带音轨的 MP4/WebM。音轨来自 scene.audio（显式 cues/bed），缺省时按时间轴自动推导；MP4 混 AAC、WebM 混 Opus，同时保留 animation.wav。返回帧数、覆盖率区间、音轨峰值/RMS 与体积。',
+                description: '把场景的动画导出为动画：逐帧 PNG（确定性，每帧由 setTime 计算）+ APNG（零依赖、浏览器可直接播放），装了 ffmpeg 还会合成带音轨的 MP4/WebM。场景含 shots[] 时走多镜头：按镜头分段出帧、xfade 转场、烧录 subtitles[] 字幕（另存 subtitles.srt）。音轨来自 scene.audio（显式 cues/bed），缺省时按时间轴自动推导；MP4 混 AAC、WebM 混 Opus，同时保留 animation.wav。返回帧数、覆盖率区间、音轨峰值/RMS 与体积。',
                 parameters: {
                     type: 'object',
                     properties: {
@@ -942,6 +1297,21 @@ export class Scene3dTools {
                         sampleRate: { type: 'number', description: '音轨采样率，默认取 audio.sampleRate（44100），范围 8000-96000' },
                         format: { type: 'string', enum: ['auto', 'mp4', 'webm', 'apng'], description: '视频容器偏好，默认 auto（先 mp4 再 webm）' },
                         output: { type: 'string', description: '输出目录，默认 .3d/renders/<slug>/' },
+                    },
+                    required: ['path'],
+                },
+            },
+            {
+                name: 'render_3d_keyframes',
+                description: '抽取场景关键帧缩略图（PNG）供画面质检：按时间轴均匀取 count 个时刻；含 shots[] 时每个镜头取中点并套用镜头相机。返回每帧路径、覆盖率与平均亮度，随后应逐张调用 view_image 检查主体是否在画面内、曝光与构图是否达标。',
+                parameters: {
+                    type: 'object',
+                    properties: {
+                        path: { type: 'string', description: '工作区相对路径（.scene3d.json）' },
+                        count: { type: 'number', description: '关键帧数量，默认 4，范围 1-12；无时间轴时固定 1 张' },
+                        width: { type: 'number', description: '宽度，默认 640，范围 64-4096' },
+                        height: { type: 'number', description: '高度，默认 360，范围 64-4096' },
+                        output: { type: 'string', description: '输出目录，默认 .3d/renders/<slug>/keyframes/' },
                     },
                     required: ['path'],
                 },

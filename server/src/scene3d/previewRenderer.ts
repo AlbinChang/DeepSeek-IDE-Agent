@@ -156,6 +156,27 @@ function runExclusive<T>(task: () => Promise<T>): Promise<T> {
     return next;
 }
 
+/** 单次渲染墙钟上限（含素材加载与逐帧截图） */
+const MAX_RENDER_WALL_MS = 15 * 60_000;
+/** 单次 page.evaluate 上限：Playwright 对 evaluate 不做超时，页面挂死会一直等下去 */
+const PAGE_EVALUATE_TIMEOUT_MS = 120_000;
+
+function withPageTimeout<T>(promise: Promise<T>, label: string): Promise<T> {
+    let timer: NodeJS.Timeout | undefined;
+    return Promise.race([
+        promise,
+        new Promise<T>((_resolve, reject) => {
+            timer = setTimeout(
+                () => reject(new Error(`3D 渲染页面无响应：${label} 超过 ${Math.round(PAGE_EVALUATE_TIMEOUT_MS / 1000)}s`)),
+                PAGE_EVALUATE_TIMEOUT_MS,
+            );
+            timer.unref?.();
+        }),
+    ]).finally(() => {
+        if (timer) clearTimeout(timer);
+    });
+}
+
 export function resolveScene3dRuntimePath(): string | null {
     const candidates = [
         process.env.SCENE3D_RUNTIME,
@@ -511,9 +532,18 @@ async function renderAnimationInternal(request: Scene3dAnimationRenderRequest): 
             warnings.push(`帧数 ${frameCount} 超过 ${MAX_FRAMES} 上限，已按 ${MAX_FRAMES} 帧导出（有效帧率 ${(MAX_FRAMES / (to - from)).toFixed(1)}fps）`);
             frameCount = MAX_FRAMES;
         }
-        if (!animation) {
+if (!animation) {
             warnings.push('场景没有 animation 时间轴，导出的是同一静态画面的重复帧');
         }
+
+        // 硬截止时间：单帧 evaluate 无响应时没有它，一个挂死页面会永久占住 renderQueue，
+        // 之后所有 3D 预览/导出都会排在后面一起卡死。
+        const deadline = Date.now() + MAX_RENDER_WALL_MS;
+        const assertDeadline = (stage: string) => {
+            if (Date.now() > deadline) {
+                throw new Error(`3D 动画渲染超时（${Math.round(MAX_RENDER_WALL_MS / 1000)}s，${stage} 阶段）`);
+            }
+        };
 
         let coverage: Scene3dAnimationRenderResult['coverage'] = null;
         const samples = Math.min(9, frameCount);
@@ -521,8 +551,12 @@ async function renderAnimationInternal(request: Scene3dAnimationRenderRequest): 
             const values: number[] = [];
             for (let index = 0; index < samples; index += 1) {
                 const time = frameCount > 1 ? from + ((to - from) * index) / (samples - 1) : from;
-                const stats = await session.page.evaluate(
-                    `(function(){var s=window.__scene3d.pixelStatsAt(${Number(time)});return s?s.coverage:null;})()`,
+assertDeadline('采样');
+                const stats = await withPageTimeout(
+                    session.page.evaluate(
+                        `(function(){var s=window.__scene3d.pixelStatsAt(${Number(time)});return s?s.coverage:null;})()`,
+                    ),
+                    'pixelStatsAt',
                 );
                 if (typeof stats === 'number') values.push(stats);
             }
@@ -540,8 +574,12 @@ async function renderAnimationInternal(request: Scene3dAnimationRenderRequest): 
             const step = frameCount > 1 ? (to - from) / (frameCount - 1) : 0;
             for (let index = 0; index < frameCount; index += 1) {
                 const time = from + step * index;
-                const dataUrl = await session.page.evaluate(
-                    `(function(){window.__scene3d.setTime(${Number(time)});return window.__scene3d.capture();})()`,
+assertDeadline('逐帧截图');
+                const dataUrl = await withPageTimeout(
+                    session.page.evaluate(
+                        `(function(){window.__scene3d.setTime(${Number(time)});return window.__scene3d.capture();})()`,
+                    ),
+                    `capture(frame ${index})`,
                 );
                 const base64 = String(dataUrl || '').slice(String(dataUrl || '').indexOf(',') + 1);
                 if (!base64) throw new Error(`第 ${index} 帧截图失败`);

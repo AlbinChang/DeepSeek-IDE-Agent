@@ -338,16 +338,26 @@ async function main() {
     });
 
     check('resources:workers', () => {
-        const names = ['agentWorker.cjs', 'agentWorkerModulePaths.cjs', 'imageWorker.cjs', 'documentWorker.cjs', 'officeWorker.cjs', 'workflowWorker.cjs', 'duckdbWorker.cjs', 'pgWorker.cjs', 'esbTcpWorker.cjs', 'playwrightMcpWorker.cjs', 'agentDesktopMcpWorker.cjs', 'terminalWorker.cjs', 'diagnosticsWorker.cjs', 'fileTreeWorker.cjs', 'gitDiffWorker.cjs', 'typescriptProgramCheck.worker.mjs', 'likec4Worker.cjs'];
+        const names = ['agentWorker.cjs', 'agentWorkerModulePaths.cjs', 'imageWorker.cjs', 'documentWorker.cjs', 'officeWorker.cjs', 'workflowWorker.cjs', 'duckdbWorker.cjs', 'pgWorker.cjs', 'esbTcpWorker.cjs', 'playwrightMcpWorker.cjs', 'agentDesktopMcpWorker.cjs', 'terminalWorker.cjs', 'diagnosticsWorker.cjs', 'fileTreeWorker.cjs', 'gitDiffWorker.cjs', 'typescriptProgramCheck.worker.mjs', 'likec4Worker.cjs', 'blenderWorker.cjs'];
         const missing = names.filter((name) => !fs.existsSync(path.join(resources, 'workers', name)));
         if (missing.length) throw new Error(`missing workers: ${missing.join(', ')}`);
         return names.join(', ');
     });
 
-    check('resources:three', () => {
+check('resources:three', () => {
         const runtime = path.join(resources, 'three', 'scene-runtime.js');
         if (!fs.existsSync(runtime)) throw new Error(`missing ${runtime}`);
         return `${fs.statSync(runtime).size} bytes`;
+    });
+
+    check('resources:blender-venv', () => {
+        // 阶段 0：bpy venv 改为可选安装，默认不随包（约 734MiB）。
+        // 不存在 = 通过（工具会返回 BLENDER_UNAVAILABLE）；存在但缺 python 可执行文件 = 半打包，必须失败。
+        const venv = path.join(resources, 'blender-venv');
+        if (!fs.existsSync(venv)) return 'absent (optional; 按需安装见 tools/setup-blender-venv.ps1)';
+        const python = path.join(venv, process.platform === 'win32' ? 'Scripts' : 'bin', process.platform === 'win32' ? 'python.exe' : 'python');
+        if (!fs.existsSync(python)) throw new Error('resources/blender-venv 存在但缺少 python 可执行文件（半打包）');
+        return `present: ${python}`;
     });
 
     check('resources:config', () => {

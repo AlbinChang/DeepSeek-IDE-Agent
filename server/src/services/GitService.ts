@@ -108,6 +108,9 @@ export class GitService {
                 encoding: 'utf8',
                 maxBuffer: 32 * 1024 * 1024,
                 windowsHide: true,
+                // 仓库被锁/网络盘卡住时 git 会无限等待，必须给硬上限，否则工具调用永挂
+                timeout: 30_000,
+                killSignal: 'SIGTERM',
                 ...(optionalLocks ? {} : { env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' } }),
             });
             return result.stdout;
@@ -123,6 +126,8 @@ export class GitService {
                 encoding: 'buffer',
                 maxBuffer: 32 * 1024 * 1024,
                 windowsHide: true,
+                timeout: 30_000,
+                killSignal: 'SIGTERM',
             });
             return result.stdout;
         } catch (error) {

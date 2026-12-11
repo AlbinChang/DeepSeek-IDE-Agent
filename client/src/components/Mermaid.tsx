@@ -53,6 +53,19 @@ const getMermaidRuntime = async (): Promise<MermaidRuntime> => {
 };
 
 /**
+ * Mermaid 输出的 SVG 会经 dangerouslySetInnerHTML 进 DOM。这里保持 securityLevel=loose
+ * 以保留 <br/> 等既有排版，但必须剥掉脚本类节点、事件属性与 javascript: URL，
+ * 否则图内的 HTML 标签就是一条可执行载荷。
+ */
+function sanitizeMermaidSvg(svg: string): string {
+    return svg
+        .replace(/<script[\s\S]*?<\/script>/gi, '')
+        .replace(/<(iframe|object|embed|link|meta)\b[\s\S]*?>/gi, '')
+        .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
+        .replace(/(?:href|src|xlink:href)\s*=\s*(?:"|')?\s*javascript:[^"'>\s]*(?:"|')?/gi, '');
+}
+
+/**
  * Mermaid 渲染组件 (终极修复版)
  * 深度分析：[ID 重复]、[Mermaid内部挂起]、[DOM未就绪就渲染] 是主要死因。
  */
@@ -186,7 +199,7 @@ export const Mermaid: React.FC<MermaidProps> = ({ chart }) => {
             {svg ? (
                 <div 
                     className="mermaid-svg-container w-full flex justify-center [&>svg]:max-w-full [&>svg]:h-auto transition-opacity duration-500 ease-in opacity-100"
-                    dangerouslySetInnerHTML={{ __html: svg }} 
+                    dangerouslySetInnerHTML={{ __html: sanitizeMermaidSvg(svg) }} 
                 />
             ) : (
                 <div className="flex flex-col items-center gap-3">

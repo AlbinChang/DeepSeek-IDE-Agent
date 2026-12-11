@@ -97,21 +97,24 @@ function App() {
     };
   }, [openFiles]);
 
+// 同一批次内可能连续打开多个文件：索引必须按最新列表推算。
+  // 用闭包里的 openFiles.length 会让两次打开都算成同一个索引（点了 B 却激活 A）。
+  const openFilesRef = useRef<string[]>(openFiles);
+  useEffect(() => { openFilesRef.current = openFiles; }, [openFiles]);
+
   const openFile = useCallback((filePath: string) => {
     if (!filePath) return;
-    // 使用函数式更新，以 openFiles 闭包中的最新值判断
-    const existingIndex = openFiles.indexOf(filePath);
+    const current = openFilesRef.current;
+    const existingIndex = current.indexOf(filePath);
     if (existingIndex >= 0) {
-      // 文件已打开：直接切换到对应 Tab
       setActiveFileIndex(existingIndex);
       return;
     }
-    // 新文件：追加到 Tab 列表末尾并激活
-    // openFiles.length 即新文件在追加后的索引（0-indexed）
-    const newIndex = openFiles.length;
-    setOpenFiles(prev => [...prev, filePath]);
-    setActiveFileIndex(newIndex);
-  }, [openFiles]);
+    const next = [...current, filePath];
+    openFilesRef.current = next;
+    setOpenFiles(next);
+    setActiveFileIndex(next.length - 1);
+  }, []);
 
   const closeFile = useCallback((filePath: string) => {
     const index = openFiles.indexOf(filePath);

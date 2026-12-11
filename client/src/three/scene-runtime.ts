@@ -20,6 +20,23 @@ import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { OBJLoader } from 'three/addons/loaders/OBJLoader.js';
 import { STLLoader } from 'three/addons/loaders/STLLoader.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { BokehPass } from 'three/addons/postprocessing/BokehPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import { SMAAPass } from 'three/addons/postprocessing/SMAAPass.js';
+import { FXAAPass } from 'three/addons/postprocessing/FXAAPass.js';
+import { HDRLoader } from 'three/addons/loaders/HDRLoader.js';
+import { EXRLoader } from 'three/addons/loaders/EXRLoader.js';
+import {
+    evaluateCameraMotion,
+    grainSeed,
+    particleField,
+    type CameraMotionSpec,
+    type CameraPose,
+} from './cinematics';
 
 export const SCENE3D_SCHEMA = 'scene3d/v1';
 
@@ -40,7 +57,7 @@ export interface Scene3dMaterial {
 }
 
 export interface Scene3dObject {
-    type: 'box' | 'sphere' | 'cylinder' | 'cone' | 'torus' | 'torusKnot' | 'plane' | 'ring' | 'capsule' | 'text' | 'line' | 'bars' | 'graph' | 'model' | 'group';
+    type: 'box' | 'sphere' | 'cylinder' | 'cone' | 'torus' | 'torusKnot' | 'plane' | 'ring' | 'capsule' | 'text' | 'line' | 'bars' | 'graph' | 'model' | 'group' | 'particles' | 'beam';
     name?: string;
     position?: Vec3;
     /** 角度制，避免模型在弧度上反复算错 */
@@ -105,6 +122,16 @@ export interface Scene3dObject {
     edgeColor?: string;
     edgeWidth?: number;
     nodeColor?: string;
+
+    /** particles：粒子数 / 种子 / 漂移速度 / 闪烁强度 / 分布半径 */
+    count?: number;
+    seed?: number;
+    drift?: number;
+    twinkle?: number;
+    spread?: number;
+
+    /** beam：光束锥角（度） */
+    angle?: number;
 }
 
 export interface Scene3dGraphNode {
@@ -167,6 +194,23 @@ export interface Scene3dLight {
     penumbra?: number;
 }
 
+export interface Scene3dPostSpec {
+    bloom?: { strength?: number; radius?: number; threshold?: number };
+    dof?: { focus?: number; aperture?: number; maxBlur?: number };
+    vignette?: number;
+    grain?: number;
+    colorGrade?: {
+        exposure?: number;
+        contrast?: number;
+        saturation?: number;
+        temperature?: number;
+        tint?: number;
+        lift?: Vec3;
+        gain?: Vec3;
+    };
+    aa?: 'none' | 'fxaa' | 'smaa';
+}
+
 export interface Scene3dSpec {
     schema?: string;
     name?: string;
@@ -179,14 +223,24 @@ export interface Scene3dSpec {
         near?: number;
         far?: number;
         autoFrame?: boolean;
+        /** 运镜预设：与时间轴一起确定性求值 */
+        motion?: CameraMotionSpec;
+        /** 运镜起始秒（多镜头时由工具按镜头注入），默认 0 */
+        motionFrom?: number;
+        /** 运镜结束秒，默认时间轴时长 */
+        motionTo?: number;
     };
     render?: {
         shadows?: boolean;
         grid?: boolean;
         axes?: boolean;
-        environment?: 'studio' | 'none';
+        environment?: 'studio' | 'none' | 'hdr';
         exposure?: number;
         antialias?: boolean;
+        /** 后期处理链：配置后走 EffectComposer，预览与无头导出同源 */
+        post?: Scene3dPostSpec;
+        fog?: { color?: string; density?: number; near?: number; far?: number };
+        hdr?: { src: string; intensity?: number; background?: boolean };
     };
     lights?: Scene3dLight[];
     objects: Scene3dObject[];
@@ -1042,6 +1096,173 @@ function applyMotion(binding: Scene3dMotionBinding, time: number): void {
     }
 }
 
+// ── 科幻增强：粒子 / 光束 / 相机轨道 / 调色着色器 ──
+
+const GRADE_VERTEX = `
+varying vec2 vUv;
+void main() {
+    vUv = uv;
+    gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+}`;
+
+// 显示空间调色：曝光/对比/饱和/色温/色调/抬升增益 + 暗角 + 确定性颗粒
+const GRADE_FRAGMENT = `
+uniform sampler2D tDiffuse;
+uniform float uExposure;
+uniform float uContrast;
+uniform float uSaturation;
+uniform float uTemperature;
+uniform float uTint;
+uniform vec3 uLift;
+uniform vec3 uGain;
+uniform float uVignette;
+uniform float uGrain;
+uniform float uSeed;
+uniform vec2 uResolution;
+varying vec2 vUv;
+
+float grainHash(vec2 p) {
+    vec3 q = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973) + uSeed * 0.00137);
+    q += dot(q, q.yzx + 33.33);
+    return fract((q.x + q.y) * q.z);
+}
+
+void main() {
+    vec4 texel = texture2D(tDiffuse, vUv);
+    vec3 c = texel.rgb;
+    c *= pow(2.0, uExposure);
+    c = (c - 0.5) * uContrast + 0.5;
+    float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));
+    c = mix(vec3(luma), c, uSaturation);
+    c += vec3(uTemperature, uTint * 0.5, -uTemperature) * 0.1;
+    c = c * uGain + uLift * (1.0 - c);
+    vec2 d = vUv - 0.5;
+    float falloff = smoothstep(0.95, 0.25, length(d) * 1.35);
+    c *= mix(1.0, falloff, uVignette);
+    float noise = grainHash(vUv * uResolution) - 0.5;
+    c += noise * uGrain * 0.25;
+    gl_FragColor = vec4(clamp(c, 0.0, 1.0), texel.a);
+}`;
+
+const PARTICLE_VERTEX = `
+attribute float size;
+uniform float uScale;
+void main() {
+    vec4 mv = modelViewMatrix * vec4(position, 1.0);
+    gl_Position = projectionMatrix * mv;
+    gl_PointSize = max(1.0, size * uScale / max(0.0001, -mv.z));
+}`;
+
+const PARTICLE_FRAGMENT = `
+uniform vec3 uColor;
+uniform float uOpacity;
+void main() {
+    vec2 d = gl_PointCoord - 0.5;
+    float alpha = smoothstep(0.5, 0.0, length(d)) * uOpacity;
+    if (alpha <= 0.001) discard;
+    gl_FragColor = vec4(uColor, alpha);
+    #include <tonemapping_fragment>
+    #include <colorspace_fragment>
+}`;
+
+/** 确定性粒子场：位置与粒径都是 (spec, t) 的纯函数 */
+function buildParticlesObject(object: Scene3dObject): { points: THREE.Points; update: (time: number) => void } {
+    const count = Math.max(1, Math.min(20_000, Math.round(num(object.count, 200, 1, 20_000))));
+    const geometry = new THREE.BufferGeometry();
+    const positions = new Float32Array(count * 3);
+    const sizes = new Float32Array(count);
+    geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    geometry.setAttribute('size', new THREE.BufferAttribute(sizes, 1));
+    const material = new THREE.ShaderMaterial({
+        uniforms: {
+            uColor: { value: color(object.color, '#9fd0ff') },
+            uOpacity: { value: num(object.opacity, 0.85, 0, 1) },
+            uScale: { value: 100 },
+        },
+        vertexShader: PARTICLE_VERTEX,
+        fragmentShader: PARTICLE_FRAGMENT,
+        transparent: true,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+    });
+    const points = new THREE.Points(geometry, material);
+    points.frustumCulled = false;
+    applyTransform(points, object);
+    const update = (time: number) => {
+        const field = particleField({
+            count,
+            seed: num(object.seed, 1, 0, 1_000_000),
+            radius: num(object.spread ?? object.radius, 5, 0.001, 10_000),
+            size: num(object.size, 0.05, 0.0001, 100),
+            drift: num(object.drift, 0.2, -100, 100),
+            twinkle: num(object.twinkle, 0, 0, 1),
+        }, time);
+        positions.set(field.positions);
+        sizes.set(field.sizes);
+        geometry.attributes.position.needsUpdate = true;
+        geometry.attributes.size.needsUpdate = true;
+    };
+    update(0);
+    return { points, update };
+}
+
+/** 体积光束：光源在原点，沿 -Y 射出（用 rotation 调整方向） */
+function buildBeamObject(object: Scene3dObject): THREE.Mesh {
+    const length = num(object.length, 4, 0.001, 10_000);
+    const width = num(object.width, 0.6, 0.001, 10_000);
+    const angle = num(object.angle, 14, 0.1, 89) * DEG2RAD;
+    const geometry = new THREE.CylinderGeometry(width * 0.5, width * 0.5 + Math.tan(angle) * length, length, 24, 1, true);
+    geometry.translate(0, -length / 2, 0);
+    const material = new THREE.MeshBasicMaterial({
+        color: color(object.color, '#9fd0ff'),
+        transparent: true,
+        opacity: num(object.opacity, 0.25, 0, 1),
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        side: THREE.DoubleSide,
+    });
+    const mesh = new THREE.Mesh(geometry, material);
+    applyTransform(mesh, object);
+    mesh.castShadow = false;
+    mesh.receiveShadow = false;
+    return mesh;
+}
+
+const CAMERA_TRACK_PROPERTIES = ['position', 'target', 'fov'];
+
+/** 解析 target="camera" 的轨道：position / position.x / target / fov */
+function parseCameraTrack(raw: Scene3dAnimationTrack): Scene3dParsedTrack | null {
+    if (!raw || typeof raw !== 'object') return null;
+    const [property, axisName, ...rest] = String(raw.property ?? '').trim().split('.');
+    if (rest.length > 0 || !CAMERA_TRACK_PROPERTIES.includes(property)) return null;
+    let axis: 0 | 1 | 2 | undefined;
+    if (axisName !== undefined) {
+        if (property === 'fov') return null;
+        const index = TRACK_AXES.indexOf(axisName);
+        if (index < 0) return null;
+        axis = index as 0 | 1 | 2;
+    }
+    const keys = (Array.isArray(raw.keys) ? raw.keys : [])
+        .filter((key): key is [number, Scene3dTrackValue] => Array.isArray(key) && key.length === 2 && typeof key[0] === 'number' && Number.isFinite(key[0]))
+        .map(([time, value]): { time: number; value: Scene3dParsedValue | undefined } => {
+            if (property === 'fov' || axis !== undefined) {
+                return { time, value: typeof value === 'number' && Number.isFinite(value) ? value : undefined };
+            }
+            return { time, value: isVec3(value) ? new THREE.Vector3(value[0], value[1], value[2]) : undefined };
+        })
+        .filter((key): key is Scene3dParsedKey => key.value !== undefined)
+        .sort((a, b) => a.time - b.time);
+    if (keys.length === 0) return null;
+    return {
+        target: 'camera',
+        property,
+        axis,
+        ease: ['linear', 'in', 'out', 'inOut', 'step'].includes(String(raw.ease)) ? raw.ease as Scene3dTrackEase : 'linear',
+        mode: raw.mode === 'offset' ? 'offset' : 'absolute',
+        keys,
+    };
+}
+
 export async function createPreview(
     canvas: HTMLCanvasElement,
     spec: Scene3dSpec,
@@ -1101,6 +1322,12 @@ export async function createPreview(
     const registerMotion = (target: THREE.Object3D, object: Scene3dObject) => {
         if (object.animate) buildContext.motions.push({ object: target, motion: object.animate });
     };
+    /** 随时间轴更新的确定性状态（粒子等） */
+    const timeUpdaters: Array<(time: number) => void> = [];
+    /** 每帧渲染前更新（颗粒种子、景深对焦、粒子屏幕缩放） */
+    const frameUpdaters: Array<(time: number) => void> = [];
+    const particleMaterials: THREE.ShaderMaterial[] = [];
+    let cameraAnimator: ((time: number) => void) | null = null;
 
     const buildObject = async (object: Scene3dObject, parent: THREE.Object3D): Promise<void> => {
         if (!object || typeof object !== 'object') return;
@@ -1164,6 +1391,20 @@ export async function createPreview(
             return;
         }
 
+        if (object.type === 'particles') {
+            const { points, update } = buildParticlesObject(object);
+            parent.add(points);
+            timeUpdaters.push(update);
+            particleMaterials.push(points.material as THREE.ShaderMaterial);
+            return;
+        }
+        if (object.type === 'beam') {
+            const beam = buildBeamObject(object);
+            parent.add(beam);
+            registerMotion(beam, object);
+            return;
+        }
+
         let built: THREE.Object3D;
         if (object.type === 'text') {
             built = buildTextObject(object, buildContext);
@@ -1206,6 +1447,15 @@ export async function createPreview(
         }
         binding.tracks.push(track);
     }
+    // 相机轨道：仅当场景里没有名为 camera 的对象时生效（兼容 v1 资产）
+    const cameraTracks: Scene3dParsedTrack[] = [];
+    if (root.getObjectByName('camera') === undefined) {
+        for (const rawTrack of Array.isArray(animationSpec?.tracks) ? animationSpec.tracks : []) {
+            if (!rawTrack || typeof rawTrack.target !== 'string' || rawTrack.target.trim() !== 'camera') continue;
+            const parsed = parseCameraTrack(rawTrack);
+            if (parsed) cameraTracks.push(parsed);
+        }
+    }
     const motionBindings = buildContext.motions
         .map((entry) => createMotionBinding(entry.object, entry.motion))
         .filter((binding): binding is Scene3dMotionBinding => binding !== null);
@@ -1225,6 +1475,8 @@ export async function createPreview(
     const evaluate = (time: number) => {
         for (const binding of trackBindings.values()) applyBinding(binding, time);
         for (const binding of motionBindings) applyMotion(binding, time);
+        for (const update of timeUpdaters) update(time);
+        cameraAnimator?.(time);
     };
     const billboardQuaternion = new THREE.Quaternion();
     const updateBillboards = () => {
@@ -1328,7 +1580,24 @@ export async function createPreview(
         scene.add(new THREE.HemisphereLight(color('#e8f0ff', '#e8f0ff'), color('#1a1d23', '#1a1d23'), 0.6));
     }
 
-    if (renderSpec.environment !== 'none') {
+    if (renderSpec.environment === 'hdr' && renderSpec.hdr?.src) {
+        try {
+            const src = String(renderSpec.hdr.src).trim();
+            const url = await resolveUrl(src);
+            const loader = /\.exr$/i.test(src) ? new EXRLoader() : new HDRLoader();
+            const hdrTexture = await loader.loadAsync(url);
+            hdrTexture.mapping = THREE.EquirectangularReflectionMapping;
+            environment = hdrTexture;
+            scene.environment = hdrTexture;
+            scene.environmentIntensity = num(renderSpec.hdr.intensity, 1, 0, 20);
+            if (renderSpec.hdr.background === true) {
+                scene.background = hdrTexture;
+                scene.backgroundBlurriness = 0.03;
+            }
+        } catch {
+            environment = null;
+        }
+    } else if (renderSpec.environment !== 'none') {
         try {
             const pmrem = new THREE.PMREMGenerator(renderer);
             environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
@@ -1337,6 +1606,15 @@ export async function createPreview(
             pmrem.dispose();
         } catch {
             environment = null;
+        }
+    }
+
+    if (renderSpec.fog) {
+        const fogColor = color(renderSpec.fog.color, spec?.background ?? DEFAULT_BACKGROUND);
+        if (renderSpec.fog.near !== undefined || renderSpec.fog.far !== undefined) {
+            scene.fog = new THREE.Fog(fogColor, num(renderSpec.fog.near, 1, 0, 1e6), num(renderSpec.fog.far, 50, 0.001, 1e6));
+        } else {
+            scene.fog = new THREE.FogExp2(fogColor, num(renderSpec.fog.density, 0.02, 0, 1));
         }
     }
 
@@ -1355,22 +1633,76 @@ export async function createPreview(
     const cameraTarget = isVec3(requestedCamera?.target)
         ? new THREE.Vector3(requestedCamera.target[0], requestedCamera.target[1], requestedCamera.target[2])
         : center;
-    const applyCamera = () => {
+    const baseFov = num(requestedCamera?.fov, DEFAULT_FOV, 5, 120);
+    const basePosition: Vec3 = (() => {
         if (isVec3(requestedCamera?.position) && requestedCamera?.autoFrame !== true) {
-            camera.position.set(requestedCamera.position[0], requestedCamera.position[1], requestedCamera.position[2]);
-        } else {
-            const fovRad = (camera.fov * Math.PI) / 180;
-            const distance = Math.max((bounds.radius / Math.sin(fovRad / 2)) * 1.15, maxDim * 0.8);
-            const direction = new THREE.Vector3(1, 0.62, 1).normalize();
-            camera.position.copy(center).addScaledVector(direction, distance);
+            return [requestedCamera.position[0], requestedCamera.position[1], requestedCamera.position[2]];
         }
-        camera.lookAt(cameraTarget);
+        const fovRad = (baseFov * Math.PI) / 180;
+        const distance = Math.max((bounds.radius / Math.sin(fovRad / 2)) * 1.15, maxDim * 0.8);
+        const direction = new THREE.Vector3(1, 0.62, 1).normalize();
+        const auto = center.clone().addScaledVector(direction, distance);
+        return [auto.x, auto.y, auto.z];
+    })();
+    const basePose: CameraPose = {
+        position: basePosition,
+        target: [cameraTarget.x, cameraTarget.y, cameraTarget.z],
+        fov: baseFov,
+        roll: 0,
+    };
+    const cameraMotion = requestedCamera?.motion;
+    const motionFrom = num(requestedCamera?.motionFrom, 0, 0, 1e6);
+    const motionTo = num(requestedCamera?.motionTo, duration > 0 ? duration : 1, 0.0001, 1e6);
+    const motionDuration = Math.max(0.0001, motionTo - motionFrom);
+    const cameraPoseTarget = new THREE.Vector3();
+    /** 相机位姿 = 静态基准 → camera 轨道 → 运镜预设（全部是 t 的纯函数） */
+    const applyCameraAt = (time: number) => {
+        const position: Vec3 = [basePose.position[0], basePose.position[1], basePose.position[2]];
+        const target: Vec3 = [basePose.target[0], basePose.target[1], basePose.target[2]];
+        let fov = basePose.fov;
+        for (const track of cameraTracks) {
+            const value = sampleTrack(track, time);
+            if (value === undefined) continue;
+            const offset = track.mode === 'offset';
+            if (track.property === 'fov') {
+                if (typeof value === 'number') fov = (offset ? fov : 0) + value;
+                continue;
+            }
+            const vec = track.property === 'position' ? position : target;
+            if (track.axis !== undefined && typeof value === 'number') {
+                vec[track.axis] = (offset ? vec[track.axis] : 0) + value;
+            } else if (value instanceof THREE.Vector3) {
+                if (offset) {
+                    vec[0] += value.x;
+                    vec[1] += value.y;
+                    vec[2] += value.z;
+                } else {
+                    vec[0] = value.x;
+                    vec[1] = value.y;
+                    vec[2] = value.z;
+                }
+            }
+        }
+        let pose: CameraPose = { position, target, fov, roll: 0 };
+        if (cameraMotion) {
+            const moved = evaluateCameraMotion(cameraMotion, time - motionFrom, pose, motionDuration);
+            pose = { position: moved.position, target: moved.target, fov: moved.fov, roll: moved.roll };
+        }
+        camera.position.set(pose.position[0], pose.position[1], pose.position[2]);
+        camera.fov = Math.max(5, Math.min(120, pose.fov));
+        camera.up.set(0, 1, 0);
+        cameraPoseTarget.set(pose.target[0], pose.target[1], pose.target[2]);
+        camera.lookAt(cameraPoseTarget);
+        if (pose.roll) camera.rotateZ(pose.roll);
         // 超大场景把近裁剪面推远，避免深度精度不足导致 z-fighting
         camera.near = Math.max(camera.near, Math.min(bounds.radius / 1000, camera.far / 100));
         camera.far = Math.max(camera.far, bounds.radius * 100);
         camera.updateProjectionMatrix();
+        if (controls) controls.target.copy(cameraPoseTarget);
     };
-    applyCamera();
+    cameraAnimator = applyCameraAt;
+    applyCameraAt(currentTime);
+    for (const update of timeUpdaters) update(currentTime);
 
     if (interactive) {
         controls = new OrbitControls(camera, canvas);
@@ -1382,6 +1714,82 @@ export async function createPreview(
         controls.update();
     }
 
+    const postSpec = renderSpec.post;
+    let composer: EffectComposer | null = null;
+    let gradePass: ShaderPass | null = null;
+    let dofPass: BokehPass | null = null;
+    /** 后期处理链：RenderPass → 辉光 → 景深 → OutputPass → 调色/颗粒/暗角 → 抗锯齿 */
+    const ensureComposer = () => {
+        if (composer || !postSpec) return;
+        composer = new EffectComposer(renderer);
+        composer.addPass(new RenderPass(scene, camera));
+        if (postSpec.bloom) {
+            composer.addPass(new UnrealBloomPass(
+                new THREE.Vector2(256, 256),
+                num(postSpec.bloom.strength, 0.6, 0, 5),
+                num(postSpec.bloom.radius, 0.4, 0, 1),
+                num(postSpec.bloom.threshold, 0.85, 0, 1),
+            ));
+        }
+        if (postSpec.dof) {
+            dofPass = new BokehPass(scene, camera, {
+                focus: num(postSpec.dof.focus, 1, 0, 1e5),
+                aperture: num(postSpec.dof.aperture, 0.025, 0, 1),
+                maxblur: num(postSpec.dof.maxBlur, 0.01, 0, 0.05),
+            });
+            composer.addPass(dofPass);
+        }
+        composer.addPass(new OutputPass());
+        const grade = postSpec.colorGrade;
+        const hasGrade = Boolean(grade) || postSpec.vignette !== undefined || postSpec.grain !== undefined;
+        if (hasGrade) {
+            const lift = grade?.lift;
+            const gain = grade?.gain;
+            gradePass = new ShaderPass({
+                name: 'Scene3dGradeShader',
+                uniforms: {
+                    tDiffuse: { value: null },
+                    uExposure: { value: num(grade?.exposure, 0, -5, 5) },
+                    uContrast: { value: num(grade?.contrast, 1, 0, 3) },
+                    uSaturation: { value: num(grade?.saturation, 1, 0, 3) },
+                    uTemperature: { value: num(grade?.temperature, 0, -1, 1) },
+                    uTint: { value: num(grade?.tint, 0, -1, 1) },
+                    uLift: { value: new THREE.Vector3(lift?.[0] ?? 0, lift?.[1] ?? 0, lift?.[2] ?? 0) },
+                    uGain: { value: new THREE.Vector3(gain?.[0] ?? 1, gain?.[1] ?? 1, gain?.[2] ?? 1) },
+                    uVignette: { value: num(postSpec.vignette, 0, 0, 1) },
+                    uGrain: { value: num(postSpec.grain, 0, 0, 1) },
+                    uSeed: { value: 0 },
+                    uResolution: { value: new THREE.Vector2(1, 1) },
+                },
+                vertexShader: GRADE_VERTEX,
+                fragmentShader: GRADE_FRAGMENT,
+            });
+            composer.addPass(gradePass);
+        }
+        const aa = postSpec.aa ?? 'smaa';
+        if (aa === 'smaa') composer.addPass(new SMAAPass());
+        else if (aa === 'fxaa') composer.addPass(new FXAAPass());
+    };
+
+    const drawingSize = new THREE.Vector2();
+    frameUpdaters.push((time) => {
+        if (gradePass) {
+            gradePass.uniforms.uSeed.value = grainSeed(time, animationFps);
+            renderer.getDrawingBufferSize(drawingSize);
+            gradePass.uniforms.uResolution.value.copy(drawingSize);
+        }
+        if (dofPass && postSpec?.dof?.focus === undefined) {
+            // BokehPass.uniforms 在 three 的类型里是宽 object，按实际结构取 focus
+            const dofUniforms = dofPass.uniforms as { focus: { value: number } };
+            dofUniforms.focus.value = Math.max(0.001, camera.position.distanceTo(cameraPoseTarget));
+        }
+        if (particleMaterials.length > 0) {
+            renderer.getDrawingBufferSize(drawingSize);
+            const scale = drawingSize.y / (2 * Math.tan((camera.fov * Math.PI) / 360));
+            for (const material of particleMaterials) material.uniforms.uScale.value = scale;
+        }
+    });
+
     const applySize = (width?: number, height?: number) => {
         const w = Math.max(1, Math.round(width ?? canvas.clientWidth ?? canvas.width ?? 1));
         const h = Math.max(1, Math.round(height ?? canvas.clientHeight ?? canvas.height ?? 1));
@@ -1389,13 +1797,20 @@ export async function createPreview(
         renderer.setSize(w, h, false);
         camera.aspect = w / h;
         camera.updateProjectionMatrix();
+        if (postSpec) {
+            ensureComposer();
+            composer?.setPixelRatio(renderer.getPixelRatio());
+            composer?.setSize(w, h);
+        }
     };
     applySize(options.width, options.height);
 
     const renderFrame = () => {
         if (disposed) return;
         updateBillboards();
-        renderer.render(scene, camera);
+        for (const update of frameUpdaters) update(currentTime);
+        if (composer) composer.render();
+        else renderer.render(scene, camera);
     };
 
     if (interactive) {
@@ -1502,8 +1917,7 @@ export async function createPreview(
         },
         renderOnce: renderFrame,
         resetView() {
-            applyCamera();
-            controls?.target.copy(cameraTarget);
+            applyCameraAt(currentTime);
             controls?.update();
             renderFrame();
         },
@@ -1588,6 +2002,16 @@ export async function createPreview(
             for (const texture of textureCache.values()) texture.dispose();
             textureCache.clear();
             environment?.dispose();
+            if (composer) {
+                for (const pass of composer.passes) {
+                    const disposable = pass as unknown as { dispose?: () => void };
+                    disposable.dispose?.();
+                }
+                composer.dispose();
+                composer = null;
+                gradePass = null;
+                dofPass = null;
+            }
             grid?.geometry.dispose();
             axes?.geometry.dispose();
             scene.clear();

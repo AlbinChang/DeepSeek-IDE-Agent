@@ -1,6 +1,6 @@
 ---
 name: 3d-asset
-description: 3D 场景、算法可视化动画与资产全流程：scene3d 场景 JSON、bars/graph/text 数据基元、keyframe 时间轴、音效 cue 与音频导出（WAV/MP3，MP4/WebM 带 AAC/Opus 音轨）、glb/gltf 模型、Three.js 预览与无头渲染、逐帧动画导出（PNG/APNG/MP4）、.3d 资产治理、Blender 导出规范。
+description: 3D 场景、算法可视化动画与资产全流程：scene3d 场景 JSON、bars/graph/text 数据基元、keyframe 时间轴、相机运镜与后期处理（辉光/景深/调色/颗粒/雾/HDRI/粒子/光束）、多镜头 shots 与字幕、音效 cue 与音频导出（WAV/MP3，MP4/WebM 带 AAC/Opus 音轨）、glb/gltf 模型、Three.js 预览与无头渲染、逐帧动画导出（PNG/APNG/MP4）、关键帧质检、.3d 资产治理、Blender 导出规范。
 triggers:
   - 3d
   - three.js
@@ -44,6 +44,7 @@ triggers:
 | --- | --- | --- |
 | 网页 3D 展示、产品旋转、交互 H5、营销页 | `scene3d/v1` 场景 + 本 IDE 预览 / Three.js | 声明式 JSON 可 diff、秒级迭代、零构建 |
 | **算法/数据结构可视化动画**（排序、图遍历、树、DP 表） | `bars`/`graph`/`text` 基元 + `animation` 时间轴 + `audio` 音效 + `render_3d_animation` | 数据驱动、帧可复现、一次导出带音轨的 MP4/WebM |
+| **镜头感动画**（科幻/大片：辉光、运镜、多镜头、字幕） | `render.post` + `camera.motion` + `shots[]` + `subtitles[]` + `render_3d_keyframes` 质检 | 声明式镜头语言，确定性逐帧，ffmpeg 转场与字幕 |
 | 需要真实建模、雕刻、绑定、动画、物理仿真、影视级渲染 | Blender 产出 `.glb` → `.3d/models/` | Three.js 不适合做资产生产管线 |
 | 扁平图表、流程图、图标 | SVG（`read_skill("svg-diagram")`） | 2D 需求不要上 3D |
 | 只差一张静态主图 | `render_3d_preview` 出 PNG | 不必引入完整 3D 前端 |
@@ -95,11 +96,11 @@ triggers:
 }
 ```
 
-- 对象类型：`box`(size) `sphere`(radius,widthSegments,heightSegments) `cylinder`(radiusTop,radiusBottom,height,radialSegments,openEnded) `cone`(radius,height,radialSegments) `torus`(radius,tube,radialSegments,tubularSegments,arc) `torusKnot`(radius,tube,tubularSegments,radialSegments,p,q) `plane`(width,height,widthSegments,heightSegments) `ring`(innerRadius,outerRadius,thetaSegments) `capsule`(radius,length,capSegments,radialSegments) `text` `line` `bars` `graph` `model`(src) `group`(children)。
+- 对象类型：`box`(size) `sphere`(radius,widthSegments,heightSegments) `cylinder`(radiusTop,radiusBottom,height,radialSegments,openEnded) `cone`(radius,height,radialSegments) `torus`(radius,tube,radialSegments,tubularSegments,arc) `torusKnot`(radius,tube,tubularSegments,radialSegments,p,q) `plane`(width,height,widthSegments,heightSegments) `ring`(innerRadius,outerRadius,thetaSegments) `capsule`(radius,length,capSegments,radialSegments) `text` `line` `bars` `graph` `model`(src) `group`(children) `particles` `beam`（后两个见 3.4）。
 - 通用字段：`name position rotation scale material castShadow receiveShadow animate`。
 - 材质：`color metalness roughness emissive emissiveIntensity opacity transparent wireframe flatShading side(front|back|double) map`。
 - 灯光：`ambient directional point spot`，`color intensity position target castShadow distance angle penumbra`；全场景最多 16 盏。
-- 相机：不给 `position` 时自动取景；`autoFrame: true` 强制自动取景。
+- 相机：不给 `position` 时自动取景；`autoFrame: true` 强制自动取景；`motion` 运镜预设见 3.4。
 - 引用模型/贴图用**相对场景文件**的路径：`../models/x.glb`、`../textures/floor.png`。
 
 ### 3.1 数据型基元（算法可视化主力）
@@ -203,6 +204,64 @@ triggers:
 - **节奏原则**：一步一声，不要每个关键帧都响；同屏同时发声 ≤2 个；背景 `bed` 只在需要压空场时加；整段峰值控制在 -6…-1dBFS（工具返回 `peak/rms/clip`，`clip>0` 必须调低）。
 - APNG 不带音轨；要有声交付就用 MP4/WebM。`render_3d_audio` 可单独出 WAV/MP3 先试听。
 
+### 3.4 镜头语言、后期与多镜头（科幻/大片向）
+
+全部字段可选，旧场景不受影响；所有随时间变化的量都由 `t` 推导，**同一 t 同一帧**。
+
+**运镜预设** `camera.motion`（与时间轴一起求值；`motionFrom`/`motionTo` 缺省为 0 → `animation.duration`）
+
+| type | 效果 | 关键字段 |
+| --- | --- | --- |
+| `orbit` | 环绕 | `radius` `height` `angle`(总角度，默认 90) `center` |
+| `dolly` | 推轨 | `distance`（正值推近，默认当前距离的 30%） |
+| `crane` | 摇臂 | `height`（抬升量） |
+| `handheld` | 手持 | `amplitude` `frequency` `seed`（确定性噪声抖动） |
+
+`ease`：`linear | in | out | inOut`。
+
+**相机关键帧**：`animation.tracks` 里 `target: "camera"`，`property` 可用 `position` / `target` / `fov`（前两个支持 `.x/.y/.z`）；`mode: "offset"` 在基准位姿上叠加。场景里已有名为 `camera` 的对象时，轨道仍作用于该对象（兼容旧资产）。
+
+**后期处理链** `render.post`：配置后走 EffectComposer，交互预览与无头导出同源生效。
+
+```json
+"render": {
+  "fog": { "color": "#05070c", "density": 0.03 },
+  "post": {
+    "bloom": { "strength": 0.8, "radius": 0.5, "threshold": 0.7 },
+    "dof": { "aperture": 0.02, "maxBlur": 0.01 },
+    "vignette": 0.3, "grain": 0.12, "aa": "smaa",
+    "colorGrade": { "exposure": 0.2, "contrast": 1.1, "saturation": 1.15, "temperature": 0.2, "tint": 0 }
+  }
+}
+```
+
+- `dof.focus` 缺省自动对焦到相机 target；`aa`：`none | fxaa | smaa`（默认 smaa）。
+- 颗粒按 `round(t*fps)` 播种，逐帧可复现；`fog` 给了 `near/far` 用线性雾，否则用指数雾（`density`）。
+- **HDRI**：`"environment": "hdr"` + `"hdr": { "src": "../textures/studio.hdr", "intensity": 1, "background": false }`（`.hdr`/`.exr`，路径相对场景文件；复用渲染页的本地静态服务，不产生外网请求）。
+
+**氛围对象**
+
+- `particles`：`count`(≤20000) `seed` `spread`(分布半径) `size` `drift` `twinkle`(0–1) `color` `opacity`；位置与粒径由 `(seed, t)` 推导。
+- `beam`：体积光束，光源在原点沿 **-Y** 射出（用 `rotation` 调方向）；`length` `width` `angle`(锥角) `color` `opacity`。
+
+**多镜头** `shots[]` + 字幕 `subtitles[]`
+
+```json
+"shots": [
+  { "name": "wide", "duration": 3, "transition": "fade", "transitionDuration": 0.5,
+    "camera": { "motion": { "type": "orbit", "angle": 60 } } },
+  { "name": "push", "duration": 2, "camera": { "motion": { "type": "dolly", "distance": 3 } } }
+],
+"subtitles": [{ "text": "第一幕", "start": 0, "end": 2.5 }]
+```
+
+- `shots[i].transition` 描述**镜头 i 与下一镜头之间**的转场（`cut | fade | dissolve`），最后一个镜头的转场被忽略；全 `cut` 时走 concat 硬切。
+- 镜头时间在场景时间轴上顺延；每个镜头可用 `camera` 覆盖相机与运镜（运镜自动限定在本镜头时间窗内）。
+- `render_3d_animation` 逐镜头出帧 → xfade 转场 → 烧录字幕，并始终产出 `subtitles.srt` 旁挂文件（ffmpeg 缺 libass 时不烧录，返回值会说明）。
+- 上限：最多 24 个镜头、单镜头 ≤120s、总时长 ≤60s。
+
+**画面质检闭环**：`render_3d_keyframes path=… count=4` 抽关键帧（有 `shots` 时每个镜头取中点并套用镜头相机）→ 对返回的每张 PNG 调用 `view_image` 逐张检查主体是否在画面内、曝光与构图是否达标 → 不达标改场景后重抽。
+
 ## 4. 工具调用顺序
 
 **从零做场景**
@@ -224,6 +283,15 @@ triggers:
 7. `render_3d_animation path=… width=960 height=540`：导出 PNG 序列 + APNG + 带音轨的 MP4/WebM（返回 `audio:` 行与 `含音轨`）
 8. 读返回的 `coverage min/mean/max`：`max < 0.5%` 说明整段都空；`min` 突然变 0 说明中途主体跑出视野
 9. 改完覆盖同一场景文件，重新导出到同一目录（同名覆盖）
+
+**做镜头感动画（多镜头 + 后期 + 质检）**
+
+1. `create_3d_scene` 先写单镜头静态基线（相机/灯光/主体），看 `coverage`
+2. 加 `render.post` / `fog` / `particles` / `beam` → `render_3d_preview` 看单帧效果（辉光过曝就调高 `bloom.threshold` 或调低 `strength`）
+3. 加 `camera.motion` 或 `target: "camera"` 轨道 → `render_3d_preview time=<中段时刻>` 确认运镜生效
+4. 写 `shots[]`（每个镜头一个机位/运镜）与 `subtitles[]` → `render_3d_keyframes` 抽帧 → `view_image` 逐张质检
+5. `render_3d_animation` 导出多镜头 MP4/WebM（返回 `shots=`、`subtitles:`、`已烧录进视频` 等行）
+6. 改完覆盖同一场景文件，重新导出到同一目录
 
 **导入 Blender 模型**
 
@@ -318,6 +386,10 @@ triggers:
 | 每个关键帧都放音效 | 嘈杂、盖过讲解 | 一步一声；同屏同时 ≤2 个；位移只给落点 |
 | 期望 APNG 有声音 | APNG 容器不支持音轨 | 用 MP4/WebM，或单独交付 WAV |
 | `bed` 音量过大 | 整段底噪 | `bed.gain ≤ 0.08` |
+| 镜头转场写在下一镜头上 | 转场不生效 | `shots[i].transition` 描述镜头 i 与**下一镜头**之间的转场 |
+| 配了 `render.post` 却看不到辉光 | 主体亮度低于阈值 | 自发光 `emissiveIntensity` 1–3，或调低 `bloom.threshold` |
+| HDRI 路径写成工作区相对 | 加载失败 | 相对场景文件：`../textures/studio.hdr` |
+| 导出后不抽关键帧质检 | 构图/曝光问题带病交付 | `render_3d_keyframes` 后逐张 `view_image` |
 
 ## 11. 编译检查覆盖范围
 

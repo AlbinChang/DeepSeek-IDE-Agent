@@ -292,6 +292,66 @@ function buildSceneRuntime() {
     }
 }
 
+// ── 编译文件树 Worker（主进程 utilityProcess 入口）──
+function buildFiletreeWorker() {
+    log('FILETREE-WORKER', colors.magenta, 'Building file tree worker...');
+    try {
+        execSync('node scripts/build-filetree-worker.mjs', { cwd: ELECTRON_ROOT, stdio: 'pipe' });
+        log('FILETREE-WORKER', colors.green, 'File tree worker built → dist/workers/fileTreeWorker.cjs');
+    } catch (err) {
+        log('FILETREE-WORKER', colors.red, 'File tree worker build failed:', err.message);
+        process.exit(1);
+    }
+}
+
+// ── 编译 LikeC4 预览 Worker（主进程 utilityProcess 入口）──
+function buildLikec4Worker() {
+    log('LIKEC4-WORKER', colors.magenta, 'Building LikeC4 worker...');
+    try {
+        execSync('node scripts/build-likec4-worker.mjs', { cwd: ELECTRON_ROOT, stdio: 'pipe' });
+        log('LIKEC4-WORKER', colors.green, 'LikeC4 worker built → dist/workers/likec4Worker.cjs');
+    } catch (err) {
+        log('LIKEC4-WORKER', colors.red, 'LikeC4 worker build failed:', err.message);
+        process.exit(1);
+    }
+}
+
+// ── 编译 TypeScript 项目级检查 Worker ──
+function buildTypescriptWorker() {
+    log('TS-WORKER', colors.magenta, 'Building TypeScript program check worker...');
+    try {
+        execSync('node scripts/build-typescript-worker.mjs', { cwd: ELECTRON_ROOT, stdio: 'pipe' });
+        log('TS-WORKER', colors.green, 'TypeScript worker built → dist/workers/typescriptProgramCheck.worker.mjs');
+    } catch (err) {
+        log('TS-WORKER', colors.red, 'TypeScript worker build failed:', err.message);
+        process.exit(1);
+    }
+}
+
+// ── 编译 Desktop MCP Worker（agent-desktop 桥接）──
+function buildDesktopWorker() {
+    log('DESKTOP-WORKER', colors.magenta, 'Building desktop MCP worker...');
+    try {
+        execSync('node scripts/build-desktop-worker.mjs', { cwd: ELECTRON_ROOT, stdio: 'pipe' });
+        log('DESKTOP-WORKER', colors.green, 'Desktop worker built → dist/workers/agentDesktopMcpWorker.cjs');
+    } catch (err) {
+        log('DESKTOP-WORKER', colors.red, 'Desktop worker build failed:', err.message);
+        process.exit(1);
+    }
+}
+
+// ── 编译内嵌 Blender（bpy）Worker ──
+function buildBlenderWorker() {
+    log('BLENDER-WORKER', colors.magenta, 'Building Blender worker...');
+    try {
+        execSync('node scripts/build-blender-worker.mjs', { cwd: ELECTRON_ROOT, stdio: 'pipe' });
+        log('BLENDER-WORKER', colors.green, 'Blender worker built → dist/workers/blenderWorker.cjs');
+    } catch (err) {
+        log('BLENDER-WORKER', colors.red, 'Blender worker build failed:', err.message);
+        process.exit(1);
+    }
+}
+
 // ── 步骤 3: 编译 Main Process ──
 function buildMainProcess() {
     log('MAIN', colors.magenta, 'Building main process...');
@@ -674,6 +734,21 @@ async function main() {
 
     // 2.85 编译 Git Diff 检视与合并 Worker（独立进程，CJS）
     buildGitDiffWorker();
+
+    // 2.86 编译文件树 Worker（主进程 utilityProcess，缺它文件树 IPC 直接报 not found）
+    buildFiletreeWorker();
+
+    // 2.87 编译 LikeC4 预览 Worker（主进程 utilityProcess）
+    buildLikec4Worker();
+
+    // 2.88 编译 TypeScript 项目级检查 Worker（缺它语法检查静默失效）
+    buildTypescriptWorker();
+
+    // 2.89 编译 Desktop MCP Worker
+    buildDesktopWorker();
+
+    // 2.9 编译内嵌 Blender（bpy）Worker
+    buildBlenderWorker();
 
     // 2.9 构建 scene3d 无头渲染运行时
     buildSceneRuntime();

@@ -80,10 +80,9 @@ class FileLogger {
         this.rotateIfNeeded();
         this.startFlushTimer();
 
-        // 进程退出时刷盘
+// 进程退出时刷盘；不接管 SIGINT/SIGTERM —— 日志模块自行 process.exit(0)
+        // 会跳过宿主（Agent worker / 主进程）的优雅关闭，并把被信号终止的退出码变成 0。
         process.on('exit', () => this.flushSync());
-        process.on('SIGINT', () => { this.flushSync(); process.exit(0); });
-        process.on('SIGTERM', () => { this.flushSync(); process.exit(0); });
         process.on('uncaughtException', (err) => {
             this.write('ERROR', `[Process] uncaughtException: ${err?.message || err}`);
             this.flushSync();
@@ -148,9 +147,12 @@ class FileLogger {
         if (this.buffer.length === 0) return;
         const lines = this.buffer.splice(0);
         try {
-            this.rotateIfNeeded();
+this.rotateIfNeeded();
             if (this.writeStream) {
                 this.writeStream.write(lines.join('\n') + '\n');
+            } else {
+                // 流不可用（磁盘/目录异常）时退化为同步追加，至少不丢日志
+                fs.appendFileSync(path.join(LOG_DIR, `app-${formatBeijingDate()}.log`), lines.join('\n') + '\n');
             }
         } catch {
             // 静默失败
@@ -208,9 +210,16 @@ class FileLogger {
         }
     }
 
-    private openStream(): void {
+private openStream(): void {
         const filePath = path.join(LOG_DIR, `app-${this.currentDate}.log`);
-        this.writeStream = fs.createWriteStream(filePath, { flags: 'a' });
+        const stream = fs.createWriteStream(filePath, { flags: 'a' });
+        // fs 写流的失败是异步 'error' 事件：无人监听会作为未捕获异常杀掉宿主进程
+        // （日志目录被删、磁盘满时最典型）。这里降级为丢流，下次 flush 重新打开。
+        stream.on('error', () => {
+            if (this.writeStream === stream) this.writeStream = null;
+            try { stream.destroy(); } catch { /* ignore */ }
+        });
+        this.writeStream = stream;
     }
 
     private closeStream(): void {

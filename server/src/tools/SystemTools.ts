@@ -604,7 +604,22 @@ export class SystemTools {
     /**
      * 对齐 3.2 节：获取当前环境变量、OS 类型及Agent助手工具链快照 (单例初始化时调用)
      */
+    private static envInfoCache: { at: number; info: Record<string, any> } | null = null;
+
+    /**
+     * 环境快照：进程级缓存 10 分钟。
+     * 内部会用 execSync 串行探测 PowerShell / cmd / java，每次新请求都重跑会阻塞事件循环
+     * （Workflow 步骤还会传 requestId=undefined 绕过其它缓存），而环境在会话内基本不变。
+     */
     static async getEnvInfo() {
+        const cached = SystemTools.envInfoCache;
+        if (cached && Date.now() - cached.at < 10 * 60_000) return { ...cached.info };
+        const info = await SystemTools.probeEnvInfo();
+        SystemTools.envInfoCache = { at: Date.now(), info };
+        return { ...info };
+    }
+
+    private static async probeEnvInfo() {
         // [New Fix]: 异步探测并收集环境快照 (Section 33.6)
         const gitVersionRaw = await GitService.getVersion();
         const gitAvailable = !!gitVersionRaw;

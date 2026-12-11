@@ -15,6 +15,8 @@ import {
 } from './audio.js';
 
 export const SCENE3D_SCHEMA = 'scene3d/v1';
+import { normalizeShots, normalizeSubtitles, totalShotDuration } from './cinematics.js';
+
 export const SCENE3D_MAX_OBJECTS = 400;
 export const SCENE3D_MAX_LIGHTS = 16;
 export const SCENE3D_MAX_DEPTH = 8;
@@ -27,7 +29,10 @@ export const SCENE3D_MAX_DURATION = 600;
 export const SCENE3D_OBJECT_TYPES = [
     'box', 'sphere', 'cylinder', 'cone', 'torus', 'torusKnot',
     'plane', 'ring', 'capsule', 'text', 'line', 'bars', 'graph', 'model', 'group',
+    'particles', 'beam',
 ] as const;
+
+export const SCENE3D_MAX_PARTICLES = 20_000;
 
 export const SCENE3D_LIGHT_TYPES = ['ambient', 'directional', 'point', 'spot'] as const;
 
@@ -89,12 +94,22 @@ const MATERIAL_KEYS = new Set([
 /** text 允许直接写 color/opacity（标签自身的文字颜色与透明度），其它类型必须走 material */
 const TEXT_OBJECT_KEYS = new Set(['color', 'opacity']);
 
+/** particles / beam 允许直接写的字段：颜色与透明度不走 material */
+const FX_OBJECT_KEYS = new Set(['color', 'opacity', 'count', 'seed', 'drift', 'twinkle', 'spread', 'angle']);
+
+/** camera 轨道可动画的属性（target: "camera" 时生效） */
+export const SCENE3D_CAMERA_TRACK_PROPERTIES = ['position', 'target', 'fov'] as const;
+
+export const SCENE3D_CAMERA_MOTION_TYPES = ['orbit', 'dolly', 'crane', 'handheld'] as const;
+export const SCENE3D_POST_AA = ['none', 'fxaa', 'smaa'] as const;
+
 const LIGHT_KEYS = new Set([
     'type', 'color', 'intensity', 'position', 'target', 'castShadow', 'distance', 'angle', 'penumbra',
 ]);
 
 const TOP_LEVEL_KEYS = new Set([
     'schema', 'name', 'description', 'background', 'camera', 'render', 'lights', 'objects', 'animation', 'audio',
+    'shots', 'subtitles',
 ]);
 
 const AUDIO_KEYS = new Set(['enabled', 'master', 'sampleRate', 'normalize', 'auto', 'bed', 'cues']);
@@ -214,6 +229,8 @@ export function estimateObjectTriangles(object: Record<string, any>): number {
         }
         case 'group': return (Array.isArray(object.children) ? object.children : [])
             .reduce((sum: number, child: any) => sum + (isRecord(child) ? estimateObjectTriangles(child) : 0), 0);
+        case 'particles': return 0; // 点精灵不计入三角面预算，由 count 上限约束
+        case 'beam': return 12;
         default: return 0;
     }
 }
@@ -420,7 +437,11 @@ function validateObject(
         return 0;
     }
 
-    const extraKeys = type === 'text' ? TEXT_OBJECT_KEYS : null;
+    const extraKeys = type === 'text'
+        ? TEXT_OBJECT_KEYS
+        : type === 'particles' || type === 'beam'
+            ? FX_OBJECT_KEYS
+            : null;
     for (const key of Object.keys(object)) {
         if (OBJECT_KEYS.has(key) || extraKeys?.has(key)) continue;
         pushIssue(warnings, 'warning', `${path}.${key}`, '未知字段（渲染时会被忽略）');
@@ -457,6 +478,8 @@ function validateObject(
         pushIssue(errors, 'error', `${path}.size`, '应为数值或 [x, y, z] 三元数组');
     }
     if (type === 'text') validateTextObject(errors, path, object);
+    if (type === 'particles') validateParticlesObject(errors, path, object);
+    if (type === 'beam') validateBeamObject(errors, path, object);
     if (type === 'line') validateLineObject(errors, path, object);
     if (type === 'bars') validateBarsObject(errors, path, object);
     if (type === 'graph') validateGraphObject(errors, path, object);
@@ -468,6 +491,124 @@ function validateObject(
         if (object[field] !== undefined) checkNumber(errors, `${path}.${field}`, object[field], { min: 1, max: 256, integer: true });
     }
     return estimateObjectTriangles(object);
+}
+
+function validateParticlesObject(errors: Scene3dIssue[], path: string, object: Record<string, any>) {
+    checkNumber(errors, `${path}.count`, object.count, { min: 1, max: SCENE3D_MAX_PARTICLES, integer: true });
+    if (object.seed !== undefined) checkNumber(errors, `${path}.seed`, object.seed, { min: 0, max: 1_000_000, integer: true, optional: true });
+    if (object.drift !== undefined) checkNumber(errors, `${path}.drift`, object.drift, { min: -100, max: 100, optional: true });
+    if (object.twinkle !== undefined) checkNumber(errors, `${path}.twinkle`, object.twinkle, { min: 0, max: 1, optional: true });
+    if (object.size !== undefined && !isFiniteNumber(object.size)) {
+        pushIssue(errors, 'error', `${path}.size`, '应为数值（粒径）');
+    }
+    if (object.color !== undefined) checkColor(errors, `${path}.color`, object.color);
+    if (object.opacity !== undefined) checkNumber(errors, `${path}.opacity`, object.opacity, { min: 0, max: 1, optional: true });
+}
+
+function validateBeamObject(errors: Scene3dIssue[], path: string, object: Record<string, any>) {
+    if (object.length !== undefined) checkNumber(errors, `${path}.length`, object.length, { min: 0.001, max: 10_000, optional: true });
+    if (object.width !== undefined) checkNumber(errors, `${path}.width`, object.width, { min: 0.001, max: 10_000, optional: true });
+    if (object.angle !== undefined) checkNumber(errors, `${path}.angle`, object.angle, { min: 0.1, max: 89, optional: true });
+    if (object.color !== undefined) checkColor(errors, `${path}.color`, object.color);
+    if (object.opacity !== undefined) checkNumber(errors, `${path}.opacity`, object.opacity, { min: 0, max: 1, optional: true });
+}
+
+function validateCameraMotion(errors: Scene3dIssue[], path: string, motion: unknown) {
+    if (!isRecord(motion)) {
+        pushIssue(errors, 'error', path, '应为对象', '如 { "type": "orbit", "angle": 90 }');
+        return;
+    }
+    if (!(SCENE3D_CAMERA_MOTION_TYPES as readonly string[]).includes(String(motion.type))) {
+        pushIssue(errors, 'error', `${path}.type`, `应为 ${SCENE3D_CAMERA_MOTION_TYPES.join(' | ')}`);
+        return;
+    }
+    if (motion.center !== undefined) checkVec3(errors, `${path}.center`, motion.center);
+    if (motion.radius !== undefined) checkNumber(errors, `${path}.radius`, motion.radius, { min: 0, max: 100_000, optional: true });
+    for (const key of ['height', 'angle', 'distance', 'amplitude', 'frequency']) {
+        if (motion[key] !== undefined) checkNumber(errors, `${path}.${key}`, motion[key], { min: -100_000, max: 100_000, optional: true });
+    }
+    if (motion.seed !== undefined) checkNumber(errors, `${path}.seed`, motion.seed, { min: 0, max: 1_000_000, integer: true, optional: true });
+    if (motion.ease !== undefined && !['linear', 'in', 'out', 'inOut'].includes(String(motion.ease))) {
+        pushIssue(errors, 'error', `${path}.ease`, '应为 linear | in | out | inOut');
+    }
+}
+
+function validateRenderPost(errors: Scene3dIssue[], warnings: Scene3dIssue[], path: string, post: unknown) {
+    if (post === undefined) return;
+    if (!isRecord(post)) {
+        pushIssue(errors, 'error', path, '应为对象');
+        return;
+    }
+    const known = new Set(['bloom', 'dof', 'vignette', 'grain', 'colorGrade', 'aa']);
+    for (const key of Object.keys(post)) {
+        if (!known.has(key)) pushIssue(warnings, 'warning', `${path}.${key}`, '未知后期项（渲染时会被忽略）');
+    }
+    if (post.bloom !== undefined) {
+        if (!isRecord(post.bloom)) {
+            pushIssue(errors, 'error', `${path}.bloom`, '应为对象');
+        } else {
+            checkNumber(errors, `${path}.bloom.strength`, post.bloom.strength, { min: 0, max: 5, optional: true });
+            checkNumber(errors, `${path}.bloom.radius`, post.bloom.radius, { min: 0, max: 1, optional: true });
+            checkNumber(errors, `${path}.bloom.threshold`, post.bloom.threshold, { min: 0, max: 1, optional: true });
+        }
+    }
+    if (post.dof !== undefined) {
+        if (!isRecord(post.dof)) {
+            pushIssue(errors, 'error', `${path}.dof`, '应为对象');
+        } else {
+            checkNumber(errors, `${path}.dof.focus`, post.dof.focus, { min: 0, max: 100_000, optional: true });
+            checkNumber(errors, `${path}.dof.aperture`, post.dof.aperture, { min: 0, max: 1, optional: true });
+            checkNumber(errors, `${path}.dof.maxBlur`, post.dof.maxBlur, { min: 0, max: 0.05, optional: true });
+        }
+    }
+    if (post.vignette !== undefined) checkNumber(errors, `${path}.vignette`, post.vignette, { min: 0, max: 1, optional: true });
+    if (post.grain !== undefined) checkNumber(errors, `${path}.grain`, post.grain, { min: 0, max: 1, optional: true });
+    if (post.aa !== undefined && !(SCENE3D_POST_AA as readonly string[]).includes(String(post.aa))) {
+        pushIssue(errors, 'error', `${path}.aa`, `应为 ${SCENE3D_POST_AA.join(' | ')}`);
+    }
+    if (post.colorGrade !== undefined) {
+        if (!isRecord(post.colorGrade)) {
+            pushIssue(errors, 'error', `${path}.colorGrade`, '应为对象');
+        } else {
+            checkNumber(errors, `${path}.colorGrade.exposure`, post.colorGrade.exposure, { min: -5, max: 5, optional: true });
+            checkNumber(errors, `${path}.colorGrade.contrast`, post.colorGrade.contrast, { min: 0, max: 3, optional: true });
+            checkNumber(errors, `${path}.colorGrade.saturation`, post.colorGrade.saturation, { min: 0, max: 3, optional: true });
+            checkNumber(errors, `${path}.colorGrade.temperature`, post.colorGrade.temperature, { min: -1, max: 1, optional: true });
+            checkNumber(errors, `${path}.colorGrade.tint`, post.colorGrade.tint, { min: -1, max: 1, optional: true });
+            if (post.colorGrade.lift !== undefined) checkVec3(errors, `${path}.colorGrade.lift`, post.colorGrade.lift);
+            if (post.colorGrade.gain !== undefined) checkVec3(errors, `${path}.colorGrade.gain`, post.colorGrade.gain);
+        }
+    }
+}
+
+function validateRenderFog(errors: Scene3dIssue[], path: string, fog: unknown) {
+    if (fog === undefined) return;
+    if (!isRecord(fog)) {
+        pushIssue(errors, 'error', path, '应为对象');
+        return;
+    }
+    if (fog.color !== undefined) checkColor(errors, `${path}.color`, fog.color);
+    if (fog.density !== undefined) checkNumber(errors, `${path}.density`, fog.density, { min: 0, max: 1, optional: true });
+    if (fog.near !== undefined) checkNumber(errors, `${path}.near`, fog.near, { min: 0, max: 100_000, optional: true });
+    if (fog.far !== undefined) checkNumber(errors, `${path}.far`, fog.far, { min: 0, max: 100_000, optional: true });
+}
+
+function validateRenderHdr(errors: Scene3dIssue[], path: string, hdr: unknown) {
+    if (hdr === undefined) return;
+    if (!isRecord(hdr)) {
+        pushIssue(errors, 'error', path, '应为对象');
+        return;
+    }
+    const src = typeof hdr.src === 'string' ? hdr.src.trim() : '';
+    if (!src) {
+        pushIssue(errors, 'error', `${path}.src`, '需要 .hdr / .exr 文件路径（相对场景文件）');
+    } else if (!/\.(hdr|exr)$/i.test(src)) {
+        pushIssue(errors, 'error', `${path}.src`, '仅支持 .hdr / .exr');
+    }
+    if (hdr.intensity !== undefined) checkNumber(errors, `${path}.intensity`, hdr.intensity, { min: 0, max: 20, optional: true });
+    if (hdr.background !== undefined && typeof hdr.background !== 'boolean') {
+        pushIssue(errors, 'error', `${path}.background`, '应为布尔值');
+    }
 }
 
 function validateLight(errors: Scene3dIssue[], warnings: Scene3dIssue[], path: string, light: unknown) {
@@ -501,6 +642,8 @@ export function collectScene3dRefs(spec: Record<string, any>): string[] {
         if (Array.isArray(object.children)) object.children.forEach(walk);
     };
     for (const object of Array.isArray(spec?.objects) ? spec.objects : []) walk(object);
+    const hdrSrc = spec?.render?.hdr?.src;
+    if (typeof hdrSrc === 'string' && hdrSrc.trim()) refs.add(hdrSrc.trim());
     return Array.from(refs);
 }
 
@@ -544,7 +687,23 @@ export function collectScene3dObjectNames(objects: unknown): Set<string> {
     return names;
 }
 
+/** camera 轨道属性解析：`position` / `position.x` / `target` / `fov` */
+export function parseCameraTrackProperty(property: unknown): Scene3dTrackProperty | null {
+    const raw = String(property ?? '').trim();
+    const [base, axis, ...rest] = raw.split('.');
+    if (rest.length > 0) return null;
+    if (!(SCENE3D_CAMERA_TRACK_PROPERTIES as readonly string[]).includes(base)) return null;
+    if (axis === undefined) return { property: base };
+    if (!(SCENE3D_TRACK_AXES as readonly string[]).includes(axis)) return null;
+    if (base === 'fov') return null;
+    return { property: base, axis: SCENE3D_TRACK_AXES.indexOf(axis as 'x' | 'y' | 'z') as 0 | 1 | 2 };
+}
+
 function validateTrackValue(errors: Scene3dIssue[], path: string, property: Scene3dTrackProperty, value: unknown) {
+    if (property.property === 'fov') {
+        checkNumber(errors, path, value, { min: 5, max: 120 });
+        return;
+    }
     if (property.property === 'color' || property.property === 'emissive') {
         if (!isColorValue(value)) pushIssue(errors, 'error', path, '颜色关键帧应为 #rrggbb 或标准色名');
         return;
@@ -621,14 +780,20 @@ function validateAnimation(
                 return;
             }
             const target = typeof track.target === 'string' ? track.target.trim() : '';
+            // 场景里存在名为 camera 的对象时保持 v1 语义（轨道作用于该对象），避免破坏既有资产
+            const isCameraTarget = target === 'camera' && !objectNames.has('camera');
             if (!target) {
-                pushIssue(errors, 'error', `${trackPath}.target`, '需要对象 name（objects[].name 或 bars[i]/node-id）');
-            } else if (objectNames.size > 0 && !objectNames.has(target)) {
+                pushIssue(errors, 'error', `${trackPath}.target`, '需要对象 name（objects[].name 或 bars[i]/node-id），相机写 camera');
+            } else if (!isCameraTarget && objectNames.size > 0 && !objectNames.has(target)) {
                 pushIssue(warnings, 'warning', `${trackPath}.target`, `未匹配到任何对象：${target}`, '给目标对象加 name，或核对生成名 bars[i] / node-<id>');
             }
-            const property = parseTrackProperty(track.property);
+            const property = isCameraTarget
+                ? parseCameraTrackProperty(track.property)
+                : parseTrackProperty(track.property);
             if (!property) {
-                pushIssue(errors, 'error', `${trackPath}.property`, `应为 ${SCENE3D_TRACK_PROPERTIES.join(' | ')}（position/rotation/scale 可加 .x/.y/.z）`);
+                pushIssue(errors, 'error', `${trackPath}.property`, isCameraTarget
+                    ? `camera 轨道应为 ${SCENE3D_CAMERA_TRACK_PROPERTIES.join(' | ')}（position/target 可加 .x/.y/.z）`
+                    : `应为 ${SCENE3D_TRACK_PROPERTIES.join(' | ')}（position/rotation/scale 可加 .x/.y/.z）`);
             }
             if (track.ease !== undefined && !(SCENE3D_EASES as readonly string[]).includes(String(track.ease))) {
                 pushIssue(errors, 'error', `${trackPath}.ease`, `应为 ${SCENE3D_EASES.join(' | ')}`);
@@ -812,6 +977,26 @@ function countMotionPresets(objects: unknown): number {
     return count;
 }
 
+function validateShots(errors: Scene3dIssue[], input: unknown) {
+    if (input === undefined) return null;
+    const { shots, errors: shotErrors } = normalizeShots(input);
+    for (const message of shotErrors) pushIssue(errors, 'error', 'shots', message);
+    if (shotErrors.length > 0) return null;
+    const total = totalShotDuration(shots);
+    if (total > SCENE3D_MAX_DURATION) {
+        pushIssue(errors, 'error', 'shots', `镜头总时长 ${total}s 超过 ${SCENE3D_MAX_DURATION}s`);
+        return null;
+    }
+    return shots;
+}
+
+function validateSubtitles(errors: Scene3dIssue[], input: unknown) {
+    if (input === undefined) return null;
+    const { subtitles, errors: subtitleErrors } = normalizeSubtitles(input);
+    for (const message of subtitleErrors) pushIssue(errors, 'error', 'subtitles', message);
+    return subtitleErrors.length > 0 ? null : subtitles;
+}
+
 export function validateScene3dSpec(input: unknown): Scene3dValidation {
     const errors: Scene3dIssue[] = [];
     const warnings: Scene3dIssue[] = [];
@@ -850,14 +1035,26 @@ export function validateScene3dSpec(input: unknown): Scene3dValidation {
             if (spec.camera.position !== undefined) checkVec3(errors, 'camera.position', spec.camera.position);
             if (spec.camera.target !== undefined) checkVec3(errors, 'camera.target', spec.camera.target);
             if (spec.camera.fov !== undefined) checkNumber(errors, 'camera.fov', spec.camera.fov, { min: 5, max: 120, optional: true });
+            if (spec.camera.motion !== undefined) validateCameraMotion(errors, 'camera.motion', spec.camera.motion);
+            if (spec.camera.motionFrom !== undefined) checkNumber(errors, 'camera.motionFrom', spec.camera.motionFrom, { min: 0, max: SCENE3D_MAX_DURATION, optional: true });
+            if (spec.camera.motionTo !== undefined) checkNumber(errors, 'camera.motionTo', spec.camera.motionTo, { min: 0, max: SCENE3D_MAX_DURATION, optional: true });
         }
     }
 
     if (spec.render !== undefined) {
         if (!isRecord(spec.render)) {
             pushIssue(errors, 'error', 'render', '应为对象');
-        } else if (spec.render.environment !== undefined && !['studio', 'none'].includes(spec.render.environment)) {
-            pushIssue(errors, 'error', 'render.environment', '应为 studio | none');
+        } else {
+            if (spec.render.environment !== undefined && !['studio', 'none', 'hdr'].includes(spec.render.environment)) {
+                pushIssue(errors, 'error', 'render.environment', '应为 studio | none | hdr');
+            }
+            validateRenderPost(errors, warnings, 'render.post', spec.render.post);
+            validateRenderFog(errors, 'render.fog', spec.render.fog);
+            validateRenderHdr(errors, 'render.hdr', spec.render.hdr);
+            if (spec.render.environment === 'hdr'
+                && !(isRecord(spec.render.hdr) && typeof spec.render.hdr.src === 'string' && spec.render.hdr.src.trim())) {
+                pushIssue(errors, 'error', 'render.hdr.src', 'environment="hdr" 需要 render.hdr.src 指向 .hdr / .exr 文件');
+            }
         }
     }
 
@@ -896,6 +1093,8 @@ export function validateScene3dSpec(input: unknown): Scene3dValidation {
     const objectNames = collectScene3dObjectNames(spec.objects);
     const animation = validateAnimation(errors, warnings, spec.animation, objectNames, spec.objects);
     const audio = validateAudio(errors, warnings, spec.audio, animation?.duration ?? 0);
+    const shots = validateShots(errors, spec.shots);
+    const subtitles = validateSubtitles(errors, spec.subtitles);
 
     if (estimatedTriangles > 500_000) {
         pushIssue(warnings, 'warning', 'objects', `预估三角面 ${estimatedTriangles} 偏高，Web 端可能掉帧`, '降低分段数或改用模型');
@@ -919,6 +1118,8 @@ export function validateScene3dSpec(input: unknown): Scene3dValidation {
     if (audio) {
         summaryParts.push(`audio=${audio.cues}cues${audio.auto ? '+auto' : ''}${audio.bed ? ` bed=${audio.bed}` : ''}`);
     }
+    if (shots) summaryParts.push(`shots=${shots.length} total=${totalShotDuration(shots)}s`);
+    if (subtitles) summaryParts.push(`subtitles=${subtitles.length}`);
     const summary = summaryParts.join(' ');
 
     return {

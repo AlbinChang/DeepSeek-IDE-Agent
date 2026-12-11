@@ -543,9 +543,20 @@ export class OfficeCliService {
                 }
             }, timeoutMs);
 
-            const onAbort = () => {
+const onAbort = () => {
                 try { child.kill(); } catch { /* ignore */ }
-                finish(null, new Error('cancelled'));
+                // 取消不是启动失败：显式给出 cancelled 码，避免调用方按 spawn_failed 处理
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                options.signal?.removeEventListener('abort', onAbort);
+                resolve({
+                    ok: false,
+                    exitCode: null,
+                    error: { code: 'cancelled', message: 'officecli 执行已取消' },
+                    stderr: sanitizeStderr(Buffer.concat(errChunks).toString('utf8')) || undefined,
+                    durationMs: Date.now() - startedAt,
+                });
             };
             options.signal?.addEventListener('abort', onAbort, { once: true });
 
