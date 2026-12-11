@@ -116,10 +116,12 @@ export class GitDiffWorkerClient {
             child.on('exit', code => {
                 clearTimeout(startupTimer);
                 const error = new Error(`Git diff worker exited (code=${code ?? 'unknown'}). ${this.getLogTail()}`.trim());
-                if (this.child === child) { this.child = undefined; this.ready = false; }
+                const current = this.child === child;
+                if (current) { this.child = undefined; this.ready = false; }
                 this.startupReject?.(error);
                 this.startupReject = undefined;
-                this.rejectAll(error);
+                // 只有当前代际退出才清理在飞请求：旧 worker 迟到的 exit 会把新代际刚发出的请求一起 reject。
+                if (current) this.rejectAll(error);
             });
             child.on('error', (type: unknown, location?: unknown, report?: unknown) => {
                 const detail = type instanceof Error
@@ -178,6 +180,8 @@ export class GitDiffWorkerClient {
 
     private killChild(child: Electron.UtilityProcess): void {
         if (this.options.kill) { this.options.kill(child); return; }
+        const fallback = setTimeout(() => { try { child.kill(); } catch { /* 已退出 */ } }, 1_000);
+        fallback.unref?.();
         const pid = child.pid;
         if (pid && process.platform === 'win32') {
             try {

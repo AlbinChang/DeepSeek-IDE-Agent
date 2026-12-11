@@ -240,10 +240,13 @@ export const AgentProvider: React.FC<{ children: ReactNode }> = ({ children }) =
                 const key = `${entry.filePath}:${entry.line ?? 0}:${entry.message}`;
                 existing.set(key, entry); // 新条目覆盖旧的同位置条目
             }
-            return Array.from(existing.values()).sort((a, b) => {
+            const next = Array.from(existing.values()).sort((a, b) => {
                 const sevOrder = { error: 0, warning: 1, info: 2 };
                 return (sevOrder[a.severity] ?? 2) - (sevOrder[b.severity] ?? 2);
             });
+            // 内容与顺序都没变时返回原数组：否则每次工具回包都换身份，根组件跟着重渲染。
+            if (next.length === prev.length && next.every((item, index) => item === prev[index])) return prev;
+            return next;
         });
     }, [workspaceRoot]);
 
@@ -263,7 +266,9 @@ export const AgentProvider: React.FC<{ children: ReactNode }> = ({ children }) =
                 && p.line === entry.line && p.column === entry.column
                 && p.message === entry.message && p.code === entry.code
             ));
-            return [...retained, ...next];
+            const merged = [...retained, ...next];
+            if (merged.length === prev.length && merged.every((item, index) => item === prev[index])) return prev;
+            return merged;
         });
     }, [workspaceRoot]);
 

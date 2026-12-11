@@ -36,6 +36,20 @@ describe('sanitizeMermaidSvg', () => {
         expect(clean).toContain('<circle');
     });
 
+    it('保留 mermaid 主题 <style>（否则图会退化成黑底黑图），但裁掉 @import 与远程 url', () => {
+        const clean = sanitizeMermaidSvg('<svg xmlns="http://www.w3.org/2000/svg"><style>#m .node rect{fill:#fff}@import url(https://x/a.css);</style><rect width="1" height="1"/></svg>');
+        expect(clean.toLowerCase()).toContain('<style');
+        expect(clean).toContain('fill:#fff');
+        expect(clean.toLowerCase()).not.toContain('@import');
+        expect(clean.toLowerCase()).not.toContain('https://x/a.css');
+    });
+
+    it('style 内的 expression() 与 javascript: url 被裁掉', () => {
+        const clean = sanitizeMermaidSvg('<svg xmlns="http://www.w3.org/2000/svg"><style>a{width:expression(alert(1))}b{background:url(javascript:alert(1))}</style></svg>');
+        expect(clean.toLowerCase()).not.toContain('expression(');
+        expect(clean.toLowerCase()).not.toContain('javascript:');
+    });
+
     it('解析失败时走正则回退，仍不留下可执行载荷', () => {
         // 非法 SVG（未闭合的 < 与裸文本）：DOMParser 会报 parsererror
         const clean = sanitizeMermaidSvg('<svg><text>oops<script>alert(1)</script>');

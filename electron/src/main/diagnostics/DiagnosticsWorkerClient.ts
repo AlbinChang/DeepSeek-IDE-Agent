@@ -196,7 +196,12 @@ export class DiagnosticsWorkerClient {
         if (this.active !== pending) return;
         this.active = undefined;
         pending.reject(new Error(`Diagnostics request timed out: ${pending.params.filePath}`));
-        if (this.child) this.killChild(this.child);
+        const stuck = this.child;
+        // 先复位再杀（与 FileTreeWorkerClient 同一修法）：taskkill 失败或收不到 exit 时，
+        // 死句柄会留在 this.child 上且 ready 仍为 true，之后每个诊断请求都排到 15s 超时。
+        this.child = undefined;
+        this.ready = false;
+        if (stuck) this.killChild(stuck);
     }
 
     private rejectPending(error: Error): void {
@@ -225,6 +230,9 @@ export class DiagnosticsWorkerClient {
     }
 
     private killChild(child: Electron.UtilityProcess): void {
+        // taskkill 非 0 退出/权限不足时不会再有兜底，这里挂一个 1s 无条件 kill。
+        const fallback = setTimeout(() => { try { child.kill(); } catch { /* 已退出 */ } }, 1_000);
+        fallback.unref?.();
         const pid = child.pid;
         if (pid && process.platform === 'win32') {
             try {

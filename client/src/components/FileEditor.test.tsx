@@ -59,6 +59,7 @@ vi.mock('@/services/electron-bridge', () => ({
   electronBridge: {
     readFile: vi.fn(async () => ({ success: true, content: 'saved', encoding: 'utf8' })),
     writeFile: vi.fn(async () => ({ success: true })),
+    readFileBinary: vi.fn(async () => ({ success: false, error: 'not needed in svg tests' })),
     gitDiff: vi.fn(async () => ({ original: { content: 'original' } })),
     gitDiffCompute: vi.fn(async () => ({})),
     fileExists: vi.fn(async () => ({ success: true, exists: false })),
@@ -206,6 +207,38 @@ describe('FileEditor performance regressions', () => {
       scope: 'worktree', path: 'file.txt', original: { content: 'original', truncated: false },
       modified: { content: 'saved', truncated: false }, binary: false, revision: 'r1',
     });
+  });
+
+  it('SVG 默认渲染为图片，可切到 XML 文本编辑再切回', async () => {
+    const svgSource = '<svg xmlns="http://www.w3.org/2000/svg"><rect width="8" height="8" fill="#0f0"/></svg>';
+    vi.mocked(electronBridge.readFile).mockResolvedValue({ success: true, content: svgSource, encoding: 'utf8' } as any);
+
+    render(<FileEditor activeFile="logo.svg" isLocked={false} />);
+
+    const image = await screen.findByTestId('svg-preview-image');
+    expect(image.getAttribute('src')!.startsWith('data:image/svg+xml;base64,')).toBe(true);
+    // 渲染态不挂 Monaco，也不该出现栅格图片层
+    expect(screen.queryByTestId('monaco-editor')).toBeNull();
+
+    fireEvent.click(screen.getByTestId('svg-mode-toggle'));
+    await waitFor(() => expect(screen.getByTestId('monaco-editor')).toBeInTheDocument());
+    expect(screen.getByTestId('svg-mode-toggle').textContent).toContain('IMAGE');
+    // 文本可读 => 允许编辑（不再被 isImage 一刀切拦死）
+    expect((screen.getByTestId('svg-mode-toggle') as HTMLButtonElement).disabled).toBe(false);
+
+    fireEvent.click(screen.getByTestId('svg-mode-toggle'));
+    await waitFor(() => expect(screen.getByTestId('svg-preview-image')).toBeInTheDocument());
+    expect(screen.queryByTestId('monaco-editor')).toBeNull();
+  });
+
+  it('无效 SVG 渲染失败时给出错误并一键切到文本编辑', async () => {
+    vi.mocked(electronBridge.readFile).mockResolvedValue({ success: true, content: 'not an svg at all', encoding: 'utf8' } as any);
+
+    render(<FileEditor activeFile="broken.svg" isLocked={false} />);
+
+    await waitFor(() => expect(screen.getByText('SVG 无法渲染')).toBeInTheDocument());
+    fireEvent.click(screen.getByTestId('svg-preview-edit-fallback'));
+    await waitFor(() => expect(screen.getByTestId('monaco-editor')).toBeInTheDocument());
   });
 
   it('外部写入不会丢弃未保存的编辑，改为提示磁盘内容已更新', async () => {

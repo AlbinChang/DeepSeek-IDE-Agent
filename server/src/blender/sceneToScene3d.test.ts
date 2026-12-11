@@ -120,6 +120,16 @@ describe('sceneToScene3d（光栅预览转换）', () => {
         expect(cube.material?.emissiveIntensity).toBe(5);
     });
 
+    it('rotation 以「度」落规格（scene-runtime 会再乘 DEG2RAD）', () => {
+        const { spec } = blenderSceneToScene3d({
+            objects: [{ type: 'cube', rotation: [0, 0, Math.PI / 2] }],
+        }, undefined, { width: 64, height: 64 });
+        const rotation = (spec.objects as any[])[0]?.rotation as number[] | undefined;
+        expect(rotation).toBeDefined();
+        const maxAbs = Math.max(...rotation!.map((v) => Math.abs(v)));
+        expect(maxAbs).toBeCloseTo(90, 1);
+    });
+
     it('每种图元单独转换后都能通过校验', () => {
         for (const type of ['cube', 'sphere', 'cylinder', 'cone', 'plane', 'torus']) {
             const { spec } = blenderSceneToScene3d({ objects: [{ type }] }, undefined, { width: 128, height: 128 });

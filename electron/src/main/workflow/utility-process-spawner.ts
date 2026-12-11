@@ -29,6 +29,8 @@ interface WorkerListeners {
  * 只负责进程生命周期/消息/stdout/stderr，不参与调度逻辑。
  */
 export class UtilityProcessWorkflowSpawner implements WorkflowWorkerSpawner {
+    /** shutdown 期间禁止再 spawn：否则 2s 等待窗口里新起的进程会随 handles.clear() 失去跟踪。 */
+    private shuttingDown = false;
     private readonly entry: string;
     private readonly env: Record<string, string>;
     private readonly serviceNamePrefix: string;
@@ -55,6 +57,10 @@ export class UtilityProcessWorkflowSpawner implements WorkflowWorkerSpawner {
             },
             execArgv: [`--js-flags=--max-old-space-size=${request.heapMB}`],
         });
+        if (this.shuttingDown) {
+            try { child.kill(); } catch { /* 已退出 */ }
+            throw new Error('Workflow worker spawner is shutting down');
+        }
         const handle = new UtilityProcessWorkerHandle(child, serviceName);
         this.handles.add(handle);
         handle.onExit(() => this.handles.delete(handle));
@@ -62,6 +68,7 @@ export class UtilityProcessWorkflowSpawner implements WorkflowWorkerSpawner {
     }
 
     public async shutdown(): Promise<void> {
+        this.shuttingDown = true;
         const handles = Array.from(this.handles);
         for (const handle of handles) handle.kill();
         // kill() 在 Windows 上是异步的 taskkill：不等它落地，before-quit 的 app.quit()
@@ -69,6 +76,12 @@ export class UtilityProcessWorkflowSpawner implements WorkflowWorkerSpawner {
         const deadline = Date.now() + 2_000;
         while (Date.now() < deadline && handles.some((handle) => !handle.hasExited)) {
             await new Promise((resolve) => setTimeout(resolve, 50));
+        }
+        // 到点还没退的再补一刀并留日志，避免「失去跟踪又没死」的僵尸进程树。
+        for (const handle of handles) {
+            if (handle.hasExited) continue;
+            console.error(`[Workflow] worker did not exit within 2s, killing again (${handle.workerId})`);
+            handle.kill();
         }
         this.handles.clear();
     }

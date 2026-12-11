@@ -14,6 +14,7 @@ import { GATEWAY_EVENT } from '@/config';
 import { useAgentContext } from '@/providers/AgentContext';
 import { MarkdownPreview } from '@/components/MarkdownPreview';
 import { DiffReviewControls } from '@/components/DiffReviewControls';
+import { buildSvgPreview } from '@/services/svgPreview';
 import { electronBridge } from '@/services/electron-bridge';
 import { isSameFilePath } from '@/utils/path';
 import { getMonacoModelFilePath, normalizeEditorCacheKey } from '@/utils/editorFileCache';
@@ -78,9 +79,9 @@ const fileEncodingCache = new Map<string, string>();
 
 /**
  * 文件视图模式缓存（跨文件切换保持各自的查看模式：如 md 的 preview、csv 的 table）
- * Key: 文件相对路径, Value: 'editor' | 'preview' | 'table' | 'pdf' | 'image' | 'diff' | '3d'
+ * Key: 文件相对路径, Value: 'editor' | 'preview' | 'table' | 'pdf' | 'image' | 'diff' | '3d' | 'svg'
  */
-const fileViewModeCache = new Map<string, 'editor' | 'preview' | 'table' | 'pdf' | 'image' | 'diff' | '3d'>();
+const fileViewModeCache = new Map<string, 'editor' | 'preview' | 'table' | 'pdf' | 'image' | 'diff' | '3d' | 'svg'>();
 
 /**
  * Workspace switch must drop all path-keyed caches: keys are workspace-relative,
@@ -149,7 +150,7 @@ function isGitDiffAnalysis(value: unknown): value is GitDiffAnalysis {
 function resolveTargetViewMode(
   filePath: string,
   externalMode: 'editor' | 'diff' = 'editor'
-): 'editor' | 'diff' | 'preview' | 'pdf' | 'image' | 'table' | '3d' {
+): 'editor' | 'diff' | 'preview' | 'pdf' | 'image' | 'table' | '3d' | 'svg' {
   if (!filePath) return 'editor';
   if (externalMode === 'diff') return 'diff';
 
@@ -157,9 +158,15 @@ function resolveTargetViewMode(
   const ext = lower.split('.').pop() || '';
 
   if (lower.endsWith('.pdf')) return 'pdf';
-  if (['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg', 'ico', 'tiff', 'tif'].includes(ext)) return 'image';
 
   const cached = fileViewModeCache.get(filePath);
+
+  // SVG 同时是图形资产与 XML 文本：默认渲染，用户切到文本后按缓存保持。
+  if (ext === 'svg') {
+    if (cached === 'editor') return 'editor';
+    return 'svg';
+  }
+  if (['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'ico', 'tiff', 'tif', 'avif'].includes(ext)) return 'image';
 
   if (is3dFilePath(filePath)) {
     if (is3dTextEditable(filePath) && cached === 'editor') return 'editor';
@@ -263,7 +270,7 @@ export const FileEditor: React.FC<FileEditorProps> = ({
   const diffAnalysisSequenceRef = useRef(0);
   const diffAnalysisRef = useRef<GitDiffAnalysis | null>(null);
   diffAnalysisRef.current = diffAnalysis;
-  const [viewMode, setViewMode] = useState<'editor' | 'diff' | 'preview' | 'pdf' | 'image' | 'table' | '3d'>(() =>
+  const [viewMode, setViewMode] = useState<'editor' | 'diff' | 'preview' | 'pdf' | 'image' | 'table' | '3d' | 'svg'>(() =>
     resolveTargetViewMode(activeFile, mode)
   );
 
@@ -325,10 +332,18 @@ export const FileEditor: React.FC<FileEditorProps> = ({
     const lower = activeFile.toLowerCase();
     return lower.endsWith('.csv') || lower.endsWith('.tsv');
   }, [activeFile]);
+  // isImage 仍含 svg：svg 的二进制读取保留给「文本读不出来（超大/编码异常）」时的降级预览。
   const isImage = useMemo(() => {
     const ext = activeFile.toLowerCase().split('.').pop();
-    return ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg', 'ico', 'tiff', 'tif'].includes(ext || '');
+    return ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg', 'ico', 'tiff', 'tif', 'avif'].includes(ext || '');
   }, [activeFile]);
+  // SVG 是双形态：渲染（默认）与 XML 文本编辑；只有栅格图才完全禁止编辑。
+  const isSvg = useMemo(() => activeFile.toLowerCase().endsWith('.svg'), [activeFile]);
+  const isRasterImage = isImage && !isSvg;
+  const svgPreview = useMemo(
+    () => (isSvg && viewMode === 'svg' ? buildSvgPreview(fileContent) : null),
+    [isSvg, viewMode, fileContent],
+  );
 
   // JAR/ZIP 归档文件内部条目检测
   const isJarEntry = useMemo(() => activeFile.includes('::'), [activeFile]);
@@ -478,7 +493,7 @@ export const FileEditor: React.FC<FileEditorProps> = ({
   const markdownLinkProviderRef = useRef<monaco.IDisposable | null>(null);
 
   // 方案十二：模式切换护栏，记录上一次模式，防止在同模式下错误地执行 setModel(null) 触发 wordHighlighter 销毁
-  const lastModeRef = useRef<'editor' | 'diff' | 'preview' | 'pdf' | 'image' | 'table' | '3d'>(mode);
+  const lastModeRef = useRef<'editor' | 'diff' | 'preview' | 'pdf' | 'image' | 'table' | '3d' | 'svg'>(mode);
 
   const getCurrentEditorContent = () => {
     const liveModel = monaco.editor.getModel(getFixedUri(activeFile, 'file'));
@@ -503,7 +518,7 @@ export const FileEditor: React.FC<FileEditorProps> = ({
 
   const handleSaveFile = async () => {
     const filePath = activeFile;
-    if (!filePath || isLocked || isJarEntry || isDiffSaveBlocked || viewMode === 'preview' || viewMode === 'pdf' || viewMode === 'image' || viewMode === 'table' || viewMode === '3d' || isPdf || isImage || isSaving) return;
+    if (!filePath || isLocked || isJarEntry || isDiffSaveBlocked || viewMode === 'preview' || viewMode === 'pdf' || viewMode === 'image' || viewMode === 'table' || viewMode === '3d' || isPdf || isRasterImage || isSaving) return;
 
     const contentToSave = getCurrentEditorContent();
     const modelAtSave = monaco.editor.getModel(getFixedUri(filePath, 'file'));
@@ -596,7 +611,7 @@ export const FileEditor: React.FC<FileEditorProps> = ({
       case 'json': return 'json';
       case 'html': return 'html';
       case 'css': return 'css';
-      case 'xml': case 'pom': return 'xml';
+      case 'xml': case 'pom': case 'svg': return 'xml';
       case 'md': case 'markdown': return 'markdown';
       case 'csv': case 'tsv': return 'plaintext';
       case 'pdf': return 'pdf';
@@ -795,7 +810,7 @@ export const FileEditor: React.FC<FileEditorProps> = ({
   // Ordinary edits only invalidate the cache. Read the live model once when a
   // full-text consumer becomes visible; useLayoutEffect prevents a stale preview frame.
   useLayoutEffect(() => {
-    if (!activeFile || !['preview', 'table', '3d', 'diff'].includes(viewMode)) return;
+    if (!activeFile || !['preview', 'table', '3d', 'diff', 'svg'].includes(viewMode)) return;
     const model = monaco.editor.getModel(getFixedUri(activeFile, 'file'));
     if (!model) return;
     const latestContent = model.getValue();
@@ -835,6 +850,14 @@ export const FileEditor: React.FC<FileEditorProps> = ({
 
   const handleToggle3dView = () => {
     const nextMode = viewMode === '3d' ? 'editor' : '3d';
+    if (activeFile) {
+      fileViewModeCache.set(activeFile, nextMode);
+    }
+    setViewMode(nextMode);
+  };
+
+  const handleToggleSvgView = () => {
+    const nextMode = viewMode === 'svg' ? 'editor' : 'svg';
     if (activeFile) {
       fileViewModeCache.set(activeFile, nextMode);
     }
@@ -989,7 +1012,7 @@ export const FileEditor: React.FC<FileEditorProps> = ({
 
     if (abortControllerRef.current) abortControllerRef.current.abort();
 
-    if (isPdf || isImage || is3dBinary) {
+    if (isPdf || isRasterImage || is3dBinary) {
       setFileContent('');
       setSavedContent('');
       setOriginalContent('');
@@ -1163,7 +1186,7 @@ export const FileEditor: React.FC<FileEditorProps> = ({
         abortControllerRef.current = null;
       }
     };
-  }, [activeFile, fileName, isPdf, isImage, is3dBinary, viewMode, workspaceRoot, languageId]);
+  }, [activeFile, fileName, isPdf, isRasterImage, is3dBinary, viewMode, workspaceRoot, languageId]);
 
   // 监听 Tab 关闭事件，释放被关闭文件的模型与缓存（防内存泄漏）
   useEffect(() => {
@@ -2078,6 +2101,25 @@ export const FileEditor: React.FC<FileEditorProps> = ({
                   {viewMode === '3d' ? 'EDIT' : '3D'}
                 </button>
               )}
+              {isSvg && (
+                <button
+                  type="button"
+                  data-testid="svg-mode-toggle"
+                  onClick={handleToggleSvgView}
+                  disabled={!fileContent && viewMode === 'svg'}
+                  title={!fileContent && viewMode === 'svg'
+                    ? '文本内容不可读（文件过大或编码异常），当前只能预览'
+                    : '在 SVG 渲染与 XML 文本编辑之间切换'}
+                  className={`flex items-center gap-1 px-1.5 py-0.5 rounded text-[8px] font-bold tracking-wider transition-all disabled:opacity-40 ${
+                    viewMode === 'svg'
+                      ? 'bg-white/20 text-white border border-white/20'
+                      : 'text-white/40 hover:text-white hover:bg-white/5 border border-transparent'
+                  }`}
+                >
+                  {viewMode === 'svg' ? <Code size={9} /> : <Eye size={9} />}
+                  {viewMode === 'svg' ? 'EDIT' : 'IMAGE'}
+                </button>
+              )}
               <div className="h-3 w-[1px] bg-white/10 mx-0.5" />
               <div 
                   data-testid="language-status-badge" 
@@ -2156,8 +2198,54 @@ export const FileEditor: React.FC<FileEditorProps> = ({
           </div>
         )}
 
+        {/* 4.5 SVG 渲染层：默认形态。源码 -> data URI 交给 <img>，不注入 DOM。 */}
+        {viewMode === 'svg' && isSvg && (
+          <div className="absolute inset-0 z-20 flex flex-col bg-[#0a0a0a]" data-testid="svg-preview-layer">
+            <div className="flex flex-1 items-center justify-center overflow-auto p-6">
+              {svgPreview?.error ? (
+                <div className="flex max-w-[560px] flex-col items-center gap-2 px-6 text-center">
+                  <span className="text-[10pt] font-bold text-red-400/80">SVG 无法渲染</span>
+                  <span className="break-words text-[8pt] text-white/40">{svgPreview.error}</span>
+                  <button
+                    type="button"
+                    data-testid="svg-preview-edit-fallback"
+                    onClick={handleToggleSvgView}
+                    className="mt-1 rounded border border-white/15 bg-white/5 px-2 py-1 text-[8pt] text-white/70 hover:bg-white/10"
+                  >切换到文本编辑</button>
+                </div>
+              ) : svgPreview?.dataUri ? (
+                <img
+                  src={svgPreview.dataUri}
+                  alt={fileName}
+                  data-testid="svg-preview-image"
+                  className="max-h-full max-w-full object-contain"
+                  style={{ imageRendering: 'auto' }}
+                />
+              ) : imageBase64 ? (
+                // 文本读不出来（超大/非 UTF-8）时退回二进制渲染，保证至少「能看」。
+                <img
+                  src={`data:image/svg+xml;base64,${imageBase64}`}
+                  alt={fileName}
+                  data-testid="svg-preview-image-binary"
+                  className="max-h-full max-w-full object-contain"
+                />
+              ) : imageLoading ? (
+                <div className="flex flex-col items-center gap-2 text-[9pt] text-white/40">
+                  <div className="h-4 w-4 animate-spin rounded-full border-2 border-white/20 border-t-white/60" />
+                  <span>正在读取 SVG...</span>
+                </div>
+              ) : imageError ? (
+                // 文本与二进制都拿不到时把真实原因显示出来，否则只剩一句「内容为空」无法排查。
+                <div className="max-w-[560px] break-words px-6 text-center text-[8pt] text-red-400/80">{imageError}</div>
+              ) : (
+                <div className="text-[9pt] text-white/40">SVG 内容为空</div>
+              )}
+            </div>
+          </div>
+        )}
+
         {/* 5. 图片预览层 */}
-        {viewMode === 'image' && isImage && (
+        {viewMode === 'image' && isRasterImage && (
           <div className="absolute inset-0 z-20 flex items-center justify-center bg-[#0a0a0a]">
             {imageLoading ? (
               <div className="flex flex-col items-center gap-2 text-white/40 text-[9pt]">

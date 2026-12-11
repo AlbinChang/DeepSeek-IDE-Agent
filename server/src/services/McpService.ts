@@ -365,11 +365,13 @@ export class McpService {
         if (!states || states.length === 0) return;
 
         console.log(`${getTS()} [McpService] Disconnecting ${states.length} MCP servers for user ${userId} @ ${workspaceRoot}`);
+        // 先按身份摘掉 entry 再关闭：并发 connectAll 可能在这段 await 期间写入新 states，
+        // 无条件 delete(key) 会把刚建好的连接摘掉且不关，子进程就此失联。
+        if (this.sessionClients.get(key) === states) this.sessionClients.delete(key);
         for (const state of states) {
             try { await state.transport?.close(); } catch {}
             try { await state.client?.close(); } catch {}
         }
-        this.sessionClients.delete(key);
     }
 
     /**

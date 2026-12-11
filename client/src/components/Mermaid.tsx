@@ -67,9 +67,31 @@ const MERMAID_ALLOWED_TAGS = new Set([
     'foreignobject', 'div', 'span', 'p', 'br', 'b', 'i', 'em', 'strong', 'code', 'pre',
     'ul', 'ol', 'li', 'u', 's', 'sub', 'sup', 'font', 'hr',
     'table', 'thead', 'tbody', 'tr', 'td', 'th',
+    // mermaid 的主题样式只存在于渲染时插入的 <style> 里（节点填充/描边/文字色全在 CSS），
+    // 白名单漏掉它会让所有流程图退回 SVG 默认黑填充 —— 内容被"裁剪"而不是被"清洗"了。
+    'style', 'title', 'desc', 'switch',
 ]);
 
 const UNSAFE_URL = /^(?:javascript|vbscript|data:text\/html)/i;
+
+function sanitizeStyleText(value: string): string {
+    return value
+        .replace(/@import[^;]*;/gi, '')
+        .replace(/expression\s*\(/gi, '')
+        .replace(/url\s*\(\s*['"]?\s*(?:https?|javascript):/gi, 'url(');
+}
+
+/** 宿主每次重渲染都会对同一份 svg 反复清洗（DOMParser + XMLSerializer 约 1–5ms/块），按串缓存。 */
+const mermaidSanitizeCache = new Map<string, string>();
+
+function sanitizeMermaidSvgCached(svg: string): string {
+    const hit = mermaidSanitizeCache.get(svg);
+    if (hit !== undefined) return hit;
+    const cleaned = sanitizeMermaidSvg(svg);
+    if (mermaidSanitizeCache.size > 32) mermaidSanitizeCache.clear();
+    mermaidSanitizeCache.set(svg, cleaned);
+    return cleaned;
+}
 
 function sanitizeMermaidAttributes(el: Element): void {
     for (const attr of Array.from(el.attributes)) {
@@ -106,6 +128,10 @@ export function sanitizeMermaidSvg(svg: string): string {
             for (const child of Array.from(el.children)) {
                 if (!MERMAID_ALLOWED_TAGS.has(child.tagName.toLowerCase())) {
                     child.remove();
+                    continue;
+                }
+                if (child.tagName.toLowerCase() === 'style') {
+                    child.textContent = sanitizeStyleText(child.textContent || '');
                     continue;
                 }
                 sanitizeMermaidAttributes(child);
@@ -149,8 +175,13 @@ export const Mermaid: React.FC<MermaidProps> = ({ chart }) => {
                 
                 // 关键点 3: 对输入进行极端清洗（移除可能导致解析失败的多余空白或不可见字符）
                 const processedChart = chart.trim()
-                    .replace(/\r/g, '')
-                    .replace(/\n\s*\n/g, '\n'); 
+                    // securityLevel=loose 下 mermaid 会把标签里的 HTML 直接插进真实 DOM 再 draw，
+                    // 等渲染完再清洗已经太晚（事件属性在渲染期就执行）。先剥掉危险标签与内联事件。
+                    .replace(/<(img|iframe|script|object|embed|link|meta|base|form|video|audio|svg)\b[^>]*>/gi, "")
+                    .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|[^\s>]+)/gi, "")
+                    .replace(/javascript\s*:/gi, "")
+                    .replace(/\r/g, "")
+                    .replace(/\n\s*\n/g, '\n');
 
                 // 关键点 4: 使用 mermaid.render 的异步调用
                 const mermaid = await getMermaidRuntime();
@@ -231,7 +262,7 @@ export const Mermaid: React.FC<MermaidProps> = ({ chart }) => {
             </head>
             <body>
                 <div class="container">
-                    ${svg}
+                    ${sanitizeMermaidSvgCached(svg)}
                 </div>
             </body>
             </html>
@@ -261,7 +292,7 @@ export const Mermaid: React.FC<MermaidProps> = ({ chart }) => {
             {svg ? (
                 <div 
                     className="mermaid-svg-container w-full flex justify-center [&>svg]:max-w-full [&>svg]:h-auto transition-opacity duration-500 ease-in opacity-100"
-                    dangerouslySetInnerHTML={{ __html: sanitizeMermaidSvg(svg) }} 
+                    dangerouslySetInnerHTML={{ __html: sanitizeMermaidSvgCached(svg) }} 
                 />
             ) : (
                 <div className="flex flex-col items-center gap-3">

@@ -171,12 +171,23 @@ export function blenderSceneToScene3d(
         const object: Record<string, any> = { type: mapped, ...PRIMITIVE_SIZE_FIELDS[mapped] };
         if (raw?.name) object.name = String(raw.name);
         object.position = toYUp(raw?.location || [0, 0, 0]);
-        const euler = convertEuler(raw?.rotation);
+        // convertEuler 返回弧度，而 scene3d 规格与 scene-runtime 都按「度」解释
+        // （scene-runtime: object.rotation[i] * DEG2RAD）。不换算的话姿态被缩小 57.3 倍，
+        // 且校验器只按「度」限幅，不会报任何问题。
+        const euler = convertEuler(raw?.rotation).map(
+            (value) => noNegativeZero(Number((value * 180 / Math.PI).toFixed(4))),
+        ) as [number, number, number];
         if (euler.some((value) => value !== 0)) object.rotation = euler;
         if (Array.isArray(raw?.scale) && raw.scale.length >= 3) {
-            const scale = raw.scale.map((value) => Number(value) || 0);
+            const rawScale = raw.scale.map((value) => Number(value) || 0);
             // Y-up：scale 也要跟着换轴
-            object.scale = [scale[0], scale[2], scale[1]];
+            const yUpScale = [rawScale[0], rawScale[2], rawScale[1]];
+            // 负缩放（Blender 常用的镜像手法）会让 scene3d 校验直接报错（要求分量 > 0），
+            // 整场景失败比「按绝对值预览 + 说清差异」糟糕得多。
+            if (yUpScale.some((value) => value < 0)) {
+                warnings.push(`第 ${index + 1} 个对象的缩放含负值，已按绝对值预览；法线与环绕方向可能与 Blender 不一致。`);
+            }
+            object.scale = yUpScale.map((value) => (Math.abs(value) < 1e-6 ? 1 : Math.abs(value)));
         }
         // scene-runtime 只读 object.material.*，材质写在对象顶层会被静默忽略（预览退化成默认灰蓝）。
         const material: Record<string, any> = {};
