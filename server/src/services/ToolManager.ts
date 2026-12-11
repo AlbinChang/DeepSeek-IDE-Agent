@@ -1,4 +1,5 @@
 import * as path from 'node:path';
+import { listArgAliases, normalizeArgAliases } from './toolArgAliases.js';
 import { ToolLogger } from '@/utils/ToolLogger.js';
 import { AgentService } from "@/services/AgentService.js";
 import { DuckDbProcessClient } from '@/duckdb/DuckDbProcessClient.js';
@@ -236,8 +237,15 @@ export class ToolManager {
             ? `${shown.join('；')}；…另有 ${overflow} 处同类问题（共 ${issues.length} 处），只需修正上述字段`
             : shown.join('；');
 
+        const aliasHints = (Array.isArray(schema?.required) ? schema.required : [])
+            .map((field: string) => {
+                const aliases = listArgAliases(field).slice(0, 3);
+                return aliases.length > 0 ? `${field}（也可写 ${aliases.join('/')}）` : null;
+            })
+            .filter(Boolean);
         const schemaHint = schema?.required?.length
             ? `\n工具 ${toolName} 的 JSON Schema：required 字段 = [${schema.required.join(', ')}]，详见工具定义的 parameters。`
+                + (aliasHints.length > 0 ? `\n必填字段的同义写法：${aliasHints.join('；')}。` : '')
             : '';
         throw new Error(
             `INVALID_TOOL_ARGS: ${toolName} 参数校验失败 —— ${issueText}。` +
@@ -362,8 +370,15 @@ export class ToolManager {
             throw new Error(`Tool "${resolvedToolName}" is not allowed in this run`);
         }
 
+        // 参数别名归一：模型常把 query 写成 pattern / q / keyword（见 toolArgAliases.ts）。
+        // 只补必填字段，且不覆盖已有值、不抢该工具已声明的同名字段。
+        const aliasResult = normalizeArgAliases(resolvedArgs, tool.parameters);
+        if (aliasResult.notes.length > 0) {
+            console.log(`[ToolManager] arg alias normalized for ${resolvedToolName}: ${aliasResult.notes.join(', ')}`);
+        }
+
         // 集中式类型矫正 + 工具级语义归一：根据工具 Schema 自动修正 LLM 的类型偏差
-        const coercedArgs = this.coerceParams(resolvedArgs, tool.parameters);
+        const coercedArgs = this.coerceParams(aliasResult.args, tool.parameters);
         const safeArgs = tool.normalizeArgs ? tool.normalizeArgs(coercedArgs) : coercedArgs;
         this.validateParams(safeArgs, tool.parameters, resolvedToolName);
 
@@ -453,7 +468,8 @@ export class ToolManager {
                 parameters: tool.parameters,
                 execute: async (params: any, { toolCallId }: any) => {
                     const ctx = contextGetter();
-                    const coercedArgs = this.coerceParams(params, tool.parameters);
+                    const aliasResult = normalizeArgAliases(params, tool.parameters);
+                    const coercedArgs = this.coerceParams(aliasResult.args, tool.parameters);
                     const safeArgs = tool.normalizeArgs ? tool.normalizeArgs(coercedArgs) : coercedArgs;
                     this.validateParams(safeArgs, tool.parameters, name);
                     return await tool.execute(safeArgs, { ...ctx, toolCallId });
