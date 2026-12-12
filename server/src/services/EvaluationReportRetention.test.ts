@@ -54,6 +54,24 @@ describe('评估报告保留机制', () => {
         expect(fs.existsSync(reportPath())).toBe(true);
     });
 
+    it('delete_path 拒绝删除工作区根目录、.git 与 .workflow', async () => {
+        fs.mkdirSync(path.join(workspaceRoot, '.git'), { recursive: true });
+        fs.mkdirSync(path.join(workspaceRoot, '.workflow'), { recursive: true });
+
+        await expect(FileTools.deletePath(workspaceRoot, '.', true))
+            .resolves.toMatchObject({ status: 'error', error: 'PROTECTED_PATH' });
+        await expect(FileTools.deletePath(workspaceRoot, '.git', true))
+            .resolves.toMatchObject({ status: 'error', error: 'PROTECTED_PATH' });
+        await expect(FileTools.deletePath(workspaceRoot, '.workflow', true))
+            .resolves.toMatchObject({ status: 'error', error: 'PROTECTED_PATH' });
+
+        expect(fs.existsSync(path.join(workspaceRoot, '.git'))).toBe(true);
+        expect(fs.existsSync(path.join(workspaceRoot, '.workflow'))).toBe(true);
+        expect(fs.existsSync(path.join(workspaceRoot, 'src'))).toBe(false);
+        fs.writeFileSync(path.join(workspaceRoot, 'keep.txt'), 'x');
+        expect(fs.existsSync(path.join(workspaceRoot, 'keep.txt'))).toBe(true);
+    });
+
     it('write_file / replace_in_file 拒绝改写 .evaluate 与 .memory', async () => {
         seedReport('# 原始评估报告');
 

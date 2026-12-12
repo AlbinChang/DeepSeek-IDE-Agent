@@ -115,6 +115,19 @@ describe('WorkflowRunStore', () => {
             .rejects.toThrow('Invalid workflow runId');
     });
 
+    it('keeps a run that becomes active between listing and deletion', async () => {
+        const runId = store.newRunId();
+        await store.create(createRun(runId, { status: 'succeeded', createdAt: 1 }));
+        const stored = await store.read(runId);
+        const readSpy = vi.spyOn(store, 'read').mockResolvedValue(stored ? { ...stored, status: 'running' } : null);
+
+        const removed = await store.prune(0);
+
+        readSpy.mockRestore();
+        expect(removed).toBe(0);
+        expect(await store.read(runId)).not.toBeNull();
+    });
+
     it('prunes only terminal runs beyond the retention limit', async () => {
         const terminalIds: string[] = [];
         for (let index = 0; index < 3; index++) {

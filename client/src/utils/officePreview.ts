@@ -46,6 +46,19 @@ export interface XlsxPreviewResult {
     truncated: boolean;
 }
 
+/** 跨工作表的总单元格预算：防止多张 20000×64 的工作表把结果堆到数百 MB。 */
+export const OFFICE_XLSX_MAX_TOTAL_CELLS = 300_000;
+
+/**
+ * 在解码前按 base64 长度估算字节数（4 字符 → 3 字节，扣除 padding）。
+ * 大文件必须先判断再解码：整份 atob + 逐字节拷贝会在主线程产生数百毫秒阻塞与 3× 内存峰值。
+ */
+export function estimateBase64Bytes(base64: string): number {
+    if (!base64) return 0;
+    const padding = base64.endsWith('==') ? 2 : base64.endsWith('=') ? 1 : 0;
+    return Math.max(0, Math.floor((base64.length * 3) / 4) - padding);
+}
+
 /** base64 → ArrayBuffer（renderer 只拿到 base64，解析库需要二进制）。 */
 export function base64ToArrayBuffer(base64: string): ArrayBuffer {
     const binary = atob(base64);

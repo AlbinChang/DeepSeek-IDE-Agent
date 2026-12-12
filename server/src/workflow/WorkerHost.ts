@@ -115,8 +115,14 @@ export class WorkflowWorkerHost {
                 this.initialized = true;
                 this.announceReady();
                 return;
-            case 'run.start':
-                void this.startRun(message);
+case 'run.start':
+                void this.startRun(message).catch((error) => {
+                    this.send({
+                        type: 'worker.error',
+                        workerId: this.workerId,
+                        message: `run.start 失败：${error instanceof Error ? error.message : String(error)}`,
+                    });
+                });
                 return;
             case 'run.cancel':
                 if (!this.sessionId || message.sessionId !== this.sessionId

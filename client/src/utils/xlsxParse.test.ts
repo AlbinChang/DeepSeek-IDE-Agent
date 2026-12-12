@@ -51,6 +51,25 @@ describe('parseXlsxForPreview', () => {
         expect(sheet.totalColumns).toBe(2);
     });
 
+    it('跨工作表共用 maxCells 预算，超限时整体标记截断', () => {
+        const book = XLSX.utils.book_new();
+        XLSX.utils.book_append_sheet(book, XLSX.utils.aoa_to_sheet([
+            ['a', 'b', 'c'],
+            ['1', '2', '3'],
+            ['4', '5', '6'],
+        ]), '一');
+        XLSX.utils.book_append_sheet(book, XLSX.utils.aoa_to_sheet([
+            ['d', 'e', 'f'],
+            ['7', '8', '9'],
+        ]), '二');
+        const buffer = XLSX.write(book, { type: 'array', bookType: 'xlsx' }) as ArrayBuffer;
+
+        const result = parseXlsxForPreview(buffer, { maxCells: 8 });
+
+        expect(result.truncated).toBe(true);
+        expect(result.sheets.length).toBeLessThanOrEqual(2);
+    });
+
     it('5000 行 × 8 列解析在预算内完成（性能基线）', () => {
         const buffer = buildLargeWorkbook(5000, 8);
         const started = performance.now();

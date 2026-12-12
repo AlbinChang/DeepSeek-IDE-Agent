@@ -3,6 +3,7 @@ import { AlertTriangle, FileSpreadsheet, FileText, Loader2, Presentation } from 
 import {
     OFFICE_PREVIEW_MAX_BYTES,
     base64ToArrayBuffer,
+    estimateBase64Bytes,
     formatOfficeBytes,
     resolveOfficePreviewKind,
     type XlsxPreviewResult,
@@ -47,16 +48,19 @@ export const OfficePreview: React.FC<OfficePreviewProps> = ({ filePath, base64, 
     const kind = resolveOfficePreviewKind(filePath);
     const meta = kind ? KIND_META[kind] : null;
 
-    const data = useMemo(() => {
-        if (!base64) return null;
-        try {
-            return base64ToArrayBuffer(base64);
-        } catch {
-            return null;
-        }
-    }, [base64]);
+    // 先按 base64 长度估算体积，超限时完全不解码：atob + 逐字节拷贝会在主线程阻塞数百毫秒。
+    const estimatedBytes = useMemo(() => (base64 ? estimateBase64Bytes(base64) : 0), [base64]);
+    const tooLarge = estimatedBytes > OFFICE_PREVIEW_MAX_BYTES;
 
-    const tooLarge = data ? data.byteLength > OFFICE_PREVIEW_MAX_BYTES : false;
+    const decoded = useMemo(() => {
+        if (!base64 || tooLarge) return { data: null as ArrayBuffer | null, failed: false };
+        try {
+            return { data: base64ToArrayBuffer(base64), failed: false };
+        } catch {
+            return { data: null as ArrayBuffer | null, failed: true };
+        }
+    }, [base64, tooLarge]);
+    const data = decoded.data;
 
     const [xlsxResult, setXlsxResult] = useState<XlsxPreviewResult | null>(null);
     const [xlsxError, setXlsxError] = useState<string | null>(null);
@@ -70,21 +74,25 @@ export const OfficePreview: React.FC<OfficePreviewProps> = ({ filePath, base64, 
             return;
         }
         let cancelled = false;
+        // 切换文件时立即终止旧的 xlsx Worker，避免新旧解析并行造成内存与 CPU 翻倍。
+        const controller = new AbortController();
         setXlsxParsing(true);
         setXlsxError(null);
         setXlsxResult(null);
-        parseXlsxForPreviewAsync(data)
+        parseXlsxForPreviewAsync(data, {}, undefined, controller.signal)
             .then((result) => {
                 if (!cancelled) setXlsxResult(result);
             })
             .catch((reason: unknown) => {
-                if (!cancelled) setXlsxError(reason instanceof Error ? reason.message : String(reason));
+                if (cancelled || controller.signal.aborted) return;
+                setXlsxError(reason instanceof Error ? reason.message : String(reason));
             })
             .finally(() => {
                 if (!cancelled) setXlsxParsing(false);
             });
         return () => {
             cancelled = true;
+            controller.abort();
         };
     }, [kind, data, tooLarge]);
 
@@ -113,15 +121,17 @@ export const OfficePreview: React.FC<OfficePreviewProps> = ({ filePath, base64, 
         body = <Notice title="文件读取失败" detail={error} />;
     } else if (!kind) {
         body = <Notice title="暂不支持预览该格式" detail="目前支持 .docx / .xlsx / .pptx（含 docm/xlsm/pptm）。" />;
-    } else if (!data) {
-        body = <Notice title="文件内容为空" detail="请确认文件未损坏或为空文档。" />;
     } else if (tooLarge) {
         body = (
             <Notice
                 title="文件过大，已跳过预览"
-                detail={`${formatOfficeBytes(data.byteLength)} 超过预览上限 ${formatOfficeBytes(OFFICE_PREVIEW_MAX_BYTES)}；可改用文本模式查看结构，或用 Agent 的 office_read 读取内容。`}
+                detail={`${formatOfficeBytes(estimatedBytes)} 超过预览上限 ${formatOfficeBytes(OFFICE_PREVIEW_MAX_BYTES)}；可改用文本模式查看结构，或用 Agent 的 office_read 读取内容。`}
             />
         );
+    } else if (decoded.failed) {
+        body = <Notice title="文件内容无法解码" detail="文件可能已损坏，或不是有效的 Office 文档。" />;
+    } else if (!data) {
+        body = <Notice title="文件内容为空" detail="请确认文件未损坏或为空文档。" />;
     } else if (kind === 'xlsx') {
         if (xlsxParsing) {
             body = (

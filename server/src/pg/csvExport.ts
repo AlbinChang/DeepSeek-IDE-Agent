@@ -65,6 +65,7 @@ const CSV_CHUNK_SIZE = 64 * 1024;
 
 export class CsvStreamWriter {
     private stream?: WriteStream;
+    private streamError?: Error;
     private bytesValue = 0;
     private pendingText = '';
 
@@ -84,6 +85,11 @@ export class CsvStreamWriter {
             highWaterMark: CSV_CHUNK_SIZE,
         });
         this.stream = stream;
+        this.streamError = undefined;
+        // 常驻 error 监听：两次 flush 之间一旦出错，避免未处理的 'error' 事件使进程崩溃。
+        stream.on('error', (error: Error) => {
+            this.streamError = error;
+        });
         await new Promise<void>((resolve, reject) => {
             const onOpen = () => {
                 stream.off('error', onError);
@@ -119,6 +125,9 @@ export class CsvStreamWriter {
 
     private async writeBuffer(buffer: Buffer): Promise<void> {
         const stream = this.stream;
+        if (this.streamError) {
+            throw new PgToolError(PG_ERROR_CODES.interrupted, `CSV 导出写入失败：${this.streamError.message}`);
+        }
         if (!stream || stream.destroyed) {
             throw new PgToolError(PG_ERROR_CODES.interrupted, 'CSV 导出文件流已关闭。');
         }

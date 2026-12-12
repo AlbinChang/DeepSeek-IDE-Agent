@@ -113,10 +113,23 @@ export class WorkflowRunStore {
             throw error;
         }
 
+const candidates = entries
+            .filter((entry) => entry.isDirectory() && isValidRunId(entry.name))
+            .map((entry) => entry.name);
+
+        // 串行读盘在 100 条记录时约 250ms；按批并行（上限 16）把 IO 等待重叠起来。
+        const CONCURRENCY = 16;
+        const loaded: (WorkflowRunInfo | null)[] = new Array(candidates.length).fill(null);
+        for (let offset = 0; offset < candidates.length; offset += CONCURRENCY) {
+            const batch = candidates.slice(offset, offset + CONCURRENCY);
+            const results = await Promise.all(batch.map((runId) => this.read(runId)));
+            results.forEach((run, index) => {
+                loaded[offset + index] = run;
+            });
+        }
+
         const runs: WorkflowRunInfo[] = [];
-        for (const entry of entries) {
-            if (!entry.isDirectory() || !isValidRunId(entry.name)) continue;
-            const run = await this.read(entry.name);
+        for (const run of loaded) {
             if (!run) continue;
             if (query.userId && run.userId !== query.userId) continue;
             if (query.root && !isSamePath(run.root, query.root)) continue;
@@ -194,9 +207,15 @@ export class WorkflowRunStore {
             keep.add(run.runId);
         }
 
-        let removed = 0;
+let removed = 0;
         for (const run of runs) {
             if (keep.has(run.runId)) continue;
+            // 删除前复核：清理期间该 run 可能被恢复或重启，活跃记录必须保留。
+            const latest = await this.read(run.runId).catch(() => null);
+            if (latest && active.includes(latest.status)) {
+                keep.add(latest.runId);
+                continue;
+            }
             await fs.rm(this.getRunDirectory(run.runId), { recursive: true, force: true });
             removed++;
         }

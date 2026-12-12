@@ -1371,9 +1371,19 @@ export class FileTools {
     /**
     * Agent 文件删除
      */
-    static async deletePath(workspaceRoot: string, unsafePath: string, recursive: boolean = false) {
+static async deletePath(workspaceRoot: string, unsafePath: string, recursive: boolean = false) {
         const fullPath = PathUtils.resolveWritePath(unsafePath, workspaceRoot);
         FileTools.assertSystemStateWritable(fullPath, workspaceRoot, 'delete_path');
+        // 一次删除整个工作区或版本库/状态目录属于高危操作（也可能被注入指令触发），直接拒绝。
+        const rootResolved = path.resolve(workspaceRoot);
+        const targetResolved = path.resolve(fullPath);
+        if (targetResolved === rootResolved) {
+            return { status: 'error', error: 'PROTECTED_PATH', message: '不允许删除工作区根目录。' };
+        }
+        const [topLevelEntry] = path.relative(rootResolved, targetResolved).split(path.sep);
+        if (topLevelEntry === '.git' || topLevelEntry === '.workflow' || topLevelEntry === '.evaluate' || topLevelEntry === '.memory') {
+            return { status: 'error', error: 'PROTECTED_PATH', message: `不允许删除受保护目录 "${topLevelEntry}"。` };
+        }
         await fs.rm(fullPath, { recursive, force: true });
         return { status: 'success' };
     }

@@ -10,6 +10,7 @@ import * as XLSX from 'xlsx';
 import {
     OFFICE_XLSX_MAX_COLUMNS,
     OFFICE_XLSX_MAX_ROWS,
+    OFFICE_XLSX_MAX_TOTAL_CELLS,
     type XlsxPreviewResult,
     type XlsxSheetPreview,
 } from './officePreview';
@@ -17,6 +18,8 @@ import {
 export interface ParseXlsxOptions {
     maxRows?: number;
     maxColumns?: number;
+    /** 跨工作表共享的总单元格预算（默认 300000）。 */
+    maxCells?: number;
 }
 
 function formatCellValue(cell: XLSX.CellObject | undefined): string {
@@ -40,9 +43,13 @@ export function parseXlsxForPreview(buffer: ArrayBuffer, options: ParseXlsxOptio
         cellNF: false,
         bookVBA: false,
         dense: false,
+        // 让 SheetJS 在解析阶段就停在前 N 行，避免为预览整份工作表做 XML 解析。
+        sheetRows: maxRows + 1,
     });
 
     const sheets: XlsxSheetPreview[] = [];
+    const maxCells = Math.max(1, options.maxCells ?? OFFICE_XLSX_MAX_TOTAL_CELLS);
+    let consumedCells = 0;
     let skippedSheets = 0;
     let truncated = false;
 
@@ -57,8 +64,17 @@ export function parseXlsxForPreview(buffer: ArrayBuffer, options: ParseXlsxOptio
         const range = XLSX.utils.decode_range(reference);
         const sourceRows = range.e.r - range.s.r + 1;
         const sourceColumns = range.e.c - range.s.c + 1;
-        const rowsToRead = Math.min(sourceRows, maxRows + 1);
         const columnsToRead = Math.min(sourceColumns, maxColumns);
+
+        // 跨工作表共享单元格预算：预算耗尽后停止解析后续工作表并标记截断。
+        const remainingCells = maxCells - consumedCells;
+        if (remainingCells <= 0) {
+            truncated = true;
+            break;
+        }
+        const rowsBudget = Math.max(1, Math.floor(remainingCells / columnsToRead));
+        const rowsToRead = Math.min(sourceRows, maxRows + 1, rowsBudget);
+        consumedCells += rowsToRead * columnsToRead;
 
         const matrix: string[][] = [];
         for (let rowIndex = 0; rowIndex < rowsToRead; rowIndex += 1) {

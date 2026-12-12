@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { renderAsync } from 'docx-preview';
 import { Loader2, AlertTriangle } from 'lucide-react';
+import { sanitizeRenderedLinks } from '@/utils/docxSanitize';
 
 interface DocxPreviewProps {
     /** 已解码的文档二进制；组件内部复制一份交给渲染库。 */
@@ -37,7 +38,9 @@ export const DocxPreview: React.FC<DocxPreviewProps> = ({ data }) => {
             useBase64URL: true,
         })
             .then(() => {
-                if (!cancelled) setRendering(false);
+                if (cancelled) return;
+                sanitizeRenderedLinks(container);
+                setRendering(false);
             })
             .catch((reason: unknown) => {
                 if (cancelled) return;

@@ -122,8 +122,18 @@ async function main() {
         if (!info) throw new Error(`清单中缺少层：${layer}`);
 
         for (const entry of info.entries) {
+            // 清单可能被构建产物污染：拒绝绝对路径与 `..`，并确认源/目标都落在各自根目录内。
+            const normalizedEntry = String(entry).replace(/\\/g, '/');
+            if (path.isAbsolute(normalizedEntry) || normalizedEntry.split('/').includes('..')) {
+                throw new Error(`清单条目非法（绝对路径或含 ..）：${entry}`);
+            }
             const source = path.join(layersDir, layer, entry);
             const destination = path.join(target, entry);
+            const sourceRoot = `${path.resolve(layersDir, layer)}${path.sep}`;
+            const targetRoot = `${path.resolve(target)}${path.sep}`;
+            if (!path.resolve(source).startsWith(sourceRoot) || !path.resolve(destination).startsWith(targetRoot)) {
+                throw new Error(`清单条目越界：${entry}`);
+            }
 
             if (options.dryRun) {
                 console.log(`  [dry] ${layer}: ${entry}`);

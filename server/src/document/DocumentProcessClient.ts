@@ -264,6 +264,7 @@ export class DocumentProcessClient {
 
     private async stop(): Promise<void> {
         if (this.stopPromise) return this.stopPromise;
+        this.cancelIdleTimer();
         const child = this.child;
         if (!child) return;
         this.stopping = true;

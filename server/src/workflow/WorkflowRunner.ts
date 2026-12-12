@@ -1,4 +1,5 @@
 import { config as globalConfig } from '@/config/index.js';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { isDeepStrictEqual } from 'node:util';
 import { DuckDbProcessClient } from '@/duckdb/DuckDbProcessClient.js';
 import { PgProcessClient } from '@/pg/PgProcessClient.js';
@@ -96,6 +97,8 @@ export class WorkflowRunner {
     private readonly stepByPath = new Map<string, WorkflowStepInfo>();
     private readonly stepByName = new Map<string, WorkflowStepInfo>();
     private readonly expressionSteps: WorkflowExpressionContext['steps'] = Object.create(null);
+    /** fork 各分支独立的表达式 steps 表，避免并发分支同名步骤互相覆盖。 */
+    private readonly branchExpressionSteps = new AsyncLocalStorage<WorkflowExpressionContext['steps']>();
     private readonly maskedEnv: Record<string, string | undefined>;
     private readonly contextValues: Record<string, unknown>;
     private readonly budgetState: { stepCount: number; totalTokens: number };
@@ -954,12 +957,13 @@ export class WorkflowRunner {
                 for (const branch of branches) {
                     void (async () => {
                         await acquireSlot();
+const branchSteps = Object.create(null) as WorkflowExpressionContext['steps'];
                         try {
                             if (branch.controller.signal.aborted) {
                                 throw branch.controller.signal.reason
                                     || new WorkflowCancelledError('Workflow cancelled', step.stepPath);
                             }
-                            return await this.executeSequence(
+                            return await this.branchExpressionSteps.run(branchSteps, () => this.executeSequence(
                                 branch.steps,
                                 `${step.stepPath}/branch-${branch.index}/do`,
                                 {
@@ -968,8 +972,10 @@ export class WorkflowRunner {
                                     context: branch.context,
                                     signal: branch.controller.signal,
                                 },
-                            );
+                            ));
                         } finally {
+                            // 分支结束后按旧语义合并回主表，保留下游对分支内步骤的可见性。
+                            Object.assign(this.expressionSteps, branchSteps);
                             releaseSlot();
                         }
                     })().then(
@@ -1285,6 +1291,10 @@ export class WorkflowRunner {
         return sanitized === FUNCTION_VALUE ? undefined : sanitized;
     }
 
+    private activeExpressionSteps(): WorkflowExpressionContext['steps'] {
+        return this.branchExpressionSteps.getStore() ?? this.expressionSteps;
+    }
+
     private buildExpressionContext(
         vars: Record<string, unknown> = {},
         context: Record<string, unknown> = this.contextValues,
@@ -1297,7 +1307,7 @@ export class WorkflowRunner {
                 id: this.options.session.runId,
                 traceId: this.options.traceId,
             },
-            steps: this.expressionSteps,
+            steps: this.activeExpressionSteps(),
             context,
             vars,
         };
@@ -1320,7 +1330,7 @@ export class WorkflowRunner {
         this.stepByPath.set(record.path, record);
         this.stepByName.set(record.name, record);
         if (isForbiddenPropertyKey(record.name)) return;
-        this.expressionSteps[record.name] = {
+        this.activeExpressionSteps()[record.name] = {
             status: record.status,
             input: record.input,
             // 表达式在内存中传递原始值；脱敏/截断仅用于 run.json 和事件预览。
