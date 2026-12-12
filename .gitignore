@@ -187,6 +187,9 @@ secret/
 
 .electron-store/
 
+# 忽略 agent-live 运行时数据（Electron userdata：缓存、IndexedDB、会话状态，属本地产物不入库）
+.agent-live/
+
 # 忽略 jpg、png 图片
 *.jpg
 *.png
