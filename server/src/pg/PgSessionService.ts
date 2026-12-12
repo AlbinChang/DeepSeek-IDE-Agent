@@ -52,6 +52,73 @@ interface PgTableInspectResult {
     elapsedMs: number;
 }
 
+interface PgIndexUsageStats {
+    scans: number;
+    tuplesRead: number;
+    tuplesFetched: number;
+}
+
+interface PgIndexReportIndex extends Partial<PgIndexUsageStats> {
+    name: string;
+    method: string;
+    unique: boolean;
+    primary: boolean;
+    valid: boolean;
+    partial: boolean;
+    expression: boolean;
+    keyColumns: string[];
+    includeColumns: string[];
+    predicate: string;
+    definition: string;
+    sizeBytes?: number;
+}
+
+interface PgTableStats {
+    seqScan: number;
+    seqTupRead: number;
+    idxScan: number;
+    idxTupFetch: number;
+    liveRows: number;
+    deadRows: number;
+    modifiedSinceAnalyze: number;
+    lastVacuum: string | null;
+    lastAnalyze: string | null;
+}
+
+interface PgIndexFinding {
+    code: string;
+    severity: 'critical' | 'warn' | 'info';
+    message: string;
+    index?: string;
+}
+
+interface PgIndexTableReport {
+    schema: string;
+    table: string;
+    kind: string;
+    estimatedRows: number | null;
+    tableBytes: number | null;
+    indexesBytes: number | null;
+    totalBytes: number | null;
+    stats: PgTableStats | null;
+    indexes: PgIndexReportIndex[];
+    findings: PgIndexFinding[];
+}
+
+interface PgListIndexesResult {
+    action: 'indexes';
+    schema: string;
+    includeStats: boolean;
+    statsAvailable: boolean;
+    tableCount: number;
+    indexCount: number;
+    truncated: boolean;
+    missingTables: string[];
+    tables: PgIndexTableReport[];
+    hints: string[];
+    elapsedMs: number;
+}
+
 interface PgSessionStatusLike {
     connectionId?: string;
     connected?: boolean;
@@ -423,6 +490,105 @@ return await this.finalize('pg_inspect', lines.join('\n'), result, context);
         return await this.finalize('pg_inspect', lines.join('\n'), result, context);
     }
 
+/**
+     * 批量查看多个表的索引（面向 SQL 性能诊断）。
+     *
+     * 一次调用覆盖多表：列顺序、方法、唯一/主键/部分/表达式/是否有效、索引大小、idx_scan 使用统计，
+     * 以及表级 seq_scan/idx_scan 对比与诊断结论。`resultFormat: "json"` 供 Workflow 直接消费。
+     */
+    public async indexes(
+        params: Record<string, unknown>,
+        context?: PgToolContext,
+    ): Promise<string | (PgListIndexesResult & { connection: string })> {
+        const scope = this.agentScope(context);
+        const resultFormat = params.resultFormat ?? 'text';
+        if (resultFormat !== 'text' && resultFormat !== 'json') {
+            throw new PgToolError(PG_ERROR_CODES.invalidRequest, 'resultFormat 只支持 text 或 json。');
+        }
+        if (Array.isArray(params.tables) && params.tables.some((item) => typeof item !== 'string')) {
+            throw new PgToolError(
+                PG_ERROR_CODES.invalidRequest,
+                'tables 必须是字符串数组（table / schema.table / 通配 order*）。',
+            );
+        }
+        const connection = await this.resolveConnection(params.connection);
+        const statementTimeoutMs = clampInt(
+            params.timeoutMs,
+            1_000,
+            PG_LIMITS.statementTimeoutMaxMs,
+            connection.statementTimeoutMs ?? PG_LIMITS.statementTimeoutDefaultMs,
+        );
+        const maxTables = clampInt(params.maxTables, 1, PG_LIMITS.indexesTablesMax, PG_LIMITS.indexesTablesDefault);
+
+        let result: PgListIndexesResult;
+        try {
+            result = await this.client.run(scope, this.root, connection, 'indexes', {
+                schema: params.schema,
+                tables: params.tables,
+                includeStats: params.includeStats !== false,
+                maxTables,
+                timeoutMs: statementTimeoutMs,
+            }, {
+                signal: context?.abortSignal,
+                timeoutMs: statementTimeoutMs + 15_000,
+            }) as PgListIndexesResult;
+        } catch (error) {
+            throw this.enrichError(error, connection);
+        }
+
+        if (resultFormat === 'json') {
+            return { ...result, connection: connection.id };
+        }
+        const text = this.renderIndexReport(connection.id, result);
+        return await this.finalize('pg_list_indexes', text, result, context);
+    }
+
+    /** 把索引报表渲染成紧凑文本：每表一节，索引一行，诊断结论直接跟在表后。 */
+    private renderIndexReport(connectionId: string, result: PgListIndexesResult): string {
+        const statsLabel = result.includeStats
+            ? (result.statsAvailable ? '统计可用' : '统计不可用')
+            : '未取统计';
+        const lines = [
+            `[pg_list_indexes] ${connectionId} · ${result.schema} · ${result.tableCount} 表 / ${result.indexCount} 索引`
+            + ` · ${statsLabel} · ${result.elapsedMs}ms`,
+        ];
+        if (!result.tables.length) {
+            lines.push('(没有匹配的表)');
+        }
+        for (const table of result.tables) {
+            const size = `est ${formatCount(table.estimatedRows)} 行`
+                + ` · data ${formatBytesOrUnknown(table.tableBytes)} / idx ${formatBytesOrUnknown(table.indexesBytes)}`;
+            const usage = table.stats
+                ? ` · seq_scan ${formatCount(table.stats.seqScan)} / idx_scan ${formatCount(table.stats.idxScan)}`
+                : '';
+            lines.push('', `## ${table.schema}.${table.table}  ${table.kind} · ${size}${usage}`);
+
+            if (!table.indexes.length) {
+                lines.push('  (无索引)');
+            } else {
+                const rows = table.indexes.map((index) => [
+                    index.name,
+                    index.method,
+                    indexColumnLabel(index),
+                    formatBytesOrUnknown(index.sizeBytes),
+                    index.scans === undefined ? '-' : formatCount(index.scans),
+                    indexFlags(index),
+                ]);
+                lines.push(indent(
+                    this.formatTable(['index', 'method', 'columns', 'size', 'scans', 'flags'], rows),
+                    '  ',
+                ));
+            }
+            for (const finding of table.findings) {
+                lines.push(`  ${severityMark(finding.severity)} ${finding.message}`);
+            }
+        }
+        if (result.hints.length) {
+            lines.push('', ...result.hints.map((hint) => `提示：${hint}`));
+        }
+        return lines.join('\n');
+    }
+
     // ─── 内部 ──────────────────────────────────────────────
 
     private async loadConfig(): Promise<PgConfigDocument> {
@@ -583,4 +749,40 @@ function formatBytes(bytes: number): string {
     if (bytes < 1024) return `${bytes}B`;
     if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)}KB`;
     return `${(bytes / 1024 / 1024).toFixed(1)}MB`;
+}
+
+function formatBytesOrUnknown(bytes: number | null | undefined): string {
+    return bytes === null || bytes === undefined ? '?' : formatBytes(bytes);
+}
+
+function formatCount(value: number | null | undefined): string {
+    return value === null || value === undefined ? '?' : value.toLocaleString('en-US');
+}
+
+/** 索引列顺序标签：PK/UQ 前缀 + 键列 + INCLUDE 列。 */
+function indexColumnLabel(index: PgIndexReportIndex): string {
+    const prefix = index.primary ? 'PK ' : index.unique ? 'UQ ' : '';
+    const keys = index.keyColumns.length ? index.keyColumns.join(', ') : '(表达式)';
+    const include = index.includeColumns.length
+        ? ` INCLUDE (${index.includeColumns.join(', ')})`
+        : '';
+    return `${prefix}(${keys})${include}`;
+}
+
+function indexFlags(index: PgIndexReportIndex): string {
+    const flags: string[] = [];
+    if (!index.valid) flags.push('invalid');
+    if (index.partial) flags.push('partial');
+    if (index.expression) flags.push('expression');
+    if (index.scans === 0 && !index.primary && !index.unique) flags.push('unused');
+    return flags.join(', ');
+}
+
+function severityMark(severity: PgIndexFinding['severity']): string {
+    if (severity === 'critical') return '⛔';
+    return severity === 'warn' ? '⚠' : '·';
+}
+
+function indent(text: string, prefix: string): string {
+    return text.split('\n').map((line) => `${prefix}${line}`).join('\n');
 }

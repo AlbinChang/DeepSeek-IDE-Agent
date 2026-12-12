@@ -39,8 +39,12 @@ export class PgTools {
         return await this.service().exportCsv(params || {}, context);
     }
 
-    async inspect(params: any, context?: any) {
+async inspect(params: any, context?: any) {
         return await this.service().inspect(params || {}, context);
+    }
+
+    async indexes(params: any, context?: any) {
+        return await this.service().indexes(params || {}, context);
     }
 
     static getDefinitions() {
@@ -193,9 +197,51 @@ export class PgTools {
                             type: 'string',
                             description: 'schema 名称；省略时使用连接配置里的 schema',
                         },
-                        table: {
+table: {
                             type: 'string',
                             description: 'action=table 时必填：表名（不含 schema）',
+                        },
+                    },
+                },
+            },
+            {
+                name: 'pg_list_indexes',
+                description: '一次查看多个表的索引：列顺序、方法、唯一/主键/部分/表达式/是否有效、索引大小、'
+                    + 'idx_scan 使用统计与表级 seq_scan/idx_scan 对比，并给出性能诊断提示（无索引/未使用/重复/前缀冗余/统计过期等）；'
+                    + '用于定位慢查询为何不走索引。tables 省略时覆盖当前 schema 全部表。',
+                parameters: {
+                    type: 'object',
+                    properties: {
+                        connection: connectionParam,
+                        schema: {
+                            type: 'string',
+                            description: 'schema 名称；省略时使用连接配置里的 schema',
+                        },
+                        tables: {
+                            type: 'array',
+                            items: { type: 'string' },
+                            description: '表名列表：table / schema.table / 通配 order*；可一次传多表，省略=当前 schema 全部表（≤200 项）',
+                        },
+                        includeStats: {
+                            type: 'boolean',
+                            description: '是否读取 pg_stat_user_indexes / pg_stat_user_tables 的使用统计，默认 true',
+                        },
+                        maxTables: {
+                            type: 'integer',
+                            minimum: 1,
+                            maximum: 200,
+                            description: '最多返回多少张表，默认 20',
+                        },
+                        timeoutMs: {
+                            type: 'integer',
+                            minimum: 1000,
+                            maximum: 300000,
+                            description: '服务端语句超时，默认 30000',
+                        },
+                        resultFormat: {
+                            type: 'string',
+                            enum: ['text', 'json'],
+                            description: 'text 为紧凑表格；json 返回结构化 tables/findings，供 Workflow 表达式与后续节点使用',
                         },
                     },
                 },

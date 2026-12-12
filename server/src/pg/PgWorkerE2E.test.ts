@@ -191,6 +191,35 @@ describe.skipIf(!enabled)('PgWorker E2E (real PostgreSQL)', () => {
         expect(table).toContain('users_pkey');
     });
 
+    it('reports indexes for multiple tables in one call', async () => {
+        const text = await service.indexes({ connection: 'crm-prod', tables: ['users', 'orders'] }) as string;
+        expect(text).toContain('[pg_list_indexes]');
+        expect(text).toContain('## app.users');
+        expect(text).toContain('## app.orders');
+        expect(text).toContain('users_pkey');
+        expect(text).toContain('orders_pkey');
+        expect(text).toContain('PK (id)');
+
+        const json = await service.indexes({
+            connection: 'crm-prod', tables: ['users', 'orders'], resultFormat: 'json',
+        }) as any;
+        expect(json.tableCount).toBe(2);
+        expect(json.statsAvailable).toBe(true);
+        const users = json.tables.find((table: any) => table.table === 'users');
+        const primary = users.indexes.find((index: any) => index.name === 'users_pkey');
+        expect(primary).toMatchObject({ primary: true, unique: true, valid: true });
+        expect(primary.keyColumns).toEqual(['id']);
+        expect(primary.sizeBytes).toBeGreaterThan(0);
+        expect(typeof primary.scans).toBe('number');
+        expect(users.stats.seqScan).toBeGreaterThanOrEqual(0);
+
+        const wildcard = await service.indexes({
+            connection: 'crm-prod', tables: ['user*'], resultFormat: 'json',
+        }) as any;
+        expect(wildcard.tables.map((table: any) => table.table)).toEqual(['users']);
+        expect(wildcard.missingTables).toEqual([]);
+    });
+
     it('lists and closes sessions, then auto-opens on the next query', async () => {
         const sessions = await service.listSessions();
         expect(sessions).toContain('crm-prod');

@@ -17,6 +17,7 @@ export type PgOperation =
     | 'query'
     | 'exportCsv'
     | 'inspect'
+    | 'indexes'
     | 'status'
     | 'close';
 

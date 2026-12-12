@@ -17,6 +17,8 @@ export const PG_LIMITS = {
     exportTimeoutDefaultMs: 60 * 60_000,
     exportTimeoutMaxMs: 24 * 60 * 60_000,
     inspectRowsMax: 500,
+    indexesTablesDefault: 20,
+    indexesTablesMax: 200,
     paramsMax: 200,
     paramBytesMax: 256 * 1024,
     statementTimeoutDefaultMs: 30_000,

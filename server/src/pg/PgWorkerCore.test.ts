@@ -354,3 +354,243 @@ describe('PgWorkerCore', () => {
         }
     });
 });
+
+describe('PgWorkerCore pg_list_indexes', () => {
+    const usersTable = {
+        schema: 'app',
+        name: 'users',
+        kind: 'table',
+        estimated_rows: '500',
+        table_bytes: '98304',
+        indexes_bytes: '65536',
+        total_bytes: '163840',
+    };
+    const ordersTable = {
+        schema: 'app',
+        name: 'orders',
+        kind: 'table',
+        estimated_rows: '5000000',
+        table_bytes: '209715200',
+        indexes_bytes: '0',
+        total_bytes: '209715200',
+    };
+
+    const usersIndexes = [
+        {
+            table_name: 'users',
+            index_name: 'users_pkey',
+            method: 'btree',
+            is_unique: true,
+            is_primary: true,
+            is_valid: true,
+            is_partial: false,
+            is_expression: false,
+            definition: 'CREATE UNIQUE INDEX users_pkey ON app.users USING btree (id)',
+            size_bytes: '16384',
+            key_columns: ['id'],
+            include_columns: null,
+        },
+        {
+            table_name: 'users',
+            index_name: 'users_email_key',
+            method: 'btree',
+            is_unique: true,
+            is_primary: false,
+            is_valid: true,
+            is_partial: false,
+            is_expression: false,
+            definition: 'CREATE UNIQUE INDEX users_email_key ON app.users USING btree (email)',
+            size_bytes: '24576',
+            key_columns: ['email'],
+            include_columns: null,
+        },
+        {
+            table_name: 'users',
+            index_name: 'users_note_idx',
+            method: 'btree',
+            is_unique: false,
+            is_primary: false,
+            is_valid: true,
+            is_partial: false,
+            is_expression: false,
+            definition: 'CREATE INDEX users_note_idx ON app.users USING btree (created_at)',
+            size_bytes: '16384',
+            key_columns: ['created_at'],
+            include_columns: null,
+        },
+        {
+            table_name: 'users',
+            index_name: 'users_recent_idx',
+            method: 'btree',
+            is_unique: false,
+            is_primary: false,
+            is_valid: true,
+            is_partial: true,
+            is_expression: false,
+            definition: 'CREATE INDEX users_recent_idx ON app.users USING btree (created_at, id) WHERE (created_at > now())',
+            size_bytes: '8192',
+            key_columns: ['created_at', 'id'],
+            include_columns: null,
+        },
+        {
+            table_name: 'users',
+            index_name: 'users_lower_email_idx',
+            method: 'btree',
+            is_unique: false,
+            is_primary: false,
+            is_valid: true,
+            is_partial: false,
+            is_expression: true,
+            definition: 'CREATE INDEX users_lower_email_idx ON app.users USING btree (lower(email))',
+            size_bytes: '8192',
+            key_columns: ['lower(email)'],
+            include_columns: null,
+        },
+    ];
+
+    const usersIndexUsage = [
+        { table_name: 'users', index_name: 'users_pkey', scans: '1200', tuples_read: '1200', tuples_fetched: '1200' },
+        { table_name: 'users', index_name: 'users_email_key', scans: '300', tuples_read: '300', tuples_fetched: '300' },
+        { table_name: 'users', index_name: 'users_note_idx', scans: '0', tuples_read: '0', tuples_fetched: '0' },
+        { table_name: 'users', index_name: 'users_recent_idx', scans: '4', tuples_read: '40', tuples_fetched: '40' },
+        { table_name: 'users', index_name: 'users_lower_email_idx', scans: '2', tuples_read: '2', tuples_fetched: '2' },
+    ];
+
+    const usersTableUsage = [{
+        table_name: 'users',
+        seq_scan: '12',
+        seq_tup_read: '6000',
+        idx_scan: '1506',
+        idx_tup_fetch: '1542',
+        live_rows: '500',
+        dead_rows: '0',
+        modified_since_analyze: '0',
+        last_vacuum: null,
+        last_autovacuum: null,
+        last_analyze: new Date('2026-12-01T08:00:00Z'),
+        last_autoanalyze: null,
+    }];
+
+    const ordersTableUsage = [{
+        table_name: 'orders',
+        seq_scan: '100000',
+        seq_tup_read: '500000000',
+        idx_scan: '12',
+        idx_tup_fetch: '12',
+        live_rows: '5000000',
+        dead_rows: '1500000',
+        modified_since_analyze: '250000',
+        last_vacuum: null,
+        last_autovacuum: null,
+        last_analyze: null,
+        last_autoanalyze: null,
+    }];
+
+    function indexHandler(overrides: {
+        tables?: Record<string, unknown>[];
+        indexes?: Record<string, unknown>[];
+        indexUsage?: Record<string, unknown>[];
+        tableUsage?: Record<string, unknown>[];
+        failStats?: boolean;
+    } = {}): Handler {
+        const base = defaultHandler();
+        return (text, values) => {
+            if (text.includes('pg_indexes_size(c.oid)')) {
+                return { rows: overrides.tables ?? [usersTable, ordersTable] };
+            }
+            if (text.includes('FROM pg_index i')) {
+                return { rows: overrides.indexes ?? usersIndexes };
+            }
+            if (text.includes('FROM pg_stat_user_indexes')) {
+                if (overrides.failStats) throw new Error('permission denied for relation pg_stat_user_indexes');
+                return { rows: overrides.indexUsage ?? usersIndexUsage };
+            }
+            if (text.includes('FROM pg_stat_user_tables')) {
+                return { rows: overrides.tableUsage ?? [...usersTableUsage, ...ordersTableUsage] };
+            }
+            return base(text, values);
+        };
+    }
+
+    it('collects indexes for multiple tables with usage stats and findings', async () => {
+        const { core, created } = createCore(indexHandler());
+        await core.handle('connect', { connection });
+        created[0].queries.length = 0;
+
+        const result = await core.handle('indexes', { tables: ['users', 'orders'] }) as any;
+
+        expect(result).toMatchObject({ action: 'indexes', schema: 'app', tableCount: 2, indexCount: 5, statsAvailable: true });
+        const users = result.tables.find((table: any) => table.table === 'users');
+        expect(users.indexes.map((index: any) => index.name)).toEqual([
+            'users_email_key', 'users_lower_email_idx', 'users_note_idx', 'users_pkey', 'users_recent_idx',
+        ]);
+        const primary = users.indexes.find((index: any) => index.name === 'users_pkey');
+        expect(primary).toMatchObject({ primary: true, unique: true, keyColumns: ['id'], scans: 1200 });
+        const note = users.indexes.find((index: any) => index.name === 'users_note_idx');
+        expect(note.scans).toBe(0);
+        expect(users.stats).toMatchObject({ seqScan: 12, idxScan: 1506 });
+        expect(users.stats.lastAnalyze).toBe('2026-12-01T08:00:00.000Z');
+
+        const usersCodes = users.findings.map((finding: any) => finding.code);
+        expect(usersCodes).toEqual(expect.arrayContaining(['unused_index', 'expression_index', 'partial_index']));
+        const unused = users.findings.find((finding: any) => finding.code === 'unused_index');
+        expect(unused.index).toBe('users_note_idx');
+
+        const orders = result.tables.find((table: any) => table.table === 'orders');
+        const ordersCodes = orders.findings.map((finding: any) => finding.code);
+        expect(ordersCodes).toEqual(expect.arrayContaining(['no_index', 'seq_scan_dominant', 'never_analyzed', 'bloat']));
+        expect(result.hints.join('\n')).toContain('EXPLAIN');
+
+        const indexQuery = created[0].queries.find((query) => query.text.includes('FROM pg_index i'));
+        expect(indexQuery?.values).toEqual(['app', ['orders', 'users']]);
+    });
+
+    it('supports wildcards, missing tables and maxTables truncation', async () => {
+        const { core } = createCore(indexHandler());
+        await core.handle('connect', { connection });
+
+        const wildcard = await core.handle('indexes', { tables: ['user*', 'ghost_*'] }) as any;
+        expect(wildcard.missingTables).toEqual(['ghost_*']);
+        expect(wildcard.tables.map((table: any) => table.table)).toEqual(['users']);
+
+        const limited = await core.handle('indexes', { tables: ['users', 'orders'], maxTables: 1 }) as any;
+        expect(limited.truncated).toBe(true);
+        expect(limited.tableCount).toBe(1);
+        expect(limited.tables[0].table).toBe('users');
+    });
+
+    it('skips statistics when includeStats is false', async () => {
+        const { core, created } = createCore(indexHandler());
+        await core.handle('connect', { connection });
+        created[0].queries.length = 0;
+
+        const result = await core.handle('indexes', { tables: ['users'], includeStats: false }) as any;
+
+        expect(result.statsAvailable).toBe(false);
+        expect(created[0].queries.some((query) => query.text.includes('pg_stat_user_'))).toBe(false);
+        expect(result.tables[0].stats).toBeNull();
+        expect(result.tables[0].indexes.every((index: any) => index.scans === undefined)).toBe(true);
+    });
+
+    it('degrades to index definitions when stats are unreadable', async () => {
+        const { core } = createCore(indexHandler({ failStats: true }));
+        await core.handle('connect', { connection });
+
+        const result = await core.handle('indexes', { tables: ['users'] }) as any;
+
+        expect(result.statsAvailable).toBe(false);
+        expect(result.tables[0].indexes).toHaveLength(5);
+        expect(result.tables[0].findings.some((finding: any) => finding.code === 'unused_index')).toBe(false);
+        expect(result.hints.join('\n')).toContain('pg_stat_');
+    });
+
+    it('rejects inconsistent schema prefixes and oversized table lists', async () => {
+        const { core } = createCore(indexHandler());
+        await core.handle('connect', { connection });
+
+        await expect(core.handle('indexes', { tables: ['app.users', 'billing.orders'] }))
+            .rejects.toMatchObject({ code: PG_ERROR_CODES.invalidRequest });
+        await expect(core.handle('indexes', { tables: Array.from({ length: 201 }, (_, index) => `t${index}`) }))
+            .rejects.toMatchObject({ code: PG_ERROR_CODES.invalidRequest });
+    });
+});

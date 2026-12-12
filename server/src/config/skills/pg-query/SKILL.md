@@ -29,6 +29,7 @@ triggers:
 | 查数据 | `pg_query`；Workflow 需要流转 rows 时加 `resultFormat:"json"` |
 | 大结果流式导出 CSV | `pg_export_csv` |
 | 看 schema / 表 / 列 / 索引 | `pg_inspect` |
+| 批量看多表索引与使用统计（慢查询诊断） | `pg_list_indexes`（Workflow 需要结构化结果时加 `resultFormat:"json"`） |
 
 ## 2. 标准流程
 
@@ -87,3 +88,22 @@ triggers:
 - 大表统计优先让数据库聚合（`count/sum/group by`），不要把明细拉回模型。
 - 需要样本时用 `LIMIT` + `ORDER BY` 保证结果稳定。
 - 避免 `SELECT *`；宽文本列用 `left(col, 120)` 或 `substring()`。
+
+## 7. 索引与慢查询诊断
+
+慢查询先看索引，不要靠猜。`pg_list_indexes` 一次覆盖多表，避免逐表 `pg_inspect`。
+
+```jsonc
+// 指定的几张表（支持 schema.table 与通配 order*）
+{ "tables": ["users", "orders", "order_items"], "includeStats": true }
+
+// 整个 schema（默认最多 20 张，提高 maxTables 可到 200）
+{ "includeStats": true, "maxTables": 50 }
+```
+
+- **先看 findings**：`no_index`（无索引）、`unused_index`（idx_scan=0）、`duplicate_index` / `prefix_redundant`（重复或前缀冗余）、`invalid_index`（需 REINDEX）、`seq_scan_dominant`（顺序扫描远多于索引扫描）、`never_analyzed` / `stale_stats`（统计过期）、`bloat`（死元组偏高）。
+- **看列顺序**：索引只服务最左前缀列；`(status, created_at)` 不能用于只按 `created_at` 过滤。`ORDER BY` 需与索引列顺序/方向一致。
+- **看标记**：`expression`（查询要用相同表达式，如 `lower(email)`）、`partial`（查询要含相同谓词）、`INCLUDE`（覆盖列，利于 index-only scan）。
+- **统计口径**：`idx_scan` 为自上次统计重置的累计值，0 不等于绝对无用（可能刚重置或低频），删索引前确认。
+- **最终依据**：`pg_query { sql: "EXPLAIN (ANALYZE, BUFFERS) <你的 SQL>" }`；索引诊断只缩小排查范围。
+- 统计不可用（`statsAvailable=false`，权限或 `track_counts=off`）时只依据索引定义判断，不要断言「索引没被使用」。

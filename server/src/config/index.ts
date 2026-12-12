@@ -253,7 +253,7 @@ export const config = {
         maxWorkerRestarts: parsePositiveInt(process.env.WORKFLOW_MAX_WORKER_RESTARTS, 3, 0),
         workerRestartWindowMs: parsePositiveInt(process.env.WORKFLOW_WORKER_RESTART_WINDOW_MS, 5 * 60 * 1000, 1000),
         // 运行记录保留数量与单 run 预算
-        maxStoredRuns: parsePositiveInt(process.env.WORKFLOW_MAX_STORED_RUNS, 50, 1),
+        maxStoredRuns: parsePositiveInt(process.env.WORKFLOW_MAX_STORED_RUNS, 100, 1),
         maxSteps: parsePositiveInt(process.env.WORKFLOW_MAX_STEPS, 200, 1),
         // 单个 fork 同时运行的分支数上限，避免大量分支同时占用资源
         maxForkParallel: parsePositiveInt(process.env.WORKFLOW_MAX_FORK_PARALLEL, 4, 1),

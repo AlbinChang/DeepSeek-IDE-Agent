@@ -34,6 +34,39 @@ const largeCsv: CsvData = {
 const scenario = new URLSearchParams(window.location.search).get('scenario');
 
 async function renderScenario() {
+  // Office 只读预览：从 public/e2e-fixtures 读取真实文档，走与编辑器一致的 base64 通道。
+  if (scenario && scenario.startsWith('office-')) {
+    const { default: OfficePreview } = await import('../src/components/OfficePreview');
+    const renderOffice = (node: React.ReactNode) => createRoot(document.getElementById('root')!).render(
+      <React.StrictMode>
+        <div style={{ height: '100vh', background: '#fff' }}>{node}</div>
+      </React.StrictMode>,
+    );
+    if (scenario === 'office-error') {
+      renderOffice(
+        <OfficePreview filePath="reports/missing.docx" base64={null} loading={false} error="文件不存在（E2E 模拟）" />,
+      );
+      return;
+    }
+    const files: Record<string, string> = {
+      'office-docx': 'doc.docx',
+      'office-xlsx': 'sheets.xlsx',
+      'office-pptx': 'deck.pptx',
+    };
+    const file = files[scenario];
+    if (!file) throw new Error(`Unknown office scenario: ${scenario}`);
+    const response = await fetch(`/e2e-fixtures/${file}`);
+    const buffer = await response.arrayBuffer();
+    const bytes = new Uint8Array(buffer);
+    let binary = '';
+    for (let index = 0; index < bytes.length; index += 1) binary += String.fromCharCode(bytes[index]);
+    const base64 = btoa(binary);
+    renderOffice(
+      <OfficePreview filePath={`e2e-fixtures/${file}`} base64={base64} loading={false} error={null} />,
+    );
+    return;
+  }
+
   if (scenario === 'git' || scenario === 'git-paged') {
     let revision = 1;
     let status: GitStatusSnapshot = {

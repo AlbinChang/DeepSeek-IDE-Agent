@@ -264,8 +264,9 @@ export class AgentService extends EventEmitter {
         }
 
         console.log('[AgentService] Registering PgTools (atomic)...');
-        // 注册 PostgreSQL 只读原子工具集 (pg_list_connections / pg_open_session / pg_list_sessions /
-        // pg_close_session / pg_query / pg_export_csv / pg_inspect)；全部经独立 Worker 进程执行，密码只存在于 Worker 内存。
+// 注册 PostgreSQL 只读原子工具集 (pg_list_connections / pg_open_session / pg_list_sessions /
+        // pg_close_session / pg_query / pg_export_csv / pg_inspect / pg_list_indexes)；
+        // 全部经独立 Worker 进程执行，密码只存在于 Worker 内存。
         for (const def of PgTools.getDefinitions()) {
             const toolName = def.name;
             this.toolManager.registerTool({
@@ -281,7 +282,8 @@ export class AgentService extends EventEmitter {
                         case 'pg_close_session': return await tools.closeSession(params, context);
                         case 'pg_query': return await tools.query(params, context);
                         case 'pg_export_csv': return await tools.exportCsv(params, context);
-                        case 'pg_inspect': return await tools.inspect(params, context);
+case 'pg_inspect': return await tools.inspect(params, context);
+                        case 'pg_list_indexes': return await tools.indexes(params, context);
                         default: throw new Error(`Unknown postgres tool: ${toolName}`);
                     }
                 }

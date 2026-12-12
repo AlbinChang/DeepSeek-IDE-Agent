@@ -176,7 +176,7 @@ const fakeDiffModifiedEditor = {
   focus: vi.fn(),
 };
 
-import { FileEditor, clearEditorWorkspaceCaches } from './FileEditor';
+import { FileEditor, clearEditorWorkspaceCaches, resolveTargetViewMode } from './FileEditor';
 import { electronBridge } from '@/services/electron-bridge';
 
 describe('FileEditor performance regressions', () => {
@@ -526,5 +526,22 @@ describe('FileEditor performance regressions', () => {
     expect(fakeDiffModifiedEditor.executeEdits).not.toHaveBeenCalled();
     expect(model.getValue()).toBe('new typing');
     expect(await screen.findByRole('alert')).toHaveTextContent('编辑内容已变化');
+  });
+});
+
+describe('resolveTargetViewMode office 分派', () => {
+  beforeEach(() => clearEditorWorkspaceCaches());
+
+  it('docx/xlsx/pptx 直接进入只读预览，pdf 与文本文件行为不变', () => {
+    expect(resolveTargetViewMode('reports/quarter.docx')).toBe('office');
+    expect(resolveTargetViewMode('data/book.xlsx')).toBe('office');
+    expect(resolveTargetViewMode('deck.pptx')).toBe('office');
+    expect(resolveTargetViewMode('C:\\work\\manual.docm')).toBe('office');
+    expect(resolveTargetViewMode('legacy.doc')).toBe('editor');
+    expect(resolveTargetViewMode('manual.pdf')).toBe('pdf');
+    expect(resolveTargetViewMode('notes.md')).toBe('editor');
+    expect(resolveTargetViewMode('main.ts')).toBe('editor');
+    // 二进制文档无法做行级 diff：外部 diff 模式优先级最高，行为保持不变。
+    expect(resolveTargetViewMode('quarter.docx', 'diff')).toBe('diff');
   });
 });

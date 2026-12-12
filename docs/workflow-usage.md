@@ -597,7 +597,7 @@ validate_workflow { name: "feature-delivery", strict: true, deep: true }
 | `WORKFLOW_HEARTBEAT_TIMEOUT_MS` | `30000` | 心跳超时判定 |
 | `WORKFLOW_WORKER_READY_TIMEOUT_MS` | `15000` | Worker 启动就绪超时 |
 | `WORKFLOW_CANCEL_GRACE_MS` | `8000` | 取消后强杀 Worker 的宽限期 |
-| `WORKFLOW_MAX_STORED_RUNS` | `50` | 已结束 run（含 `interrupted`）保留数量；排队/运行中/待审批永不清理 |
+| `WORKFLOW_MAX_STORED_RUNS` | `100` | 运行记录保留上限（活跃 + 最新已结束，合计）；排队/运行中/待审批永不清理 |
 | `WORKFLOW_MAX_STEPS` | `200` | 单 run 最大步骤数（fork/子工作流共享） |
 | `WORKFLOW_MAX_FORK_PARALLEL` | `4` | 单个 `fork` 同时运行的分支数上限，超出的分支排队 |
 | `WORKFLOW_MAX_TOKENS` | `0` | 已报告的模型 token 总预算；`0` 关闭。达到上限后不再发起模型请求，超限后失败 |

@@ -24,11 +24,14 @@ import { CsvParseWorkerClient, StaleCsvParseError } from '@/utils/csvParserClien
 import type { CsvPage } from '@/utils/csvParserClient';
 import { readContentAfterModelChange, isModelDirtyAtSavedVersion } from '@/utils/monacoContent';
 import { CsvTableView } from '@/components/CsvTableView';
+import { resolveOfficePreviewKind } from '@/utils/officePreview';
 import type { GitDiffAnalysis, GitDiffResult, GitDiffScope } from '@/types/git';
 
 
 // PDF 预览组件按需懒加载（避免为所有用户增加 ~200KB bundle）
 const PdfPreview = lazy(() => import('@/components/PdfPreview'));
+// Office 只读预览按需懒加载：docx-preview / pptx-preview / xlsx 仅打开对应文件时加载
+const OfficePreview = lazy(() => import('@/components/OfficePreview'));
 // 3D 预览按需懒加载：three.js 体积较大，只有打开模型/场景文件时才加载
 const Model3DPreview = lazy(() => import('@/components/Model3DPreview'));
 
@@ -79,9 +82,9 @@ const fileEncodingCache = new Map<string, string>();
 
 /**
  * 文件视图模式缓存（跨文件切换保持各自的查看模式：如 md 的 preview、csv 的 table）
- * Key: 文件相对路径, Value: 'editor' | 'preview' | 'table' | 'pdf' | 'image' | 'diff' | '3d' | 'svg'
+ * Key: 文件相对路径, Value: 'editor' | 'preview' | 'table' | 'pdf' | 'image' | 'diff' | '3d' | 'svg' | 'office'
  */
-const fileViewModeCache = new Map<string, 'editor' | 'preview' | 'table' | 'pdf' | 'image' | 'diff' | '3d' | 'svg'>();
+const fileViewModeCache = new Map<string, 'editor' | 'preview' | 'table' | 'pdf' | 'image' | 'diff' | '3d' | 'svg' | 'office'>();
 
 /**
  * Workspace switch must drop all path-keyed caches: keys are workspace-relative,
@@ -147,10 +150,10 @@ function isGitDiffAnalysis(value: unknown): value is GitDiffAnalysis {
     && typeof analysis.additions === 'number' && typeof analysis.deletions === 'number';
 }
 
-function resolveTargetViewMode(
+export function resolveTargetViewMode(
   filePath: string,
   externalMode: 'editor' | 'diff' = 'editor'
-): 'editor' | 'diff' | 'preview' | 'pdf' | 'image' | 'table' | '3d' | 'svg' {
+): 'editor' | 'diff' | 'preview' | 'pdf' | 'image' | 'table' | '3d' | 'svg' | 'office' {
   if (!filePath) return 'editor';
   if (externalMode === 'diff') return 'diff';
 
@@ -158,6 +161,8 @@ function resolveTargetViewMode(
   const ext = lower.split('.').pop() || '';
 
   if (lower.endsWith('.pdf')) return 'pdf';
+  // Office 文档是二进制且只读：始终进入预览，不提供文本编辑视图。
+  if (resolveOfficePreviewKind(filePath)) return 'office';
 
   const cached = fileViewModeCache.get(filePath);
 
@@ -270,7 +275,7 @@ export const FileEditor: React.FC<FileEditorProps> = ({
   const diffAnalysisSequenceRef = useRef(0);
   const diffAnalysisRef = useRef<GitDiffAnalysis | null>(null);
   diffAnalysisRef.current = diffAnalysis;
-  const [viewMode, setViewMode] = useState<'editor' | 'diff' | 'preview' | 'pdf' | 'image' | 'table' | '3d' | 'svg'>(() =>
+  const [viewMode, setViewMode] = useState<'editor' | 'diff' | 'preview' | 'pdf' | 'image' | 'table' | '3d' | 'svg' | 'office'>(() =>
     resolveTargetViewMode(activeFile, mode)
   );
 
@@ -325,6 +330,7 @@ export const FileEditor: React.FC<FileEditorProps> = ({
   }, [activeFile]);
   const isMarkdown = useMemo(() => activeFile.toLowerCase().endsWith('.md'), [activeFile]);
   const isPdf = useMemo(() => activeFile.toLowerCase().endsWith('.pdf'), [activeFile]);
+  const isOffice = useMemo(() => resolveOfficePreviewKind(activeFile) !== null, [activeFile]);
   const is3d = useMemo(() => is3dFilePath(activeFile), [activeFile]);
   const is3dText = useMemo(() => is3dTextEditable(activeFile), [activeFile]);
   const is3dBinary = is3d && !is3dText;
@@ -402,6 +408,9 @@ export const FileEditor: React.FC<FileEditorProps> = ({
   const [pdfBase64, setPdfBase64] = useState<string | null>(null);
   const [pdfLoading, setPdfLoading] = useState(false);
   const [pdfError, setPdfError] = useState<string | null>(null);
+  const [officeBase64, setOfficeBase64] = useState<string | null>(null);
+  const [officeLoading, setOfficeLoading] = useState(false);
+  const [officeError, setOfficeError] = useState<string | null>(null);
 
   // 图片预览状态
   const [imageBase64, setImageBase64] = useState<string | null>(null);
@@ -493,7 +502,7 @@ export const FileEditor: React.FC<FileEditorProps> = ({
   const markdownLinkProviderRef = useRef<monaco.IDisposable | null>(null);
 
   // 方案十二：模式切换护栏，记录上一次模式，防止在同模式下错误地执行 setModel(null) 触发 wordHighlighter 销毁
-  const lastModeRef = useRef<'editor' | 'diff' | 'preview' | 'pdf' | 'image' | 'table' | '3d' | 'svg'>(mode);
+  const lastModeRef = useRef<'editor' | 'diff' | 'preview' | 'pdf' | 'image' | 'table' | '3d' | 'svg' | 'office'>(mode);
 
   const getCurrentEditorContent = () => {
     const liveModel = monaco.editor.getModel(getFixedUri(activeFile, 'file'));
@@ -518,7 +527,7 @@ export const FileEditor: React.FC<FileEditorProps> = ({
 
   const handleSaveFile = async () => {
     const filePath = activeFile;
-    if (!filePath || isLocked || isJarEntry || isDiffSaveBlocked || viewMode === 'preview' || viewMode === 'pdf' || viewMode === 'image' || viewMode === 'table' || viewMode === '3d' || isPdf || isRasterImage || isSaving) return;
+    if (!filePath || isLocked || isJarEntry || isDiffSaveBlocked || viewMode === 'preview' || viewMode === 'pdf' || viewMode === 'image' || viewMode === 'table' || viewMode === '3d' || viewMode === 'office' || isPdf || isRasterImage || isSaving) return;
 
     const contentToSave = getCurrentEditorContent();
     const modelAtSave = monaco.editor.getModel(getFixedUri(filePath, 'file'));
@@ -909,6 +918,51 @@ export const FileEditor: React.FC<FileEditorProps> = ({
     return () => { cancelled = true; };
   }, [activeFile, isPdf, workspaceRoot]);
 
+  // Office 文档（docx/xlsx/pptx）：只读预览，按需读取二进制
+  useEffect(() => {
+    if (!activeFile || !isOffice) {
+      setOfficeBase64(null);
+      setOfficeError(null);
+      setOfficeLoading(false);
+      return;
+    }
+
+    let cancelled = false;
+    setOfficeLoading(true);
+    setOfficeBase64(null);
+    setOfficeError(null);
+
+    const effectiveRoot = workspaceRoot || new URLSearchParams(window.location.search).get('root');
+    if (!effectiveRoot) {
+      setOfficeLoading(false);
+      setOfficeError('工作区根目录缺失，无法读取 Office 文档');
+      return;
+    }
+
+    electronBridge.readFileBinary({ filePath: activeFile, root: effectiveRoot })
+      .then((result: any) => {
+        if (cancelled) return;
+        if (result?.success && result.base64) {
+          setOfficeBase64(result.base64);
+        } else {
+          const message = result?.error || 'Office 文档读取失败';
+          setOfficeError(message);
+          console.error('[Editor] Office read failed:', message);
+        }
+      })
+      .catch((err: any) => {
+        if (cancelled) return;
+        const message = err?.message || String(err) || 'Office 文档读取失败';
+        setOfficeError(message);
+        console.error('[Editor] Office read error:', err);
+      })
+      .finally(() => {
+        if (!cancelled) setOfficeLoading(false);
+      });
+
+    return () => { cancelled = true; };
+  }, [activeFile, isOffice, workspaceRoot]);
+
   // 图片文件：加载二进制内容
   useEffect(() => {
     if (!activeFile || !isImage) {
@@ -1012,7 +1066,7 @@ export const FileEditor: React.FC<FileEditorProps> = ({
 
     if (abortControllerRef.current) abortControllerRef.current.abort();
 
-    if (isPdf || isRasterImage || is3dBinary) {
+    if (isPdf || isRasterImage || is3dBinary || isOffice) {
       setFileContent('');
       setSavedContent('');
       setOriginalContent('');
@@ -2194,6 +2248,24 @@ export const FileEditor: React.FC<FileEditorProps> = ({
                   {pdfError && <span className="max-w-[520px] break-words text-[8pt] text-slate-500">{pdfError}</span>}
                 </div>
               )}
+            </Suspense>
+          </div>
+        )}
+
+        {/* 4.4 Office 只读预览层（docx / xlsx / pptx），不提供编辑入口 */}
+        {viewMode === 'office' && isOffice && (
+          <div className="absolute inset-0 z-20" data-testid="office-preview-layer">
+            <Suspense fallback={
+              <div className="flex items-center justify-center h-full bg-[#eef0f3] text-slate-500 text-[9pt]">
+                加载 Office 预览...
+              </div>
+            }>
+              <OfficePreview
+                filePath={activeFile}
+                base64={officeBase64}
+                loading={officeLoading}
+                error={officeError}
+              />
             </Suspense>
           </div>
         )}

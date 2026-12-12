@@ -151,8 +151,10 @@ export class PgWorkerCore {
                 return await this.query(payload);
             case 'exportCsv':
                 return await this.exportCsv(payload);
-            case 'inspect':
+case 'inspect':
                 return await this.inspect(payload);
+            case 'indexes':
+                return await this.indexes(payload);
             case 'status':
                 return this.status();
             case 'close':
@@ -451,6 +453,237 @@ export class PgWorkerCore {
         }
     }
 
+/**
+     * 批量查看多个表的索引（面向 SQL 性能诊断）。
+     *
+     * 一次调用返回每张表的规模估算、索引明细（列顺序/方法/唯一/主键/部分/表达式/是否有效/大小）、
+     * 索引使用统计（idx_scan）与表级 seq_scan/idx_scan 对比，并附可执行的诊断结论。
+     * 统计查询失败时降级为「只看索引定义」，不影响主结果。
+     */
+    public async indexes(payload: Record<string, unknown>): Promise<unknown> {
+        const connection = this.requireConnection();
+        const patternInfo = parseTablePatterns(payload.tables);
+        const schema = patternInfo.schema
+            ? assertSafeIdentifier(patternInfo.schema, 'schema', { code: PG_ERROR_CODES.invalidRequest })
+            : payload.schema === undefined || payload.schema === null
+                ? connection.schema
+                : assertSafeIdentifier(payload.schema, 'schema', { code: PG_ERROR_CODES.invalidRequest });
+        const timeoutMs = clampInt(
+            payload.timeoutMs,
+            1_000,
+            PG_LIMITS.statementTimeoutMaxMs,
+            connection.statementTimeoutMs ?? PG_LIMITS.statementTimeoutDefaultMs,
+        );
+        const includeStats = payload.includeStats !== false;
+        const maxTables = clampInt(payload.maxTables, 1, PG_LIMITS.indexesTablesMax, PG_LIMITS.indexesTablesDefault);
+        const startedAt = Date.now();
+
+        try {
+            const tableRows = await this.selectObjects(timeoutMs, `
+                SELECT n.nspname AS schema,
+                       c.relname AS name,
+                       CASE c.relkind
+                            WHEN 'r' THEN 'table'
+                            WHEN 'p' THEN 'partitioned table'
+                            WHEN 'm' THEN 'materialized view'
+                            WHEN 'f' THEN 'foreign table'
+                            ELSE c.relkind::text
+                       END AS kind,
+                       GREATEST(c.reltuples, 0)::bigint AS estimated_rows,
+                       pg_relation_size(c.oid)::bigint AS table_bytes,
+                       pg_indexes_size(c.oid)::bigint AS indexes_bytes,
+                       pg_total_relation_size(c.oid)::bigint AS total_bytes
+                FROM pg_class c
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+                WHERE c.relkind IN ('r','p','m','f')
+                  AND n.nspname = $1
+                ORDER BY c.relname
+                LIMIT 10001
+            `, [schema]);
+
+            const allTables = tableRows.map(toTableMeta);
+            const { selected, missing } = selectTables(allTables, patternInfo);
+            const truncated = selected.length > maxTables;
+            const targets = selected
+                .slice(0, maxTables)
+                .sort((left, right) => left.name.localeCompare(right.name));
+            const tableNames = targets.map((table) => table.name);
+
+            const indexStats = new Map<string, IndexUsageStats>();
+            const tableStats = new Map<string, TableStats>();
+            let statsAvailable = false;
+            let indexRows: Record<string, unknown>[] = [];
+
+            if (tableNames.length) {
+                indexRows = await this.selectObjects(timeoutMs, `
+                    SELECT c.relname AS table_name,
+                           ic.relname AS index_name,
+                           am.amname AS method,
+                           i.indisunique AS is_unique,
+                           i.indisprimary AS is_primary,
+                           i.indisvalid AS is_valid,
+                           (i.indpred IS NOT NULL) AS is_partial,
+                           (i.indexprs IS NOT NULL) AS is_expression,
+                           i.indnkeyatts::int AS key_count,
+                           i.indnatts::int AS column_count,
+                           pg_get_indexdef(i.indexrelid) AS definition,
+                           pg_relation_size(i.indexrelid)::bigint AS size_bytes,
+                           (SELECT array_agg(CASE WHEN k.attnum = 0
+                                                  THEN pg_get_indexdef(i.indexrelid, k.ord::int, true)
+                                                  ELSE a.attname END ORDER BY k.ord)
+                              FROM unnest(string_to_array(i.indkey::text, ' ')::int2[])
+                                   WITH ORDINALITY AS k(attnum, ord)
+                              LEFT JOIN pg_attribute a
+                                     ON a.attrelid = i.indrelid
+                                    AND a.attnum = k.attnum
+                             WHERE k.ord <= i.indnkeyatts) AS key_columns,
+                           (SELECT array_agg(a.attname ORDER BY k.ord)
+                              FROM unnest(string_to_array(i.indkey::text, ' ')::int2[])
+                                   WITH ORDINALITY AS k(attnum, ord)
+                              JOIN pg_attribute a
+                                ON a.attrelid = i.indrelid
+                               AND a.attnum = k.attnum
+                             WHERE k.ord > i.indnkeyatts) AS include_columns
+                    FROM pg_index i
+                    JOIN pg_class c ON c.oid = i.indrelid
+                    JOIN pg_namespace n ON n.oid = c.relnamespace
+                    JOIN pg_class ic ON ic.oid = i.indexrelid
+                    JOIN pg_am am ON am.oid = ic.relam
+                    WHERE n.nspname = $1
+                      AND c.relname = ANY($2::text[])
+                    ORDER BY c.relname, ic.relname
+                `, [schema, tableNames]);
+
+                if (includeStats) {
+                    try {
+                        const usageRows = await this.selectObjects(timeoutMs, `
+                            SELECT s.relname AS table_name,
+                                   s.indexrelname AS index_name,
+                                   s.idx_scan AS scans,
+                                   s.idx_tup_read AS tuples_read,
+                                   s.idx_tup_fetch AS tuples_fetched
+                            FROM pg_stat_user_indexes s
+                            WHERE s.schemaname = $1
+                              AND s.relname = ANY($2::text[])
+                        `, [schema, tableNames]);
+                        for (const row of usageRows) {
+                            const tableName = String(row.table_name ?? '');
+                            const indexName = String(row.index_name ?? '');
+                            if (!tableName || !indexName) continue;
+                            indexStats.set(`${tableName}::${indexName}`, {
+                                scans: toNumber(row.scans) ?? 0,
+                                tuplesRead: toNumber(row.tuples_read) ?? 0,
+                                tuplesFetched: toNumber(row.tuples_fetched) ?? 0,
+                            });
+                        }
+
+                        const tableUsageRows = await this.selectObjects(timeoutMs, `
+                            SELECT s.relname AS table_name,
+                                   s.seq_scan AS seq_scan,
+                                   s.seq_tup_read AS seq_tup_read,
+                                   s.idx_scan AS idx_scan,
+                                   s.idx_tup_fetch AS idx_tup_fetch,
+                                   s.n_live_tup AS live_rows,
+                                   s.n_dead_tup AS dead_rows,
+                                   s.n_mod_since_analyze AS modified_since_analyze,
+                                   s.last_vacuum AS last_vacuum,
+                                   s.last_autovacuum AS last_autovacuum,
+                                   s.last_analyze AS last_analyze,
+                                   s.last_autoanalyze AS last_autoanalyze
+                            FROM pg_stat_user_tables s
+                            WHERE s.schemaname = $1
+                              AND s.relname = ANY($2::text[])
+                        `, [schema, tableNames]);
+                        for (const row of tableUsageRows) {
+                            const tableName = String(row.table_name ?? '');
+                            if (!tableName) continue;
+                            tableStats.set(tableName, {
+                                seqScan: toNumber(row.seq_scan) ?? 0,
+                                seqTupRead: toNumber(row.seq_tup_read) ?? 0,
+                                idxScan: toNumber(row.idx_scan) ?? 0,
+                                idxTupFetch: toNumber(row.idx_tup_fetch) ?? 0,
+                                liveRows: toNumber(row.live_rows) ?? 0,
+                                deadRows: toNumber(row.dead_rows) ?? 0,
+                                modifiedSinceAnalyze: toNumber(row.modified_since_analyze) ?? 0,
+                                lastVacuum: toIso(row.last_vacuum) ?? toIso(row.last_autovacuum),
+                                lastAnalyze: toIso(row.last_analyze) ?? toIso(row.last_autoanalyze),
+                            });
+                        }
+                        statsAvailable = true;
+                    } catch {
+                        // 统计视图可能因权限或 track_counts 关闭不可读：降级为只看索引定义。
+                        statsAvailable = false;
+                        indexStats.clear();
+                        tableStats.clear();
+                    }
+                }
+            }
+
+            const indexesByTable = new Map<string, IndexReportIndex[]>();
+            for (const row of indexRows) {
+                const tableName = String(row.table_name ?? '');
+                if (!tableName) continue;
+                const list = indexesByTable.get(tableName) ?? [];
+                list.push(toIndexReport(row));
+                indexesByTable.set(tableName, list);
+            }
+
+            const reports = targets.map((table) => {
+                const stats = tableStats.get(table.name) ?? null;
+                const indexes = (indexesByTable.get(table.name) ?? [])
+                    .map((index) => {
+                        const usage = indexStats.get(`${table.name}::${index.name}`);
+                        return usage ? { ...index, ...usage } : index;
+                    })
+                    .sort((left, right) => left.name.localeCompare(right.name));
+                return {
+                    schema: table.schema,
+                    table: table.name,
+                    kind: table.kind,
+                    estimatedRows: table.estimatedRows ?? null,
+                    tableBytes: table.tableBytes ?? null,
+                    indexesBytes: table.indexesBytes ?? null,
+                    totalBytes: table.totalBytes ?? null,
+                    stats,
+                    indexes,
+                    findings: computeIndexFindings(table, indexes, stats, statsAvailable),
+                };
+            });
+
+            const hints: string[] = [];
+            if (!reports.length) {
+                hints.push('没有匹配到表：用 pg_inspect { action: "tables" } 核对 schema 与表名。');
+            }
+            if (missing.length) {
+                hints.push(`未找到：${missing.join('、')}（大小写敏感的表名请用双引号包住）。`);
+            }
+            if (truncated) {
+                hints.push(`匹配表数超过 maxTables=${maxTables}，结果已截断；可提高 maxTables 或收窄 tables。`);
+            }
+            if (includeStats && !statsAvailable) {
+                hints.push('未取到 pg_stat_* 统计（权限不足或 track_counts 关闭），本次只依据索引定义判断。');
+            }
+            hints.push('索引是否命中取决于最左前缀列、谓词与排序方向；最终以 EXPLAIN (ANALYZE, BUFFERS) 验证。');
+
+            return {
+                action: 'indexes',
+                schema,
+                includeStats,
+                statsAvailable,
+                tableCount: reports.length,
+                indexCount: reports.reduce((sum, table) => sum + table.indexes.length, 0),
+                truncated,
+                missingTables: missing,
+                tables: reports,
+                hints,
+                elapsedMs: Date.now() - startedAt,
+            };
+        } catch (error) {
+            this.errorCount += 1;
+            throw this.toPgError(error);
+        }
+    }
+
     public async close(): Promise<void> {
         const client = this.client;
         const connection = this.connection;
@@ -593,6 +826,19 @@ export class PgWorkerCore {
                 fields: Array.isArray(result?.fields) ? result.fields : [],
                 rowCount: typeof result?.rowCount === 'number' ? result.rowCount : null,
             } as PgResultLike;
+        });
+    }
+
+    /** 以对象行返回（pg_indexes 这类多列报表按列名取值，比数组下标更稳）。 */
+    private async selectObjects(
+        timeoutMs: number,
+        text: string,
+        values: unknown[] = [],
+    ): Promise<Record<string, unknown>[]> {
+        return await this.runInReadOnlyTransaction(timeoutMs, async (client) => {
+            const result = await client.query({ text: text.trim(), values });
+            const rows = Array.isArray(result?.rows) ? result.rows : [];
+            return rows.filter((row: unknown): row is Record<string, unknown> => Boolean(row) && typeof row === 'object');
         });
     }
 
@@ -821,6 +1067,359 @@ export class PgWorkerCore {
     private redact(text: string, connection?: PgConnectionConfig): string {
         return redactSecrets(text, [connection?.password ?? this.connection?.password]);
     }
+}
+
+// ─── pg_list_indexes 辅助：表模式解析、行映射与性能诊断 ──────────────
+
+interface TableMeta {
+    schema: string;
+    name: string;
+    kind: string;
+    estimatedRows?: number;
+    tableBytes?: number;
+    indexesBytes?: number;
+    totalBytes?: number;
+}
+
+interface IndexUsageStats {
+    scans: number;
+    tuplesRead: number;
+    tuplesFetched: number;
+}
+
+interface IndexReportIndex extends Partial<IndexUsageStats> {
+    name: string;
+    method: string;
+    unique: boolean;
+    primary: boolean;
+    valid: boolean;
+    partial: boolean;
+    expression: boolean;
+    keyColumns: string[];
+    includeColumns: string[];
+    predicate: string;
+    definition: string;
+    sizeBytes?: number;
+}
+
+interface TableStats {
+    seqScan: number;
+    seqTupRead: number;
+    idxScan: number;
+    idxTupFetch: number;
+    liveRows: number;
+    deadRows: number;
+    modifiedSinceAnalyze: number;
+    lastVacuum: string | null;
+    lastAnalyze: string | null;
+}
+
+interface IndexFinding {
+    code: string;
+    severity: 'critical' | 'warn' | 'info';
+    message: string;
+    index?: string;
+}
+
+interface TablePattern {
+    raw: string;
+    quoted: boolean;
+    wildcard: boolean;
+    regex: RegExp;
+}
+
+/** 解析 tables 参数：支持 table / schema.table / 通配 order* / 逗号分隔字符串。 */
+function parseTablePatterns(value: unknown): { schema?: string; patterns: TablePattern[] } {
+    const items = Array.isArray(value)
+        ? value
+        : typeof value === 'string'
+            ? value.split(',')
+            : [];
+    const raws = items
+        .map((item) => String(item ?? '').trim())
+        .filter((item) => item.length > 0);
+    if (raws.length > PG_LIMITS.indexesTablesMax) {
+        throw new PgToolError(
+            PG_ERROR_CODES.invalidRequest,
+            `tables 最多 ${PG_LIMITS.indexesTablesMax} 项；表更多时省略 tables 覆盖整个 schema，或分批调用。`,
+        );
+    }
+
+    let schema: string | undefined;
+    const patterns: TablePattern[] = [];
+    for (const raw of raws) {
+        if (raw.length > 128) {
+            throw new PgToolError(PG_ERROR_CODES.invalidRequest, `表名过长：${JSON.stringify(raw.slice(0, 32))}…`);
+        }
+        let name = raw;
+        const dot = raw.indexOf('.');
+        if (dot > 0) {
+            const prefix = raw.slice(0, dot).replace(/"/g, '');
+            if (!prefix) {
+                throw new PgToolError(PG_ERROR_CODES.invalidRequest, `schema 前缀为空：${JSON.stringify(raw)}`);
+            }
+            if (schema === undefined) {
+                schema = prefix;
+            } else if (schema !== prefix) {
+                throw new PgToolError(
+                    PG_ERROR_CODES.invalidRequest,
+                    'tables 中的 schema 前缀必须一致；需要跨 schema 时分别调用，用 schema 参数切换。',
+                );
+            }
+            name = raw.slice(dot + 1);
+        }
+        patterns.push(compileTablePattern(name));
+    }
+    return schema === undefined ? { patterns } : { schema, patterns };
+}
+
+function compileTablePattern(raw: string): TablePattern {
+    const quoted = raw.includes('"');
+    const text = raw.replace(/"/g, '').trim();
+    if (!text) {
+        throw new PgToolError(PG_ERROR_CODES.invalidRequest, 'tables 中存在空表名。');
+    }
+    const wildcard = text.includes('*') || text.includes('%');
+    const body = text
+        .replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+        .replace(/\\\*/g, '.*')
+        .replace(/%/g, '.*');
+    return {
+        raw: text,
+        quoted,
+        wildcard,
+        regex: new RegExp(`^${body}$`, quoted ? '' : 'i'),
+    };
+}
+
+function selectTables(
+    tables: TableMeta[],
+    patternInfo: { patterns: TablePattern[] },
+): { selected: TableMeta[]; missing: string[] } {
+    if (!patternInfo.patterns.length) {
+        return { selected: tables, missing: [] };
+    }
+    const selected: TableMeta[] = [];
+    const missing: string[] = [];
+    const seen = new Set<string>();
+    for (const pattern of patternInfo.patterns) {
+        const matched = tables.filter((table) => pattern.regex.test(table.name));
+        if (!matched.length) {
+            missing.push(pattern.raw);
+            continue;
+        }
+        for (const table of matched) {
+            if (seen.has(table.name)) continue;
+            seen.add(table.name);
+            selected.push(table);
+        }
+    }
+    return { selected, missing };
+}
+
+function toTableMeta(row: Record<string, unknown>): TableMeta {
+    return {
+        schema: String(row.schema ?? ''),
+        name: String(row.name ?? ''),
+        kind: String(row.kind ?? 'table'),
+        estimatedRows: toNumber(row.estimated_rows),
+        tableBytes: toNumber(row.table_bytes),
+        indexesBytes: toNumber(row.indexes_bytes),
+        totalBytes: toNumber(row.total_bytes),
+    };
+}
+
+function toIndexReport(row: Record<string, unknown>): IndexReportIndex {
+    const definition = String(row.definition ?? '');
+    return {
+        name: String(row.index_name ?? ''),
+        method: String(row.method ?? ''),
+        unique: row.is_unique === true,
+        primary: row.is_primary === true,
+        valid: row.is_valid !== false,
+        partial: row.is_partial === true,
+        expression: row.is_expression === true,
+        keyColumns: toStringArray(row.key_columns),
+        includeColumns: toStringArray(row.include_columns),
+        predicate: extractPredicate(definition),
+        definition,
+        sizeBytes: toNumber(row.size_bytes),
+    };
+}
+
+function toStringArray(value: unknown): string[] {
+    if (Array.isArray(value)) return value.map((item) => String(item ?? ''));
+    if (typeof value === 'string' && value.startsWith('{') && value.endsWith('}')) {
+        return value
+            .slice(1, -1)
+            .split(',')
+            .map((item) => item.trim().replace(/^"|"$/g, ''))
+            .filter((item) => item.length > 0);
+    }
+    return [];
+}
+
+function toNumber(value: unknown): number | undefined {
+    if (value === null || value === undefined) return undefined;
+    const parsed = typeof value === 'number' ? value : Number(String(value));
+    return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+function toIso(value: unknown): string | null {
+    if (value === null || value === undefined) return null;
+    if (value instanceof Date) return value.toISOString();
+    return String(value);
+}
+
+/** 从 indexdef 中提取部分索引的谓词，用于判重与展示。 */
+function extractPredicate(definition: string): string {
+    const match = /\sWHERE\s/i.exec(definition);
+    return match ? definition.slice(match.index).replace(/\s+/g, ' ').trim().toLowerCase() : '';
+}
+
+function sameColumns(left: string[], right: string[]): boolean {
+    return left.length === right.length && left.every((column, index) => column === right[index]);
+}
+
+function isKeyPrefix(short: string[], long: string[]): boolean {
+    if (!short.length || short.length >= long.length) return false;
+    return short.every((column, index) => column === long[index]);
+}
+
+/**
+ * 把索引与统计转成可执行的诊断结论。
+ * 只输出与「慢查询定位」直接相关的项，避免淹没关键信息。
+ */
+function computeIndexFindings(
+    table: TableMeta,
+    indexes: IndexReportIndex[],
+    stats: TableStats | null,
+    statsAvailable: boolean,
+): IndexFinding[] {
+    const findings: IndexFinding[] = [];
+    const push = (finding: IndexFinding): void => {
+        if (findings.length < 12) findings.push(finding);
+    };
+
+    if (!indexes.length) {
+        push({
+            code: 'no_index',
+            severity: 'warn',
+            message: '该表没有任何索引：等值/范围过滤与 ORDER BY 都会退化为全表扫描，先按真实 WHERE 列建索引。',
+        });
+    }
+
+    for (const index of indexes) {
+        if (!index.valid) {
+            push({
+                code: 'invalid_index',
+                severity: 'critical',
+                index: index.name,
+                message: `索引 ${index.name} 处于 invalid 状态（构建失败或中断），规划器不会使用；需要 REINDEX。`,
+            });
+        }
+        if (index.expression) {
+            push({
+                code: 'expression_index',
+                severity: 'info',
+                index: index.name,
+                message: `表达式索引 ${index.name}：查询须使用完全相同的表达式（如 lower(col)）才会命中。`,
+            });
+        }
+        if (index.partial) {
+            push({
+                code: 'partial_index',
+                severity: 'info',
+                index: index.name,
+                message: `部分索引 ${index.name}：仅当查询包含相同谓词时才可用，跨谓词查询无法命中。`,
+            });
+        }
+        if (statsAvailable && !index.primary && !index.unique) {
+            const scans = index.scans;
+            if (scans === 0) {
+                push({
+                    code: 'unused_index',
+                    severity: 'warn',
+                    index: index.name,
+                    message: `索引 ${index.name} 在统计窗口内从未被扫描（idx_scan=0），白占空间与写入成本；确认无查询依赖后可 DROP。`,
+                });
+            }
+        }
+    }
+
+    // 完全重复：同方法、同列顺序、同谓词
+    const duplicates = new Set<string>();
+    for (let outer = 0; outer < indexes.length; outer += 1) {
+        for (let inner = outer + 1; inner < indexes.length; inner += 1) {
+            const left = indexes[outer];
+            const right = indexes[inner];
+            if (duplicates.has(right.name)) continue;
+            if (left.method !== right.method) continue;
+            if (!sameColumns(left.keyColumns, right.keyColumns)) continue;
+            if (left.predicate !== right.predicate) continue;
+            duplicates.add(right.name);
+            push({
+                code: 'duplicate_index',
+                severity: 'warn',
+                index: right.name,
+                message: `索引 ${right.name} 与 ${left.name} 的列、方法与谓词完全相同，重复索引只增加写入与维护成本。`,
+            });
+        }
+    }
+
+    // 前缀冗余：短索引的列是另一个同谓词索引的前缀
+    for (const short of indexes) {
+        if (short.primary || short.unique || duplicates.has(short.name)) continue;
+        const coveredBy = indexes.find((long) => long !== short
+            && long.method === short.method
+            && long.predicate === short.predicate
+            && isKeyPrefix(short.keyColumns, long.keyColumns));
+        if (coveredBy) {
+            push({
+                code: 'prefix_redundant',
+                severity: 'warn',
+                index: short.name,
+                message: `索引 ${short.name} 的列 (${short.keyColumns.join(', ')}) 是 ${coveredBy.name} 的前缀，`
+                    + '通常可被后者覆盖；只有在需要更小索引体积时才保留。',
+            });
+        }
+    }
+
+    if (stats) {
+        if (stats.seqScan >= 100
+            && stats.seqScan > stats.idxScan * 10
+            && (table.estimatedRows ?? 0) > 1_000) {
+            push({
+                code: 'seq_scan_dominant',
+                severity: 'warn',
+                message: `顺序扫描远多于索引扫描（seq_scan=${stats.seqScan}，idx_scan=${stats.idxScan}）：`
+                    + '检查过滤列是否缺索引、是否未命中索引首列，或范围本就大到该走顺序扫描。',
+            });
+        }
+        if (stats.lastAnalyze === null && (table.estimatedRows ?? 0) > 0) {
+            push({
+                code: 'never_analyzed',
+                severity: 'info',
+                message: '该表没有 ANALYZE 记录，统计信息可能不准（行数估算偏差会误导执行计划）；先 ANALYZE。',
+            });
+        } else if (stats.modifiedSinceAnalyze > Math.max(1_000, stats.liveRows * 0.1)) {
+            push({
+                code: 'stale_stats',
+                severity: 'info',
+                message: `自上次 ANALYZE 以来约 ${stats.modifiedSinceAnalyze} 行变更，统计已过期，计划可能偏离。`,
+            });
+        }
+        if (stats.deadRows > 0 && stats.liveRows > 0 && stats.deadRows > stats.liveRows * 0.2) {
+            push({
+                code: 'bloat',
+                severity: 'info',
+                message: `死元组偏高（n_dead_tup=${stats.deadRows} / n_live_tup=${stats.liveRows}），`
+                    + '表膨胀会放大扫描成本，可考虑 VACUUM。',
+            });
+        }
+    }
+
+    return findings;
 }
 
 function isPathInside(root: string, candidate: string): boolean {

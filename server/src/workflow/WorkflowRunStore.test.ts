@@ -149,8 +149,43 @@ describe('WorkflowRunStore', () => {
 
         expect(removed).toBe(1);
         expect(await store.read(interruptedId)).toBeNull();
-        expect(await store.read(waitingId)).not.toBeNull();
+expect(await store.read(waitingId)).not.toBeNull();
         expect(await store.read(newestId)).not.toBeNull();
+    });
+
+    it('keeps exactly the newest 100 runs within the default retention budget', async () => {
+        const terminalIds: string[] = [];
+        for (let index = 0; index < 101; index += 1) {
+            const runId = store.newRunId();
+            terminalIds.push(runId);
+            await store.create(createRun(runId, { status: 'succeeded', createdAt: 1_000 + index }));
+        }
+        // 活跃记录必须完整保留，并占用 100 个名额中的一个。
+        const activeId = store.newRunId();
+        await store.create(createRun(activeId, { status: 'running', createdAt: 10 }));
+
+        const removed = await store.prune(100);
+
+        expect(removed).toBe(2);
+        expect(await store.read(activeId)).not.toBeNull();
+        expect(await store.read(terminalIds[0])).toBeNull();
+        expect(await store.read(terminalIds[1])).toBeNull();
+        expect(await store.read(terminalIds[2])).not.toBeNull();
+        expect(await store.read(terminalIds[100])).not.toBeNull();
+        expect((await store.list()).length).toBe(100);
+    });
+
+    it('does not delete anything when the stored runs are within the budget', async () => {
+        const runIds: string[] = [];
+        for (let index = 0; index < 5; index += 1) {
+            const runId = store.newRunId();
+            runIds.push(runId);
+            await store.create(createRun(runId, { status: 'failed', createdAt: 100 + index }));
+        }
+
+        expect(await store.prune(100)).toBe(0);
+        expect((await store.list()).length).toBe(5);
+        expect(await store.read(runIds[0])).not.toBeNull();
     });
 
     it('masks secrets and truncates large strings', () => {

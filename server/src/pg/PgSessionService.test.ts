@@ -81,4 +81,81 @@ describe('PgSessionService structured query and CSV export', () => {
         expect(run.mock.calls[0][0]).toEqual(context);
         expect(run.mock.calls[0][4].outputPath.startsWith(context.sessionDir)).toBe(true);
     });
+
+    it('renders multi-table index reports and exchanges structured json with the worker', async () => {
+        const report = {
+            action: 'indexes',
+            schema: 'app',
+            includeStats: true,
+            statsAvailable: true,
+            tableCount: 1,
+            indexCount: 2,
+            truncated: false,
+            missingTables: [],
+            tables: [{
+                schema: 'app',
+                table: 'users',
+                kind: 'table',
+                estimatedRows: 500,
+                tableBytes: 98304,
+                indexesBytes: 32768,
+                totalBytes: 131072,
+                stats: {
+                    seqScan: 12, seqTupRead: 6000, idxScan: 900, idxTupFetch: 900,
+                    liveRows: 500, deadRows: 0, modifiedSinceAnalyze: 0,
+                    lastVacuum: null, lastAnalyze: '2026-12-01T00:00:00.000Z',
+                },
+                indexes: [
+                    {
+                        name: 'users_pkey', method: 'btree', unique: true, primary: true, valid: true,
+                        partial: false, expression: false, keyColumns: ['id'], includeColumns: [],
+                        predicate: '', definition: 'CREATE UNIQUE INDEX users_pkey ON app.users USING btree (id)',
+                        sizeBytes: 16384, scans: 1200, tuplesRead: 1200, tuplesFetched: 1200,
+                    },
+                    {
+                        name: 'users_note_idx', method: 'btree', unique: false, primary: false, valid: true,
+                        partial: false, expression: false, keyColumns: ['created_at'], includeColumns: [],
+                        predicate: '', definition: 'CREATE INDEX users_note_idx ON app.users USING btree (created_at)',
+                        sizeBytes: 16384, scans: 0, tuplesRead: 0, tuplesFetched: 0,
+                    },
+                ],
+                findings: [{
+                    code: 'unused_index', severity: 'warn', index: 'users_note_idx',
+                    message: '索引 users_note_idx 在统计窗口内从未被扫描（idx_scan=0）。',
+                }],
+            }],
+            hints: ['索引是否命中取决于最左前缀列；最终以 EXPLAIN (ANALYZE, BUFFERS) 验证。'],
+            elapsedMs: 7,
+        };
+        run.mockResolvedValue(report);
+
+        const text = await service.indexes({ tables: ['users'] }, context) as string;
+        expect(text).toContain('[pg_list_indexes]');
+        expect(text).toContain('## app.users');
+        expect(text).toContain('users_pkey');
+        expect(text).toContain('PK (id)');
+        expect(text).toContain('unused');
+        expect(text).toContain('⚠');
+        expect(text).toContain('EXPLAIN');
+
+        const [scopeArg, rootArg, connectionArg, op, payload, options] = run.mock.calls[0];
+        expect(scopeArg).toEqual(context);
+        expect(rootArg).toBe(root);
+        expect(connectionArg.id).toBe('crm-prod');
+        expect(op).toBe('indexes');
+        expect(payload).toMatchObject({ tables: ['users'], includeStats: true, maxTables: 20 });
+        expect(options.timeoutMs).toBe(45000);
+
+        run.mockClear();
+        run.mockResolvedValue(report);
+        const json = await service.indexes({ tables: ['users'], resultFormat: 'json' }, context) as any;
+        expect(json).toMatchObject({ connection: 'crm-prod', tableCount: 1, statsAvailable: true });
+        expect(json.tables[0].indexes[1].name).toBe('users_note_idx');
+    });
+
+    it('validates index report options before calling the worker', async () => {
+        await expect(service.indexes({ resultFormat: 'xml' }, context)).rejects.toThrow(/text 或 json/);
+        await expect(service.indexes({ tables: [1] }, context)).rejects.toThrow(/字符串数组/);
+        expect(run).not.toHaveBeenCalled();
+    });
 });

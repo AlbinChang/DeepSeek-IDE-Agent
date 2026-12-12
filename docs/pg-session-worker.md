@@ -8,9 +8,9 @@
 
 ```
 模型 / Workflow
-   │  pg_list_connections / pg_open_session / pg_query / pg_export_csv / pg_inspect / pg_list_sessions / pg_close_session
+   │  pg_list_connections / pg_open_session / pg_query / pg_export_csv / pg_inspect / pg_list_indexes / pg_list_sessions / pg_close_session
    ▼
-PgTools            server/src/pg/PgTools.ts            工具 schema（7 个原子工具）
+PgTools            server/src/pg/PgTools.ts            工具 schema（8 个原子工具）
    ▼
 PgSessionService   server/src/pg/PgSessionService.ts   配置解析、结果压缩、SQLSTATE 翻译、超限落盘
    ▼
@@ -139,6 +139,7 @@ ALTER DEFAULT PRIVILEGES IN SCHEMA app GRANT SELECT ON TABLES TO crm_ro;
 | `pg_query` | 单条只读 SQL，支持 `$1,$2…` 绑定、`maxRows`、`timeoutMs`；`resultFormat:"json"` 返回结构化 columns/rows 供 Workflow 使用 |
 | `pg_export_csv` | 服务端游标分批流式导出 CSV，支持批次、总超时、编码/表头/分隔符/NULL/换行配置，原子发布、覆盖备份回滚与取消清理 |
 | `pg_inspect` | `schemas` / `tables` / `table`（列+约束+索引）/ `indexes` |
+| `pg_list_indexes` | 一次查多表索引：列顺序、方法、唯一/主键/部分/表达式/是否有效、大小、`idx_scan` 使用统计与表级 `seq_scan`/`idx_scan` 对比，并给出诊断提示；`resultFormat:"json"` 供 Workflow 消费 |
 
 示例：
 
@@ -153,7 +154,18 @@ ALTER DEFAULT PRIVILEGES IN SCHEMA app GRANT SELECT ON TABLES TO crm_ro;
 { "connection": "crm-prod",
   "sql": "SELECT id, name FROM app.users WHERE created_at >= $1 ORDER BY id LIMIT 20",
   "params": ["2026-01-01"], "maxRows": 20 }
+
+// 4. 一次看多表索引（慢查询诊断）
+{ "connection": "crm-prod", "tables": ["users", "orders"], "includeStats": true }
 ```
+
+`pg_list_indexes` 的定位：
+
+- 输入 `tables` 支持 `table` / `schema.table` / 通配 `order*`，省略则覆盖当前 schema 全部表（`maxTables` 默认 20）。
+- 输出含索引列顺序（`PK (id)`、`INCLUDE` 列）、方法、唯一/部分/表达式/是否有效、索引大小、`idx_scan`/`idx_tup_read` 使用统计，以及表级 `seq_scan`/`idx_scan`、行数估算与 `last_analyze`。
+- `findings` 直接给出可执行结论：无索引、未使用索引、重复索引、前缀冗余、部分/表达式索引限制、顺序扫描主导、统计过期、表膨胀、invalid 索引。
+- 统计读取失败（权限或 `track_counts=off`）时自动降级为「只看索引定义」，`statsAvailable=false`。
+- 结论只用于缩小排查范围；命中与否最终以 `pg_query { sql: "EXPLAIN (ANALYZE, BUFFERS) ..." }` 为准。
 
 ## 5. 会话生命周期
 
