@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import sharp from 'sharp';
 
-import { clampFaceBox, swapFaceOnImage } from './swapEngine.js';
+import { clampFaceBox, resetMaskCache, swapFaceOnImage, swapFacesOnImage } from './swapEngine.js';
 
 /** 造一张"待换脸"的底图：灰底 + 中央蓝色块。 */
 async function makeSource(width = 400, height = 300): Promise<Buffer> {
@@ -106,9 +106,73 @@ describe('swapFaceOnImage', () => {
             faceBox: { x: 0, y: 0, width: 4, height: 4 },
         })).rejects.toThrow(/源图片过小/);
 
-        const tinyFace = await sharp({ create: { width: 3, height: 3, channels: 3, background: '#fff' } }).png().toBuffer();
+const tinyFace = await sharp({ create: { width: 3, height: 3, channels: 3, background: '#fff' } }).png().toBuffer();
         await expect(swapFaceOnImage(await makeSource(), tinyFace, {
             faceBox: { x: 150, y: 100, width: 100, height: 100 },
         })).rejects.toThrow(/目标脸图片过小/);
+    });
+});
+
+describe('性能优化后的正确性不变量', () => {
+    it('PNG compressionLevel 0 是无损存储：中心像素精确等于目标色', async () => {
+        const source = await makeSource();
+        const result = await swapFaceOnImage(source, await makeFace({ r: 12, g: 200, b: 90 }), {
+            faceBox: { x: 150, y: 100, width: 100, height: 100 },
+            featherPx: 0,
+            compressionLevel: 0,
+        });
+        // 提高体积换速度的前提是"无损"：这里验证解码后像素精确不变
+        expect(await readPixel(result.data, 200, 150)).toEqual({ r: 12, g: 200, b: 90 });
+    });
+
+    it('多人单次编解码与逐个串行换脸结果一致', async () => {
+        const source = await makeSource(400, 300);
+        const faceA = await makeFace({ r: 240, g: 30, b: 30 }, 60);
+        const faceB = await makeFace({ r: 20, g: 200, b: 240 }, 60);
+        const boxA = { x: 120, y: 90, width: 80, height: 80 };
+        const boxB = { x: 220, y: 120, width: 70, height: 70 };
+
+        const multi = await swapFacesOnImage(source, [
+            { face: faceA, options: { faceBox: boxA, featherPx: 6 } },
+            { face: faceB, options: { faceBox: boxB, featherPx: 6 } },
+        ]);
+        // 旧实现等价物：串行两次 swapFaceOnImage（中间一次无损 PNG 往返）
+        const step1 = await swapFaceOnImage(source, faceA, { faceBox: boxA, featherPx: 6 });
+        const step2 = await swapFaceOnImage(step1.data, faceB, { faceBox: boxB, featherPx: 6 });
+
+        const a = await sharp(multi.data).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
+        const b = await sharp(step2.data).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
+        let maxDelta = 0;
+        for (let index = 0; index < a.data.length; index += 1) {
+            const delta = Math.abs(a.data[index] - b.data[index]);
+            if (delta > maxDelta) maxDelta = delta;
+        }
+        expect(maxDelta).toBeLessThanOrEqual(2);
+        expect(multi.stats.box).toEqual(boxB);
+    });
+
+    it('遮罩缓存不会串用不同羽化，清空后仍可复现同一结果', async () => {
+        const source = await makeSource();
+        const face = await makeFace({ r: 240, g: 30, b: 30 });
+        const box = { x: 150, y: 100, width: 100, height: 100 };
+
+        const sharpEdge = await swapFaceOnImage(source, face, { faceBox: box, featherPx: 1 });
+        const softEdge = await swapFaceOnImage(source, face, { faceBox: box, featherPx: 20 });
+        // 注意：羽化越大，椭圆本体被 inset 收得越多，覆盖面积反而略降
+        // （实测 feather=1 → 0.0687，feather=20 → 0.0613），所以不能用 changedRatio 判方向，
+        // 直接比像素：两个结果必须真的不同，否则说明缓存串用了同一张遮罩。
+        const a = await sharp(sharpEdge.data).ensureAlpha().raw().toBuffer();
+        const b = await sharp(softEdge.data).ensureAlpha().raw().toBuffer();
+        let diffPixels = 0;
+        for (let index = 0; index < a.length; index += 4) {
+            if (a[index] !== b[index] || a[index + 1] !== b[index + 1] || a[index + 2] !== b[index + 2]) {
+                diffPixels += 1;
+            }
+        }
+        expect(diffPixels).toBeGreaterThan(100);
+
+        resetMaskCache();
+        const again = await swapFaceOnImage(source, face, { faceBox: box, featherPx: 1 });
+        expect(again.stats).toEqual(sharpEdge.stats);
     });
 });

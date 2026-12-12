@@ -33,6 +33,29 @@ import type {
     PlaywrightWorkerSpawner,
     PlaywrightWorkerSpawnRequest,
 } from '@/services/playwrightWorkerProtocol.js';
+import {
+    buildApplyFormFieldsScript,
+    COLLECT_FORM_FIELDS_SCRIPT,
+    formatFormMemorySummary,
+    formatStorageStateSummary,
+    formMemoryFile,
+    hostOfUrl,
+    listFormMemories,
+    normalizeStorageState,
+    playwrightStateRoot,
+    readFormMemory,
+    readStorageStateFile,
+    removeStorageStateFile,
+    resolvePlaywrightPersistMode,
+    sanitizeFormFields,
+    shouldAdoptStorageState,
+    storageStateFile,
+    summarizeStorageState,
+    withStorageCapability,
+    writeFormMemory,
+    writeStorageStateFile,
+    type PlaywrightStorageSnapshot,
+} from '@/services/PlaywrightStateStore.js';
 
 const getTS = () => getBeijingLogTimePrefix();
 
@@ -72,9 +95,16 @@ interface AdapterState {
     tools: PlaywrightNativeToolDescriptor[];
     resources: PlaywrightNativeResourceDescriptor[];
     prompts: PlaywrightNativePromptDescriptor[];
-    lastConnectedAt: number;
+lastConnectedAt: number;
     errorCount: number;
     lastError?: string;
+    /** 登录态持久化所需的上下文：关闭/重建前要据此把 cookie 落盘到工作区 */
+    persist: {
+        userId: string;
+        workspaceRoot: string;
+        scope: ResolvedBrowserSessionScope;
+        sessionRoot: string;
+    };
 }
 
 // ============================================================
@@ -115,6 +145,115 @@ const NAVIGATION_CAPABLE_TOOL_NAMES = new Set([
     'browser_run_code_unsafe',
     'browser_file_upload',
     'browser_pdf_save',
+]);
+
+// ============================================================
+// 登录态 / 表单记忆工具（MCP 原生没有，由适配器实现）
+// ============================================================
+
+/** 自定义工具名（不含 `playwright__` 前缀，前缀由 buildPlaywrightToolName 统一加） */
+export const PLAYWRIGHT_STATE_TOOL_NAMES = {
+    cookieSave: 'browser_cookie_save',
+    cookieRestore: 'browser_cookie_restore',
+    cookieStatus: 'browser_cookie_status',
+    cookieForget: 'browser_cookie_forget',
+    formRemember: 'browser_form_remember',
+    formRecall: 'browser_form_recall',
+    formList: 'browser_form_list',
+} as const;
+
+const STATE_TOOL_SET: Set<string> = new Set(Object.values(PLAYWRIGHT_STATE_TOOL_NAMES));
+
+interface StateToolSpec {
+    name: string;
+    description: string;
+    properties: Record<string, unknown>;
+    required?: string[];
+}
+
+/**
+ * 登录态/表单工具定义。
+ *
+ * 这些工具刻意做成"一句话就能用"：Agent 不需要理解 storageState 格式，
+ * 登录成功后调一次 `browser_cookie_save`，下次会话启动时会自动加载。
+ */
+const STATE_TOOL_SPECS: StateToolSpec[] = [
+    {
+        name: PLAYWRIGHT_STATE_TOOL_NAMES.cookieSave,
+        description:
+            '保存当前浏览器的登录态（cookies + localStorage）到工作区 `.playwright/state/`，'
+            + '下次自动化测试启动浏览器时自动加载，避免重复登录。手动登录成功后调用一次即可；'
+            + '只有出现「新增 cookie」时才会覆盖旧文件，不会把已保存的登录态冲掉。',
+        properties: {
+            label: {
+                type: 'string',
+                description: '登录态标识，用于同一工作区内存多套账号（如 admin / tester）。默认 default。',
+            },
+        },
+    },
+    {
+        name: PLAYWRIGHT_STATE_TOOL_NAMES.cookieRestore,
+        description:
+            '把已保存的登录态恢复到当前浏览器。注意：会先清空当前 cookies 与 localStorage 再恢复，'
+            + '用于切换账号或修正串号，不是"每个测试都调用"的步骤（启动时已自动加载）。',
+        properties: {
+            label: { type: 'string', description: '要恢复的登录态标识，默认 default。' },
+        },
+    },
+    {
+        name: PLAYWRIGHT_STATE_TOOL_NAMES.cookieStatus,
+        description: '查看当前工作区已保存的登录态摘要（域名、cookie 数量、会话型数量、过期时间）。不输出 cookie 值。',
+        properties: {},
+    },
+    {
+        name: PLAYWRIGHT_STATE_TOOL_NAMES.cookieForget,
+        description: '删除已保存的登录态（用于退出共享登录或清理失效账号）。必须显式传 confirm: true。',
+        properties: {
+            label: { type: 'string', description: '要删除的登录态标识，默认 default。' },
+            confirm: { type: 'boolean', description: '确认删除，必须为 true。' },
+        },
+        required: ['confirm'],
+    },
+    {
+        name: PLAYWRIGHT_STATE_TOOL_NAMES.formRemember,
+        description:
+            '记住当前页面表单已填写的字段值，保存到工作区 `.playwright/forms/<站点>/`，'
+            + '下次可用 browser_form_recall 自动回填，减少重复输入。'
+            + '密码、文件、隐藏域、验证码/令牌类字段一律不记录。',
+        properties: {
+            label: { type: 'string', description: '表单记忆标识（如同一业务的不同表单），默认 default。' },
+        },
+    },
+    {
+        name: PLAYWRIGHT_STATE_TOOL_NAMES.formRecall,
+        description:
+            '把已记住的表单值回填到当前页面，按 name / id / placeholder 匹配，并触发 input/change 事件'
+            + '（React/Vue 受控组件同样生效）。返回填充成功与未匹配的字段数。',
+        properties: {
+            label: { type: 'string', description: '要回填的表单记忆标识，默认 default。' },
+        },
+    },
+    {
+        name: PLAYWRIGHT_STATE_TOOL_NAMES.formList,
+        description: '列出当前工作区已记住的表单（站点、字段数、保存时间）。',
+        properties: {},
+    },
+];
+
+/** 自动保存节流默认值（ms）：过于频繁导出 storageState 会拖慢每一步操作 */
+const DEFAULT_AUTOSAVE_INTERVAL_MS = 60_000;
+
+/** 关闭/重建前抢救登录态的时间上限，避免卡住退出流程 */
+const STATE_CAPTURE_TIMEOUT_MS = 5_000;
+
+/** 可能改变登录态的交互工具：这些工具成功后触发节流自动保存 */
+const STATE_CHANGING_TOOL_NAMES = new Set([
+    'browser_navigate',
+    'browser_click',
+    'browser_type',
+    'browser_fill_form',
+    'browser_select_option',
+    'browser_press_key',
 ]);
 
 /**
@@ -179,6 +318,9 @@ export class BrowserMcpAdapter {
     private connections = new Map<string, AdapterState>();
     /** key → 连续连接失败状态；不随 AdapterState 重建而清零。 */
     private connectionFailures = new Map<string, { count: number; retryAfter: number; lastError: string }>();
+
+    /** userId+workspace → 上次自动保存登录态的时间（节流用） */
+    private lastAutoSaveAt = new Map<string, number>();
 
     private constructor() {}
 
@@ -351,12 +493,18 @@ export class BrowserMcpAdapter {
             tools: [],
             resources: [],
             prompts: [],
-            lastConnectedAt: 0,
+lastConnectedAt: 0,
             errorCount: 0,
+            persist: {
+                userId,
+                workspaceRoot,
+                scope,
+                sessionRoot: BrowserMcpAdapter.sessionRoot(workspaceRoot, scope),
+            },
         };
 
         try {
-            const launchConfig = await this.buildLaunchConfig(workspaceRoot, scope);
+            const launchConfig = await this.buildLaunchConfig(workspaceRoot, scope, userId);
             const result = await state.worker.connect(launchConfig, true);
 
             state.connected = true;
@@ -416,15 +564,23 @@ export class BrowserMcpAdapter {
     private async buildLaunchConfig(
         workspaceRoot: string,
         scope: ResolvedBrowserSessionScope,
+        userId: string,
     ): Promise<PlaywrightMcpLaunchConfig> {
         // 1. 解析 Playwright MCP CLI 路径，并为每个会话建立独立输出与浏览器 profile。
         const cliPath = BrowserMcpAdapter.resolveMcpCliPath();
         const sessionRoot = BrowserMcpAdapter.sessionRoot(workspaceRoot, scope);
         const outputRoot = path.join(sessionRoot, 'output');
-        const userDataDir = path.join(sessionRoot, 'profile');
+        const persistMode = resolvePlaywrightPersistMode(process.env);
+        // storage/profile 的落点由「工作区 + userId」决定（跨会话稳定）；
+        // 只有 off 模式才退回会话级临时目录。
+        const userDataDir = persistMode === 'profile'
+            ? path.join(playwrightStateRoot(workspaceRoot, userId), 'profile')
+            : path.join(sessionRoot, 'profile');
+        const savedStateFile = persistMode === 'storage' ? storageStateFile(workspaceRoot, userId) : '';
+        const hasSavedState = Boolean(savedStateFile) && existsSync(savedStateFile);
         await Promise.all([
             fs.mkdir(outputRoot, { recursive: true }),
-            fs.mkdir(userDataDir, { recursive: true }),
+            ...(persistMode === 'profile' ? [fs.mkdir(userDataDir, { recursive: true })] : []),
         ]);
 
         // 2. 构建启动参数
@@ -439,14 +595,21 @@ export class BrowserMcpAdapter {
             );
         }
 
-        const cliArgs: string[] = [
+const cliArgs: string[] = [
             cliPath,
             '--browser',
             browserChannel,
             '--output-dir',
             outputRoot,
-            '--user-data-dir',
-            userDataDir,
+            // storage/off：profile 只放内存（isolated），登录态由 storageState 文件承载，
+            // 多会话可并行，不会像持久 profile 那样互相抢 Chrome 的 profile 锁。
+            ...(persistMode === 'profile' ? ['--user-data-dir', userDataDir] : ['--isolated']),
+            // browser_storage_state / browser_set_storage_state 属于 opt-in 能力，
+            // 不显式追加 storage，桥接层就完全没有 cookie 工具。
+            '--caps',
+            withStorageCapability(process.env.BROWSER_MCP_CAPS),
+            // 已保存的登录态在浏览器启动时直接注入（--storage-state 仅对 isolated 生效）
+            ...(hasSavedState && savedStateFile ? ['--storage-state', savedStateFile] : []),
             '--timeout-navigation',
             String(process.env.BROWSER_MCP_TIMEOUT_NAVIGATION || '120000'),
             '--timeout-action',
@@ -480,9 +643,18 @@ export class BrowserMcpAdapter {
             cliArgs.push('--viewport-size', viewportSize);
         }
 
-        // 隔离模式：每次会话独立 profile，不持久化
-        if (String(process.env.BROWSER_MCP_ISOLATED || '').toLowerCase() === 'true') {
+// 隔离模式（off）：每次会话独立内存 profile，不加载也不保存登录态。
+        // 注意 storage 模式已经在上面 push 过 --isolated，不要重复添加。
+        if (persistMode === 'off') {
             cliArgs.push('--isolated');
+        }
+
+        if (persistMode === 'profile') {
+            // 持久 profile 会被 Chrome 独占，同工作区并发会话会冲突或串号，启动时就提醒。
+            console.warn(
+                `${getTS()} [BrowserMcpAdapter] 持久 profile 模式：同一工作区同时只应有一个浏览器会话`
+                + `（profile=${userDataDir}）`,
+            );
         }
 
         return {
@@ -573,7 +745,12 @@ export class BrowserMcpAdapter {
         console.warn(
             `${getTS()} [BrowserMcpAdapter] ⚠️ ${nativeToolName} 返回 MCP 级错误，判定浏览器已僵死，重建 worker`,
         );
-        void state.worker.restart(`unhealthy_result:${nativeToolName}`).catch((err: any) => {
+void (async () => {
+            // 浏览器已僵死，仍先抢救一次登录态：多数「页面关闭但 context 存活」的场景下
+            // storageState 还能导出，抢在 kill 前落盘可省掉下一轮重新登录。
+            await this.captureStorageStateBestEffort(state, `unhealthy:${nativeToolName}`);
+            await state.worker.restart(`unhealthy_result:${nativeToolName}`);
+        })().catch((err: any) => {
             console.error(`${getTS()} [BrowserMcpAdapter] worker restart failed: ${err?.message || err}`);
         });
     }
@@ -587,7 +764,9 @@ export class BrowserMcpAdapter {
         const state = this.connections.get(key);
         if (!state) return;
 
-        console.log(`${getTS()} [BrowserMcpAdapter] Disconnecting Playwright MCP for user ${userId} @ ${workspaceRoot}`);
+console.log(`${getTS()} [BrowserMcpAdapter] Disconnecting Playwright MCP for user ${userId} @ ${workspaceRoot}`);
+        // 关闭前把最新登录态落盘（best-effort，失败不影响关闭流程）
+        await this.captureStorageStateBestEffort(state, 'disconnect');
         try { await state.worker.dispose(); } catch (err: any) {
             console.warn(`${getTS()} [BrowserMcpAdapter] Worker dispose failed: ${err?.message || err}`);
         }
@@ -599,7 +778,11 @@ export class BrowserMcpAdapter {
         const states = Array.from(this.connections.values());
         this.connections.clear();
         this.connectionFailures.clear();
-        await Promise.allSettled(states.map((state) => state.worker.dispose()));
+        // 退出前逐个抢救登录态；allSettled 保证某个僵死浏览器不会拖住整体退出
+        await Promise.allSettled(states.map(async (state) => {
+            await this.captureStorageStateBestEffort(state, 'shutdown');
+            await state.worker.dispose();
+        }));
     }
 
     /**
@@ -663,6 +846,7 @@ export class BrowserMcpAdapter {
             });
         }
 
+definitions.push(...this.buildStateToolDefinitions(scope, userId, workspaceRoot));
         console.log(`${getTS()} [BrowserMcpAdapter] Built ${definitions.length} Playwright bridge tool definitions`);
         return definitions;
     }
@@ -695,7 +879,19 @@ export class BrowserMcpAdapter {
             };
         });
 
-        return metadata;
+const stateTools = STATE_TOOL_SPECS.map((spec) => ({
+            type: 'function' as const,
+            function: {
+                name: buildPlaywrightToolName(spec.name),
+                description: spec.description,
+                parameters: {
+                    type: 'object',
+                    properties: spec.properties,
+                    required: spec.required || [],
+                },
+            },
+        }));
+        return [...metadata, ...stateTools];
     }
 
     /**
@@ -725,6 +921,11 @@ export class BrowserMcpAdapter {
         }
 
         const { nativeToolName } = parsed;
+        // 登录态/表单工具没有对应 MCP 原生工具，直接由适配器实现；
+        // 但依然走本方法，以复用取消、超时与健康度处理。
+        if (STATE_TOOL_SET.has(nativeToolName)) {
+            return await this.executeStateTool(nativeToolName, params || {}, userId, workspaceRoot, options, sessionDir);
+        }
         const scope = BrowserMcpAdapter.resolveScope(options, sessionDir);
         const key = BrowserMcpAdapter.sessionKey(scope, userId, workspaceRoot);
         const state = this.connections.get(key);
@@ -773,8 +974,12 @@ export class BrowserMcpAdapter {
             const duration = Date.now() - startedAt;
             console.log(`${getTS()} [BrowserMcpAdapter] ✅ ${agentToolName} (${duration}ms)`);
 
-            const formatted = this.formatResult(result);
+const formatted = this.formatResult(result);
             this.noteSessionHealth(state, result, nativeToolName);
+            // 交互成功后按节流策略把登录态落盘；不阻塞本次工具返回
+            void this.maybeAutoSaveStorageState(state, nativeToolName).catch((err: any) => {
+                console.warn(`${getTS()} [BrowserMcpAdapter] 自动保存登录态失败: ${err?.message || err}`);
+            });
             return rewrittenFrom && preparedUrl
                 ? this.restoreOriginalUrl(formatted, rewrittenFrom, preparedUrl)
                 : formatted;
@@ -799,6 +1004,451 @@ export class BrowserMcpAdapter {
                 durationMs: duration,
                 browserReset,
             };
+        }
+    }
+
+// ============================================================
+    // 登录态 / 表单记忆
+    // ============================================================
+
+    /** 生成自定义工具定义；execute 统一走 executeTool，复用取消与健康度处理 */
+    private buildStateToolDefinitions(
+        scope: ResolvedBrowserSessionScope,
+        userId: string,
+        workspaceRoot: string,
+    ): ToolDefinition[] {
+        return STATE_TOOL_SPECS.map((spec) => ({
+            name: buildPlaywrightToolName(spec.name),
+            description: spec.description,
+            parameters: {
+                type: 'object',
+                properties: spec.properties,
+                required: spec.required || [],
+            },
+            execute: async (params: any, context?: any) => {
+                const resolvedUserId = context?.userId || userId;
+                const wsRoot = context?.workspaceRoot || workspaceRoot;
+                const sessionScope: BrowserSessionScope = context?.sessionId
+                    ? { sessionId: context.sessionId, sessionDir: context.sessionDir }
+                    : scope.scopeKind === 'standalone'
+                        ? { standalone: true, sessionDir: scope.sessionDir }
+                        : { sessionId: scope.sessionId, sessionDir: scope.sessionDir };
+                return await this.executeTool(
+                    buildPlaywrightToolName(spec.name),
+                    params || {},
+                    resolvedUserId,
+                    wsRoot,
+                    sessionScope,
+                    undefined,
+                    context?.abortSignal,
+                );
+            },
+        }));
+    }
+
+    /** 调原生工具并把 content 文本拼成字符串（isError 时抛出） */
+    private async callNativeText(
+        state: AdapterState,
+        nativeToolName: string,
+        args: Record<string, unknown>,
+        timeoutMs: number,
+    ): Promise<string> {
+        const raw = await state.worker.callTool(nativeToolName, args, timeoutMs);
+        const result = raw as Record<string, unknown>;
+        const parts: string[] = [];
+        if (Array.isArray(result?.content)) {
+            for (const item of result.content as Array<Record<string, unknown>>) {
+                if (item?.type === 'text' && typeof item.text === 'string') parts.push(String(item.text));
+            }
+        }
+        const text = parts.join('\n');
+        if (result?.isError) {
+            throw new Error(text || `${nativeToolName} 执行失败`);
+        }
+        return text;
+    }
+
+    /**
+     * 把 `browser_evaluate` 的文本结果解析成 JSON。
+     * MCP 会在结果前后附带 `### Result` 等标记，这里取首个 JSON 边界，避免脆弱的整串解析。
+     */
+    private parseEvaluateJson<T>(text: string): T | null {
+        const trimmed = String(text || '').trim();
+        if (!trimmed) return null;
+        const candidates = [trimmed.indexOf('{'), trimmed.indexOf('[')].filter((index) => index >= 0);
+        if (candidates.length === 0) return null;
+        const start = Math.min(...candidates);
+        const end = Math.max(trimmed.lastIndexOf('}'), trimmed.lastIndexOf(']'));
+        if (end <= start) return null;
+        try {
+            return JSON.parse(trimmed.slice(start, end + 1)) as T;
+        } catch {
+            return null;
+        }
+    }
+
+    /** 导出浏览器当前 storageState；失败返回 null（best-effort，不抛） */
+    private async captureStorageState(state: AdapterState): Promise<PlaywrightStorageSnapshot | null> {
+        const outputRoot = path.join(state.persist.sessionRoot, 'output');
+        try {
+            await fs.mkdir(outputRoot, { recursive: true });
+        } catch {
+            return null;
+        }
+        const stamp = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+        const fileName = `storage-state-${stamp}.json`;
+        try {
+            await state.worker.callTool(
+                'browser_storage_state',
+                { filename: fileName },
+                STATE_CAPTURE_TIMEOUT_MS,
+            );
+        } catch (err: any) {
+            console.warn(`${getTS()} [BrowserMcpAdapter] 导出登录态失败: ${err?.message || err}`);
+            return null;
+        }
+        const resolved = await this.resolveCapturedStateFile(outputRoot, fileName);
+        if (!resolved) return null;
+        // 只清理本次导出产生的文件；兜底命中的其它 storage-state 文件可能由用户放置，不要删
+        const isOwnFile = path.basename(resolved) === fileName;
+        try {
+            const raw = await fs.readFile(resolved, 'utf-8');
+            return normalizeStorageState(JSON.parse(raw));
+        } catch (err: any) {
+            console.warn(`${getTS()} [BrowserMcpAdapter] 解析登录态失败: ${err?.message || err}`);
+            return null;
+        } finally {
+            if (isOwnFile) {
+                await fs.rm(resolved, { force: true }).catch(() => undefined);
+            }
+        }
+    }
+
+    /** 定位导出文件：先精确名，再退回 output 目录下最新的 storage-state*.json */
+    private async resolveCapturedStateFile(outputRoot: string, fileName: string): Promise<string | null> {
+        const exact = path.join(outputRoot, fileName);
+        // 文件写入偶有异步 flush，精确文件短暂不可见时给几次机会，避免误判「导出失败」
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+            if (existsSync(exact)) return exact;
+            if (attempt < 2) await new Promise((resolve) => setTimeout(resolve, 100));
+        }
+        try {
+            const entries = await fs.readdir(outputRoot, { withFileTypes: true });
+            const candidates: Array<{ file: string; mtime: number }> = [];
+            for (const entry of entries) {
+                if (!entry.isFile() || !/^storage-state.*\.json$/i.test(entry.name)) continue;
+                const full = path.join(outputRoot, entry.name);
+                const stat = await fs.stat(full).catch(() => null);
+                if (stat) candidates.push({ file: full, mtime: stat.mtimeMs });
+            }
+            candidates.sort((left, right) => right.mtime - left.mtime);
+            return candidates[0]?.file || null;
+        } catch {
+            return null;
+        }
+    }
+
+    /**
+     * 保存当前登录态到工作区。
+     * `force=false` 时遵守超集守卫：cookie 变少（登出页/切账号中途）不覆盖，
+     * 避免一次失败的跑批把已经能复用的登录态毁掉。
+     */
+    private async persistStorageState(
+        state: AdapterState,
+        options: { force?: boolean; label?: string } = {},
+    ): Promise<{
+        saved: boolean;
+        reason: 'adopted' | 'forced' | 'empty' | 'subset' | 'unchanged' | 'capture-failed';
+        summary?: ReturnType<typeof summarizeStorageState>;
+        file: string;
+    }> {
+        const label = options.label || 'default';
+        const file = storageStateFile(state.persist.workspaceRoot, state.persist.userId, label);
+        const captured = await this.captureStorageState(state);
+        if (!captured) {
+            return { saved: false, reason: 'capture-failed', file };
+        }
+        const previous = await readStorageStateFile(file);
+        if (!options.force) {
+            const decision = shouldAdoptStorageState(captured, previous);
+            if (!decision.adopt) {
+                const reason: 'empty' | 'subset' | 'unchanged' | 'capture-failed' =
+                    decision.reason === 'empty' || decision.reason === 'subset' || decision.reason === 'unchanged'
+                        ? decision.reason
+                        : 'capture-failed';
+                return {
+                    saved: false,
+                    reason,
+                    summary: summarizeStorageState(captured),
+                    file,
+                };
+            }
+        }
+        const { bytes } = await writeStorageStateFile(file, captured);
+        const summary = summarizeStorageState(captured);
+        console.log(
+            `${getTS()} [BrowserMcpAdapter] 💾 登录态已保存（label=${label}, ${summary.cookieCount} cookies, `
+            + `${summary.domains.length} domains, ${bytes}B${options.force ? ', force' : ''}）`,
+        );
+        return { saved: true, reason: options.force ? 'forced' : 'adopted', summary, file };
+    }
+
+    /** 关闭/重建前的抢救保存：任何失败都不影响主流程 */
+    private async captureStorageStateBestEffort(state: AdapterState, reason: string): Promise<void> {
+        if (resolvePlaywrightPersistMode(process.env) !== 'storage') return;
+        // 不能只看 adapter 的 connected：浏览器僵死时它已经被标记 false，
+        // 但 worker 仍可能持有可导出 storageState 的 context——正是最需要抢救的时刻。
+        if (!state.connected && !state.worker.getStatus().connected) return;
+        try {
+            const result = await this.persistStorageState(state);
+            if (!result.saved) {
+                console.log(`${getTS()} [BrowserMcpAdapter] 登录态未覆盖（${reason}）：${result.reason}`);
+            }
+        } catch (err: any) {
+            console.warn(`${getTS()} [BrowserMcpAdapter] 登录态抢救失败（${reason}）: ${err?.message || err}`);
+        }
+    }
+
+    /** 交互类工具成功后的节流自动保存（默认 60s 一次，0 关闭） */
+    private async maybeAutoSaveStorageState(state: AdapterState, nativeToolName: string): Promise<void> {
+        if (!STATE_CHANGING_TOOL_NAMES.has(nativeToolName)) return;
+        if (resolvePlaywrightPersistMode(process.env) !== 'storage') return;
+        const rawInterval = Number(process.env.BROWSER_MCP_COOKIE_AUTOSAVE_MS);
+        const throttle = Number.isFinite(rawInterval) && rawInterval >= 0
+            ? rawInterval
+            : DEFAULT_AUTOSAVE_INTERVAL_MS;
+        if (throttle <= 0) return;
+
+        const key = `${state.persist.userId}\u0000${state.persist.workspaceRoot}`;
+        const last = this.lastAutoSaveAt.get(key) || 0;
+        if (Date.now() - last < throttle) return;
+        this.lastAutoSaveAt.set(key, Date.now());
+        await this.captureStorageStateBestEffort(state, `autosave:${nativeToolName}`);
+    }
+
+    /** 执行登录态/表单记忆工具 */
+    private async executeStateTool(
+        toolName: string,
+        params: Record<string, unknown>,
+        userId: string,
+        workspaceRoot: string,
+        options: BrowserSessionScope | string,
+        sessionDir?: string,
+    ): Promise<unknown> {
+        const scope = BrowserMcpAdapter.resolveScope(options, sessionDir);
+        const key = BrowserMcpAdapter.sessionKey(scope, userId, workspaceRoot);
+        const state = this.connections.get(key);
+        const mode = resolvePlaywrightPersistMode(process.env);
+        const label = typeof params.label === 'string' && params.label.trim() ? params.label.trim() : 'default';
+        const file = storageStateFile(workspaceRoot, userId, label);
+
+        switch (toolName) {
+            case PLAYWRIGHT_STATE_TOOL_NAMES.cookieStatus: {
+                const snapshot = await readStorageStateFile(file);
+                if (!snapshot) {
+                    return {
+                        status: 'ok',
+                        saved: false,
+                        mode,
+                        label,
+                        text: `当前工作区还没有保存登录态（${label}）。登录成功后调用 browser_cookie_save，`
+                            + '下次启动浏览器会自动加载。',
+                    };
+                }
+                const summary = summarizeStorageState(snapshot);
+                const stat = await fs.stat(file).catch(() => null);
+                return {
+                    status: 'ok',
+                    saved: true,
+                    mode,
+                    label,
+                    summary,
+                    text: formatStorageStateSummary(summary, { path: file, savedAt: stat?.mtimeMs }),
+                };
+            }
+
+            case PLAYWRIGHT_STATE_TOOL_NAMES.cookieForget: {
+                if (params.confirm !== true) {
+                    return {
+                        status: 'error',
+                        code: 'confirm_required',
+                        message: `删除登录态（${label}）不可恢复，需要显式传 confirm: true`,
+                    };
+                }
+                const removed = await removeStorageStateFile(file);
+                return {
+                    status: 'ok',
+                    removed,
+                    label,
+                    text: removed ? `已删除登录态（${label}）` : `没有找到登录态（${label}），无需删除`,
+                };
+            }
+
+            case PLAYWRIGHT_STATE_TOOL_NAMES.cookieSave: {
+                if (!state?.connected) {
+                    return { status: 'error', code: 'mcp_not_connected', message: 'Playwright MCP 未连接，无法导出登录态' };
+                }
+                const force = params.force === true;
+                const result = await this.persistStorageState(state, { force, label });
+                if (!result.saved) {
+                    const hint = result.reason === 'empty'
+                        ? '当前浏览器没有可用 cookie（可能停在未登录页或页面未打开）'
+                        : result.reason === 'subset'
+                            ? '当前 cookie 比已保存的少（可能在登出页/切账号中途），为避免覆盖未保存；'
+                                + '确认要以当前状态覆盖请传 force: true'
+                            : result.reason === 'unchanged'
+                                ? '与已保存内容一致，无需更新'
+                                : '导出失败（浏览器可能尚未打开页面）';
+                    return {
+                        status: result.reason === 'capture-failed' ? 'error' : 'ok',
+                        saved: false,
+                        reason: result.reason,
+                        label,
+                        mode,
+                        text: `${label}：${hint}`,
+                    };
+                }
+                return {
+                    status: 'ok',
+                    saved: true,
+                    label,
+                    mode,
+                    summary: result.summary,
+                    text: `已保存登录态（${label}）：${formatStorageStateSummary(result.summary!, { path: result.file })}`,
+                };
+            }
+
+            case PLAYWRIGHT_STATE_TOOL_NAMES.cookieRestore: {
+                if (!state?.connected) {
+                    return { status: 'error', code: 'mcp_not_connected', message: 'Playwright MCP 未连接，无法恢复登录态' };
+                }
+                const snapshot = await readStorageStateFile(file);
+                if (!snapshot || snapshot.cookies.length === 0) {
+                    return { status: 'error', message: `没有找到可恢复的登录态（${label}）` };
+                }
+                const text = await this.callNativeText(
+                    state,
+                    'browser_set_storage_state',
+                    { filename: file },
+                    DEFAULT_TOOL_TIMEOUT,
+                );
+                const summary = summarizeStorageState(snapshot);
+                return {
+                    status: 'ok',
+                    label,
+                    restored: summary.cookieCount,
+                    text: `已恢复登录态（${label}）：${formatStorageStateSummary(summary)}。`
+                        + '恢复会清空原有 cookies/localStorage，请重新导航页面校验登录是否生效。'
+                        + (text ? `\nMCP 返回：${text.slice(0, 300)}` : ''),
+                };
+            }
+
+            case PLAYWRIGHT_STATE_TOOL_NAMES.formRemember: {
+                if (!state?.connected) {
+                    return { status: 'error', code: 'mcp_not_connected', message: 'Playwright MCP 未连接，无法读取表单' };
+                }
+                const text = await this.callNativeText(
+                    state,
+                    'browser_evaluate',
+                    { function: COLLECT_FORM_FIELDS_SCRIPT },
+                    DEFAULT_TOOL_TIMEOUT,
+                );
+                const parsed = this.parseEvaluateJson<{ url?: string; fields?: unknown }>(text);
+                if (!parsed || !Array.isArray(parsed.fields)) {
+                    return {
+                        status: 'error',
+                        message: '未能从当前页面读取表单字段（页面可能未加载完成或不含可记忆控件）',
+                    };
+                }
+                const sanitized = sanitizeFormFields(parsed.fields);
+                if (sanitized.fields.length === 0) {
+                    return {
+                        status: 'ok',
+                        saved: false,
+                        skippedSensitive: sanitized.skippedSensitive,
+                        text: '当前页面没有可记忆的表单值（敏感字段与空值不记录）',
+                    };
+                }
+                const url = typeof parsed.url === 'string' ? parsed.url : '';
+                const host = hostOfUrl(url);
+                const target = formMemoryFile(workspaceRoot, userId, host, label);
+                const written = await writeFormMemory(target, {
+                    host,
+                    url,
+                    savedAt: Date.now(),
+                    fields: sanitized.fields,
+                });
+                return {
+                    status: 'ok',
+                    saved: true,
+                    host,
+                    fieldCount: written.fieldCount,
+                    skippedSensitive: sanitized.skippedSensitive,
+                    text: `已记住 ${written.fieldCount} 个表单字段（${host}，${written.bytes}B）`
+                        + (sanitized.skippedSensitive ? `；跳过 ${sanitized.skippedSensitive} 个敏感字段` : '')
+                        + `。下次用 browser_form_recall 回填（label=${label}）。`,
+                };
+            }
+
+            case PLAYWRIGHT_STATE_TOOL_NAMES.formRecall: {
+                if (!state?.connected) {
+                    return { status: 'error', code: 'mcp_not_connected', message: 'Playwright MCP 未连接，无法回填表单' };
+                }
+                const memories = await listFormMemories(workspaceRoot, userId);
+                const selected = memories.find((item) => item.label === label)
+                    || (label === 'default' ? memories[0] : undefined);
+                if (!selected) {
+                    return { status: 'error', message: `没有找到表单记忆（label=${label}），请先调用 browser_form_remember` };
+                }
+                const record = await readFormMemory(selected.file);
+                if (!record || record.fields.length === 0) {
+                    return { status: 'error', message: `表单记忆为空（${selected.host}/${selected.label}）` };
+                }
+                const script = buildApplyFormFieldsScript(record.fields);
+                const text = await this.callNativeText(
+                    state,
+                    'browser_evaluate',
+                    { function: script },
+                    DEFAULT_TOOL_TIMEOUT,
+                );
+                const applied = this.parseEvaluateJson<{ applied?: number; missing?: string[] }>(text);
+                return {
+                    status: 'ok',
+                    host: record.host,
+                    label: selected.label,
+                    applied: typeof applied?.applied === 'number' ? applied.applied : null,
+                    missing: Array.isArray(applied?.missing) ? applied.missing.slice(0, 20) : [],
+                    text: `已回填（${record.host}/${selected.label}）：${
+                        typeof applied?.applied === 'number' ? `${applied.applied}/${record.fields.length}` : '已执行'
+                    } 个字段`
+                        + (applied?.missing?.length ? `；未匹配 ${applied.missing.length} 个（可能页面结构已变）：${applied.missing.slice(0, 5).join(', ')}` : ''),
+                };
+            }
+
+            case PLAYWRIGHT_STATE_TOOL_NAMES.formList: {
+                const memories = await listFormMemories(workspaceRoot, userId);
+                if (memories.length === 0) {
+                    return { status: 'ok', count: 0, text: '当前工作区还没有表单记忆' };
+                }
+                const lines = memories.slice(0, 20).map((item) => (
+                    `- ${item.host} / ${item.label}：${item.fieldCount} 字段`
+                    + (item.savedAt ? `，保存于 ${new Date(item.savedAt).toISOString()}` : '')
+                ));
+                return {
+                    status: 'ok',
+                    count: memories.length,
+                    items: memories.slice(0, 20).map((item) => ({
+                        host: item.host,
+                        label: item.label,
+                        fieldCount: item.fieldCount,
+                        savedAt: item.savedAt,
+                    })),
+                    text: `共 ${memories.length} 份表单记忆：\n${lines.join('\n')}`,
+                };
+            }
+
+            default:
+                return { status: 'error', message: `未实现的登录态工具: ${toolName}` };
         }
     }
 
@@ -891,6 +1541,11 @@ export class BrowserMcpAdapter {
                     isError: true,
                 };
             }
+// 部分工具只给 structuredContent 不给正文，只取 text 会把结构化结果丢掉
+            const structured = result.structuredContent;
+            if (!text && structured && typeof structured === 'object') {
+                return structured;
+            }
             // 成功路径：纯文本 string → AgentTurnEngine 跳过 JSON.stringify
             return text;
         }
@@ -948,7 +1603,17 @@ export class BrowserMcpAdapter {
             '',
             '**本地文件预览**：支持 `file://` 打开本地 HTML（已启用 `--allow-unrestricted-file-access`），格式 `file:///盘符:/路径/文件.html`（Windows）或 `file:///路径/文件.html`（Unix），页面相对路径资源可正常加载。需由开发服务器加载时先启动服务再用 `http://localhost:端口` 导航。',
             '',
-            '**浏览器清理**：长任务/批量测试结束或用户明确要求时用 `playwright__browser_close`；仅关闭当前标签页用 `browser_tabs` 的 `close`。跨轮继续同一业务会话时不要每轮强制关闭，否则会丢失登录态。',
+            '**登录态复用（避免每次重新登录）**：',
+            '- 登录成功后调用一次 `playwright__browser_cookie_save`，登录态（cookies + localStorage）会存到工作区 `.playwright/state/`，**下次启动浏览器自动加载**，无需重复登录。',
+            '- 同一工作区多套账号用 `label` 区分（如 `admin` / `tester`），切换账号或串号时用 `playwright__browser_cookie_restore`（会清空当前 cookies，属破坏性切换）。',
+            '- `playwright__browser_cookie_status` 查看已保存摘要（不含 cookie 值）；确认要退出共享登录时用 `playwright__browser_cookie_forget`（需 `confirm: true`）。',
+            '- 自动保存有守卫：登录成功后增量保存；若当前 cookie 比已保存的少（停在登出页/切号中途）不会覆盖，需要覆盖时显式 `force: true`。',
+            '',
+            '**表单记忆（减少重复输入）**：',
+            '- 表单填好后调用 `playwright__browser_form_remember` 记住字段值；下次用 `playwright__browser_form_recall` 回填（按 name/id/placeholder 匹配，触发 input/change，React 受控组件同样生效）。',
+            '- 密码、文件、隐藏域、验证码/令牌类字段**永不记录**；`playwright__browser_form_list` 可查看已记住的表单。',
+            '',
+            '**浏览器清理**：长任务/批量测试结束或用户明确要求时用 `playwright__browser_close`；仅关闭当前标签页用 `browser_tabs` 的 `close`。跨轮继续同一业务会话时不要每轮强制关闭，否则会丢失登录态。关闭/重建前会自动抢救保存登录态。',
         ];
 
         return lines.join('\n');
@@ -974,7 +1639,11 @@ export class BrowserMcpAdapter {
     /**
      * 解析 Playwright MCP CLI 路径
      */
+private static mcpCliPathCache: string | null = null;
+
     private static resolveMcpCliPath(): string {
+        // CLI 位置在进程生命周期内不变，缓存掉 require.resolve + 多次 existsSync
+        if (BrowserMcpAdapter.mcpCliPathCache) return BrowserMcpAdapter.mcpCliPathCache;
         const require = createRequire(import.meta.url);
         const pkgJsonPath = require.resolve('@playwright/mcp/package.json');
         const pkgRoot = path.dirname(pkgJsonPath);
@@ -985,11 +1654,17 @@ export class BrowserMcpAdapter {
             ? pkg.bin
             : (pkg.bin?.['playwright-mcp'] || 'cli.js');
 
-        const cliPath = path.resolve(pkgRoot, binValue);
-        if (existsSync(cliPath)) return cliPath;
+const cliPath = path.resolve(pkgRoot, binValue);
+        if (existsSync(cliPath)) {
+            BrowserMcpAdapter.mcpCliPathCache = cliPath;
+            return cliPath;
+        }
 
         const fallback = path.resolve(pkgRoot, 'cli.js');
-        if (existsSync(fallback)) return fallback;
+        if (existsSync(fallback)) {
+            BrowserMcpAdapter.mcpCliPathCache = fallback;
+            return fallback;
+        }
 
         throw new Error(`Unable to locate Playwright MCP CLI. packageRoot=${pkgRoot}`);
     }

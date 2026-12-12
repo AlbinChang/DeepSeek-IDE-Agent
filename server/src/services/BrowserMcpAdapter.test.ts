@@ -235,7 +235,9 @@ describe('BrowserMcpAdapter 会话级 worker 隔离', () => {
 
         const configA = spawner.handles[0].launchConfig();
         expect(argValue(configA, '--output-dir')).toBe(path.join(sessionDir, 'tools', 'playwright', 'output'));
-        expect(argValue(configA, '--user-data-dir')).toBe(path.join(sessionDir, 'tools', 'playwright', 'profile'));
+        // 默认 storage / off 模式都用内存 profile：不再落 sessionDir/profile，
+        // 持久化改由工作区级 storageState 文件承担（profile 模式见 BrowserMcpAdapterState.test.ts）
+        expect(argValue(configA, '--user-data-dir')).toBeUndefined();
         expect(configA.args).toContain('--isolated');
 
         const fallbackRoot = path.join(
@@ -247,7 +249,7 @@ describe('BrowserMcpAdapter 会话级 worker 隔离', () => {
         );
         const configB = spawner.handles[1].launchConfig();
         expect(argValue(configB, '--output-dir')).toBe(path.join(fallbackRoot, 'output'));
-        expect(argValue(configB, '--user-data-dir')).toBe(path.join(fallbackRoot, 'profile'));
+        expect(argValue(configB, '--user-data-dir')).toBeUndefined();
         expect(argValue(configB, '--output-dir')).not.toBe(argValue(configA, '--output-dir'));
     });
 

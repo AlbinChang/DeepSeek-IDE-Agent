@@ -16,7 +16,7 @@ import { promisify } from 'node:util';
 import sharp from 'sharp';
 
 import { OPENCV_ERROR_CODES, OpenCvToolError, type FaceSwapParamsPayload, type SwapVideoPayload } from './opencvProtocol.js';
-import { swapFaceOnImage, type SwapFaceStats } from './swapEngine.js';
+import { mapWithConcurrency, resolveSwapConcurrency, swapFaceOnImage, type SwapFaceStats } from './swapEngine.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -192,26 +192,48 @@ export async function swapFaceInVideo(
         options.onProgress?.('extract', frameNames.length, frameNames.length);
 
         // 2) 逐帧换脸（原位覆盖 JPEG）
+        // 帧与帧互相独立，按说有上限的并发即可：实测 16 帧串行 797ms → 4 路 411ms（1.94x）。
+        // 帧文件按 `f%06d.jpg` 命名，原位覆盖与完成顺序无关，不影响输出。
         const params = normalizeParams(payload.params);
         const faceBuffer = await fs.readFile(facePath);
-        let lastStats: SwapFaceStats | null = null;
-        let index = 0;
-        for (const name of frameNames) {
+        const concurrency = resolveSwapConcurrency(frameNames.length);
+        let completed = 0;
+        const outcomes = await mapWithConcurrency(frameNames, concurrency, async (name) => {
             if (options.signal?.aborted) {
                 throw new OpenCvToolError(OPENCV_ERROR_CODES.cancelled, '视频换脸已取消');
             }
             const frameFile = path.join(frameDir, name);
             const source = await fs.readFile(frameFile);
-            const swapped = await swapFaceOnImage(source, faceBuffer, params);
-            // 帧文件是 .jpg，而 swapEngine 固定输出 PNG：必须转回 JPEG 再原位覆盖。
-            // 否则 ffmpeg 按扩展名用 mjpeg 解码器读 PNG 数据，报 "bits ... is invalid"。
-            const jpegFrame = await sharp(swapped.data).jpeg({ quality: 92 }).toBuffer();
-            await fs.writeFile(frameFile, jpegFrame);
-            lastStats = swapped.stats;
-            index += 1;
-            if (index % 10 === 0 || index === frameNames.length) {
-                options.onProgress?.('swap', index, frameNames.length);
+            // 直接输出 JPEG：帧文件就是 .jpg。若先出 PNG 再转 JPEG，每帧会多一轮
+            // PNG 编码 + PNG 解码（实测 1080p 约多 700ms/帧）。
+            // 注意不能反过来出 PNG 直接写 .jpg：ffmpeg 会按扩展名用 mjpeg 解码器读 PNG，
+            // 报 "bits ... is invalid"。
+            const swapped = await swapFaceOnImage(source, faceBuffer, {
+                ...params,
+                format: 'jpeg',
+                jpegQuality: 92,
+            });
+            await fs.writeFile(frameFile, swapped.data);
+            completed += 1;
+            if (completed % 10 === 0 || completed === frameNames.length) {
+                options.onProgress?.('swap', completed, frameNames.length);
             }
+            return swapped.stats;
+        });
+
+        // 任一帧失败即整体失败：半成品视频没有意义，错误里保留首个失败帧号便于定位
+        const firstFailure = outcomes.find((item) => !item.ok);
+        if (firstFailure && !firstFailure.ok) {
+            const error = firstFailure.error;
+            if (error instanceof OpenCvToolError) throw error;
+            throw new OpenCvToolError(
+                OPENCV_ERROR_CODES.swapFailed,
+                `第 ${firstFailure.index + 1} 帧换脸失败：${(error as Error)?.message || String(error)}`,
+            );
+        }
+        let lastStats: SwapFaceStats | null = null;
+        for (const item of outcomes) {
+            if (item.ok) lastStats = item.value;
         }
 
         // 3) 重编码：帧序列 + 原音轨

@@ -23,7 +23,7 @@ import {
     type SwapImagePayload,
     type SwapVideoPayload,
 } from './opencvProtocol.js';
-import { swapFaceOnImage, swapFacesOnImage, type SwapFaceOptions } from './swapEngine.js';
+import { mapWithConcurrency, resolveSwapConcurrency, swapFaceOnImage, swapFacesOnImage, type SwapFaceOptions } from './swapEngine.js';
 import { checkVideoSwapCapability, probeFfmpeg, swapFaceInVideo } from './videoFaceSwap.js';
 
 const startedAt = Date.now();
@@ -127,12 +127,13 @@ async function doSwapImage(payload: SwapImagePayload, signal: AbortSignal): Prom
     if (signal.aborted) throw new OpenCvToolError(OPENCV_ERROR_CODES.cancelled, '图片换脸已取消');
 
     const [source, face] = await Promise.all([fs.readFile(sourcePath), fs.readFile(facePath)]);
-    const result = await swapFaceOnImage(source, face, toSwapOptions(payload.params));
-
-    // swapFaceOnImage 固定输出 PNG；需要 jpeg 时再转一次
-    const data = format === 'jpeg'
-        ? await sharp(result.data).jpeg({ quality: 92 }).toBuffer()
-        : result.data;
+    // 直接把目标格式交给 swapEngine：需要 jpeg 时不再"先出 PNG 再转一次"
+    const result = await swapFaceOnImage(source, face, {
+        ...toSwapOptions(payload.params),
+        format,
+        jpegQuality: 92,
+    });
+    const data = result.data;
     const outputPath = path.join(outputDir, `${outputName}.${format === 'jpeg' ? 'jpg' : 'png'}`);
     await writeAtomic(outputPath, data);
 
@@ -149,21 +150,41 @@ async function doSwapBatch(payload: SwapBatchPayload, signal: AbortSignal, id: n
     if (items.length === 0) {
         throw new OpenCvToolError(OPENCV_ERROR_CODES.invalidRequest, 'swap_batch 的 items 不能为空');
     }
-    const results: unknown[] = [];
-    const errors: Array<{ index: number; code: string; message: string }> = [];
-    for (let i = 0; i < items.length; i += 1) {
+    // 每张图独立（各有自己的输出路径），并发处理不会互相覆盖；
+    // 结果按输入下标对齐，保持与串行版本一致的返回顺序。
+    const concurrency = resolveSwapConcurrency(items.length);
+    let completed = 0;
+    const outcomes = await mapWithConcurrency(items, concurrency, async (item) => {
         if (signal.aborted) throw new OpenCvToolError(OPENCV_ERROR_CODES.cancelled, '批量换脸已取消');
         try {
-            results.push(await doSwapImage(items[i], signal));
-        } catch (error) {
-            // 单张失败不中断整批：批量场景里个别坏图不该让整个任务失败
-            errors.push({
-                index: i,
-                code: error instanceof OpenCvToolError ? error.code : OPENCV_ERROR_CODES.swapFailed,
-                message: (error as Error)?.message || String(error),
-            });
+            return await doSwapImage(item, signal);
+        } finally {
+            completed += 1;
+            sendProgress(id, 'batch', completed, items.length);
         }
-        sendProgress(id, 'batch', i + 1, items.length);
+    });
+
+    // 取消要整体上抛（不然会被当成"部分失败"继续跑完）
+    for (const outcome of outcomes) {
+        if (!outcome.ok && outcome.error instanceof OpenCvToolError
+            && outcome.error.code === OPENCV_ERROR_CODES.cancelled) {
+            throw outcome.error;
+        }
+    }
+
+    const results: unknown[] = [];
+    const errors: Array<{ index: number; code: string; message: string }> = [];
+    for (const outcome of outcomes) {
+        if (outcome.ok) {
+            results.push(outcome.value);
+            continue;
+        }
+        // 单张失败不中断整批：批量场景里个别坏图不该让整个任务失败
+        errors.push({
+            index: outcome.index,
+            code: outcome.error instanceof OpenCvToolError ? outcome.error.code : OPENCV_ERROR_CODES.swapFailed,
+            message: (outcome.error as Error)?.message || String(outcome.error),
+        });
     }
     return { results, errors, total: items.length, succeeded: results.length, failed: errors.length };
 }
