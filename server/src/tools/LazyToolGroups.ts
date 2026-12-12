@@ -1,10 +1,10 @@
 /**
  * 按需（lazy）工具组注册表。
  *
- * 背景：换脸这类"低频、schema 大"的能力若默认注册，每个会话的 system prompt 都要
- * 多背 4 个工具（约 1.2k token），而绝大多数会话根本用不到。这里改成：
+ * 背景：3D / Blender 这类"低频、schema 大"的能力若默认注册，每个会话的 system prompt 都要
+ * 多背几个工具，而绝大多数会话根本用不到。这里改成：
  * - 默认只注册一个极小的入口 `activate_tool_group`（约 60 token）；
- * - 模型判断用户确实要换脸时才激活，激活后本轮之后就能看到并使用真实工具；
+ * - 模型判断用户确实要用时才激活，激活后本轮之后就能看到并使用真实工具；
  * - 详细的用法/边界放在 `help` 里，只在激活时返回一次，不常驻 prompt。
  *
  * 与 session 的关系：`ToolManager` 是 `AgentService` 的实例字段（每会话一个），
@@ -25,34 +25,10 @@ export interface LazyToolGroupMeta {
     help: string;
 }
 
-export const FACE_SWAP_GROUP_ID = 'face_swap';
 export const SCENE3D_GROUP_ID = 'scene3d';
 export const BLENDER_GROUP_ID = 'blender';
 
 export const LAZY_TOOL_GROUPS: Record<string, LazyToolGroupMeta> = {
-    [FACE_SWAP_GROUP_ID]: {
-        id: FACE_SWAP_GROUP_ID,
-        title: '换脸（OpenCV 计算 worker）',
-        hints: '用户要把一张脸换到图片或视频上、做人脸替换/贴脸时使用',
-        toolNames: ['inspect_opencv', 'swap_face_image', 'swap_face_batch', 'swap_face_video'],
-        help: [
-            '换脸工具已启用：inspect_opencv / swap_face_image / swap_face_batch / swap_face_video。',
-            '',
-            '产物落盘：工作区 `swap_face/images/`（图片）、`swap_face/videos/`（视频）。',
-            '',
-            '先确定人脸框 `box:{x,y,width,height}`（像素，左上角原点，相对源图/视频分辨率）：',
-            '- 本环境没有可靠的自动人脸检测数据源，不要假设能自动找脸；',
-            '- 用 view_image / 预览图观察人脸位置自行估算（框可略大于脸部，留出羽化空间）；',
-            '- 用户直接给出坐标时以用户为准。',
-            '',
-            '铁律：',
-            '- 视频换脸依赖 ffmpeg；工具返回 FFMPEG_UNAVAILABLE 时如实说明，不要改成"只处理图片"糊过去。',
-            '- 视频按固定机位 + 单一人脸框处理；移动镜头须分段调用，每段重新给框。',
-            '- 效果是贴合式换脸（椭圆羽化遮罩 + alpha 混合），不是深度学习 deepfake；向用户如实描述，不要夸大。',
-            '',
-            '推荐流程：inspect_opencv 自检 → 先 swap_face_image 试一张确认框位置正确 → 再批量或整段视频。',
-        ].join('\n'),
-    },
     [SCENE3D_GROUP_ID]: {
         id: SCENE3D_GROUP_ID,
         title: '3D 场景与渲染（scene3d）',

@@ -17,8 +17,7 @@ import { Scene3dTools } from '@/tools/Scene3dTools.js';
 import { BlenderTools } from '@/tools/BlenderTools.js';
 import { LikeC4Tools } from '@/tools/LikeC4Tools.js';
 import { OfficeTools, buildOfficeSystemPrompt } from '@/tools/OfficeTools.js';
-import { OpenCv4Tools } from '@/tools/OpenCv4Tools.js';
-import { buildActivateToolGroupDefinition, BLENDER_GROUP_ID, FACE_SWAP_GROUP_ID, LAZY_TOOL_GROUPS, SCENE3D_GROUP_ID } from '@/tools/LazyToolGroups.js';
+import { buildActivateToolGroupDefinition, BLENDER_GROUP_ID, LAZY_TOOL_GROUPS, SCENE3D_GROUP_ID } from '@/tools/LazyToolGroups.js';
 import { OfficeProcessClient } from '@/office/OfficeProcessClient.js';
 import type { OfficeToolName } from '@/office/officeProtocol.js';
 import { DocumentMarkdownTool } from '@/tools/DocumentMarkdownTool.js';
@@ -944,9 +943,9 @@ export class AgentService extends EventEmitter {
             console.log('[AgentService] officecli disabled (OFFICECLI_ENABLED=false); skipping OfficeTools registration.');
         }
 
-        // 换脸（OpenCV）改为按需加载：默认只注册一个极小入口，不再让每个会话都背 4 个工具 schema。
-        // 用户确实要求换脸时，模型调 activate_tool_group('face_swap') 才注册真实工具。
-        console.log('[AgentService] Registering activate_tool_group (face_swap loads on demand)...');
+        // 3D / Blender 等重型工具改为按需加载：默认只注册一个极小入口，不让每个会话都背大量工具 schema。
+        // 用户确实需要时，模型调 activate_tool_group({group}) 才注册真实工具。
+        console.log('[AgentService] Registering activate_tool_group (heavy groups load on demand)...');
         this.toolManager.registerTool(buildActivateToolGroupDefinition((group) => this.activateLazyToolGroup(group)));
 
         console.log('[AgentService] Registering DocumentMarkdownTool (session-isolated docling worker)...');
@@ -960,7 +959,7 @@ export class AgentService extends EventEmitter {
 
         console.log('[AgentService] Registering WorkflowTools (declarative .workflow)...');        if (globalConfig.workflow.enabled) {
             for (const definition of WorkflowTools.getDefinitions({
-                // 按需组（scene3d/blender/face_swap）默认不注册，但其工具名对 workflow 静态校验仍算"已知"，
+                // 按需组（scene3d/blender）默认不注册，但其工具名对 workflow 静态校验仍算"已知"，
 // 否则会误报 tool_unknown；实际执行前需先 activate_tool_group 激活。
                 knownTools: () => [
                     ...this.toolManager.getAllTools().map((tool) => tool.name),
@@ -1150,7 +1149,6 @@ export class AgentService extends EventEmitter {
         if (!meta) throw new Error(`未知工具组：${group}`);
         if (!this.lazyGroupsActivated.has(group)) {
             const registrars: Record<string, () => void> = {
-                [FACE_SWAP_GROUP_ID]: () => this.registerFaceSwapTools(),
                 [SCENE3D_GROUP_ID]: () => this.registerScene3dTools(),
                 [BLENDER_GROUP_ID]: () => this.registerBlenderTools(),
             };
@@ -1161,29 +1159,6 @@ export class AgentService extends EventEmitter {
             this.lazyGroupsActivated.add(group);
         }
         return meta.help;
-    }
-
-    private registerFaceSwapTools(): void {
-        for (const def of OpenCv4Tools.getDefinitions()) {
-            const toolName = def.name;
-            this.toolManager.registerTool({
-                ...def,
-                execute: async (params, context) => {
-                    const root = this.resolveWorkspaceRootFromContext(context);
-                    if (!root) throw new Error('Workspace not initialized');
-                    const tools = new OpenCv4Tools(root);
-                    const ctx = context as any;
-                    const args = (params || {}) as Record<string, any>;
-                    switch (toolName) {
-                        case 'inspect_opencv': return await tools.inspect(args, ctx);
-                        case 'swap_face_image': return await tools.swapImage(args, ctx);
-                        case 'swap_face_batch': return await tools.swapBatch(args, ctx);
-                        case 'swap_face_video': return await tools.swapVideo(args, ctx);
-                        default: throw new Error(`Unknown opencv tool: ${toolName}`);
-                    }
-                },
-            });
-        }
     }
 
     private registerScene3dTools(): void {
@@ -1823,7 +1798,7 @@ export class AgentService extends EventEmitter {
             capabilities,
             // 2.1 按需能力组：只说明"存在"，不把 schema 背进提示词
             toolsAvailable ? '### 按需能力组' : '',
-            toolsAvailable ? '低频/重型工具默认不加载以节省上下文，需要时先 `activate_tool_group({group})` 取回工具与用法再执行。可用组：face_swap（换脸）、scene3d（3D 场景与渲染）、blender（bpy 渲染与 GLB 导出）。' : '',
+            toolsAvailable ? '低频/重型工具默认不加载以节省上下文，需要时先 `activate_tool_group({group})` 取回工具与用法再执行。可用组：scene3d（3D 场景与渲染）、blender（bpy 渲染与 GLB 导出）。' : '',
             '### 操作准则',
             guidelines,
             '### 运行建议',

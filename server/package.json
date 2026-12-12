@@ -21,7 +21,6 @@
     "likec4": "1.45.0",
     "mathjs": "^15.2.0",
     "openai": "^6.25.0",
-    "opencv-wasm": "4.3.0-10",
     "pg": "^8.23.1",
     "playwright": "1.58.2",
     "simple-git": "^3.31.1",
