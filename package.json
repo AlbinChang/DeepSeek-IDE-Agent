@@ -5,6 +5,7 @@
     "test": "pnpm --filter deepseek-ide-agent-server test",
     "dev": "pnpm run electron:dev",
     "electron:dev": "node electron/scripts/dev.mjs",
+    "agent:live": "node electron/scripts/agent-live.mjs",
     "electron:build": "pnpm --filter deepseek-ide-agent-electron run build",
     "electron:build:preload": "pnpm --filter deepseek-ide-agent-electron run build:preload",
     "electron:build:main": "pnpm --filter deepseek-ide-agent-electron run build:main",

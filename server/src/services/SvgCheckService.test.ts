@@ -267,7 +267,87 @@ describe('SvgCheckService — 结构与引用', () => {
         const report = SvgCheckService.checkSource(source);
 
         expect(report.status).toBe('error');
-        expect(report.issues).toHaveLength(1);
+expect(report.issues).toHaveLength(1);
         expect(report.issues[0].line).toBe(3);
+    });
+});
+
+describe('SvgCheckService — 重复绘制与文字重叠', () => {
+    it('同一段文字在同位置画两遍 → duplicate-content（error）', () => {
+        const report = SvgCheckService.checkSource(svg(
+            '0 0 200 100',
+            '<text x="20" y="40" font-size="16">标题文字</text>'
+            + '<text x="20" y="40" font-size="16">标题文字</text>',
+        ));
+
+        expect(report.status).toBe('error');
+        const issue = report.issues.find((item) => item.code === 'duplicate-content');
+        expect(issue).toBeTruthy();
+        expect(issue!.severity).toBe('error');
+        expect(issue!.message).toContain('标题文字');
+        expect(issue!.fix).toContain('tspan');
+    });
+
+    it('同一图形在同位置画两遍 → duplicate-content', () => {
+        const report = SvgCheckService.checkSource(svg(
+            '0 0 200 100',
+            '<rect x="10" y="10" width="40" height="30" fill="#eef"/>'
+            + '<rect x="10" y="10" width="40" height="30" fill="#eef"/>',
+        ));
+
+        expect(report.issues.some((item) => item.code === 'duplicate-content')).toBe(true);
+    });
+
+    it('内容相同但位置不同（图例/重复标签）不报重复', () => {
+        const report = SvgCheckService.checkSource(svg(
+            '0 0 200 200',
+            '<text x="10" y="30" font-size="14">A</text>'
+            + '<text x="10" y="70" font-size="14">B</text>'
+            + '<text x="120" y="30" font-size="14">A</text>',
+        ));
+
+        expect(report.issues.some((item) => item.code === 'duplicate-content')).toBe(false);
+    });
+
+    it('两段文字挤在同一行附近 → text-overlap（warning，含下移量）', () => {
+        const report = SvgCheckService.checkSource(svg(
+            '0 0 400 200',
+            '<text x="20" y="40" font-size="20">第一段比较长的文字</text>'
+            + '<text x="30" y="45" font-size="20">第二段比较长的文字</text>',
+        ));
+
+        const issue = report.issues.find((item) => item.code === 'text-overlap');
+        expect(issue).toBeTruthy();
+        expect(issue!.severity).toBe('warning');
+        expect(issue!.approximate).toBe(true);
+        expect(issue!.fix).toMatch(/下移/);
+    });
+
+    it('正常行距的多行文字不报重叠', () => {
+        const report = SvgCheckService.checkSource(svg(
+            '0 0 400 200',
+            '<text x="10" y="30" font-size="14">第一行</text>'
+            + '<text x="10" y="70" font-size="14">第二行</text>',
+        ));
+
+        expect(report.issues.some((item) => item.code === 'text-overlap')).toBe(false);
+    });
+
+    it('同一 <text> 内用 tspan 换行不产生重叠或重复告警', () => {
+        const report = SvgCheckService.checkSource(svg(
+            '0 0 400 200',
+            '<text x="10" y="30" font-size="14">第一行<tspan x="10" dy="1.5em">第二行</tspan></text>',
+        ));
+
+        expect(report.issues.some((item) => item.code === 'text-overlap')).toBe(false);
+        expect(report.issues.some((item) => item.code === 'duplicate-content')).toBe(false);
+    });
+
+    it('includeText=false 时跳过文字重叠检查', () => {
+        const body = '<text x="20" y="40" font-size="20">第一段比较长的文字</text>'
+            + '<text x="30" y="45" font-size="20">第二段比较长的文字</text>';
+        const report = SvgCheckService.checkSource(svg('0 0 400 200', body), { includeText: false });
+
+        expect(report.issues.some((item) => item.code === 'text-overlap')).toBe(false);
     });
 });

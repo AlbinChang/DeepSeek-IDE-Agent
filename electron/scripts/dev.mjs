@@ -601,6 +601,69 @@ function startViteDevServer() {
     });
 }
 
+/** 全量构建：preload + 18 个 worker + scene 运行时 + main（--no-build 时整体跳过） */
+function buildAll() {
+    // 1. 编译 Preload（CJS，供 Electron 加载）
+    buildPreload();
+
+    // 1.5 编译会话级 Agent Worker（独立进程）
+    buildAgentWorker();
+
+    // 1.6 编译独立图像转换 Worker（视觉理解开启时按需启动）
+    buildImageWorker();
+
+    // 1.7 编译独立文档 Markdown Worker（按需启动）
+    buildDocumentWorker();
+
+    // 1.8 编译会话级 Office Worker（按需启动）
+    buildOfficeWorker();
+
+    // 2. 编译 Workflow Worker（ESM）
+    buildWorkflowWorker();
+
+    // 2.5 编译 DuckDB Worker（独立进程，CJS）
+    buildDuckdbWorker();
+
+    // 2.6 编译 PostgreSQL Worker（独立进程，CJS）
+    buildPgWorker();
+
+    // 2.65 编译 ESB TCP Worker（独立进程，CJS，一进程多会话）
+    buildEsbTcpWorker();
+
+    // 2.7 编译 Playwright MCP Worker（独立进程，CJS）
+    buildPlaywrightWorker();
+
+    // 2.8 编译终端 PTY Worker（独立进程，CJS）
+    buildTerminalWorker();
+
+    // 2.8 编译诊断 Worker（独立进程，CJS）
+    buildDiagnosticsWorker();
+
+    // 2.85 编译 Git Diff 检视与合并 Worker（独立进程，CJS）
+    buildGitDiffWorker();
+
+    // 2.86 编译文件树 Worker（主进程 utilityProcess，缺它文件树 IPC 直接报 not found）
+    buildFiletreeWorker();
+
+    // 2.87 编译 LikeC4 预览 Worker（主进程 utilityProcess）
+    buildLikec4Worker();
+
+    // 2.88 编译 TypeScript 项目级检查 Worker（缺它语法检查静默失效）
+    buildTypescriptWorker();
+
+    // 2.89 编译 Desktop MCP Worker
+    buildDesktopWorker();
+
+    // 2.9 编译内嵌 Blender（bpy）Worker
+    buildBlenderWorker();
+
+    // 2.9 构建 scene3d 无头渲染运行时
+    buildSceneRuntime();
+
+    // 3. 编译 Main Process（ESM）
+    buildMainProcess();
+}
+
 // ── 步骤 4: 启动 Electron ──
 function startElectron() {
     log('ELECTRON', colors.green, 'Starting Electron...');
@@ -696,65 +759,22 @@ async function main() {
     // 0. 预检 Electron 二进制完整性
     ensureElectronBinary();
 
-    // 1. 编译 Preload（CJS，供 Electron 加载）
-    buildPreload();
-
-    // 1.5 编译会话级 Agent Worker（独立进程）
-    buildAgentWorker();
-
-    // 1.6 编译独立图像转换 Worker（视觉理解开启时按需启动）
-    buildImageWorker();
-
-    // 1.7 编译独立文档 Markdown Worker（按需启动）
-    buildDocumentWorker();
-
-    // 1.8 编译会话级 Office Worker（按需启动）
-    buildOfficeWorker();
-
-    // 2. 编译 Workflow Worker（ESM）
-    buildWorkflowWorker();
-
-    // 2.5 编译 DuckDB Worker（独立进程，CJS）
-    buildDuckdbWorker();
-
-    // 2.6 编译 PostgreSQL Worker（独立进程，CJS）
-    buildPgWorker();
-
-    // 2.65 编译 ESB TCP Worker（独立进程，CJS，一进程多会话）
-    buildEsbTcpWorker();
-
-    // 2.7 编译 Playwright MCP Worker（独立进程，CJS）
-    buildPlaywrightWorker();
-
-    // 2.8 编译终端 PTY Worker（独立进程，CJS）
-    buildTerminalWorker();
-
-    // 2.8 编译诊断 Worker（独立进程，CJS）
-    buildDiagnosticsWorker();
-
-    // 2.85 编译 Git Diff 检视与合并 Worker（独立进程，CJS）
-    buildGitDiffWorker();
-
-    // 2.86 编译文件树 Worker（主进程 utilityProcess，缺它文件树 IPC 直接报 not found）
-    buildFiletreeWorker();
-
-    // 2.87 编译 LikeC4 预览 Worker（主进程 utilityProcess）
-    buildLikec4Worker();
-
-    // 2.88 编译 TypeScript 项目级检查 Worker（缺它语法检查静默失效）
-    buildTypescriptWorker();
-
-    // 2.89 编译 Desktop MCP Worker
-    buildDesktopWorker();
-
-    // 2.9 编译内嵌 Blender（bpy）Worker
-    buildBlenderWorker();
-
-    // 2.9 构建 scene3d 无头渲染运行时
-    buildSceneRuntime();
-
-    // 3. 编译 Main Process（ESM）
-    buildMainProcess();
+    const noBuild = process.argv.includes('--no-build');
+    if (noBuild) {
+        // 只改 client 代码时（Vite HMR 已能覆盖），省掉 18 个 worker + main + 场景运行时的重建
+        const missingArtifacts = [
+            path.join(ELECTRON_ROOT, 'dist', 'main', 'index.js'),
+            path.join(ELECTRON_ROOT, 'dist', 'preload.cjs'),
+        ].filter((file) => !fs.existsSync(file));
+        if (missingArtifacts.length) {
+            console.error(`[DEV:BUILD] --no-build 但缺少产物：${missingArtifacts.map((f) => path.relative(ELECTRON_ROOT, f)).join(', ')}`);
+            console.error('[DEV:BUILD] 去掉 --no-build 重新启动，或先执行 pnpm run electron:build');
+            process.exit(1);
+        }
+        log('BUILD', colors.yellow, '--no-build：复用现有 dist；改过 server / worker / main 代码请手动重构建，否则跑的是旧代码');
+    } else {
+        buildAll();
+    }
 
     // 4. 启动 Vite Dev Server
     await startViteDevServer();

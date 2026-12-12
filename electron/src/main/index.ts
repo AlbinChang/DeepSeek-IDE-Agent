@@ -16,6 +16,14 @@ const __dirname = path.dirname(__filename);
 /** 判断是否打包生产模式 */
 const isPackaged = app.isPackaged;
 
+/**
+ * 允许用独立 userData 目录启动（agent:live 与 electron:dev 并存时隔离会话/数据库/窗口状态）。
+ * 必须在任何 app.getPath('userData') 之前设置，否则已按默认名初始化。
+ */
+if (process.env.ELECTRON_USER_DATA_DIR && !isPackaged) {
+    app.setPath('userData', path.resolve(process.env.ELECTRON_USER_DATA_DIR));
+}
+
 /** Electron 应用根目录 (开发时为 electron/，打包后为 app.asar 根目录) */
 export const ELECTRON_ROOT = isPackaged ? app.getAppPath() : path.resolve(__dirname, '../..');
 
@@ -253,7 +261,10 @@ function createMainWindow(options: { deferLoad?: boolean } = {}): BrowserWindow 
 }
 
 // ── 应用生命周期 ──
-const gotSingleInstanceLock = Boolean(process.env.ELECTRON_E2E_URL) || app.requestSingleInstanceLock();
+// 单实例锁按 userData 生效：agent:live 用独立 userData 启动时不应被 dev 实例挡住，
+// 这里显式放开（两条命令各自一套 userData，互不干扰）。
+const allowMultiInstance = process.env.ELECTRON_ALLOW_MULTI_INSTANCE === '1';
+const gotSingleInstanceLock = Boolean(process.env.ELECTRON_E2E_URL) || allowMultiInstance || app.requestSingleInstanceLock();
 if (!gotSingleInstanceLock) {
     app.quit();
 } else {

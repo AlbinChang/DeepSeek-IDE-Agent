@@ -689,6 +689,49 @@ const NON_RENDERED_TAGS = new Set([
 
 const CONTAINER_TAGS = new Set(['g', 'a', 'switch']);
 
+/**
+ * 参与"重复绘制"判定的属性。
+ * 只取几何/样式/文本相关的键；id、class、data-*、aria-* 属于标识而非视觉内容，
+ * 排除它们才能抓到"同一图形换个 id 又画一遍"。
+ */
+const SIGNATURE_ATTRS = new Set([
+    'x', 'y', 'x1', 'y1', 'x2', 'y2', 'cx', 'cy', 'r', 'rx', 'ry', 'width', 'height',
+    'd', 'points', 'fill', 'stroke', 'stroke-width', 'font-size', 'font-family',
+    'font-weight', 'text-anchor', 'opacity', 'transform', 'style', 'href', 'src',
+]);
+
+function boxArea(box: SvgBox): number {
+    return Math.max(0, box.x1 - box.x0) * Math.max(0, box.y1 - box.y0);
+}
+
+function intersectionArea(a: SvgBox, b: SvgBox): number {
+    const x0 = Math.max(a.x0, b.x0);
+    const y0 = Math.max(a.y0, b.y0);
+    const x1 = Math.min(a.x1, b.x1);
+    const y1 = Math.min(a.y1, b.y1);
+    if (x1 <= x0 || y1 <= y0) return 0;
+    return (x1 - x0) * (y1 - y0);
+}
+
+function boxIoU(a: SvgBox, b: SvgBox): number {
+    const inter = intersectionArea(a, b);
+    if (inter <= 0) return 0;
+    const union = boxArea(a) + boxArea(b) - inter;
+    return union > 0 ? inter / union : 0;
+}
+
+/** outer 是否包含 inner（留 0.01 容差，避免浮点误差导致漏判） */
+function containsBox(outer: SvgBox, inner: SvgBox): boolean {
+    const eps = 0.01;
+    return outer.x0 - eps <= inner.x0 && outer.y0 - eps <= inner.y0
+        && outer.x1 + eps >= inner.x1 && outer.y1 + eps >= inner.y1;
+}
+
+function clipText(text: string, max: number): string {
+    const value = String(text || '').replace(/\s+/g, ' ').trim();
+    return value.length > max ? `${value.slice(0, max)}…` : value;
+}
+
 class SvgChecker {
     private readonly options: Required<SvgCheckOptions>;
     private readonly boxes: MeasuredBox[] = [];
@@ -797,7 +840,11 @@ class SvgChecker {
             });
         }
 
-        this.analyzeBounds(viewBox);
+this.analyzeBounds(viewBox);
+        // 生成式 SVG 的典型毛病：同一段内容被画两遍（文字叠印）、两行文字挤在一起。
+        // 两者都基于已测好的可见框判断，不额外解析、不渲染。
+        this.analyzeDuplicateRendering();
+        this.analyzeTextOverlap();
         return this.buildReport(viewBox);
     }
 
@@ -1451,9 +1498,127 @@ class SvgChecker {
         return `${round(box.x0)},${round(box.y0)} ${round(box.x1)},${round(box.y1)}`;
     }
 
-    private labelOf(node: SvgNode): string {
+private labelOf(node: SvgNode): string {
         const id = node.attrs.id;
         return id ? `${node.tag}#${id}` : node.tag;
+    }
+
+    // ── 重复与重叠 ────────────────────────────────────────
+
+    /** 节点可见文本（自身 + tspan），归一化空白后用于重复识别与告警文案 */
+    private textOf(node: SvgNode): string {
+        const own = String(node.text || '').replace(/\s+/g, ' ').trim();
+        const spans = node.children
+            .filter((child) => child.tag === 'tspan')
+            .map((child) => String(child.text || '').replace(/\s+/g, ' ').trim())
+            .filter(Boolean);
+        return [own, ...spans].filter(Boolean).join(' ');
+    }
+
+    /** 元素签名：tag + 几何/样式属性 + 文本；id/class 不参与，避免"改个 id 又画一遍"逃过检测 */
+    private signatureOf(measured: MeasuredBox): string {
+        const node = measured.node;
+        const parts: string[] = [node.tag];
+        for (const key of Object.keys(node.attrs).sort()) {
+            if (!SIGNATURE_ATTRS.has(key)) continue;
+            const value = String(node.attrs[key] ?? '').trim().replace(/\s+/g, ' ');
+            if (value) parts.push(`${key}=${value}`);
+        }
+        const text = this.textOf(node);
+        if (text) parts.push(`text:${text}`);
+        return parts.join('|');
+    }
+
+    /**
+     * 重复绘制：同签名元素在**同一位置**出现多次（IoU ≥ 0.85）。
+     * 同内容不同位置不报——多行图例、重复标签是合法排版；这里只抓"叠印"。
+     */
+    private analyzeDuplicateRendering(): void {
+        const groups = new Map<string, MeasuredBox[]>();
+        for (const measured of this.boxes) {
+            if (measured.clipped) continue;
+            const signature = this.signatureOf(measured);
+            const list = groups.get(signature);
+            if (list) list.push(measured);
+            else groups.set(signature, [measured]);
+        }
+
+        for (const list of groups.values()) {
+            if (list.length < 2) continue;
+            const reported = new Set<MeasuredBox>();
+            for (let i = 0; i < list.length; i += 1) {
+                const current = list[i];
+                if (reported.has(current)) continue;
+                for (let j = i + 1; j < list.length; j += 1) {
+                    const other = list[j];
+                    if (reported.has(other)) continue;
+                    const iou = boxIoU(current.box, other.box);
+                    if (iou < 0.85) continue;
+                    const text = this.textOf(current.node);
+                    const isText = current.node.tag === 'text' || current.node.tag === 'tspan';
+                    this.pushIssue({
+                        code: 'duplicate-content',
+                        severity: 'error',
+                        message: `${current.label}（L${current.node.line ?? '?'}）与 ${other.label}（L${other.node.line ?? '?'}）内容相同且几何重合 ${(iou * 100).toFixed(0)}%`
+                            + (isText && text ? `：文字「${clipText(text, 40)}」被重复绘制，会叠印/加粗。` : '，画面会重复叠印。'),
+                        element: current.label,
+                        line: current.node.line,
+                        column: current.node.column,
+                        bounds: [current.box.x0, current.box.y0, current.box.x1, current.box.y1],
+                        approximate: current.approximate || undefined,
+                        fix: isText
+                            ? `删掉后一份 <text>（L${other.node.line ?? '?'}）；同一段文字要换行请用 <tspan x="..." dy="1.2em">，不要复制整个 <text>。`
+                            : `删掉后一份 <${current.node.tag}>（L${other.node.line ?? '?'}）；描边/阴影请用 stroke 或 filter，而不是复制一份。`,
+                    });
+                    reported.add(current);
+                    reported.add(other);
+                    break;
+                }
+            }
+        }
+    }
+
+    /**
+     * 文字重叠：两个 <text> 的可见框交集超过较小框的 35%。
+     * 文本宽度是启发式估算，故定级 warning，并给出"下移多少"的具体数值。
+     */
+    private analyzeTextOverlap(): void {
+        if (!this.options.includeText) return;
+        const texts = this.boxes.filter((item) => item.node.tag === 'text' && !item.clipped);
+        if (texts.length < 2) return;
+
+        // 同一 <text> 的汇总框会严格包含其子框，只保留最外层，避免自己跟自己重叠
+        const outer = texts.filter((candidate) => !texts.some(
+            (other) => other !== candidate
+                && containsBox(other.box, candidate.box)
+                && !containsBox(candidate.box, other.box),
+        ));
+
+        for (let i = 0; i < outer.length; i += 1) {
+            for (let j = i + 1; j < outer.length; j += 1) {
+                const a = outer[i];
+                const b = outer[j];
+                const overlap = intersectionArea(a.box, b.box);
+                const smaller = Math.min(boxArea(a.box), boxArea(b.box));
+                if (smaller <= 0 || overlap / smaller < 0.35) continue;
+                const aText = clipText(this.textOf(a.node), 24);
+                const bText = clipText(this.textOf(b.node), 24);
+                const aHeight = Math.abs(a.box.y1 - a.box.y0);
+                const bHeight = Math.abs(b.box.y1 - b.box.y0);
+                const dy = Math.max(1, Math.ceil(Math.min(aHeight, bHeight) + 2));
+                this.pushIssue({
+                    code: 'text-overlap',
+                    severity: 'warning',
+                    message: `两段文字框重叠 ${((overlap / smaller) * 100).toFixed(0)}%：「${aText || '(空)'}」（L${a.node.line ?? '?'}）与「${bText || '(空)'}」（L${b.node.line ?? '?'}）会糊在一起。`,
+                    element: a.label,
+                    line: a.node.line,
+                    column: a.node.column,
+                    bounds: [a.box.x0, a.box.y0, a.box.x1, a.box.y1],
+                    approximate: true,
+                    fix: `把后一段下移 ≥${dy}（或给前一段让出空间），也可改用 <tspan x="${round(b.box.x0)}" dy="1.2em"> 在同一 <text> 内换行。文本宽度为估算值，若确属有意叠印可忽略。`,
+                });
+            }
+        }
     }
 
     private pushIssue(issue: SvgCheckIssue): void {

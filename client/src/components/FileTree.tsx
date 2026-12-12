@@ -1298,18 +1298,7 @@ export const FileTree: React.FC<FileTreeProps> = ({ onFileSelect, activeFile, is
             >
               <Compass size={12} /> 初始化工作区
             </button>
-            <button 
-              onClick={() => {
-                if (isSwitchingWorkspace) return;
-                const name = prompt('请输入新项目路径 (例如 D:/test-new-project):');
-                if (name) initWorkspace(name);
-              }}
-              disabled={isSwitchingWorkspace}
-              className="w-full h-9 border border-white/10 text-white/60 text-[9px] font-black uppercase tracking-widest hover:bg-white/5 transition-colors flex items-center justify-center gap-2 underline underline-offset-4 disabled:opacity-30 disabled:cursor-not-allowed"
-              data-testid="create-workspace-btn"
-            >
-              <FolderPlus size={12} /> 创建新工作区
-            </button>
+            
           </div>
         </div>
       ) : (
