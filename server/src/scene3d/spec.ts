@@ -16,6 +16,7 @@ import {
 
 export const SCENE3D_SCHEMA = 'scene3d/v1';
 import { normalizeShots, normalizeSubtitles, totalShotDuration } from './cinematics.js';
+import { analyzeScene3dPalette } from './paletteCheck.js';
 
 export const SCENE3D_MAX_OBJECTS = 400;
 export const SCENE3D_MAX_LIGHTS = 16;
@@ -1096,8 +1097,14 @@ export function validateScene3dSpec(input: unknown): Scene3dValidation {
     const shots = validateShots(errors, spec.shots);
     const subtitles = validateSubtitles(errors, spec.subtitles);
 
-    if (estimatedTriangles > 500_000) {
+if (estimatedTriangles > 500_000) {
         pushIssue(warnings, 'warning', 'objects', `预估三角面 ${estimatedTriangles} 偏高，Web 端可能掉帧`, '降低分段数或改用模型');
+    }
+
+    // 配色审美：只判有客观依据的冲突（主体糊背景、高饱和撞色、色相过多、灯光同色吃层次）。
+    // 这些不阻断渲染（ok 只由 error 决定），但会把"哪几组颜色互斥、为什么、怎么改"讲清楚。
+    for (const issue of analyzeScene3dPalette(spec)) {
+        pushIssue(issue.severity === 'error' ? errors : warnings, issue.severity, issue.path, issue.message, issue.fix);
     }
 
     const serializedBytes = Buffer.byteLength(JSON.stringify(spec), 'utf8');

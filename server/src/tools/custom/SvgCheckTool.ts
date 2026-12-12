@@ -65,7 +65,7 @@ export function formatSvgReport(report: SvgCheckReport, sourceLabel: string): st
 
 export const SvgCheckTool: ToolDefinition = {
     name: 'check_svg',
-    description: '静态校验 SVG：越出 viewBox、重复绘制（同一内容叠印，duplicate-content）、文字重叠（text-overlap）。解析 transform/path/图元/文本，不渲染。新增或修改 .svg 后必调用。',
+    description: '静态校验 SVG：越出 viewBox、重复绘制（duplicate-content）、文字重叠（text-overlap）、配色审美（palette-*：低对比文字、高饱和撞色、色相过多、灰色层次浑浊、色块难分辨，会点名互斥色值）。解析 transform/path/图元/文本，不渲染。改 .svg 后必调用。',
 
     parameters: {
         type: 'object',

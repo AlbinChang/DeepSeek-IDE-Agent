@@ -678,6 +678,12 @@ interface MeasuredBox {
     approximate: boolean;
     clipped: boolean;
     fontSize: number;
+    /** 继承后的填充色（保留原始写法，配色检查时再解析） */
+    fill: string;
+    fillOpacity: number;
+    stroke: string;
+    strokeWidth: number;
+    opacity: number;
 }
 
 const NON_RENDERED_TAGS = new Set([
@@ -730,6 +736,373 @@ function containsBox(outer: SvgBox, inner: SvgBox): boolean {
 function clipText(text: string, max: number): string {
     const value = String(text || '').replace(/\s+/g, ' ').trim();
     return value.length > max ? `${value.slice(0, max)}…` : value;
+}
+
+// ─── 配色审美检查（可判定的规则，不做主观评分） ──────────────
+//
+// 目标：拦住"大模型乱配色"里**确实有客观依据**的几类问题——
+//   1) 文字与背景对比不足（WCAG 可读性，<3:1）；
+//   2) 高饱和互补色大面积并置（视觉抖动 / 廉价感）；
+//   3) 高饱和色相过多（彩虹配色，没有主色）；
+//   4) 浅灰当层次（多个中性色明度挤在一起，分不出层级）；
+//   5) 两个大面积填充色几乎分不清。
+//
+// 刻意保守：只在"面积够大 + 饱和度够高 + 颜色可解析"时才判定，
+// 单色图标、同色系配色、小面积点缀一律不报。
+
+export interface RgbColor {
+    r: number;
+    g: number;
+    b: number;
+}
+
+export interface HslColor {
+    h: number;
+    s: number;
+    l: number;
+}
+
+/** 常见 CSS 命名色（生成式 SVG 显式写色时基本只用这些） */
+const NAMED_COLORS: Record<string, string> = {
+    black: '#000000', white: '#ffffff', red: '#ff0000', lime: '#00ff00', green: '#008000',
+    blue: '#0000ff', yellow: '#ffff00', cyan: '#00ffff', aqua: '#00ffff', magenta: '#ff00ff',
+    fuchsia: '#ff00ff', silver: '#c0c0c0', gray: '#808080', grey: '#808080', maroon: '#800000',
+    olive: '#808000', navy: '#000080', purple: '#800080', teal: '#008080', orange: '#ffa500',
+    pink: '#ffc0cb', brown: '#a52a2a', gold: '#ffd700', indigo: '#4b0082', violet: '#ee82ee',
+    darkgray: '#a9a9a9', darkgrey: '#a9a9a9', lightgray: '#d3d3d3', lightgrey: '#d3d3d3',
+    whitesmoke: '#f5f5f5', ghostwhite: '#f8f8ff', dimgray: '#696969', dimgrey: '#696969',
+    royalblue: '#4169e1', steelblue: '#4682b4', tomato: '#ff6347', crimson: '#dc143c',
+    salmon: '#fa8072', khaki: '#f0e68c', beige: '#f5f5dc', ivory: '#fffff0', lavender: '#e6e6fa',
+};
+
+function clampByte(value: number): number {
+    return Math.max(0, Math.min(255, Math.round(value)));
+}
+
+function hslToRgb(h: number, s: number, l: number): RgbColor {
+    const hue = ((h % 360) + 360) % 360;
+    const sat = Math.max(0, Math.min(1, s));
+    const light = Math.max(0, Math.min(1, l));
+    const c = (1 - Math.abs(2 * light - 1)) * sat;
+    const x = c * (1 - Math.abs(((hue / 60) % 2) - 1));
+    const m = light - c / 2;
+    let rgb: [number, number, number];
+    if (hue < 60) rgb = [c, x, 0];
+    else if (hue < 120) rgb = [x, c, 0];
+    else if (hue < 180) rgb = [0, c, x];
+    else if (hue < 240) rgb = [0, x, c];
+    else if (hue < 300) rgb = [x, 0, c];
+    else rgb = [c, 0, x];
+    return {
+        r: clampByte((rgb[0] + m) * 255),
+        g: clampByte((rgb[1] + m) * 255),
+        b: clampByte((rgb[2] + m) * 255),
+    };
+}
+
+/** 解析 CSS 颜色；无法解析（none/currentColor/url()/未知命名色）返回 null */
+export function parseCssColor(value: string | undefined): RgbColor | null {
+    const raw = String(value || '').trim().toLowerCase();
+    if (!raw || raw === 'none' || raw === 'transparent' || raw === 'currentcolor') return null;
+    if (raw.startsWith('url(')) return null;
+
+    const text = NAMED_COLORS[raw] || raw;
+    if (text.startsWith('#')) {
+        const hex = text.slice(1);
+        if (!/^[0-9a-f]+$/.test(hex)) return null;
+        if (hex.length === 3 || hex.length === 4) {
+            return {
+                r: parseInt(hex[0] + hex[0], 16),
+                g: parseInt(hex[1] + hex[1], 16),
+                b: parseInt(hex[2] + hex[2], 16),
+            };
+        }
+        if (hex.length === 6 || hex.length === 8) {
+            return {
+                r: parseInt(hex.slice(0, 2), 16),
+                g: parseInt(hex.slice(2, 4), 16),
+                b: parseInt(hex.slice(4, 6), 16),
+            };
+        }
+        return null;
+    }
+
+    const rgbMatch = /^rgba?\(([^)]+)\)$/.exec(text);
+    if (rgbMatch) {
+        const parts = rgbMatch[1].split(/[\s,/]+/).filter(Boolean);
+        if (parts.length < 3) return null;
+        const channel = (part: string): number => (part.endsWith('%')
+            ? (Number.parseFloat(part) / 100) * 255
+            : Number.parseFloat(part));
+        const [r, g, b] = parts.slice(0, 3).map(channel);
+        if (![r, g, b].every(Number.isFinite)) return null;
+        return { r: clampByte(r), g: clampByte(g), b: clampByte(b) };
+    }
+
+    const hslMatch = /^hsla?\(([^)]+)\)$/.exec(text);
+    if (hslMatch) {
+        const parts = hslMatch[1].split(/[\s,/]+/).filter(Boolean);
+        if (parts.length < 3) return null;
+        const h = Number.parseFloat(parts[0]);
+        const s = Number.parseFloat(parts[1]) / 100;
+        const l = Number.parseFloat(parts[2]) / 100;
+        if (![h, s, l].every(Number.isFinite)) return null;
+        return hslToRgb(h, s, l);
+    }
+
+    return null;
+}
+
+export function rgbToHsl(rgb: RgbColor): HslColor {
+    const r = rgb.r / 255;
+    const g = rgb.g / 255;
+    const b = rgb.b / 255;
+    const max = Math.max(r, g, b);
+    const min = Math.min(r, g, b);
+    const delta = max - min;
+    const l = (max + min) / 2;
+    if (delta === 0) return { h: 0, s: 0, l: l * 100 };
+    const s = delta / (1 - Math.abs(2 * l - 1));
+    let h: number;
+    if (max === r) h = ((g - b) / delta) % 6;
+    else if (max === g) h = (b - r) / delta + 2;
+    else h = (r - g) / delta + 4;
+    h *= 60;
+    if (h < 0) h += 360;
+    return { h, s: s * 100, l: l * 100 };
+}
+
+/** WCAG 相对亮度 */
+export function relativeLuminance(rgb: RgbColor): number {
+    const channel = (value: number): number => {
+        const ratio = value / 255;
+        return ratio <= 0.03928 ? ratio / 12.92 : ((ratio + 0.055) / 1.055) ** 2.4;
+    };
+    return 0.2126 * channel(rgb.r) + 0.7152 * channel(rgb.g) + 0.0722 * channel(rgb.b);
+}
+
+/** WCAG 对比度（1~21） */
+export function contrastRatio(a: RgbColor, b: RgbColor): number {
+    const la = relativeLuminance(a);
+    const lb = relativeLuminance(b);
+    const light = Math.max(la, lb);
+    const dark = Math.min(la, lb);
+    return (light + 0.05) / (dark + 0.05);
+}
+
+/** 色相距离（0~180） */
+export function hueDistance(a: number, b: number): number {
+    const diff = Math.abs(a - b) % 360;
+    return diff > 180 ? 360 - diff : diff;
+}
+
+export function toHex(rgb: RgbColor): string {
+    const part = (value: number): string => clampByte(value).toString(16).padStart(2, '0');
+    return `#${part(rgb.r)}${part(rgb.g)}${part(rgb.b)}`;
+}
+
+/** 参与配色判定的一个颜色样本 */
+export interface PaletteSample {
+    /** 原始颜色写法（hex/rgb()/hsl()/命名色） */
+    color: string;
+    /** 该颜色覆盖的面积（用户单位平方） */
+    area: number;
+    /** 元素标识，用于定位（如 `rect#card`） */
+    label: string;
+    /** 这个颜色是否用于文字 */
+    isText: boolean;
+}
+
+export interface PaletteFinding {
+    code:
+        | 'palette-low-contrast-text'
+        | 'palette-hue-clash'
+        | 'palette-too-many-hues'
+        | 'palette-muddy-neutrals'
+        | 'palette-similar-blocks';
+    severity: SvgIssueSeverity;
+    message: string;
+    fix: string;
+}
+
+/** 高饱和阈值：低于这个饱和度基本是中性色，不参与"撞色"判定 */
+const PALETTE_HIGH_SATURATION = 70;
+/** 参与撞色判定的最小面积占比（避免小图标/点缀误报） */
+const PALETTE_MIN_AREA_RATIO = 0.015;
+/** 文本可读性下限（大字号/短文本也至少 3:1） */
+const PALETTE_MIN_TEXT_CONTRAST = 3;
+/** 大面积色块"几乎分不清"的对比度上限 */
+const PALETTE_MIN_BLOCK_CONTRAST = 1.25;
+
+function describeHueConflict(hueA: number, hueB: number): string | null {
+    const dist = hueDistance(hueA, hueB);
+    if (dist < 150) return null;
+    const inRange = (hue: number, start: number, end: number): boolean => {
+        const value = ((hue % 360) + 360) % 360;
+        return start <= end ? value >= start && value <= end : value >= start || value <= end;
+    };
+    const pair = (a: [number, number], b: [number, number]): boolean =>
+        (inRange(hueA, a[0], a[1]) && inRange(hueB, b[0], b[1]))
+        || (inRange(hueB, a[0], a[1]) && inRange(hueA, b[0], b[1]));
+
+    if (pair([285, 330], [90, 150])) return '品红/紫红与亮绿互为视觉刺激色，大面积并置会抖动';
+    if (pair([345, 365], [165, 195])) return '纯红与青是对立色，同图大面积出现显廉价';
+    if (pair([255, 285], [45, 75])) return '紫与黄明度反差大，双高饱和时刺眼';
+    if (pair([20, 45], [200, 230])) return '橙与蓝互补，双高饱和容易显脏';
+    return '近互补色双高饱和并置，边缘会产生视觉振动';
+}
+
+/**
+ * 配色审美检查（纯函数）。
+ *
+ * 输入是"颜色 + 面积 + 是否文字"的样本，输出可定位的问题；
+ * 不做主观打分，每条问题都对应一条可复述的客观依据。
+ */
+export function analyzeSvgPalette(samples: PaletteSample[], canvasArea: number): PaletteFinding[] {
+    const findings: PaletteFinding[] = [];
+    if (!(canvasArea > 0)) return findings;
+
+    const parsed = samples
+        .map((sample) => {
+            const rgb = parseCssColor(sample.color);
+            if (!rgb) return null;
+            return { ...sample, rgb, hsl: rgbToHsl(rgb) };
+        })
+        .filter((item): item is PaletteSample & { rgb: RgbColor; hsl: HslColor } => item !== null)
+        .filter((item) => item.area > 0);
+    if (parsed.length === 0) return findings;
+
+    // 同一颜色重复绘制（多个卡片同色）应视为「一个颜色」，否则会被误判成
+    // 「多个中性色层次」或「两个色块难分辨」。文本与图形分开聚合：
+    // 白字压白底仍需判低对比，不能因为同色被合成一个样本而漏掉。
+    const merged = new Map<string, {
+        rgb: RgbColor;
+        hsl: HslColor;
+        area: number;
+        label: string;
+        count: number;
+        isText: boolean;
+    }>();
+    for (const item of parsed) {
+        const key = `${item.isText ? 't' : 'f'}:${toHex(item.rgb)}`;
+        const existing = merged.get(key);
+        if (existing) {
+            existing.area += item.area;
+            existing.count += 1;
+            continue;
+        }
+        merged.set(key, {
+            rgb: item.rgb,
+            hsl: item.hsl,
+            area: item.area,
+            label: item.label,
+            count: 1,
+            isText: item.isText,
+        });
+    }
+    const colors = Array.from(merged.values());
+    const labelOf = (item: { label: string; count: number }): string =>
+        (item.count > 1 ? `${item.label} 等 ${item.count} 处` : item.label);
+
+    // 1) 文字对比：只在能明确找到"铺满画布的背景色"时判定，避免透明画布误报
+    const backgrounds = colors
+        .filter((item) => !item.isText && item.area / canvasArea >= 0.6)
+        .sort((left, right) => right.area - left.area);
+    const background = backgrounds[0];
+    if (background) {
+        const texts = colors.filter((item) => item.isText);
+        let worst: { item: typeof texts[number]; ratio: number } | null = null;
+        for (const item of texts) {
+            const ratio = contrastRatio(item.rgb, background.rgb);
+            if (ratio < PALETTE_MIN_TEXT_CONTRAST && (!worst || ratio < worst.ratio)) {
+                worst = { item, ratio };
+            }
+        }
+        if (worst) {
+            findings.push({
+                code: 'palette-low-contrast-text',
+                severity: 'error',
+                message: `文字与背景对比过弱：${toHex(worst.item.rgb)}（${labelOf(worst.item)}）压在 ${toHex(background.rgb)} 上，对比度仅 ${worst.ratio.toFixed(2)}:1，低于 3:1 可读下限，渲染出来就是"看不清"。`,
+                fix: '把文字色改成与背景对比 ≥4.5:1 的颜色（深底用浅色字、浅底用深色字），或给文字加同色系底板。',
+            });
+        }
+    }
+
+    // 2) 高饱和撞色：只在两边面积都够大时判定
+    const saturated = colors.filter((item) => item.hsl.s >= PALETTE_HIGH_SATURATION
+        && item.hsl.l >= 25 && item.hsl.l <= 75
+        && item.area / canvasArea >= PALETTE_MIN_AREA_RATIO);
+    const clashes: Array<{ a: typeof saturated[number]; b: typeof saturated[number]; text: string; dist: number }> = [];
+    for (let i = 0; i < saturated.length; i += 1) {
+        for (let j = i + 1; j < saturated.length; j += 1) {
+            const a = saturated[i];
+            const b = saturated[j];
+            const text = describeHueConflict(a.hsl.h, b.hsl.h);
+            if (!text) continue;
+            clashes.push({ a, b, text, dist: hueDistance(a.hsl.h, b.hsl.h) });
+        }
+    }
+    clashes.sort((left, right) => right.dist - left.dist);
+    for (const clash of clashes.slice(0, 3)) {
+        const ratioA = ((clash.a.area / canvasArea) * 100).toFixed(1);
+        const ratioB = ((clash.b.area / canvasArea) * 100).toFixed(1);
+        findings.push({
+            code: 'palette-hue-clash',
+            severity: 'warning',
+            message: `配色互斥：${toHex(clash.a.rgb)}（${labelOf(clash.a)}，占 ${ratioA}%）与 ${toHex(clash.b.rgb)}（${labelOf(clash.b)}，占 ${ratioB}%）色相相距 ${Math.round(clash.dist)}°，${clash.text}。`,
+            fix: '保留一个主色，另一个降饱和到 40% 以下或换成同色系深/浅阶；如果要强调对比，用明度差而不是高饱和撞色。',
+        });
+    }
+
+    // 3) 色相过多（按 30° 分桶）
+    if (saturated.length > 0) {
+        const buckets = new Set(saturated.map((item) => Math.round(item.hsl.h / 30) % 12));
+        if (buckets.size >= 6) {
+            const hexes = Array.from(buckets).map((bucket) => toHex(hslToRgb(bucket * 30 + 15, 0.85, 0.5)));
+            findings.push({
+                code: 'palette-too-many-hues',
+                severity: 'warning',
+                message: `高饱和色相多达 ${buckets.size} 种（约 ${hexes.slice(0, 6).join('、')} 等），画面没有主色，观感杂乱（"彩虹图"）。`,
+                fix: '收敛到 1 个主色 + 1 个辅助色，其余用同色系不同明度或中性灰表达层级。',
+            });
+        }
+    }
+
+    // 4) 中性色层次浑浊：多个灰色明度挤在一起
+    const neutrals = colors.filter((item) => !item.isText && item.hsl.s < 12);
+    if (neutrals.length >= 3) {
+        const lightness = neutrals.map((item) => item.hsl.l);
+        const spread = Math.max(...lightness) - Math.min(...lightness);
+        if (spread < 12) {
+            findings.push({
+                code: 'palette-muddy-neutrals',
+                severity: 'warning',
+                message: `用了 ${neutrals.length} 个灰色但明度只差 ${spread.toFixed(0)}%（${neutrals.slice(0, 3).map((item) => toHex(item.rgb)).join('、')} 等），层次分不出来，容易显得"一片糊"。`,
+                fix: '中性色层次拉开到明度差 ≥15%（如 #f5f5f5 / #d9d9d9 / #8c8c8c 三阶），或改用同色系低饱和色区分层级。',
+            });
+        }
+    }
+
+    // 5) 两个大面积填充几乎分不清
+    const blocks = colors.filter((item) => !item.isText && item.area / canvasArea >= 0.05);
+    for (let i = 0; i < blocks.length; i += 1) {
+        for (let j = i + 1; j < blocks.length; j += 1) {
+            const a = blocks[i];
+            const b = blocks[j];
+            const ratio = contrastRatio(a.rgb, b.rgb);
+            if (ratio >= PALETTE_MIN_BLOCK_CONTRAST) continue;
+            findings.push({
+                code: 'palette-similar-blocks',
+                severity: 'warning',
+                message: `两个大面积色块几乎分不清：${toHex(a.rgb)}（${labelOf(a)}）与 ${toHex(b.rgb)}（${labelOf(b)}）对比度仅 ${ratio.toFixed(2)}:1。`,
+                fix: '相邻色块对比拉到 1.5:1 以上（浅色块加深或加浅），必要时补描边区分边界。',
+            });
+            break;
+        }
+        if (findings.some((item) => item.code === 'palette-similar-blocks')) break;
+    }
+
+    return findings;
 }
 
 class SvgChecker {
@@ -845,6 +1218,8 @@ this.analyzeBounds(viewBox);
         // 两者都基于已测好的可见框判断，不额外解析、不渲染。
         this.analyzeDuplicateRendering();
         this.analyzeTextOverlap();
+        // 配色审美：只做有客观依据的几类（对比度、撞色、色相数量、中性色层次、难分辨色块）
+        this.analyzePalette(viewBox);
         return this.buildReport(viewBox);
     }
 
@@ -1324,14 +1699,47 @@ this.analyzeBounds(viewBox);
             });
             return;
         }
-        this.boxes.push({
+this.boxes.push({
             label: this.labelOf(node),
             node,
             box,
             approximate,
             clipped: clipped || style.clipped,
             fontSize: style.fontSize,
+            fill: style.fill,
+            fillOpacity: style.fillOpacity,
+            stroke: style.stroke,
+            strokeWidth: style.strokeWidth,
+            opacity: style.opacity,
         });
+    }
+
+/**
+     * 配色审美检查。
+     *
+     * 只统计"可见、可解析"的填充色：渐变（url(...)）、none、透明一律跳过——
+     * 拿不到确定颜色就不判，避免把合法的品牌渐变/单色图标误报成"配色丑"。
+     * 判定逻辑全在纯函数 `analyzeSvgPalette` 里，便于单测。
+     */
+    private analyzePalette(viewBox: { x: number; y: number; width: number; height: number } | null): void {
+        if (!viewBox || viewBox.width <= 0 || viewBox.height <= 0) return;
+        const samples: PaletteSample[] = [];
+        for (const item of this.boxes) {
+            const area = boxArea(item.box);
+            if (area <= 0) continue;
+            if (item.fillOpacity * item.opacity <= 0.1) continue;
+            if (!item.fill || item.fill === 'none' || item.fill.startsWith('url(')) continue;
+            const isText = item.node.tag === 'text' || item.node.tag === 'tspan';
+            samples.push({ color: item.fill, area, label: item.label, isText });
+        }
+        for (const finding of analyzeSvgPalette(samples, viewBox.width * viewBox.height)) {
+            this.pushIssue({
+                code: finding.code,
+                severity: finding.severity,
+                message: finding.message,
+                fix: finding.fix,
+            });
+        }
     }
 
     // ── 溢出判定 ──────────────────────────────────────────

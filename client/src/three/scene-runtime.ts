@@ -299,8 +299,10 @@ export interface Scene3dPreviewHandle {
     setGrid(enabled: boolean): void;
     setAutoRotate(enabled: boolean): void;
     snapshot(type?: string): string;
-    stats(): Scene3dStats;
+stats(): Scene3dStats;
     pixelStats(): Scene3dPixelStats | null;
+    /** 实际渲染后端：software=true 表示 SwiftShader/软光栅（无 GPU 硬件加速） */
+    gpuInfo(): { software: boolean; pixelRatio: number };
     /** 跳到指定时间点并渲染（确定性；无动画时只重绘） */
     setTime(seconds: number): void;
     play(): void;
@@ -1263,6 +1265,23 @@ function parseCameraTrack(raw: Scene3dAnimationTrack): Scene3dParsedTrack | null
     };
 }
 
+/**
+ * 判定 WebGL 上下文是否软件渲染（SwiftShader / llvmpipe 等软光栅）。
+ * 客户端只需要一个布尔，故不复刻服务端完整分类器；判定的特征串与 `server/src/scene3d/gpuProfile.ts` 对齐。
+ */
+function isSoftwareRenderer(renderer: THREE.WebGLRenderer): boolean {
+    try {
+        const gl = renderer.getContext();
+        const debug = gl.getExtension('WEBGL_debug_renderer_info');
+        const raw = debug
+            ? `${gl.getParameter(debug.UNMASKED_VENDOR_WEBGL)} ${gl.getParameter(debug.UNMASKED_RENDERER_WEBGL)}`
+            : `${gl.getParameter(gl.VENDOR)} ${gl.getParameter(gl.RENDERER)}`;
+        return /swiftshader|llvmpipe|softpipe|lavapipe|software\s*(rasterizer|renderer)|microsoft\s*basic\s*render|basic\s*render\s*driver|mesa\s*offscreen/i.test(String(raw));
+    } catch {
+        return false;
+    }
+}
+
 export async function createPreview(
     canvas: HTMLCanvasElement,
     spec: Scene3dSpec,
@@ -1272,7 +1291,6 @@ export async function createPreview(
     const resolveUrl = options.resolveUrl ?? ((src: string) => src);
     const startedAt = Date.now();
     const renderSpec = spec?.render ?? {};
-    const maxPixelRatio = options.maxPixelRatio ?? (interactive ? 2 : 1);
 
     const renderer = new THREE.WebGLRenderer({
         canvas,
@@ -1281,6 +1299,11 @@ export async function createPreview(
         preserveDrawingBuffer: true,
         powerPreference: 'high-performance',
     });
+    // 软件渲染（无可用 GPU）下每像素成本高一个数量级：交互预览优先保可拖拽流畅度，
+    // 把像素比上限压到 1（高分屏上相当于省掉 4 倍填充），而不是维持 2x 超采样。
+    // 无头渲染本来就是 1，不受影响；显式传 maxPixelRatio 时仍以调用方为准。
+    const softwareRendering = isSoftwareRenderer(renderer);
+    const maxPixelRatio = options.maxPixelRatio ?? (softwareRendering ? 1 : interactive ? 2 : 1);
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = num(renderSpec.exposure, 1, 0.05, 8);
@@ -1977,8 +2000,11 @@ export async function createPreview(
         animation() {
             return animationInfo;
         },
-        stats: collectStats,
+stats: collectStats,
         pixelStats: collectPixelStats,
+        gpuInfo() {
+            return { software: softwareRendering, pixelRatio: renderer.getPixelRatio() };
+        },
         dispose() {
             if (disposed) return;
             disposed = true;

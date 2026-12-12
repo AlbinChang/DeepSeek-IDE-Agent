@@ -15,6 +15,14 @@ import crypto from 'node:crypto';
 import { SERVER_ROOT } from '@/utils/PathUtils.js';
 import { createPackagedRequire } from '@/utils/RuntimeRequire.js';
 import { detectSystemBrowserChannel } from '@/utils/SystemBrowser.js';
+import {
+    classifyScene3dRenderer,
+    describeScene3dGpu,
+    planScene3dLaunch,
+    readScene3dGpuPreference,
+    type Scene3dGpuReport,
+    type Scene3dLaunchPlan,
+} from './gpuProfile.js';
 
 export interface Scene3dRenderStats {
     objects: number;
@@ -58,6 +66,8 @@ export interface Scene3dRenderResult {
     width: number;
     height: number;
     durationMs: number;
+    /** 本次渲染实际使用的后端（GPU 加速 / CPU 软渲染）；探测失败时为 null */
+    gpu?: Scene3dGpuReport | null;
 }
 
 export interface Scene3dRenderRequest {
@@ -91,9 +101,11 @@ export interface Scene3dAnimationRenderResult {
     to: number;
     frameCount: number;
     coverage: { min: number; max: number; mean: number; samples: number } | null;
-    animation: Scene3dRenderAnimationInfo | null;
+animation: Scene3dRenderAnimationInfo | null;
     durationMs: number;
     warnings: string[];
+    /** 本次渲染实际使用的后端（GPU 加速 / CPU 软渲染）；探测失败时为 null */
+    gpu?: Scene3dGpuReport | null;
 }
 
 const MIME_BY_EXT: Record<string, string> = {
@@ -116,8 +128,14 @@ const DEFAULT_TIMEOUT_MS = 60_000;
 /** 串行化渲染：避免并发拉起多个 Chromium 拖垮桌面环境 */
 let renderQueue: Promise<unknown> = Promise.resolve();
 
-/** 首次回退成功后缓存系统浏览器 channel，后续渲染不再重复尝试缺失的 Playwright Chromium */
+/** 首次回退成功后缓存可用的浏览器 channel，后续渲染不再逐层试探 */
 let fallbackBrowserChannel: string | null = null;
+
+/**
+ * 最近一次探测到的渲染后端。只用于日志与计划解释，**不做负缓存**：
+ * 同一台机器可能换显示器/插拔独显/驱动更新，下一个会话重新探测。
+ */
+let probedGpuReport: Scene3dGpuReport | null = null;
 
 function isMissingBrowserExecutable(error: unknown): boolean {
     const message = String((error as Error)?.message || error);
@@ -130,23 +148,88 @@ function isMissingBrowserExecutable(error: unknown): boolean {
  * 离线生产环境没有执行过 `playwright install`，Playwright 自带 Chromium 可能不存在；
  * 此时回退到系统 Chrome/Edge（Windows 10/11 默认带 Edge），保证 render_3d_preview 可用。
  */
-async function launchPreviewBrowser(playwright: any, args: string[]): Promise<any> {
+async function launchPreviewBrowser(playwright: any, plan: Scene3dLaunchPlan): Promise<any> {
     const configuredChannel = String(process.env.SCENE3D_BROWSER_CHANNEL || '').trim();
     if (configuredChannel) {
-        return playwright.chromium.launch({ headless: true, args, channel: configuredChannel });
+        return playwright.chromium.launch({ headless: true, args: plan.args, channel: configuredChannel });
     }
     if (fallbackBrowserChannel) {
-        return playwright.chromium.launch({ headless: true, args, channel: fallbackBrowserChannel });
+        return playwright.chromium.launch({ headless: true, args: plan.args, channel: fallbackBrowserChannel });
     }
+
+    // 首选完整 Chromium（含 GPU 栈）；缺失则回退系统 Chrome/Edge（同样是完整浏览器）；
+    // 最后才是默认 headless shell——它不含 GPU 栈，只能 SwiftShader 软渲染。
+    const systemChannel = detectSystemBrowserChannel();
+    const candidates: Array<{ channel?: string; label: string }> = [];
+    if (plan.channel) candidates.push({ channel: plan.channel, label: `channel=${plan.channel}` });
+    if (systemChannel && systemChannel !== plan.channel) {
+        candidates.push({ channel: systemChannel, label: `channel=${systemChannel}` });
+    }
+    candidates.push({ label: '默认 headless shell' });
+
+    let lastError: unknown = null;
+    for (const [index, candidate] of candidates.entries()) {
+        try {
+            const browser = await playwright.chromium.launch({
+                headless: true,
+                args: plan.args,
+                ...(candidate.channel ? { channel: candidate.channel } : {}),
+            });
+            if (candidate.channel) fallbackBrowserChannel = candidate.channel;
+            if (index > 0) {
+                console.warn(`[Scene3d] 渲染浏览器回退到 ${candidate.label}（首选 ${plan.channel ?? '默认'} 不可用）`);
+            }
+            return browser;
+        } catch (error) {
+            lastError = error;
+            if (!isMissingBrowserExecutable(error)) throw error;
+        }
+    }
+    throw lastError ?? new Error('3D 渲染浏览器启动失败：所有候选浏览器都不可用');
+}
+
+/** 页面内读取真实 WebGL 后端（UNMASKED_* 需 WEBGL_debug_renderer_info 扩展） */
+const GPU_PROBE_SCRIPT = `(function(){
+  try {
+    var canvas = document.getElementById('scene');
+    if (!canvas) return { webgl2: false, webgl1: false, vendor: null, renderer: null };
+    var gl = canvas.getContext('webgl2') || canvas.getContext('webgl');
+    if (!gl) return { webgl2: false, webgl1: false, vendor: null, renderer: null };
+    var debug = gl.getExtension('WEBGL_debug_renderer_info');
+    return {
+      webgl2: typeof WebGL2RenderingContext !== 'undefined' && gl instanceof WebGL2RenderingContext,
+      webgl1: true,
+      vendor: debug ? String(gl.getParameter(debug.UNMASKED_VENDOR_WEBGL)) : String(gl.getParameter(gl.VENDOR)),
+      renderer: debug ? String(gl.getParameter(debug.UNMASKED_RENDERER_WEBGL)) : String(gl.getParameter(gl.RENDERER))
+    };
+  } catch (error) {
+    return { webgl2: false, webgl1: false, vendor: null, renderer: null };
+  }
+})()`;
+
+/** 探测失败不阻断渲染：拿不到后端就返回 null，渲染照常进行 */
+async function probePageGpu(page: any): Promise<Scene3dGpuReport | null> {
     try {
-        return await playwright.chromium.launch({ headless: true, args });
-    } catch (error) {
-        if (!isMissingBrowserExecutable(error)) throw error;
-        const fallback = detectSystemBrowserChannel();
-        if (!fallback) throw error;
-        console.warn(`[Scene3d] Playwright 自带 Chromium 不可用，回退系统浏览器 channel=${fallback}`);
-        fallbackBrowserChannel = fallback;
-        return playwright.chromium.launch({ headless: true, args, channel: fallback });
+        const raw = await withPageTimeout(page.evaluate(GPU_PROBE_SCRIPT), 'gpuProbe');
+        if (!raw || typeof raw !== 'object') return null;
+        return classifyScene3dRenderer(raw as { vendor?: string | null; renderer?: string | null; webgl2?: boolean; webgl1?: boolean });
+    } catch {
+        return null;
+    }
+}
+
+/** 后端变化时打一条日志：走软渲染时把原因和启动计划一起说清，便于排查"为什么慢" */
+function rememberProbedGpu(report: Scene3dGpuReport | null, plan: Scene3dLaunchPlan): void {
+    if (!report) return;
+    const changed = !probedGpuReport
+        || probedGpuReport.backend !== report.backend
+        || probedGpuReport.renderer !== report.renderer;
+    probedGpuReport = report;
+    if (!changed) return;
+    if (report.backend === 'hardware') {
+        console.info(`[Scene3d] 渲染后端：${describeScene3dGpu(report)}`);
+    } else {
+        console.warn(`[Scene3d] 渲染后端：${describeScene3dGpu(report)}；启动计划：${plan.note}`);
     }
 }
 
@@ -386,6 +469,7 @@ interface PreviewSession {
     page: any;
     origin: string;
     state: any;
+    gpu: Scene3dGpuReport | null;
     close: () => Promise<void>;
 }
 
@@ -405,6 +489,12 @@ async function openPreviewSession(request: {
             + '或设置环境变量 SCENE3D_RUNTIME 指向打包产物。',
         );
     }
+
+const plan = planScene3dLaunch({
+        preference: readScene3dGpuPreference(process.env.SCENE3D_GPU),
+        configuredChannel: process.env.SCENE3D_BROWSER_CHANNEL,
+        probed: probedGpuReport,
+    });
 
     let playwright: any;
     try {
@@ -433,14 +523,7 @@ async function openPreviewSession(request: {
     let browser: any = null;
     const consoleErrors: string[] = [];
     try {
-        browser = await launchPreviewBrowser(playwright, [
-            '--use-angle=swiftshader',
-            '--enable-unsafe-swiftshader',
-            '--hide-scrollbars',
-            '--mute-audio',
-            '--disable-dev-shm-usage',
-            '--force-color-profile=srgb',
-        ]);
+browser = await launchPreviewBrowser(playwright, plan);
         const page = await browser.newPage({ viewport: { width: request.width, height: request.height }, deviceScaleFactor: 1 });
         page.on('pageerror', (error: any) => consoleErrors.push(String(error?.message || error)));
         page.on('console', (message: any) => {
@@ -468,10 +551,13 @@ async function openPreviewSession(request: {
             const detail = [state?.error, ...consoleErrors.slice(-4)].filter(Boolean).join(' | ');
             throw new Error(`3D 渲染失败：${detail || '未知错误'}`);
         }
+const gpu = await probePageGpu(page);
+        rememberProbedGpu(gpu, plan);
         return {
             page,
             origin,
             state,
+            gpu,
             close: async () => {
                 await browser?.close().catch(() => undefined);
                 await closeServer(server).catch(() => undefined);
@@ -494,10 +580,11 @@ async function renderInternal(request: Scene3dRenderRequest): Promise<Scene3dRen
         return {
             png: Buffer.from(png),
             stats: session.state.stats,
-            pixelStats: session.state.pixelStats ?? null,
+pixelStats: session.state.pixelStats ?? null,
             width,
             height,
             durationMs: Date.now() - startedAt,
+            gpu: session.gpu ?? null,
         };
     } finally {
         await session.close();
@@ -597,10 +684,11 @@ assertDeadline('逐帧截图');
             from,
             to,
             frameCount: request.frames === false ? 0 : frameCount,
-            coverage,
+coverage,
             animation,
             durationMs: Date.now() - startedAt,
             warnings,
+            gpu: session.gpu ?? null,
         };
     } finally {
         await session.close();

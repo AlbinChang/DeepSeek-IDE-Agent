@@ -1201,8 +1201,48 @@ check('resources:three', () => {
                 const canvas = document.createElement('canvas');
                 return Boolean(canvas.getContext('webgl2') || canvas.getContext('webgl'));
             });
-            if (!webgl) throw new Error('browser launched but WebGL is unavailable');
-            return `${channel} + WebGL OK`;
+if (!webgl) throw new Error('browser launched but WebGL is unavailable');
+
+            // GPU 自适应探针：与 server/src/scene3d/previewRenderer.ts 同策略——
+            // 不强制软件渲染，只用 enable-unsafe-swiftshader 作许可，并优先完整 Chromium（含 GPU 栈）。
+            // 有 GPU 的机器应报 hardware，没有 GPU 的机器报 software（软渲染可用，同样算通过）：
+            // 这里断言的是"打包产物能正确识别后端且不崩"，不是"必须有显卡"。
+            let gpuLabel = 'unavailable';
+            let gpuBrowser = null;
+            try {
+                const gpuArgs = ['--enable-unsafe-swiftshader', '--disable-dev-shm-usage'];
+                try {
+                    gpuBrowser = await playwright.chromium.launch({ headless: true, args: gpuArgs, channel: 'chromium' });
+                } catch {
+                    const gpuFallback = resolveBrowserChannel();
+                    if (gpuFallback) {
+                        gpuBrowser = await playwright.chromium.launch({ headless: true, args: gpuArgs, channel: gpuFallback });
+                    }
+                }
+                if (gpuBrowser) {
+                    const gpuPage = await gpuBrowser.newPage();
+                    const info = await gpuPage.evaluate(() => {
+                        const canvas = document.createElement('canvas');
+                        const gl = canvas.getContext('webgl2') || canvas.getContext('webgl');
+                        if (!gl) return null;
+                        const debug = gl.getExtension('WEBGL_debug_renderer_info');
+                        return {
+                            vendor: debug ? String(gl.getParameter(debug.UNMASKED_VENDOR_WEBGL)) : '',
+                            renderer: debug ? String(gl.getParameter(debug.UNMASKED_RENDERER_WEBGL)) : '',
+                        };
+                    });
+                    if (info) {
+                        const marker = `${info.vendor} ${info.renderer}`;
+                        const software = /swiftshader|llvmpipe|softpipe|lavapipe|software\s*(rasterizer|renderer)|microsoft\s*basic\s*render|basic\s*render\s*driver/i.test(marker);
+                        gpuLabel = `${software ? 'software' : 'hardware'}(${String(info.renderer).slice(0, 56)})`;
+                    }
+                }
+            } catch {
+                gpuLabel = 'unavailable';
+            } finally {
+                if (gpuBrowser) await gpuBrowser.close().catch(() => undefined);
+            }
+            return `${channel} + WebGL OK; gpu=${gpuLabel}`;
         } finally {
             await browser.close().catch(() => undefined);
         }

@@ -94,14 +94,21 @@ function formatBounds(bounds: Scene3dRenderResult['stats']['bounds'] | undefined
 function formatRenderResult(outputPath: string, result: Scene3dRenderResult, time?: number): string {
     const coverage = result.pixelStats ? `${(result.pixelStats.coverage * 100).toFixed(1)}%` : 'n/a';
     const meanLuma = result.pixelStats ? result.pixelStats.meanLuma.toFixed(3) : 'n/a';
-    const animation = result.stats.animation;
+const animation = result.stats.animation;
+    // 后端标记：让模型知道耗时是花在 GPU 还是 CPU 上，避免把"没显卡导致慢"误判成场景太重
+    const backend = result.gpu
+        ? (result.gpu.backend === 'hardware' ? 'gpu' : result.gpu.backend === 'software' ? 'cpu' : 'none')
+        : 'unknown';
     return [
         `[3d] ${outputPath} (${formatBytes(result.png.length)}, ${result.width}×${result.height})`,
         `tris=${result.stats.triangles} meshes=${result.stats.meshes} calls=${result.stats.drawCalls} objects=${result.stats.objects}`,
         formatBounds(result.stats.bounds),
-        `coverage=${coverage} meanLuma=${meanLuma} duration=${result.durationMs}ms`,
+        `coverage=${coverage} meanLuma=${meanLuma} duration=${result.durationMs}ms backend=${backend}`,
         animation
             ? `anim=${animation.duration}s@${animation.fps}fps tracks=${animation.tracks} presets=${animation.presets} t=${(time ?? 0).toFixed(2)}s`
+            : '',
+        result.gpu?.backend === 'software'
+            ? `⚠ 本次走 CPU 软件渲染（${result.gpu.renderer || 'SwiftShader'}）：机器无可用 GPU 或驱动被禁用，耗时偏大属预期，不要据此判定场景过重`
             : '',
         result.pixelStats && result.pixelStats.coverage < 0.005
             ? '⚠ 画面几乎为空（主体可能过小、在相机后方或材质全黑），请调整 camera/position/scale 后重渲染'
