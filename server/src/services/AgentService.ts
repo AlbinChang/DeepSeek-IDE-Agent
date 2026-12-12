@@ -18,6 +18,7 @@ import { BlenderTools } from '@/tools/BlenderTools.js';
 import { LikeC4Tools } from '@/tools/LikeC4Tools.js';
 import { OfficeTools, buildOfficeSystemPrompt } from '@/tools/OfficeTools.js';
 import { OpenCv4Tools } from '@/tools/OpenCv4Tools.js';
+import { buildActivateToolGroupDefinition, BLENDER_GROUP_ID, FACE_SWAP_GROUP_ID, LAZY_TOOL_GROUPS, SCENE3D_GROUP_ID } from '@/tools/LazyToolGroups.js';
 import { OfficeProcessClient } from '@/office/OfficeProcessClient.js';
 import type { OfficeToolName } from '@/office/officeProtocol.js';
 import { DocumentMarkdownTool } from '@/tools/DocumentMarkdownTool.js';
@@ -75,6 +76,9 @@ export class AgentService extends EventEmitter {
     private static instance: AgentService;
     public contextStore = LiveContextStore.getInstance();
     public toolManager = new ToolManager();
+
+    /** 本会话已激活的按需工具组（ToolManager 是实例字段，故天然按会话隔离）。 */
+    private lazyGroupsActivated = new Set<string>();
     private readonly workspaces = WorkspaceRegistry.getInstance();
     private userHistories: Map<string, any[]> = new Map();
     private readonly sessionHistoryKeepLast: number;
@@ -898,42 +902,8 @@ export class AgentService extends EventEmitter {
             }),
         });
 
-        console.log('[AgentService] Registering Scene3dTools (scene3d/glb preview & manifest)...');
-        for (const def of Scene3dTools.getDefinitions()) {
-            const toolName = def.name;
-            this.toolManager.registerTool({
-                ...def,
-                execute: async (params, context) => {
-                    const root = this.resolveWorkspaceRootFromContext(context);
-                    if (!root) throw new Error('Workspace not initialized');
-                    const tools = new Scene3dTools(root);
-                    switch (toolName) {
-                        case 'create_3d_scene': return await tools.createScene(params);
-                        case 'render_3d_preview': return await tools.renderPreview(params);
-                        case 'render_3d_animation': return await tools.renderAnimation(params);
-                        case 'render_3d_keyframes': return await tools.renderKeyframes(params);
-                        case 'render_3d_audio': return await tools.renderAudio(params);
-                        case 'inspect_3d_asset': return await tools.inspectAsset(params);
-                        case 'check_3d_asset': return await tools.checkAsset(params);
-                        case 'list_3d_assets': return await tools.listAssets(params);
-                        case 'register_3d_asset': return await tools.registerAsset(params);
-                        default: throw new Error(`Unknown scene3d tool: ${toolName}`);
-                    }
-                }
-            });
-        }
-
-        // Blender 工具自带 execute：只补工作区根，失败一律返回结构化错误，不阻断 Agent
-        console.log('[AgentService] Registering BlenderTools (embedded bpy worker: info / python / render / glb)...');
-        for (const def of BlenderTools.getDefinitions()) {
-            this.toolManager.registerTool({
-                ...def,
-                execute: async (params, context) => def.execute(params, {
-                    ...context,
-                    workspaceRoot: this.resolveWorkspaceRootFromContext(context),
-                }),
-            });
-        }
+// 3D 工具（scene3d / blender）改为按需加载：默认不注册，避免每个会话都背 13 个工具的 schema。
+        // 用户确实要做 3D 时由模型调 activate_tool_group('scene3d' | 'blender') 再注册。
 
         console.log('[AgentService] Registering LikeC4Tools (architecture diagrams + live preview)...');
         for (const def of LikeC4Tools.getDefinitions()) {
@@ -974,28 +944,10 @@ export class AgentService extends EventEmitter {
             console.log('[AgentService] officecli disabled (OFFICECLI_ENABLED=false); skipping OfficeTools registration.');
         }
 
-        // OpenCV 换脸工具：像素运算全部在 opencv4Worker 独立进程内，Agent 只调度
-        console.log('[AgentService] Registering OpenCv4Tools (face swap via opencv4Worker)...');
-        for (const def of OpenCv4Tools.getDefinitions()) {
-            const toolName = def.name;
-            this.toolManager.registerTool({
-                ...def,
-                execute: async (params, context) => {
-                    const root = this.resolveWorkspaceRootFromContext(context);
-                    if (!root) throw new Error('Workspace not initialized');
-                    const tools = new OpenCv4Tools(root);
-                    const ctx = context as any;
-                    const args = (params || {}) as Record<string, any>;
-                    switch (toolName) {
-                        case 'inspect_opencv': return await tools.inspect(args, ctx);
-                        case 'swap_face_image': return await tools.swapImage(args, ctx);
-                        case 'swap_face_batch': return await tools.swapBatch(args, ctx);
-                        case 'swap_face_video': return await tools.swapVideo(args, ctx);
-                        default: throw new Error(`Unknown opencv tool: ${toolName}`);
-                    }
-                },
-            });
-        }
+        // 换脸（OpenCV）改为按需加载：默认只注册一个极小入口，不再让每个会话都背 4 个工具 schema。
+        // 用户确实要求换脸时，模型调 activate_tool_group('face_swap') 才注册真实工具。
+        console.log('[AgentService] Registering activate_tool_group (face_swap loads on demand)...');
+        this.toolManager.registerTool(buildActivateToolGroupDefinition((group) => this.activateLazyToolGroup(group)));
 
         console.log('[AgentService] Registering DocumentMarkdownTool (session-isolated docling worker)...');
         this.toolManager.registerTool({
@@ -1008,7 +960,12 @@ export class AgentService extends EventEmitter {
 
         console.log('[AgentService] Registering WorkflowTools (declarative .workflow)...');        if (globalConfig.workflow.enabled) {
             for (const definition of WorkflowTools.getDefinitions({
-                knownTools: () => this.toolManager.getAllTools().map((tool) => tool.name),
+                // 按需组（scene3d/blender/face_swap）默认不注册，但其工具名对 workflow 静态校验仍算"已知"，
+// 否则会误报 tool_unknown；实际执行前需先 activate_tool_group 激活。
+                knownTools: () => [
+                    ...this.toolManager.getAllTools().map((tool) => tool.name),
+                    ...Object.values(LAZY_TOOL_GROUPS).flatMap((meta) => meta.toolNames),
+                ],
             })) {
                 this.toolManager.registerTool(definition);
             }
@@ -1183,6 +1140,94 @@ export class AgentService extends EventEmitter {
      * 解析工具 worker 的会话身份。生产环境 Agent worker 的 env 与显式 context 同源；
      * 两者都缺失时必须失败，禁止回落到 user/workspace/standalone 共享池。
      */
+    /**
+     * 按需激活工具组：只有模型显式调用 activate_tool_group 时才注册真实工具，
+     * 并返回该组的使用说明（说明只在激活时进上下文，不常驻 system prompt）。
+     * 重复激活是幂等的：已注册则只回 help，避免重复覆盖同名工具。
+     */
+    private activateLazyToolGroup(group: string): string {
+        const meta = LAZY_TOOL_GROUPS[group];
+        if (!meta) throw new Error(`未知工具组：${group}`);
+        if (!this.lazyGroupsActivated.has(group)) {
+            const registrars: Record<string, () => void> = {
+                [FACE_SWAP_GROUP_ID]: () => this.registerFaceSwapTools(),
+                [SCENE3D_GROUP_ID]: () => this.registerScene3dTools(),
+                [BLENDER_GROUP_ID]: () => this.registerBlenderTools(),
+            };
+            const register = registrars[group];
+            if (!register) throw new Error(`工具组 ${group} 缺少注册器（注册表与实现不一致）`);
+            // 注册成功后再记激活，避免注册抛错却留下"已激活"的假状态
+            register();
+            this.lazyGroupsActivated.add(group);
+        }
+        return meta.help;
+    }
+
+    private registerFaceSwapTools(): void {
+        for (const def of OpenCv4Tools.getDefinitions()) {
+            const toolName = def.name;
+            this.toolManager.registerTool({
+                ...def,
+                execute: async (params, context) => {
+                    const root = this.resolveWorkspaceRootFromContext(context);
+                    if (!root) throw new Error('Workspace not initialized');
+                    const tools = new OpenCv4Tools(root);
+                    const ctx = context as any;
+                    const args = (params || {}) as Record<string, any>;
+                    switch (toolName) {
+                        case 'inspect_opencv': return await tools.inspect(args, ctx);
+                        case 'swap_face_image': return await tools.swapImage(args, ctx);
+                        case 'swap_face_batch': return await tools.swapBatch(args, ctx);
+                        case 'swap_face_video': return await tools.swapVideo(args, ctx);
+                        default: throw new Error(`Unknown opencv tool: ${toolName}`);
+                    }
+                },
+            });
+        }
+    }
+
+    private registerScene3dTools(): void {
+        for (const def of Scene3dTools.getDefinitions()) {
+            const toolName = def.name;
+            this.toolManager.registerTool({
+                ...def,
+                execute: async (params, context) => {
+                    const root = this.resolveWorkspaceRootFromContext(context);
+                    if (!root) throw new Error('Workspace not initialized');
+                    const tools = new Scene3dTools(root);
+                    switch (toolName) {
+                        case 'create_3d_scene': return await tools.createScene(params);
+                        case 'render_3d_preview': return await tools.renderPreview(params);
+                        case 'render_3d_animation': return await tools.renderAnimation(params);
+                        case 'render_3d_keyframes': return await tools.renderKeyframes(params);
+                        case 'render_3d_audio': return await tools.renderAudio(params);
+                        case 'inspect_3d_asset': return await tools.inspectAsset(params);
+                        case 'check_3d_asset': return await tools.checkAsset(params);
+                        case 'list_3d_assets': return await tools.listAssets(params);
+                        case 'register_3d_asset': return await tools.registerAsset(params);
+                        default: throw new Error(`Unknown scene3d tool: ${toolName}`);
+                    }
+                },
+            });
+        }
+    }
+
+    private registerBlenderTools(): void {
+        for (const def of BlenderTools.getDefinitions()) {
+            this.toolManager.registerTool({
+                ...def,
+                execute: async (params, context) => def.execute(params, {
+                    ...context,
+                    workspaceRoot: this.resolveWorkspaceRootFromContext(context),
+                }),
+            });
+        }
+    }
+
+    public isLazyGroupActivated(group: string): boolean {
+        return this.lazyGroupsActivated.has(group);
+    }
+
     private resolveAgentSessionScope(explicit?: { sessionId?: string; sessionDir?: string }): { sessionId: string; sessionDir: string } {
         const sessionId = String(explicit?.sessionId || process.env.AGENT_SESSION_ID || '').trim();
         const sessionDir = String(explicit?.sessionDir || process.env.AGENT_SESSION_DIR || '').trim();
@@ -1773,9 +1818,12 @@ export class AgentService extends EventEmitter {
             config.role,
             langPrompt,
 
-            // 2. 核心能力与操作约束（来自 agentConfigFile 参数指定的配置文件）
+// 2. 核心能力与操作约束（来自 agentConfigFile 参数指定的配置文件）
             '### 核心能力',
             capabilities,
+            // 2.1 按需能力组：只说明"存在"，不把 schema 背进提示词
+            toolsAvailable ? '### 按需能力组' : '',
+            toolsAvailable ? '低频/重型工具默认不加载以节省上下文，需要时先 `activate_tool_group({group})` 取回工具与用法再执行。可用组：face_swap（换脸）、scene3d（3D 场景与渲染）、blender（bpy 渲染与 GLB 导出）。' : '',
             '### 操作准则',
             guidelines,
             '### 运行建议',

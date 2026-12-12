@@ -17,6 +17,9 @@
 - r3（must）：设计并跑通测试案例验证（worker 协议、单帧/短视频换脸、异常输入、断网离线可用）。
 - r4（must）：沿既有基线（server 175 文件 / 1677 通过、client 38 文件 / 235 通过、探针 34/34），不回归；不创建 Git 提交。
 - r5（must）：离线可用（生产无网络、无 GPU、Windows）；如实说明能力边界，不夸大换脸质量。
+- r6（must）：换脸工具**默认不加载**，仅在用户指令命中的按需激活（减少 system prompt token）。
+- r7（must）：换脸相关资产统一落在工作区 `swap_face/` 目录下。
+- r8（must）：3D 工具（scene3d / blender）同样改为按需加载，不默认注册。
 
 ## 环境理解
 
@@ -30,16 +33,30 @@
 
 ### 当前计划
 
+- [x] T6 按需加载：新增 `LazyToolGroups.ts` + 入口工具 `activate_tool_group(group)`（schema 仅 group），AgentService 默认只注册入口；`systemPrompt` 仅留一行"存在性"提示；激活后返回 help（含能力边界），不常驻 prompt。
+- [x] T7 资产目录：`swap_face/images`（图片/批量）、`swap_face/videos`（视频），新增纯函数 `swapFaceDir(root, kind)` 便于断言。
+- [x] T8 验证与重建包：lazy 契约测试 7/7；server 全量 1699 通过（GitService 并发 flaky，单独 19/19）；`pnpm run pack` 成功，探针 **35/35**（含 `opencv:worker-runtime`）。
+- [x] T9 3D 工具按需化：新增 `scene3d`（9）与 `blender`（4）两组；移除 AgentService 默认注册；`knownTools` 合并按需组名避免 workflow 误报；lazy 契约测试扩到 **12/12**；全量 **1706 通过 / 0 失败**；重打包探针 **35/35**。
+
 - [x] T1 可行性取证：`opencv4nodejs` 两版均需 OpenCV SDK 编译，离线不可复刻 → 弃用；改 `opencv-wasm`。
 - [x] T2 方案定稿：`opencv-wasm` + `sharp` + 既有 ffmpeg；计算全部在独立 worker，不做自动检测。
 - [x] T3 实施：`opencvProtocol.ts`（NDJSON/错误码）、`swapEngine.ts`（OpenCV resize+椭圆羽化遮罩，raw 像素 alpha 融合）、`videoFaceSwap.ts`（ffmpeg 抽帧→逐帧→重编码保音轨）、`opencvWorkerMain.ts`、`OpenCvProcessClient.ts`（单 scope 池/串行队列/取消回收/进度回报）、`OpenCv4Tools.ts`（4 个工具：inspect_opencv / swap_face_image / swap_face_batch / swap_face_video）、`build-opencv-worker.mjs`、AgentService 注册、`package.json` 脚本。
 - [x] T4 测试与验证：引擎 6/6；worker 真实进程 10/10（含视频链路）；server 全量 1691 通过（2 个并发 flaky 文件单独跑 27/27）。
 - [x] T5 打包与探针：`resources/workers/opencv4Worker.cjs` 已入包；新增 `opencv:worker-runtime` 实测 wasm 加载；探针 35/35；生产包已重建。
-- [ ] T6（待用户决策）：自动人脸检测（Haar XML / ONNX / tfjs-node 三选一）、ffmpeg 是否随包分发、长视频性能与画质调参。
+- [ ] T10（待用户决策）：自动人脸检测（Haar XML / ONNX / tfjs-node 三选一）、ffmpeg 是否随包分发、长视频性能与画质调参。
+
+#### 按需加载扩展（r8）
+
+- 新增组：`scene3d`（9 个工具：create_3d_scene / render_3d_preview / render_3d_animation / render_3d_keyframes / render_3d_audio / inspect_3d_asset / check_3d_asset / list_3d_assets / register_3d_asset）、`blender`（4 个：get_blender_info / run_blender_python / render_blender_scene / export_blender_glb）。
+- AgentService 不再默认注册这两块（原注册逻辑迁到 `registerScene3dTools()` / `registerBlenderTools()`，由 `activateLazyToolGroup` 分发；`registerFaceSwapTools()` 同构）。顺序改为「注册成功后再记激活」，避免假激活状态。
+- workflow 校验的 `knownTools` 合并所有按需组工具名（`tool_unknown` 只是 warning，不合并会误报）。
+- 系统提示仍只一行，列出三个组名与触发场景。
 
 ### 未解决项与下一步
 
-- 生产包已重建：`electron/release/win-unpacked`，探针 35/35。
+- 生产包已重建（含按需加载改动）：`electron/release/win-unpacked`，探针 35/35。
+- 按需加载代价：首次使用某组多一次 `activate_tool_group` 往返；换来的是每个会话不再常驻 **17 个工具 schema**（换脸 4 + scene3d 9 + blender 4），默认只留 1 个入口。
+- 激活状态按会话存在 `AgentService.lazyGroupsActivated`（`ToolManager` 是实例字段），不污染其它会话；重复激活幂等。
 - 目标机若无 ffmpeg，`swap_face_video` 返回 `FFMPEG_UNAVAILABLE`（图片/批量换脸不受影响）；ffmpeg 不随包分发，是否分发待运维决策。
 - 已消除疑虑：asar 打包态 `opencv-wasm` 的 `opencv.wasm` 定位实测可用（探针 `opencv:worker-runtime` 真启动 worker：pid=61368、2864ms、wasm OK）。
 - 未做 GUI 手工冒烟：本轮无 renderer/preload 改动；探针已覆盖 worker 启动、wasm 加载、browser/WebGL、agent-worker 模块解析。
@@ -108,5 +125,10 @@
 | client `tsc -b` | 0 错 |
 | 打包探针 | **35/35**（新增 `opencv:worker-runtime`） |
 | worker 裸依赖解析 | `opencv4Worker.cjs(2)` 全部可解析 |
+| 按需加载契约 | **12/12**（3 组：face_swap 4 / scene3d 9 / blender 4；默认仅 1 个入口；分组激活互不牵连；未知组报错；schema 仅 group） |
+| 全量回归（3D 按需化后） | **1706 通过 / 47 跳过 / 0 失败**（178 文件通过，5 skipped） |
+| 生产包重建 + 探针 | **35/35** |
+
+资产目录：`swap_face/images`（`swap_face_image` / `swap_face_batch`）、`swap_face/videos`（`swap_face_video`）；路径由纯函数 `swapFaceDir(root, kind)` 解析，已断言不逃出 `swap_face`。
 
 工具能力：`inspect_opencv`（自检）、`swap_face_image`、`swap_face_batch`（≤50 张，单张失败不中断）、`swap_face_video`（crf/maxFrames、保音轨、帧目录自清理）。

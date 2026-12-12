@@ -7,14 +7,22 @@
  * - 换脸几何驱动（faceBox）由调用方给出：本环境没有可靠的自动人脸检测数据源
  *   （Haar cascade XML 无法随包分发、face-api 依赖原生 tfjs），故不假装"自动检测"。
  *
- * 产物统一落在工作区 `.opencv/exports/` 下，临时帧由 worker 自行清理。
+ * 产物统一落在工作区 `swap_face/images`（图片）与 `swap_face/videos`（视频），临时帧由 worker 自行清理。
  */
 import { promises as fs } from 'node:fs';
 import * as path from 'node:path';
 
 import { OpenCvProcessClient } from '@/opencv/OpenCvProcessClient.js';
 
-export const OPENCV_EXPORTS_DIR = '.opencv/exports';
+/** 换脸资产统一落在工作区 `swap_face/` 下（用户指定的资产目录）。 */
+export const OPENCV_ASSETS_DIR = 'swap_face';
+export const OPENCV_IMAGES_DIR = 'swap_face/images';
+export const OPENCV_VIDEOS_DIR = 'swap_face/videos';
+
+/** 换脸资产目录解析（纯函数，便于单测断言路径约定）。 */
+export function swapFaceDir(workspaceRoot: string, kind: 'images' | 'videos'): string {
+    return path.resolve(workspaceRoot, kind === 'videos' ? OPENCV_VIDEOS_DIR : OPENCV_IMAGES_DIR);
+}
 
 interface ToolContextLike {
     sessionId?: string;
@@ -58,9 +66,9 @@ export class OpenCv4Tools {
         return abs;
     }
 
-    /** 输出目录固定在工作区 .opencv/exports/<sub>，不接受任意路径，避免写穿。 */
-    private async ensureOutputDir(sub = ''): Promise<string> {
-        const dir = path.join(this.workspaceRoot, OPENCV_EXPORTS_DIR, sub);
+    /** 输出目录固定在工作区 `swap_face/` 下（按类型分子目录），不接受任意路径，避免写穿。 */
+    private async ensureOutputDir(kind: 'images' | 'videos'): Promise<string> {
+        const dir = swapFaceDir(this.workspaceRoot, kind);
         await fs.mkdir(dir, { recursive: true });
         return dir;
     }
@@ -117,7 +125,7 @@ export class OpenCv4Tools {
         const startedAt = Date.now();
         const sourcePath = await this.resolveInput(params.source ?? params.sourcePath, '源图片');
         const facePath = await this.resolveInput(params.face ?? params.facePath, '目标脸图片');
-        const outputDir = await this.ensureOutputDir();
+        const outputDir = await this.ensureOutputDir('images');
         const outputName = String(params.output || params.outputName || `swap_${Date.now()}`)
             .replace(/\.(png|jpe?g)$/i, '');
         const format = String(params.format || 'png').toLowerCase() === 'jpeg' ? 'jpeg' : 'png';
@@ -147,7 +155,7 @@ export class OpenCv4Tools {
         const sourcesRaw = Array.isArray(params.sources) ? params.sources : [];
         if (sourcesRaw.length === 0) throw new Error('批量换脸需要 sources: [图片路径...]（至少 1 个）');
         if (sourcesRaw.length > 50) throw new Error('单次批量换脸最多 50 张，请分批调用');
-        const outputDir = await this.ensureOutputDir();
+        const outputDir = await this.ensureOutputDir('images');
         const paramsBase = this.buildParams(params);
 
         const items = [];
@@ -170,7 +178,7 @@ export class OpenCv4Tools {
 
         const lines = [
             `批量换脸完成：成功 ${result?.succeeded}/${result?.total}，失败 ${result?.failed}`,
-            `产物目录 ${OPENCV_EXPORTS_DIR}/，耗时 ${Date.now() - startedAt}ms`,
+            `产物目录 ${OPENCV_IMAGES_DIR}/，耗时 ${Date.now() - startedAt}ms`,
         ];
         for (const item of (result?.results || []).slice(0, 10)) {
             lines.push(`  ✓ ${path.basename(item.outputPath)}（覆盖 ${(Number(item.stats?.changedRatio || 0) * 100).toFixed(1)}%）`);
@@ -187,7 +195,7 @@ export class OpenCv4Tools {
         const startedAt = Date.now();
         const videoPath = await this.resolveInput(params.video ?? params.videoPath, '输入视频');
         const facePath = await this.resolveInput(params.face ?? params.facePath, '目标脸图片');
-        const outputDir = await this.ensureOutputDir();
+        const outputDir = await this.ensureOutputDir('videos');
         const outputName = String(params.output || params.outputName || `swapvideo_${Date.now()}`)
             .replace(/\.mp4$/i, '');
 
@@ -245,7 +253,7 @@ export class OpenCv4Tools {
             },
             {
                 name: 'swap_face_image',
-                description: '把目标人脸图贴到源图的指定人脸框上（贴合式换脸：椭圆羽化遮罩 + alpha 混合，非深度学习 deepfake）。产物落在 .opencv/exports/。返回覆盖比例与平均变化量，可据此判断是否真的换上了。',
+                description: '把目标人脸图贴到源图的指定人脸框上（贴合式换脸：椭圆羽化遮罩 + alpha 混合，非深度学习 deepfake）。产物落在工作区 swap_face/images/。返回覆盖比例与平均变化量，可据此判断是否真的换上了。',
                 parameters: {
                     type: 'object',
                     properties: {
