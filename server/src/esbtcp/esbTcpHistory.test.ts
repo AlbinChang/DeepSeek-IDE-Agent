@@ -85,9 +85,14 @@ describe('esb-tcp 执行历史', () => {
         const lines = raw.split(/\r?\n/).filter(Boolean);
         expect(lines.length).toBeLessThanOrEqual(2);
 
-        const result = await readHistory(root, { limit: 10 });
+const result = await readHistory(root, { limit: 10 });
         expect(result.records[0].traceId).toBe('t5');
         expect(result.records.every((item) => item.traceId !== 't0')).toBe(true);
+
+        // 裁剪走「临时文件 + rename」：成功后不能留下 .tmp 残留
+        const historyDir = path.dirname(esbTcpHistoryPath(root));
+        const entries = await fs.readdir(historyDir);
+        expect(entries.some((name) => name.endsWith('.tmp'))).toBe(false);
     });
 
 it('历史文件不存在时返回空结果而不是报错', async () => {

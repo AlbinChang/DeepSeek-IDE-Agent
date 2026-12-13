@@ -292,4 +292,57 @@ describe('SessionStore', () => {
         expect(all.has('user')).toBe(true);
         expect(all.has('%zz')).toBe(false);
     });
+
+    describe('损坏的会话元数据', () => {
+        const seedCorrupt = async (store: SessionStore, userId: string, body: string) => {
+            await store.create({ userId, root: tempDir, sessionId: `s-${userId}` });
+            const dir = path.join(store.rootDir, 'users', encodeURIComponent(userId));
+            await fs.writeFile(path.join(dir, 'sessions.json'), body, 'utf8');
+            return dir;
+        };
+
+        it('JSON 语法损坏时隔离文件并按无会话继续，且保留真实会话目录', async () => {
+            const store = new SessionStore({ rootDir: path.join(tempDir, 'state') });
+            const dir = await seedCorrupt(store, 'user-a', '{not-json');
+            const sessions = await store.list('user-a');
+            expect(sessions).toEqual([]);
+            const entries = await fs.readdir(dir);
+            expect(entries.some((name) => name.startsWith('sessions.json.corrupt-'))).toBe(true);
+            // reconcileOrphans 必须跳过：目录还在，不能被当作孤儿删除
+            const sessionDirs = await fs.readdir(path.join(dir, 'sessions'));
+            expect(sessionDirs).toContain('s-user-a');
+        });
+
+        it('结构不是数组时同样隔离而非抛出', async () => {
+            const store = new SessionStore({ rootDir: path.join(tempDir, 'state') });
+            const dir = await seedCorrupt(store, 'user-b', JSON.stringify({ sessions: [] }));
+            await expect(store.list('user-b')).resolves.toEqual([]);
+            const entries = await fs.readdir(dir);
+            expect(entries.some((name) => name.startsWith('sessions.json.corrupt-'))).toBe(true);
+        });
+
+        it('单个用户损坏不影响其它用户的会话列表', async () => {
+            const store = new SessionStore({ rootDir: path.join(tempDir, 'state') });
+            await store.create({ userId: 'user-ok', root: tempDir, sessionId: 's-ok' });
+            await seedCorrupt(store, 'user-bad', '');
+            const okSessions = await store.list('user-ok');
+            expect(okSessions.some((session) => session.sessionId === 's-ok')).toBe(true);
+            await expect(store.list('user-bad')).resolves.toEqual([]);
+            const all = await (store as unknown as {
+                readAllSessions(): Promise<Map<string, unknown[]>>;
+            }).readAllSessions();
+            expect(all.has('user-ok')).toBe(true);
+        });
+
+        it('隔离标记持久生效：重启后（新实例）仍跳过孤儿回收', async () => {
+            const rootDir = path.join(tempDir, 'state');
+            const first = new SessionStore({ rootDir });
+            const dir = await seedCorrupt(first, 'user-c', 'oops');
+            await first.list('user-c');
+            const second = new SessionStore({ rootDir });
+            await second.list('user-c');
+            const sessionDirs = await fs.readdir(path.join(dir, 'sessions'));
+            expect(sessionDirs).toContain('s-user-c');
+        });
+    });
 });

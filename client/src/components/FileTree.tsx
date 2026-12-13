@@ -20,6 +20,7 @@ import { electronBridge } from '@/services/electron-bridge';
 import { getRecentWorkspaces, removeRecentWorkspace, type RecentWorkspaceEntry } from '@/services/RecentWorkspaces';
 import { ContextMenu, ContextMenuItem, ContextMenuSeparator } from '@/components/ContextMenu';
 import { createRefreshGate } from '@/services/refreshGate';
+import { mapWithConcurrency } from '@/utils/concurrency';
 
 type FileNode = FileTreeNode;
 
@@ -27,6 +28,11 @@ type FileNode = FileTreeNode;
 const FILE_TREE_COMPUTE_TIMEOUT_MS = 20_000;
 const FILE_TREE_LIST_TIMEOUT_MS = 10_000;
 const FILE_TREE_MAX_FAILURES = 3;
+/**
+ * 轮询刷新最多同时压 6 个 `file:list`（与渲染进程 IPC/连接上限一致）；
+ * 25 个展开目录一次性并发会把主进程 readdir 队列压满，慢盘上更容易集体超时。
+ */
+const FILE_TREE_REFRESH_CONCURRENCY = 6;
 
 function withFileTreeTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {
@@ -618,7 +624,7 @@ export const FileTree: React.FC<FileTreeProps> = ({ onFileSelect, activeFile, is
           '.',
           ...openPaths.filter((p) => (directoryFailuresRef.current.get(p) ?? 0) < FILE_TREE_MAX_FAILURES),
         ].slice(0, MAX_AUTO_REFRESH_PATHS);
-        const results = await Promise.all(pathsToRefresh.map(async (p) => {
+        const results = await mapWithConcurrency(pathsToRefresh, FILE_TREE_REFRESH_CONCURRENCY, async (p) => {
           try {
             const knownVersion = directoryVersionsRef.current.get(p);
             const result = await withFileTreeTimeout(
@@ -648,7 +654,7 @@ export const FileTree: React.FC<FileTreeProps> = ({ onFileSelect, activeFile, is
             directoryFailuresRef.current.set(p, (directoryFailuresRef.current.get(p) ?? 0) + 1);
             return null;
           }
-        }));
+        });
         if (controller.signal.aborted) return;
         const updates = results.filter(
           (res): res is { path: string; unchanged: false; children: FileNode[] } =>

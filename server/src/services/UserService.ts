@@ -1,6 +1,6 @@
-import * as fs from 'fs/promises';
 import * as path from 'path';
 import { formatBeijingIso } from '@/utils/TimeUtils.js';
+import { quarantineStateFile, readJsonState, writeJsonStateAtomic } from '@/utils/AgentSessionState.js';
 
 export interface UserProfile {
     userId: string;
@@ -34,9 +34,10 @@ export class UserService {
             registeredAt: formatBeijingIso()
         };
 
-        users.push(newUser);
-        await fs.mkdir(path.dirname(registryPath), { recursive: true });
-        await fs.writeFile(registryPath, JSON.stringify(users, null, 2));
+users.push(newUser);
+        // 原子写：进程中断只会留下孤立 .tmp，不会把注册表截断成非法 JSON。
+        // 直写被截断时 loadUsers 解析失败 → 返回空数组 → 下次注册会覆盖历史用户。
+        await writeJsonStateAtomic(registryPath, users);
 
         return newUser;
     }
@@ -47,13 +48,26 @@ export class UserService {
         return users.find(u => u.userId === userId) || null;
     }
 
-    private static async loadUsers(registryPath: string): Promise<UserProfile[]> {
+private static async loadUsers(registryPath: string): Promise<UserProfile[]> {
+        let parsed: unknown;
         try {
-            const data = await fs.readFile(registryPath, 'utf8');
-            return JSON.parse(data);
-        } catch {
+            parsed = await readJsonState(registryPath);
+        } catch (error) {
+            // 损坏/不可读的注册表不能静默当作空数组：下一次注册会把历史用户整体覆盖。
+            // 隔离坏文件（`*.corrupt-<ts>`）保留现场后再按空注册表继续，日志可追溯。
+            await quarantineStateFile(registryPath, error);
             return [];
         }
+        if (parsed === undefined) return [];
+        if (!Array.isArray(parsed)) {
+            await quarantineStateFile(registryPath, new Error(`Invalid user registry ${registryPath}: expected an array`));
+            return [];
+        }
+        return parsed.filter((item): item is UserProfile =>
+            Boolean(item)
+            && typeof item === 'object'
+            && typeof (item as UserProfile).userId === 'string',
+        );
     }
 
     /**

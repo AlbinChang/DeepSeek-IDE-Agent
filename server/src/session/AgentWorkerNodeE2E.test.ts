@@ -85,10 +85,16 @@ describe.skipIf(!existsSync(entry))('Agent worker real Node IPC E2E', () => {
             expect(replay.terminal).toBe(true);
             expect(events.some((event) => event.sessionId === 'node-a' && event.streamId === a && event.content === 'FAKE[node-a] hello-a')).toBe(true);
             expect(events.some((event) => event.sessionId === 'node-b' && event.streamId === b && event.content === 'FAKE[node-b] hello-b')).toBe(true);
-            const firstTextIndex = events.findIndex((event) => event.type === 'text');
-            const secondInitIndex = events.findIndex((event, index) => index > 0 && event.type === 'init' && event.sessionId !== events[0]?.sessionId);
-            expect(secondInitIndex).toBeGreaterThan(-1);
-            expect(secondInitIndex).toBeLessThan(firstTextIndex);
+            // 两个独立子进程之间没有全局顺序保证（并发下 B 的 init 可能晚于 A 的 text）；
+            // 真正要锁的是「每个 session 自己的 init 先于自己的 text」，以及事件归属正确。
+            for (const sessionId of ['node-a', 'node-b']) {
+                const own = events.filter((event) => event.sessionId === sessionId);
+                const initIndex = own.findIndex((event) => event.type === 'init');
+                const textIndex = own.findIndex((event) => event.type === 'text');
+                expect(initIndex).toBeGreaterThan(-1);
+                expect(textIndex).toBeGreaterThan(-1);
+                expect(initIndex).toBeLessThan(textIndex);
+            }
             expect(new Set(spawner.handles.map((handle) => handle.pid)).size).toBe(2);
             expect(spawner.handles.some((handle) => handle.pid === process.pid)).toBe(false);
         } finally {

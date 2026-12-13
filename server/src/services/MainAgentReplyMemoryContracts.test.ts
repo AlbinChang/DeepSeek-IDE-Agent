@@ -23,10 +23,14 @@ describe('main agent reply memory contracts', () => {
         expect(tools).toContain("name: 'read_main_agent_reply'");
     });
 
-    it('persists every main-agent loop reply against the dialog counter', async () => {
+it('persists every main-agent loop reply against the dialog counter', async () => {
         const chat = await readSource('services/AgentChatComponent.ts');
-        expect(chat).toContain('MemoryService.recordUserInstruction(');
+        // 记忆写入必须走容错入口：损坏的 memory 文件不能锁死整轮对话
+        expect(chat).toContain('MemoryService.tryRecordUserInstruction(');
         expect(chat).toContain('{ resume: Boolean(resumeRequest) }');
+        expect(chat).toContain('memoryRecord.degraded');
+        // 降级不能只落日志：必须给前端发 notice，用户才知道本轮内容没进长期记忆
+        expect(chat).toContain("code: 'MEMORY_DEGRADED'");
         expect(chat).toContain('MemoryService.recordMainAgentReply(root, dialogIndex');
     });
 

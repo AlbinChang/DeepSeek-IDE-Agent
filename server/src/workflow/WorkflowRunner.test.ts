@@ -617,10 +617,18 @@ describe('WorkflowRunner', () => {
     });
 
     it('returns the first successful branch when fork.compete is enabled', async () => {
-        const executor = new FakeExecutor();
-        executor.handler = async (kind, definition) => {
+const executor = new FakeExecutor();
+        // 让慢分支阻塞在「分支取消信号」上，而不是 100ms 墙钟：
+        // fast 一赢就 abort 慢分支，慢分支必然以 cancelled 结束，高负载下也不会误判。
+        executor.handler = async (kind, definition, ctx) => {
             if (definition.with?.prompt === 'slow') {
-                await new Promise((resolve) => setTimeout(resolve, 100));
+                await new Promise((_resolve, reject) => {
+                    if (ctx.abortSignal.aborted) {
+                        reject(ctx.abortSignal.reason);
+                        return;
+                    }
+                    ctx.abortSignal.addEventListener('abort', () => reject(ctx.abortSignal.reason), { once: true });
+                });
                 return { output: 'slow' };
             }
             return { output: 'fast' };

@@ -451,8 +451,11 @@ async function walkDirectoryAsync(
             isFile: entry.isFile(),
         });
 
-        if (isDir && currentDepth < maxDepth && !FILE_TREE_SKIP_RECURSION.has(entry.name)) {
-            results.push(...await walkDirectoryAsync(fullPath, currentDepth + 1, maxDepth));
+if (isDir && currentDepth < maxDepth && !FILE_TREE_SKIP_RECURSION.has(entry.name)) {
+            // 逐项合并子目录结果：`results.push(...children)` 在超大目录（数万项）下
+            // 会把整个数组展开成实参，存在 RangeError/参数上限风险，也额外复制一次数组。
+            const children = await walkDirectoryAsync(fullPath, currentDepth + 1, maxDepth);
+            for (const child of children) results.push(child);
             // 每遍历若干目录主动让出事件循环，保证 IPC/UI 事件不被长时间饿死。
             if (++visitedDirs % 10 === 0) {
                 await new Promise<void>((resolve) => setImmediate(resolve));

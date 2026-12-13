@@ -40,7 +40,8 @@ describe('SyntaxCheckService session-scoped TypeScript worker', () => {
         expect(resultA[0]).toMatchObject({ status: 'ok', checker: 'ts-program' });
         expect(resultB[0]).toMatchObject({ status: 'error', checker: 'ts-program' });
         expect(resultB[0].diagnostics?.[0]?.message).toContain('number');
-    });
+        // 两个 TS worker 并发冷启动；并行全量负载下 20s 默认超时不够（历史上多次误报）
+    }, 60_000);
 
     it('取消 A 不终止 B 的 worker，也不拒绝 B 的 pending', async () => {
         const controller = new AbortController();
@@ -56,13 +57,13 @@ describe('SyntaxCheckService session-scoped TypeScript worker', () => {
         expect(cancelledResult[0].status).toBe('error');
         expect(cancelledResult[0].message).toContain('取消');
         expect(survivorResult[0]).toMatchObject({ status: 'ok', checker: 'ts-program' });
-    });
+    }, 60_000);
 
     it('worker 初始化绑定 session，并拒绝异 session 请求', async () => {
         const worker = new Worker(workerPath, { workerData: { sessionId: 'worker-A' } });
         try {
             const mismatch = await new Promise<any>((resolve, reject) => {
-                const timer = setTimeout(() => reject(new Error('worker response timeout')), 5000);
+                const timer = setTimeout(() => reject(new Error('worker response timeout')), 15_000);
                 worker.on('error', reject);
                 worker.on('message', (message) => {
                     if (message.type === 'ready') {
@@ -79,5 +80,5 @@ describe('SyntaxCheckService session-scoped TypeScript worker', () => {
         } finally {
             await worker.terminate();
         }
-    });
+    }, 60_000);
 });

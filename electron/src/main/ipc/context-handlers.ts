@@ -82,12 +82,14 @@ export function registerCompletionIpc(ipcMain: IpcMain, _mainWindow: BrowserWind
             activeCompletions.set(completionId, controller);
             (async () => {
                 try {
-                    const text = await CompletionService.getCompletion({
+const text = await CompletionService.getCompletion({
                         workspaceRoot: params.root,
                         userId: params.userId,
                         prefix: params.context || '',
                         suffix: '',
                         filePath: params.filePath,
+                        // cancel 必须真正打断 HTTP 请求，而不是只丢弃结果
+                        signal: controller.signal,
                     });
 if (!controller.signal.aborted) {
                         sendToRenderer('completion:result', {

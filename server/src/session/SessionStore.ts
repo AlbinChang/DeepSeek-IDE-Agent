@@ -604,15 +604,42 @@ export class SessionStore {
     }
 
     private async readSessions(userId: string): Promise<AgentSessionInfo[]> {
+        const file = this.getMetadataFile(userId);
         try {
-            const parsed = JSON.parse(await fs.readFile(this.getMetadataFile(userId), 'utf8'));
-            if (!Array.isArray(parsed)) throw new Error(`Invalid session metadata for ${userId}: expected an array`);
+            const parsed = JSON.parse(await fs.readFile(file, 'utf8'));
+            if (!Array.isArray(parsed)) {
+                const invalid = new Error(`Invalid session metadata for ${userId}: expected an array`) as Error & { sessionMetadataInvalid?: boolean };
+                invalid.sessionMetadataInvalid = true;
+                throw invalid;
+            }
             return parsed.filter((entry): entry is AgentSessionInfo => Boolean(entry)
                 && typeof entry.sessionId === 'string'
                 && entry.userId === userId
                 && typeof entry.workspaceRoot === 'string');
         } catch (error: any) {
             if (error?.code === 'ENOENT') return [];
+            // 单个用户的 sessions.json 损坏不能让整份会话列表（含其它用户）读取失败：
+            // 隔离为 *.corrupt-<ts> 后按「无会话」继续；真实会话目录由 reconcileOrphans 保护（见下）。
+            if (error instanceof SyntaxError || error?.sessionMetadataInvalid) {
+                const backup = `${file}.corrupt-${Date.now()}`;
+                await fs.rename(file, backup).catch(() => undefined);
+                console.warn(`[SessionStore] 会话元数据损坏，已隔离为 ${backup}：`, error instanceof Error ? error.message : String(error));
+                return [];
+            }
+            throw error;
+        }
+    }
+
+    /**
+     * 元数据被隔离后，「目录存在但元数据里没有」是正常现象，不能按孤儿删除（那会丢真实会话数据）。
+     * 隔离文件本身即持久标记：重启后依然跳过该用户的孤儿回收，直到人工确认。
+     */
+    private async hasQuarantinedMetadata(userId: string): Promise<boolean> {
+        try {
+            const entries = await fs.readdir(this.getUserDir(userId));
+            return entries.some((name) => name.startsWith('sessions.json.corrupt-'));
+        } catch (error: any) {
+            if (error?.code === 'ENOENT') return false;
             throw error;
         }
     }
@@ -684,6 +711,10 @@ export class SessionStore {
     }
 
     private async reconcileOrphans(userId: string, sessions: AgentSessionInfo[]): Promise<void> {
+        if (await this.hasQuarantinedMetadata(userId)) {
+            console.warn(`[SessionStore] 会话元数据曾损坏，跳过 ${userId} 的孤儿目录回收以避免误删真实会话`);
+            return;
+        }
         const parent = path.join(this.getUserDir(userId), 'sessions');
         let entries;
         try {

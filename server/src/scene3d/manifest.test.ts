@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, writeFile, stat } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -10,6 +10,7 @@ import {
     removeScene3dAsset,
     toAssetSlug,
     upsertScene3dAsset,
+    writeScene3dManifest,
 } from './manifest.js';
 
 describe('.3d 资产清单', () => {
@@ -98,7 +99,7 @@ describe('.3d 资产清单', () => {
         expect(assetIdFromPath('.3d/scenes/robot.scene3d.json')).toBe('robot');
     });
 
-    it('manifest 文件为 2 空格格式化 JSON', async () => {
+it('manifest 文件为 2 空格格式化 JSON', async () => {
         await ensureScene3dScaffold(workspaceRoot);
         const file = path.join(workspaceRoot, '.3d', 'manifest.json');
         const raw = await readFile(file, 'utf8');
@@ -106,5 +107,26 @@ describe('.3d 资产清单', () => {
 
         expect(raw).toContain('\n  "schema"');
         expect(info.size).toBeGreaterThan(0);
+    });
+
+    it('原子写：正常写入后 .3d 目录不残留 .tmp', async () => {
+        await ensureScene3dScaffold(workspaceRoot);
+        const manifest = await readScene3dManifest(workspaceRoot);
+        await writeScene3dManifest(workspaceRoot, { ...manifest, updatedAt: new Date().toISOString() });
+        const entries = await readdir(path.join(workspaceRoot, '.3d'));
+        expect(entries.some((name) => name.endsWith('.tmp'))).toBe(false);
+    });
+
+    it('原子写：rename 失败时抛出且清理临时文件（不留半截/残留）', async () => {
+        await ensureScene3dScaffold(workspaceRoot);
+        const manifest = await readScene3dManifest(workspaceRoot);
+        const target = path.join(workspaceRoot, '.3d', 'manifest.json');
+        // 目标位置被同名目录占用 → rename 必失败（Windows/Linux 均为 EPERM/EISDIR）
+        await rm(target, { force: true });
+        await mkdir(target, { recursive: true });
+
+        await expect(writeScene3dManifest(workspaceRoot, manifest)).rejects.toThrow();
+        const entries = await readdir(path.join(workspaceRoot, '.3d'));
+        expect(entries.some((name) => name.endsWith('.tmp'))).toBe(false);
     });
 });

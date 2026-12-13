@@ -817,16 +817,28 @@ export class KnowledgeGraphService {
     /** 超限结果落盘，返回预览 + 文件指针，保证不撑爆模型上下文。 */
     private async finalize(toolName: string, text: string, payload: unknown, context?: KnowledgeGraphToolContext): Promise<string> {
         if (Buffer.byteLength(text, 'utf8') <= DEFAULT_MAX_BYTES) return text;
-        const dir = path.join(requireAgentScope(context).sessionDir, EXPORT_DIR);
-        await fs.mkdir(dir, { recursive: true });
+const dir = path.join(requireAgentScope(context).sessionDir, EXPORT_DIR);
         const stamp = new Date().toISOString().replace(/[:.]/g, '-');
         const filePath = path.join(dir, `${toolName}-${stamp}.json`);
-        await fs.writeFile(filePath, JSON.stringify(payload, null, 2), 'utf8');
         const preview = text.slice(0, 6000);
+        const byteLength = Buffer.byteLength(text, 'utf8');
+        try {
+            await fs.mkdir(dir, { recursive: true });
+            await fs.writeFile(filePath, JSON.stringify(payload, null, 2), 'utf8');
+        } catch (error) {
+            // 同 pg_*：落盘失败只降级为截断预览，不让一次成功的查询因导出 I/O 失败而报错。
+            console.warn(`[KnowledgeGraph] 结果落盘失败：${(error as Error).message}`);
+            return [
+                preview,
+                '',
+                `…（结果共 ${formatBytes(byteLength)}，超出上下文预算且落盘失败，已截断）`,
+                '提示：用 kg_query 加 WHERE/LIMIT 缩小结果后重试。',
+            ].join('\n');
+        }
         return [
             preview,
             '',
-            `…（结果共 ${formatBytes(Buffer.byteLength(text, 'utf8'))}，超出上下文预算）`,
+            `…（结果共 ${formatBytes(byteLength)}，超出上下文预算）`,
             `完整结果已写入：${this.toWorkspaceRelative(filePath)}`,
             '提示：用 kg_query 加 WHERE/LIMIT 精确取数，或配合 read_file 分段查看该 JSON。',
         ].join('\n');

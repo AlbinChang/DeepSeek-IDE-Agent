@@ -56,6 +56,85 @@ function isSimpleMathExpression(code: string): boolean {
         && !NODE_API_PATTERN.test(trimmed);
 }
 
+// ─── 表达式规模预检 ─────────────────────────────────────
+// math.evaluate 在宿主同步执行、无法中断：`2^1e9` 这类表达式会把事件循环卡死
+// （整个服务的 IPC/流式响应全部停摆）。求值前用解析树估算规模，超限直接拒绝。
+const MATH_MAX_EXPONENT = 100_000;
+const MATH_MAX_DIGITS = 5_000;
+const MATH_MAX_FACTORIAL = 1_000;
+
+class MathCostError extends Error {
+    constructor(message: string) {
+        super(message);
+        this.name = 'MathCostError';
+    }
+}
+
+function assertAffordableMathExpression(expression: string, variables: Record<string, any>): void {
+    let root: any;
+    try {
+        root = (math as any).parse(expression);
+    } catch {
+        return; // 语法错误交给 math.evaluate 报告，保持原有错误文案
+    }
+    const numeric = (node: any, depth = 0): number | null => {
+        if (!node || depth > 32) return null;
+        switch (node.type) {
+            case 'ConstantNode':
+                return typeof node.value === 'number' && Number.isFinite(node.value) ? node.value : null;
+            case 'SymbolNode':
+                return typeof variables[node.name] === 'number' && Number.isFinite(variables[node.name])
+                    ? variables[node.name] : null;
+            case 'ParenthesisNode':
+                return numeric(node.content, depth + 1);
+            case 'UnaryMinus': {
+                const inner = numeric(node.args?.[0] ?? node.content, depth + 1);
+                return inner === null ? null : -inner;
+            }
+            case 'OperatorNode': {
+                const left = numeric(node.args?.[0], depth + 1);
+                const right = numeric(node.args?.[1], depth + 1);
+                if (left === null) return null;
+                if (node.op === '+' && right !== null) return left + right;
+                if (node.op === '-' && right !== null) return left - right;
+                if (node.op === '*' && right !== null) return left * right;
+                if (node.op === '/' && right !== null && right !== 0) return left / right;
+                return null;
+            }
+            default:
+                return null;
+        }
+    };
+    const visit = (node: any): void => {
+        if (!node || typeof node !== 'object') return;
+        if (node.type === 'OperatorNode' && node.op === '^') {
+            const exponent = numeric(node.args?.[1]);
+            const base = numeric(node.args?.[0]);
+            if (exponent !== null && Math.abs(exponent) >= MATH_MAX_EXPONENT) {
+                throw new MathCostError(`表达式规模过大：指数 ${exponent} 超出上限（${MATH_MAX_EXPONENT}），拒绝同步求值以免阻塞服务；请改用对数或脚本分段计算。`);
+            }
+            if (exponent !== null && base !== null && Math.abs(base) > 1) {
+                const digits = Math.abs(exponent) * Math.max(1, Math.log10(Math.abs(base)));
+                if (digits > MATH_MAX_DIGITS) {
+                    throw new MathCostError(`表达式规模过大：结果约 ${Math.round(digits)} 位数字，超过上限（${MATH_MAX_DIGITS} 位），拒绝同步求值以免阻塞服务；请改用对数或脚本分段计算。`);
+                }
+            }
+        }
+        if (node.type === 'OperatorNode' && node.op === '!') {
+            const arg = numeric(node.args?.[0]);
+            if (arg !== null && arg > MATH_MAX_FACTORIAL) {
+                throw new MathCostError(`表达式规模过大：阶乘 ${arg}! 超过上限（${MATH_MAX_FACTORIAL}!），拒绝同步求值以免阻塞服务。`);
+            }
+        }
+        for (const key of ['args', 'content']) {
+            const child = (node as any)[key];
+            if (Array.isArray(child)) child.forEach(visit);
+            else if (child) visit(child);
+        }
+    };
+    visit(root);
+}
+
 // ─── 函数声明检测与自动调用 ──────────────────────────────
 
 /** 匹配 function name(params) { ... } 形式的声明，提取函数名和参数个数 */
@@ -148,38 +227,180 @@ function buildNoValueHint(script: string): string {
  */
 type CryptoEncoding = 'hex' | 'base64' | 'base64url';
 
-function toHashInput(data: unknown): string {
+/** vm 侧 Buffer 包装标记：沙箱只与本 realm 的包装对象交互，宿主 Buffer 不进入沙箱。 */
+const CALCULATE_BUFFER_MARKER = '__isCalculateBuffer';
+
+function toHashInput(data: unknown): string | Buffer {
+    // vm 侧 Buffer 包装对象：按 base64 还原真实字节，避免被当成普通对象 JSON 化
+    if (data && typeof data === 'object') {
+        const wrapper = data as Record<string, unknown>;
+        if (wrapper[CALCULATE_BUFFER_MARKER] === true && typeof wrapper.__base64 === 'string') {
+            return Buffer.from(wrapper.__base64, 'base64');
+        }
+    }
     if (typeof data === 'string') return data;
     if (data === undefined || data === null) return '';
+    if (Buffer.isBuffer(data)) return data;
     if (typeof data === 'object') return JSON.stringify(data);
     return String(data);
 }
 
 function cryptoHash(algorithm: string, data: unknown, encoding: CryptoEncoding = 'hex'): string {
-    return createHash(algorithm).update(toHashInput(data), 'utf8').digest(encoding);
+    // toHashInput 可能返回 Buffer（vm 侧 Buffer 包装还原），此时 encoding 参数被忽略
+    return createHash(algorithm).update(toHashInput(data) as any, 'utf8').digest(encoding);
 }
 
 function cryptoHmac(algorithm: string, key: string, data: unknown, encoding: CryptoEncoding = 'hex'): string {
-    return createHmac(algorithm, key).update(toHashInput(data), 'utf8').digest(encoding);
+    return createHmac(algorithm, key).update(toHashInput(data) as any, 'utf8').digest(encoding);
 }
 
-const SANDBOX_CRYPTO = Object.freeze({
-    // 标记字段：只写 `require('crypto')` 时返回值能被序列化出可读内容，而不是 `{}`
-    __type: 'calculate.crypto',
-    createHash,
-    createHmac,
-    hash: cryptoHash,
-    hmac: cryptoHmac,
-    randomBytes,
-    randomUUID,
-});
+function normalizeDigestEncoding(encoding: string | undefined): CryptoEncoding {
+    return encoding === 'base64' || encoding === 'base64url' ? encoding : 'hex';
+}
 
-const SANDBOX_BUFFER = Object.freeze({
-    from: (value: string | ArrayLike<number>, encoding?: BufferEncoding) => Buffer.from(value as any, encoding),
-    isBuffer: (value: unknown) => Buffer.isBuffer(value),
-    byteLength: (value: string | ArrayBuffer | ArrayBufferView, encoding?: BufferEncoding) =>
-        Buffer.byteLength(value as any, encoding),
-});
+const SANDBOX_BUFFER_ENCODINGS = new Set([
+    'utf8', 'utf-8', 'hex', 'base64', 'base64url', 'latin1', 'binary', 'ascii', 'utf16le', 'ucs2',
+]);
+
+function normalizeBufferEncoding(encoding: string | undefined): BufferEncoding | undefined {
+    if (!encoding) return undefined;
+    const lowered = encoding.toLowerCase();
+    return SANDBOX_BUFFER_ENCODINGS.has(lowered) ? (lowered as BufferEncoding) : 'utf8';
+}
+
+/** 宿主侧结果统一 JSON 化后再进 vm realm：宿主对象（mathjs Unit/BigNumber 等）不会跨 realm 泄漏。 */
+function safeJsonString(value: unknown): string {
+    try {
+        const json = JSON.stringify(value);
+        return json === undefined ? 'null' : json;
+    } catch {
+        try {
+            return JSON.stringify(String(value));
+        } catch {
+            return 'null';
+        }
+    }
+}
+
+/**
+ * vm 侧引导脚本：接收「变量 JSON + 宿主桥」，在本 realm 内建出全部全局能力。
+ *
+ * 关键点：
+ * - 宿主桥只作为安装函数的参数出现，之后只被本 realm 闭包捕获，脚本无法触达；
+ * - 所有桥方法返回值都是原始值/JSON 字符串，宿主对象（Buffer/Hash/Unit）不进入沙箱；
+ * - 所有桥调用都经 `call()` 包裹，宿主异常被翻译成本 realm 的 `new Error(message)`；
+ * - Buffer/crypto 的链式对象也建在本 realm，`.constructor` 只会是（已禁用代码生成的）本 realm Function。
+ */
+const SANDBOX_BOOTSTRAP = `(function install(varsJson, bridge) {
+    'use strict';
+    const parse = (text) => JSON.parse(text);
+    const call = (fn, ...args) => {
+        try {
+            return fn(...args);
+        } catch (error) {
+            const message = error && typeof error.message === 'string' ? error.message : String(error);
+            throw new Error(message);
+        }
+    };
+    const toLogText = (args) => args.map((item) => {
+        if (typeof item === 'string') return item;
+        try { return JSON.stringify(item); } catch (error) { return String(item); }
+    }).join(' ');
+
+    const vars = parse(varsJson);
+    Object.keys(vars).forEach((key) => { globalThis[key] = vars[key]; });
+
+    const pushLog = (prefix) => (...args) => call(bridge.log, prefix + toLogText(args));
+    globalThis.log = pushLog('');
+    globalThis.print = pushLog('');
+    globalThis.console = { log: pushLog(''), warn: pushLog('[warn] '), error: pushLog('[error] ') };
+
+    const isWrappedBuffer = (value) => Boolean(value && typeof value === 'object' && value.__isCalculateBuffer === true);
+    const makeBuffer = (base64) => ({
+        __isCalculateBuffer: true,
+        __base64: base64,
+        get length() { return call(bridge.bufferLength, base64); },
+        toString(encoding) { return call(bridge.bufferToString, base64, encoding === undefined ? undefined : String(encoding)); },
+        toJSON() { return parse(call(bridge.bufferToJson, base64)); },
+    });
+    const Buffer = {
+        from(value, encoding) {
+            const wrapped = isWrappedBuffer(value);
+            return makeBuffer(call(
+                bridge.bufferFrom,
+                wrapped ? value.__base64 : value,
+                encoding === undefined ? undefined : String(encoding),
+                wrapped,
+            ));
+        },
+        isBuffer(value) { return isWrappedBuffer(value); },
+        byteLength(value, encoding) {
+            const wrapped = isWrappedBuffer(value);
+            return call(
+                bridge.bufferByteLength,
+                wrapped ? value.__base64 : value,
+                encoding === undefined ? undefined : String(encoding),
+                wrapped,
+            );
+        },
+    };
+    globalThis.Buffer = Buffer;
+
+    const createHash = (algorithm) => {
+        const stateId = call(bridge.hashCreate, String(algorithm));
+        return {
+            update(data, encoding) { call(bridge.hashUpdate, stateId, data, encoding === undefined ? undefined : String(encoding)); return this; },
+            digest(encoding) { return call(bridge.hashDigest, stateId, encoding === undefined ? undefined : String(encoding)); },
+        };
+    };
+    const createHmac = (algorithm, key) => {
+        const stateId = call(bridge.hmacCreate, String(algorithm), String(key));
+        return {
+            update(data, encoding) { call(bridge.hmacUpdate, stateId, data, encoding === undefined ? undefined : String(encoding)); return this; },
+            digest(encoding) { return call(bridge.hmacDigest, stateId, encoding === undefined ? undefined : String(encoding)); },
+        };
+    };
+    const crypto = {
+        __type: 'calculate.crypto',
+        hash(algorithm, data, encoding) { return call(bridge.hash, String(algorithm), data, encoding === undefined ? undefined : String(encoding)); },
+        hmac(algorithm, key, data, encoding) { return call(bridge.hmac, String(algorithm), String(key), data, encoding === undefined ? undefined : String(encoding)); },
+        createHash,
+        createHmac,
+        randomBytes(size) { return makeBuffer(call(bridge.randomBytes, Number(size) || 0)); },
+        randomUUID() { return call(bridge.randomUUID); },
+    };
+    globalThis.crypto = crypto;
+    globalThis.require = (name) => {
+        if (String(name === undefined ? '' : name).replace(/^node:/, '') === 'crypto') return crypto;
+        throw new Error(call(bridge.unsupportedModule, String(name)));
+    };
+    globalThis.btoa = (value) => call(bridge.base64Encode, String(value));
+    globalThis.atob = (value) => call(bridge.base64Decode, String(value));
+
+    const evaluate = (expression, varsForMath) => parse(call(
+        bridge.mathEvaluate,
+        String(expression),
+        varsForMath === undefined ? 'null' : JSON.stringify(varsForMath),
+    ));
+    const convert = (value, from, to) => call(bridge.mathConvert, Number(value), String(from), String(to));
+    const makeUnit = (value, unitName) => {
+        const payload = parse(call(bridge.mathUnit, Number(value), String(unitName)));
+        if (!payload) return null;
+        const unit = {
+            value: payload.value,
+            unit: payload.unit,
+            toString() { return payload.text; },
+            toNumber(target) { return target === undefined ? unit.value : convert(unit.value, unit.unit, String(target)); },
+            to(target) {
+                const converted = convert(unit.value, unit.unit, String(target));
+                return { value: converted, unit: String(target), toString() { return converted + ' ' + String(target); } };
+            },
+        };
+        return unit;
+    };
+    globalThis.math = { evaluate, unit: makeUnit };
+    globalThis.__result__ = undefined;
+})`;
 
 function buildUnsupportedModuleMessage(name: string): string {
     const moduleName = name.replace(/^node:/, '');
@@ -203,8 +424,18 @@ function buildUnsupportedModuleMessage(name: string): string {
 // ─── 沙箱构造 ────────────────────────────────────────────
 
 /**
- * 构造 vm 沙箱上下文。
- * 暴露安全的全局 API + mathjs + 用户注入变量。
+ * 构造 vm 沙箱上下文（根因整改版）。
+ *
+ * 旧实现把宿主 `Math/JSON/Date/...` 和宿主函数（crypto/Buffer/math/log）直接注入上下文，
+ * 任何宿主函数的 `.constructor` 都能取到宿主 `Function`，进而 `Function('return process')()`
+ * 拿到主进程（语法守卫只能挡字面量写法，拼接字符串即可绕过）。
+ *
+ * 现在：
+ * - 上下文从空对象创建，标准全局（Math/JSON/Date/Map/...）全部用 vm realm 自带实现；
+ * - `codeGeneration: { strings: false }` 关闭本 realm 的字符串代码生成，`Function()`/`eval` 抛 EvalError；
+ * - 宿主能力只经 `bridge` 以闭包形式进入 bootstrap，返回值收敛为原始值/JSON，异常转成 realm 内 Error；
+ * - 用户变量先 JSON 深拷贝进 realm，避免宿主对象随变量混入。
+ *
  * 刻意不暴露：process / fs / net / child_process / setTimeout / setInterval 等；
  * require 只放行无 IO 的 crypto 子集，其余模块抛错并指向替代工具。
  */
@@ -212,79 +443,112 @@ function createSandbox(
     variables: Record<string, any>,
     logs: string[],
 ): Record<string, any> {
-    const pushLog = (prefix: string) => (...args: any[]) => {
-        logs.push(prefix + args.map(a => (typeof a === 'string' ? a : JSON.stringify(a))).join(' '));
+    const context = vm.createContext(Object.create(null), {
+        name: 'calculate-sandbox',
+        codeGeneration: { strings: false, wasm: false },
+    });
+
+    // createHash/createHmac 的宿主状态只留在宿主 Map 里，沙箱侧只拿到数字句柄
+    const hashStates = new Map<number, any>();
+    let nextHashId = 1;
+    const registerHash = (hash: any) => {
+        const id = nextHashId++;
+        hashStates.set(id, hash);
+        return id;
     };
-    const sandbox: Record<string, any> = {
-        // ── 用户变量先铺底，内置能力随后覆盖同名键 ──
-        ...variables,
+    const takeHash = (id: number) => {
+        const hash = hashStates.get(id);
+        if (!hash) throw new Error('哈希对象已失效（createHash/createHmac 的结果只能 digest 一次）');
+        return hash;
+    };
 
-        // ── 日志别名：模型常写 log()/print()（实测报 log is not defined） ──
-        log: pushLog(''),
-        print: pushLog(''),
-
-        // ── 安全的标准 API ──
-        console: {
-            log: pushLog(''),
-            warn: pushLog('[warn] '),
-            error: pushLog('[error] '),
+    const bridge = {
+        log: (text: string) => { logs.push(String(text)); },
+        hash: (algorithm: string, data: unknown, encoding?: string) =>
+            cryptoHash(String(algorithm), data, normalizeDigestEncoding(encoding)),
+        hmac: (algorithm: string, key: string, data: unknown, encoding?: string) =>
+            cryptoHmac(String(algorithm), String(key), data, normalizeDigestEncoding(encoding)),
+        hashCreate: (algorithm: string) => registerHash(createHash(String(algorithm))),
+        hashUpdate: (id: number, data: unknown, encoding?: string) => {
+            takeHash(id).update(toHashInput(data), normalizeBufferEncoding(encoding));
         },
-        JSON: { stringify: JSON.stringify.bind(JSON), parse: JSON.parse.bind(JSON) },
-        Math,
-        Date,
-        Number,
-        String,
-        Array,
-        Object,
-        Map,
-        Set,
-        RegExp,
-        parseInt: Number.parseInt.bind(Number),
-        parseFloat: Number.parseFloat.bind(Number),
-        isNaN: Number.isNaN.bind(Number),
-        isFinite: Number.isFinite.bind(Number),
-        Infinity,
-        NaN,
-
-        // ── 纯计算 Node 子集（无 IO）：哈希/编码/UUID ──
-        crypto: SANDBOX_CRYPTO,
-        require: (name: string) => {
-            if (String(name ?? '').replace(/^node:/, '') === 'crypto') return SANDBOX_CRYPTO;
-            throw new Error(buildUnsupportedModuleMessage(String(name)));
+        hashDigest: (id: number, encoding?: string) => {
+            const hash = takeHash(id);
+            hashStates.delete(id);
+            return hash.digest(normalizeDigestEncoding(encoding));
         },
-        Buffer: SANDBOX_BUFFER,
-        btoa: (value: string) => Buffer.from(value, 'binary').toString('base64'),
-        atob: (value: string) => Buffer.from(value, 'base64').toString('binary'),
-
-        // ── mathjs 桥接（精确数学运算 + 单位转换） ──
-        math: {
-            evaluate: (expr: string, vars?: Record<string, any>) =>
-                math.evaluate(expr, { ...variables, ...(vars || {}) }),
-            unit: (value: number, unitName: string) => {
+        hmacCreate: (algorithm: string, key: string) => registerHash(createHmac(String(algorithm), String(key))),
+        hmacUpdate: (id: number, data: unknown, encoding?: string) => {
+            takeHash(id).update(toHashInput(data), normalizeBufferEncoding(encoding));
+        },
+        hmacDigest: (id: number, encoding?: string) => {
+            const hash = takeHash(id);
+            hashStates.delete(id);
+            return hash.digest(normalizeDigestEncoding(encoding));
+        },
+        randomBytes: (size: number) =>
+            randomBytes(Math.min(65536, Math.max(0, Math.floor(Number(size) || 0)))).toString('base64'),
+        randomUUID: () => randomUUID(),
+        bufferFrom: (value: unknown, encoding?: string, isWrapper?: boolean) => {
+            if (isWrapper && typeof value === 'string') return value;
+            if (typeof value === 'string') return Buffer.from(value, normalizeBufferEncoding(encoding)).toString('base64');
+            if (Array.isArray(value) || ArrayBuffer.isView(value as any)) {
+                return Buffer.from(value as any).toString('base64');
+            }
+            return Buffer.from(value === undefined || value === null ? '' : String(value), 'utf8').toString('base64');
+        },
+        bufferToString: (base64: string, encoding?: string) =>
+            Buffer.from(String(base64), 'base64').toString(normalizeBufferEncoding(encoding) || 'utf8'),
+        bufferLength: (base64: string) => Buffer.from(String(base64), 'base64').length,
+        bufferToJson: (base64: string) =>
+            safeJsonString({ type: 'Buffer', data: Array.from(Buffer.from(String(base64), 'base64')) }),
+        bufferByteLength: (value: unknown, encoding?: string, isWrapper?: boolean) => {
+            if (isWrapper && typeof value === 'string') return Buffer.from(value, 'base64').length;
+            if (typeof value === 'string') return Buffer.byteLength(value, normalizeBufferEncoding(encoding));
+            if (Array.isArray(value) || ArrayBuffer.isView(value as any)) return (value as any).length ?? 0;
+            return Buffer.byteLength(value === undefined || value === null ? '' : String(value), 'utf8');
+        },
+        base64Encode: (text: string) => Buffer.from(String(text), 'binary').toString('base64'),
+        base64Decode: (text: string) => Buffer.from(String(text), 'base64').toString('binary'),
+        unsupportedModule: (name: string) => buildUnsupportedModuleMessage(String(name)),
+        mathEvaluate: (expression: string, varsJson: string) => {
+            let extra: Record<string, unknown> = {};
+            if (varsJson && varsJson !== 'null') {
                 try {
-                    const u = math.unit(value, unitName);
-                    // 返回单位对象的字符串表示 + 数值，避免跨 vm 上下文 Unit 对象不可用
-                    return {
-                        value: u.toNumber(unitName),
-                        unit: unitName,
-                        toString: () => u.toString(),
-                        toNumber: (targetUnit: string) => u.toNumber(targetUnit),
-                        to: (targetUnit: string) => {
-                            const converted = u.toNumber(targetUnit);
-                            return { value: converted, unit: targetUnit, toString: () => `${converted} ${targetUnit}` };
-                        },
-                    };
+                    extra = JSON.parse(varsJson);
                 } catch {
-                    return null;
+                    extra = {};
                 }
-            },
+            }
+            return safeJsonString(math.evaluate(String(expression), { ...variables, ...extra }));
         },
-
-        // ── 结果捕获槽位 ──
-        __result__: undefined as any,
+        mathUnit: (value: number, unitName: string) => {
+            try {
+                const unit = math.unit(Number(value), String(unitName));
+                return safeJsonString({
+                    value: unit.toNumber(String(unitName)),
+                    unit: String(unitName),
+                    text: unit.toString(),
+                });
+            } catch {
+                return 'null';
+            }
+        },
+        mathConvert: (value: number, from: string, to: string) =>
+            math.unit(Number(value), String(from)).toNumber(String(to)),
     };
 
-    return vm.createContext(sandbox);
+    // 变量先 JSON 深拷贝：宿主对象/函数/原型链不会进入 sandbox
+    let varsJson = '{}';
+    try {
+        varsJson = JSON.stringify(variables ?? {});
+    } catch {
+        varsJson = '{}';
+    }
+
+    const install = vm.runInContext(SANDBOX_BOOTSTRAP, context) as (varsJson: string, bridge: unknown) => void;
+    install(varsJson, bridge);
+    return context;
 }
 
 // ─── 脚本包装 ────────────────────────────────────────────
@@ -349,9 +613,9 @@ function hasTopLevelReturn(script: string): boolean {
 /**
  * 沙箱越狱语法守卫（纵深防御）。
  *
- * 脚本模式仍会注入少量宿主函数（crypto/Buffer/math/log），任何宿主函数的
- * `.constructor` 都能取到宿主 Function 进而拿到 process/fs。在彻底移除宿主注入前，
- * 先拒绝这类入口语法；正常计算脚本不会用到它们。
+ * 沙箱已按根因整改（空上下文 + 关闭字符串代码生成 + 宿主能力经闭包桥接），
+ * 本守卫作为纵深防御保留：拒绝 `.constructor`/`__proto__`/`globalThis` 等
+ * 明显越权入口语法，正常计算脚本不会用到它们。
  */
 const SANDBOX_ESCAPE_PATTERNS: Array<{ label: string; pattern: RegExp }> = [
     { label: '.constructor', pattern: /\.\s*constructor\b/ },
@@ -485,8 +749,9 @@ export const CalculatorTool: ToolDefinition = {
         );
 
         // ═══ 模式一：简单数学表达式（向后兼容） ═══
-        if (isSimpleMathExpression(expression)) {
+if (isSimpleMathExpression(expression)) {
             try {
+                assertAffordableMathExpression(expression, variables);
                 const result = math.evaluate(expression, variables);
                 return {
                     result,
@@ -498,10 +763,20 @@ export const CalculatorTool: ToolDefinition = {
                         vars: Object.keys(variables),
                     },
                 };
-            } catch (e: any) {
+} catch (e: any) {
+                if (e instanceof MathCostError) {
+                    // 规模预检拒绝：不是语法/求值错误，直接返回预检原因
+                    return {
+                        error: e.message,
+                        status: 'error',
+                        mode: 'math-expression',
+                        metadata: { formula: expression, vars: Object.keys(variables) },
+                    };
+                }
                 const normalized = stripThousandsSeparators(expression);
-                if (normalized.changed) {
+if (normalized.changed) {
                     try {
+                        assertAffordableMathExpression(normalized.text, variables);
                         const result = math.evaluate(normalized.text, variables);
                         return {
                             result,

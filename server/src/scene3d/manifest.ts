@@ -219,9 +219,23 @@ export async function writeScene3dManifest(workspaceRoot: string, manifest: Scen
         updatedAt: new Date().toISOString(),
         assets: [...manifest.assets].sort((left, right) => left.path.localeCompare(right.path)),
     };
-    const tempPath = `${manifestPath}.${process.pid}.${Date.now()}.tmp`;
-    await fs.writeFile(tempPath, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
-    await fs.rename(tempPath, manifestPath);
+const tempPath = `${manifestPath}.${process.pid}.${Date.now()}.tmp`;
+    try {
+        await fs.writeFile(tempPath, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
+        // Windows 上目标被短暂占用（编辑器/杀毒扫描）时 rename 会 EPERM/EBUSY：重试而不是直接失败，
+        // 否则一次「登记 3D 资产」会因瞬时占用报错。失败时 finally 清理临时文件，避免 .3d 下堆积 .tmp。
+        for (let attempt = 0; ; attempt++) {
+            try {
+                await fs.rename(tempPath, manifestPath);
+                break;
+            } catch (error: any) {
+                if (attempt >= 3 || !['EPERM', 'EBUSY', 'EACCES'].includes(String(error?.code))) throw error;
+                await new Promise((resolve) => setTimeout(resolve, 25 * (attempt + 1)));
+            }
+        }
+    } finally {
+        await fs.rm(tempPath, { force: true }).catch(() => undefined);
+    }
 }
 
 export async function upsertScene3dAsset(

@@ -196,7 +196,7 @@ describe("MemoryService — 对话计数器与主Agent回复记忆", () => {
         expect(await MemoryService.getMainAgentReplies(root)).toEqual([]);
     });
 
-    it("超长回复截断并标记 truncated，同时保留原始字符数", async () => {
+it("超长回复截断并标记 truncated，同时保留原始字符数", async () => {
         const root = path.join(TEST_ROOT, "reply-h");
         const dialogIndex = await MemoryService.recordUserInstruction(root, "超长回复");
 
@@ -205,5 +205,92 @@ describe("MemoryService — 对话计数器与主Agent回复记忆", () => {
         expect(record?.truncated).toBe(true);
         expect(record?.replyChars).toBe(25_000);
         expect(record?.reply.length ?? 0).toBeLessThan(25_000);
+    });
+});
+
+describe("MemoryService — 记忆损坏容错与超限整组淘汰", () => {
+    afterAll(() => {
+        fs.rmSync(TEST_ROOT, { recursive: true, force: true });
+    });
+
+    it("tryRecordUserInstruction 在 user_instructs.json 损坏时降级继续，且保留原文件", async () => {
+        const root = path.join(TEST_ROOT, "degraded-a");
+        const memoryDir = path.join(root, ".memory");
+        fs.mkdirSync(memoryDir, { recursive: true });
+        const corrupt = path.join(memoryDir, "user_instructs.json");
+        fs.writeFileSync(corrupt, "{broken", "utf8");
+
+        const result = await MemoryService.tryRecordUserInstruction(root, "本轮指令");
+
+        // 会话不因记忆文件损坏而锁死：降级为无记忆继续（dialogIndex=0 不会被回复记忆接收）
+        expect(result).toEqual({ dialogIndex: 0, degraded: true });
+        // 不静默擦除：原文件保留，严格读取仍按既有契约报错
+        expect(fs.readFileSync(corrupt, "utf8")).toBe("{broken");
+        await expect(MemoryService.getInstructions(root)).rejects.toThrow("Invalid JSON state file");
+    });
+
+    it("tryRecordUserInstruction 正常路径返回真实 dialogIndex 且不降级", async () => {
+        const root = path.join(TEST_ROOT, "degraded-b");
+        expect(await MemoryService.tryRecordUserInstruction(root, "第一轮"))
+            .toEqual({ dialogIndex: 1, degraded: false });
+        expect(await MemoryService.tryRecordUserInstruction(root, "第二轮"))
+            .toEqual({ dialogIndex: 2, degraded: false });
+    });
+
+    it("回复文件超限时按最旧对话整组淘汰，不留下半组记录", async () => {
+        const root = path.join(TEST_ROOT, "prune-a");
+        const memoryDir = path.join(root, ".memory");
+        fs.mkdirSync(memoryDir, { recursive: true });
+        const dialogs = [1, 2, 3, 4];
+        fs.writeFileSync(
+            path.join(memoryDir, "user_instructs.json"),
+            JSON.stringify(dialogs.map((dialogIndex) => ({
+                timestamp: dialogIndex,
+                date: "2026-01-01",
+                instruction: `对话-${dialogIndex}`,
+                dialogIndex,
+            }))),
+            "utf8",
+        );
+        const replies = dialogs.flatMap((dialogIndex) => [1, 2].map((replyIndex) => ({
+            id: `${dialogIndex}.${replyIndex}`,
+            dialogIndex,
+            replyIndex,
+            timestamp: dialogIndex,
+            beijingTime: "",
+            instruction: "",
+            reply: "回".repeat(200),
+            replyChars: 200,
+            truncated: false,
+            steps: 0,
+        })));
+        fs.writeFileSync(path.join(memoryDir, "user_instructs_reply.json"), JSON.stringify(replies), "utf8");
+
+        // 上限取「最新对话整组 + 少量余量」：必须淘汰旧对话，但最新对话要保持完整
+        const cap = Buffer.byteLength(
+            JSON.stringify(replies.filter((record) => record.dialogIndex === 4)),
+            "utf8",
+        ) + 400;
+        const service = MemoryService as unknown as { MAIN_AGENT_REPLY_MAX_FILE_BYTES: number };
+        const originalCap = service.MAIN_AGENT_REPLY_MAX_FILE_BYTES;
+        service.MAIN_AGENT_REPLY_MAX_FILE_BYTES = cap;
+        try {
+            await MemoryService.recordMainAgentReply(root, 4, "新回复");
+        } finally {
+            service.MAIN_AGENT_REPLY_MAX_FILE_BYTES = originalCap;
+        }
+
+        const kept = await MemoryService.getMainAgentReplies(root);
+        const counts = new Map<number, number>();
+        for (const record of kept) counts.set(record.dialogIndex, (counts.get(record.dialogIndex) ?? 0) + 1);
+
+        // 最新对话完整保留（2 条旧回复 + 本轮新回复）
+        expect(counts.get(4)).toBe(3);
+        // 最旧对话整组淘汰
+        expect(counts.has(1)).toBe(false);
+        // 任何被保留的对话都必须是整组（同对话内不允许只剩部分回复）
+        for (const [dialogIndex, count] of counts) {
+            expect(count).toBe(dialogIndex === 4 ? 3 : 2);
+        }
     });
 });

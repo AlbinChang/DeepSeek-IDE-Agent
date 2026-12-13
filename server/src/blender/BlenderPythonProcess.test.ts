@@ -167,6 +167,17 @@ describe.skipIf(!python)('BlenderPythonProcess', () => {
         expect(after.pid).not.toBe(before);
     });
 
+    it('超时终止后立即重试不会被旧进程迟到的 exit 拒绝', async () => {
+        // 回归：超时走 scheduleKill 后旧进程仍在退出窗口内；
+        // 若未脱钩，重试会被写进垂死进程，随后被旧 exit 以 WORKER_EXITED 拒绝。
+        const proc = create();
+        const before = (await proc.request('info', {}, 5_000) as { pid: number }).pid;
+        await expectToolError(proc.request('run_python', { code: 'SLEEP' }, 1_000), BLENDER_ERROR_CODES.timeout);
+        const after = await proc.request('info', {}, 5_000) as { pid: number };
+        expect(after.pid).not.toBe(before);
+        expect(proc.isRunning()).toBe(true);
+    }, 30_000);
+
     it('fails in-flight requests when python crashes and restarts afterwards', async () => {
         const proc = create();
         const before = (await proc.request('info', {}, 5_000) as { pid: number }).pid;

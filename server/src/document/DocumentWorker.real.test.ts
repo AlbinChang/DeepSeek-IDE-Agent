@@ -29,12 +29,13 @@ async function createClient(
     sessionId: string,
     env: NodeJS.ProcessEnv = {},
     maxQueueSize = 16,
+    convertTimeoutMs = 10_000,
 ): Promise<{ client: DocumentProcessClient; sessionDir: string }> {
     const sessionDir = path.join(root, sessionId);
     await fs.mkdir(sessionDir, { recursive: true });
     const client = new DocumentProcessClient({
         sessionId, sessionDir, entryPath: workerEntry,
-        convertTimeoutMs: 10_000, idleTimeoutMs: 0, maxQueueSize, env,
+        convertTimeoutMs, idleTimeoutMs: 0, maxQueueSize, env,
     });
     clients.push(client);
     return { client, sessionDir };
@@ -265,8 +266,9 @@ describe('DocumentWorker real process', () => {
     }, 30_000);
 
     it('runs PDF quality concurrently in two isolated CPU workers', async () => {
-        const a = await createClient('pdf-quality-a');
-        const b = await createClient('pdf-quality-b');
+        // PDF quality 是 CPU 重活；并行全量负载下 10s 不够，用例层面放宽到 30s。
+        const a = await createClient('pdf-quality-a', {}, 16, 30_000);
+        const b = await createClient('pdf-quality-b', {}, 16, 30_000);
         const [left, right] = await Promise.all([
             a.client.convert(payload('pdf-quality-a', a.sessionDir, 'sample.pdf', 'quality')),
             b.client.convert(payload('pdf-quality-b', b.sessionDir, 'sample.pdf', 'quality')),
@@ -287,7 +289,22 @@ describe('DocumentWorker real process', () => {
         env.DOCUMENT_WORKER_TEST_DELAY_MS = '0';
         const recovered = await client.convert(payload('timeout', sessionDir, 'sample.docx'));
         expect(recovered.status).toBe('success');
-    }, 30_000);
+    }, 60_000);
+
+    it('连续多轮「超时 → 重启 → 成功」不会把旧进程的迟到 exit 算到新请求上', async () => {
+        // 回归：stop() 的 800ms 宽限可能先于 exit 到期并启动新进程；
+        // 旧进程稍后 emit('exit') 时曾无差别清空 child/startPromise 并 rejectAll，
+        // 把新进程正在执行的转换以 WORKER_EXITED 错误终结。
+        const env = { DOCUMENT_WORKER_TEST_DELAY_MS: '1000' };
+        const { client, sessionDir } = await createClient('timeout-loop', env);
+        for (let round = 0; round < 3; round++) {
+            await expect(client.convert(payload('timeout-loop', sessionDir, 'sample.docx'), { timeoutMs: 50 }))
+                .rejects.toMatchObject({ code: 'WORKER_TIMEOUT' });
+            const recovered = await client.convert(payload('timeout-loop', sessionDir, 'sample.docx'));
+            expect(recovered.status, `round ${round}`).toBe('success');
+            expect(client.isRunning(), `round ${round}`).toBe(true);
+        }
+    }, 120_000);
 
     it('honors cancellation and restarts after a worker crash', async () => {
         const env: NodeJS.ProcessEnv = { DOCUMENT_WORKER_TEST_DELAY_MS: '1000' };

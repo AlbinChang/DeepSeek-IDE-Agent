@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest';
-import { STREAM_IDLE_TIMEOUT_MS, mergeAbortSignals } from './streamIdleWatchdog.js';
+import { describe, expect, it, vi } from 'vitest';
+import { createStreamIdleWatchdog, STREAM_IDLE_TIMEOUT_MS, mergeAbortSignals } from './streamIdleWatchdog.js';
 
 /**
  * 流式挂死的判定必须可组合：外部取消（用户点停止）与内部空闲超时都要能打断同一次请求。
@@ -32,5 +32,39 @@ describe('stream idle watchdog', () => {
         const merged = mergeAbortSignals(undefined, idle.signal);
         expect(merged.signal).toBe(idle.signal);
         merged.cleanup();
+    });
+});
+describe('createStreamIdleWatchdog', () => {
+    it('aborts after the idle threshold and resets on each arm', () => {
+        vi.useFakeTimers();
+        try {
+            const watchdog = createStreamIdleWatchdog(1000, 'idle');
+            watchdog.arm();
+            vi.advanceTimersByTime(900);
+            expect(watchdog.signal.aborted).toBe(false);
+
+            watchdog.arm(); // 收到 chunk → 重置
+            vi.advanceTimersByTime(900);
+            expect(watchdog.signal.aborted).toBe(false);
+
+            vi.advanceTimersByTime(200);
+            expect(watchdog.signal.aborted).toBe(true);
+            watchdog.dispose();
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it('dispose stops the timer so no abort fires afterwards', () => {
+        vi.useFakeTimers();
+        try {
+            const watchdog = createStreamIdleWatchdog(1000);
+            watchdog.arm();
+            watchdog.dispose();
+            vi.advanceTimersByTime(5000);
+            expect(watchdog.signal.aborted).toBe(false);
+        } finally {
+            vi.useRealTimers();
+        }
     });
 });

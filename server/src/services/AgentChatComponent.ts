@@ -318,13 +318,29 @@ export class AgentChatComponent {
 
             // 写入长期记忆机制 + 播种缺失的 memory 文件
             const { MemoryService } = await import('./MemoryService.js');
-            // 后台对话计数器：新对话 +1；恢复同一对话沿用原编号（不重复计数）
-            const dialogIndex = await MemoryService.recordUserInstruction(
+            // 后台对话计数器：新对话 +1；恢复同一对话沿用原编号（不重复计数）。
+            // 记忆文件损坏不能让每一轮对话都失败：走容错入口，降级为 dialogIndex=0
+            // （后续回复记忆写入会被 recordMainAgentReply 拒绝，原文件保留待修）。
+            const memoryRecord = await MemoryService.tryRecordUserInstruction(
                 root,
                 instructionText,
                 { resume: Boolean(resumeRequest) },
             );
-            await MemoryService.ensureMemoryFiles(root);
+            const dialogIndex = memoryRecord.dialogIndex;
+            if (memoryRecord.degraded) {
+                console.warn(`${getTS()} [AgentChat] 长期记忆不可用，本轮跳过记忆写入（会话继续）：${root}`);
+                // 只落日志时用户无从得知「这轮说了但没记住」：前端 notice 会渲染成琥珀色提示条。
+                emit({
+                    type: 'notice',
+                    code: 'MEMORY_DEGRADED',
+                    level: 'warning',
+                    content: '长期记忆文件不可用，本轮对话内容不会写入长期记忆（会话本身继续）。原文件已保留，修复记忆文件后续轮次会自动恢复记录。',
+                    params: { workspaceRoot: root },
+                });
+            }
+            await MemoryService.ensureMemoryFiles(root).catch((err) => {
+                console.warn(`${getTS()} [AgentChat] 播种 memory 文件失败，会话继续：`, err);
+            });
 
             // 如果存在非终态任务，不清理历史，继续推进；仅在全部任务都为终态时才清理。
             const todosAtStart = await TodoService.getTodos(root, userId);

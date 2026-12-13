@@ -140,10 +140,15 @@ async function appendHistoryLocked(
         historyLineCounts.set(filePath, lines.length);
         return filePath;
     }
-    const kept = lines.slice(-config.maxRecords);
+const kept = lines.slice(-config.maxRecords);
     const tmpPath = `${filePath}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`;
-    await fs.writeFile(tmpPath, `${kept.join('\n')}\n`, 'utf8');
-    await fs.rename(tmpPath, filePath);
+    try {
+        await fs.writeFile(tmpPath, `${kept.join('\n')}\n`, 'utf8');
+        await fs.rename(tmpPath, filePath);
+    } finally {
+        // 裁剪失败（目标被占用/只读）不能把 .tmp 留在工作区：历史文件按工作区长期存在，残留会累积。
+        await fs.rm(tmpPath, { force: true }).catch(() => undefined);
+    }
     historyLineCounts.set(filePath, kept.length);
     return filePath;
 }

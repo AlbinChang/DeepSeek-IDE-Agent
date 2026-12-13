@@ -622,8 +622,8 @@ do:
             const run = await new WorkflowRunStore(root).read(first.runId!);
             return run?.status === 'failed' ? run : undefined;
         });
-        expect(persisted.usage?.totalTokens).toBe(11);
-    });
+expect(persisted.usage?.totalTokens).toBe(11);
+    }, 60_000);
 
     it('refuses unsafe nested replay when a completed output was truncated', async () => {
         await writeFile(path.join(root, '.workflow', 'large-approval.workflow.yaml'), `

@@ -400,8 +400,17 @@ async function startStaticServer(options: {
 
     const server = createServer(async (req, res) => {
         try {
-            const requestUrl = new URL(req.url || '/', 'http://127.0.0.1');
-            const pathname = decodeURIComponent(requestUrl.pathname);
+const requestUrl = new URL(req.url || '/', 'http://127.0.0.1');
+            // 非法 percent 编码（如 /s/%zz/）会让 decodeURIComponent 抛 URIError；
+            // 必须在这里按 400 拒绝，否则整页渲染会因单个坏请求变成 500。
+            let pathname: string;
+            try {
+                pathname = decodeURIComponent(requestUrl.pathname);
+            } catch {
+                res.writeHead(400);
+                res.end('bad request');
+                return;
+            }
 
             // 所有路由都必须带上本次渲染的随机 token，避免本机其它进程探测端口后读取工作区文件
             const prefix = `/s/${token}/`;

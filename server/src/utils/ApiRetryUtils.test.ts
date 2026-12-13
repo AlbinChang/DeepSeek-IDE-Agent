@@ -89,6 +89,21 @@ describe("classifyRetryableError", () => {
         expect(verdict.retryable).toBe(true);
         expect(verdict.category).toBe("service_busy");
     });
+
+    it("treats aborted requests (user cancel / deadline) as non-retryable", () => {
+        const cases = [
+            Object.assign(new Error("Request was aborted."), { name: "AbortError" }),
+            Object.assign(new Error("The operation was aborted."), { name: "AbortError" }),
+            { code: "ABORT_ERR", message: "The operation was aborted" },
+            { cause: { name: "AbortError" }, message: "fetch failed" },
+        ];
+        for (const err of cases) {
+            const verdict = classifyRetryableError(err);
+            expect(verdict.retryable).toBe(false);
+            expect(verdict.category).toBe("non_retryable");
+            expect(verdict.reason).toBe("aborted");
+        }
+    });
 });
 
 describe("computeRetryDelayMs", () => {
@@ -163,6 +178,13 @@ describe("withApiRetry", () => {
         const err = { status: 401, message: "Invalid API key" };
         const fn = vi.fn().mockRejectedValue(err);
         await expect(withApiRetry(fn, { serviceBusyRetries: 10 })).rejects.toBe(err);
+        expect(fn).toHaveBeenCalledTimes(1);
+    });
+
+    it("does not retry an aborted request (cancel must take effect immediately)", async () => {
+        const err = Object.assign(new Error("Request was aborted."), { name: "AbortError" });
+        const fn = vi.fn().mockRejectedValue(err);
+        await expect(withApiRetry(fn, { retries: 3, serviceBusyRetries: 10 })).rejects.toBe(err);
         expect(fn).toHaveBeenCalledTimes(1);
     });
 

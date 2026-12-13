@@ -53,6 +53,8 @@ interface PendingRequest {
     finish: (error?: Error, value?: unknown) => void;
     timer?: NodeJS.Timeout;
     onAbort?: () => void;
+    /** 请求所属子进程：旧进程迟到的 exit 只能拒绝它自己的 pending，不能误伤重启后的新请求。 */
+    child?: ChildProcessWithoutNullStreams;
     /** 本请求的操作超时（worker 侧据此判定） */
     timeoutMs: number;
     /** 是否已因 python-start 放宽过兜底（每条请求最多一次） */
@@ -336,9 +338,13 @@ export class BlenderProcessClient {
         });
         child.once('exit', (code) => {
             if (!this.stopping) this.restarts.push(Date.now());
-            this.child = undefined;
-            this.startPromise = undefined;
-            this.rejectAll(new BlenderToolError(
+            // stop() 的 1s 宽限可能先于 exit 到期：此时新进程可能已启动，
+            // 迟到的旧 exit 不能清掉新进程的 child/startPromise，也不能拒绝新进程的请求。
+            if (this.child === child) {
+                this.child = undefined;
+                this.startPromise = undefined;
+            }
+            this.rejectFor(child, new BlenderToolError(
                 BLENDER_ERROR_CODES.workerExited,
                 `Blender Worker 退出（code=${code ?? 'null'}）。下次调用会自动重启。`,
                 this.stderrTail.slice(-2_000),
@@ -414,7 +420,7 @@ export class BlenderProcessClient {
                 }, ms);
                 entry.timer.unref?.();
             };
-            const entry: PendingRequest = { finish, onAbort, timeoutMs, extended: false, armTimer };
+            const entry: PendingRequest = { finish, onAbort, timeoutMs, extended: false, armTimer, child };
             if (signal) signal.addEventListener('abort', onAbort, { once: true });
             this.pending.set(id, entry);
             armTimer(backstopMs);
@@ -453,6 +459,15 @@ export class BlenderProcessClient {
         for (const entry of entries) entry.finish(error);
     }
 
+    /** 只拒绝绑定到指定子进程的请求：重启后新进程的 pending 不能被旧进程的 exit 清掉。 */
+    private rejectFor(child: ChildProcessWithoutNullStreams, error: BlenderToolError): void {
+        for (const [id, entry] of Array.from(this.pending.entries())) {
+            if (entry.child !== child) continue;
+            this.pending.delete(id);
+            entry.finish(error);
+        }
+    }
+
     private terminate(child: ChildProcessWithoutNullStreams): void {
         if (child.exitCode !== null || child.signalCode !== null) return;
         try {
@@ -485,6 +500,12 @@ export class BlenderProcessClient {
                 timer.unref?.();
                 child.once('exit', () => { clearTimeout(timer); resolve(); });
             });
+            // 宽限到期先返回时旧进程可能仍在退出：立即脱钩，保证下一次 ensureStarted()
+            // 启动新进程而不是把请求写到垂死的旧进程（旧 exit 迟到时由身份守卫跳过清场）。
+            if (this.child === child) {
+                this.child = undefined;
+                this.startPromise = undefined;
+            }
         })().finally(() => { this.stopPromise = undefined; });
         return this.stopPromise;
     }

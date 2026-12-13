@@ -5,6 +5,7 @@ import { electronBridge } from '@/services/electron-bridge';
 import { addRecentWorkspace } from '@/services/RecentWorkspaces';
 import { ensureWorkspaceInitialized } from '@/services/WorkspaceSwitchService';
 import { isSameFilePath, normalizeFilePath } from '@/utils/path';
+import { safeStorage } from '@/utils/safeStorage';
 
 /**
  * 前端诊断条目（与 electron.d.ts 中 DiagnosticEntry 对齐，
@@ -144,7 +145,7 @@ export const AgentProvider: React.FC<{ children: ReactNode }> = ({ children }) =
 
     const readInitialSettings = (): UserSettings => {
         try {
-            const saved = localStorage.getItem('agent-settings');
+            const saved = safeStorage.getItem('agent-settings');
             return normalizeSettings(saved ? JSON.parse(saved) : null);
         } catch {
             return normalizeSettings(null);
@@ -156,7 +157,7 @@ export const AgentProvider: React.FC<{ children: ReactNode }> = ({ children }) =
     // 状态管理：首屏从 LocalStorage 恢复 (对齐 9.0 节)
     const [provider, setProviderState] = useState(settings.activeProvider || settings.providers[0].id);
     const [model, setModelState] = useState(settings.activeModel || settings.providers[0].modelId);
-    const [locale, setLocaleState] = useState(settings.locale || localStorage.getItem('agent-locale') || 'zh-CN');
+    const [locale, setLocaleState] = useState(settings.locale || safeStorage.getItem('agent-locale') || 'zh-CN');
 
     const [workspaceRoot, setWorkspaceRootState] = useState<string | null>(() => {
         // [E2E] 处理 Playwright 注入的固定路径
@@ -169,7 +170,7 @@ export const AgentProvider: React.FC<{ children: ReactNode }> = ({ children }) =
         const rootFromUrl = params.get('root');
         if (rootFromUrl) return rootFromUrl;
         
-        return localStorage.getItem('agent-workspace-root');
+        return safeStorage.getItem('agent-workspace-root');
     });
     const [initializedWorkspaceRoot, setInitializedWorkspaceRoot] = useState<string | null>(null);
     const [workspaceInitFailure, setWorkspaceInitFailure] = useState<{ root: string; message: string } | null>(null);
@@ -302,9 +303,9 @@ export const AgentProvider: React.FC<{ children: ReactNode }> = ({ children }) =
         const normalizedPath = path ? path.trim() : null;
         setWorkspaceRootState(normalizedPath);
         if (normalizedPath) {
-            localStorage.setItem('agent-workspace-root', normalizedPath);
+            safeStorage.setItem('agent-workspace-root', normalizedPath);
         } else {
-            localStorage.removeItem('agent-workspace-root');
+            safeStorage.removeItem('agent-workspace-root');
         }
         syncWorkspaceRootToUrl(normalizedPath);
     }, [syncWorkspaceRootToUrl]);
@@ -315,9 +316,9 @@ export const AgentProvider: React.FC<{ children: ReactNode }> = ({ children }) =
         setProviderState(normalized.activeProvider || normalized.providers[0]?.id || '');
         setModelState(normalized.activeModel || normalized.providers[0]?.modelId || '');
         if (normalized.locale) setLocaleState(normalized.locale);
-        localStorage.setItem('agent-settings', JSON.stringify(normalized));
-        localStorage.setItem('agent-provider', normalized.activeProvider || normalized.providers[0]?.id || '');
-        localStorage.setItem('agent-model', normalized.activeModel || normalized.providers[0]?.modelId || '');
+        safeStorage.setItem('agent-settings', JSON.stringify(normalized));
+        safeStorage.setItem('agent-provider', normalized.activeProvider || normalized.providers[0]?.id || '');
+        safeStorage.setItem('agent-model', normalized.activeModel || normalized.providers[0]?.modelId || '');
     };
 
     // 初始同步：从后端恢复配置 (对齐 6.1 节：后端持久化)
@@ -381,9 +382,9 @@ export const AgentProvider: React.FC<{ children: ReactNode }> = ({ children }) =
         try {
             const normalized = normalizeSettings(newSettings);
             // 1. 持久化到浏览器缓存 (User Cache)
-            localStorage.setItem('agent-settings', JSON.stringify(normalized));
-            localStorage.setItem('agent-provider', normalized.activeProvider || normalized.providers[0].id);
-            localStorage.setItem('agent-model', normalized.activeModel || normalized.providers[0].modelId);
+            safeStorage.setItem('agent-settings', JSON.stringify(normalized));
+            safeStorage.setItem('agent-provider', normalized.activeProvider || normalized.providers[0].id);
+            safeStorage.setItem('agent-model', normalized.activeModel || normalized.providers[0].modelId);
             setSettings(normalized);
             setProviderState(normalized.activeProvider || normalized.providers[0].id);
             setModelState(normalized.activeModel || normalized.providers[0].modelId);
@@ -394,15 +395,15 @@ export const AgentProvider: React.FC<{ children: ReactNode }> = ({ children }) =
 
     const setProvider = (p: string) => {
         setProviderState(p);
-        localStorage.setItem('agent-provider', p);
+        safeStorage.setItem('agent-provider', p);
 
         setSettings(prev => {
             const normalized = normalizeSettings(prev);
             const activeProvider = normalized.providers.find(item => item.id === p)?.id || normalized.providers[0].id;
             const activeModel = normalized.providers.find(item => item.id === activeProvider)?.modelId || normalized.providers[0].modelId;
             const next = normalizeSettings({ ...normalized, activeProvider, activeModel });
-            localStorage.setItem('agent-settings', JSON.stringify(next));
-            localStorage.setItem('agent-model', next.activeModel || activeModel);
+            safeStorage.setItem('agent-settings', JSON.stringify(next));
+            safeStorage.setItem('agent-model', next.activeModel || activeModel);
             setModelState(next.activeModel || activeModel);
             return next;
         });
@@ -410,21 +411,21 @@ export const AgentProvider: React.FC<{ children: ReactNode }> = ({ children }) =
 
     const setModel = (m: string) => {
         setModelState(m);
-        localStorage.setItem('agent-model', m);
+        safeStorage.setItem('agent-model', m);
 
         setSettings(prev => {
             const normalized = normalizeSettings(prev);
             const activeProvider = normalized.activeProvider || normalized.providers[0].id;
             const providers = normalized.providers.map(item => item.id === activeProvider ? { ...item, modelId: m } : item);
             const next = normalizeSettings({ ...normalized, providers, activeModel: m });
-            localStorage.setItem('agent-settings', JSON.stringify(next));
+            safeStorage.setItem('agent-settings', JSON.stringify(next));
             return next;
         });
     };
 
     const setLocale = (l: string) => {
         setLocaleState(l);
-        localStorage.setItem('agent-locale', l);
+        safeStorage.setItem('agent-locale', l);
         setSettings(prev => normalizeSettings({ ...normalizeSettings(prev), locale: l === 'en-US' ? 'en-US' : 'zh-CN' }));
     };
 

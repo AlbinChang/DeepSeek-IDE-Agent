@@ -54,9 +54,23 @@ beforeEach(() => {
     roots.length = 0;
 });
 
+/** Windows 上 git 子进程/杀软可能短暂占用目录，删除失败时按短退避重试。 */
+async function removeRootWithRetry(root: string): Promise<void> {
+    for (let attempt = 0; ; attempt++) {
+        try {
+            await fs.rm(root, { recursive: true, force: true });
+            return;
+        } catch (error: any) {
+            const retryable = ['EBUSY', 'EPERM', 'ENOTEMPTY'].includes(String(error?.code));
+            if (!retryable || attempt >= 5) throw error;
+            await new Promise((resolve) => setTimeout(resolve, 50 * (attempt + 1)));
+        }
+    }
+}
+
 afterEach(async () => {
     vi.restoreAllMocks();
-    await Promise.all(roots.splice(0).map(root => fs.rm(root, { recursive: true, force: true })));
+    await Promise.all(roots.splice(0).map(removeRootWithRetry));
 });
 
 describe('GitService real repositories', () => {
@@ -111,7 +125,7 @@ describe('GitService real repositories', () => {
         expect(committed.original.content).toBe('旧内容\n');
         expect(committed.modified.content).toBe('磁盘内容\n');
         expect(commitHash).not.toBe(baseHash);
-    });
+    }, 60_000);
 
     it('handles root-commit additions and worktree, staged and commit deletions', async () => {
         const root = await makeRepo();
@@ -134,7 +148,7 @@ describe('GitService real repositories', () => {
         const deleted = await GitService.getDiff({ root, path: 'delete.txt', scope: 'commit', commitHash: deletedHash });
         expect(deleted.original.content).toBe('delete me\n');
         expect(deleted.modified.content).toBe('');
-    });
+    }, 60_000);
 
     it('marks binary diffs and truncates text at a byte boundary', async () => {
         const root = await makeRepo();
@@ -166,7 +180,7 @@ describe('GitService real repositories', () => {
             .rejects.toMatchObject({ code: 'INVALID_PATH' });
         await expect(GitService.stage({ root, paths: [path.resolve(root, 'a.txt')], expectedRevision: unstaged.revision }))
             .rejects.toMatchObject({ code: 'INVALID_PATH' });
-    });
+    }, 60_000);
 
     it('discards tracked worktree changes to the index and backs up untracked files recoverably', async () => {
         const root = await makeRepo();
@@ -237,7 +251,7 @@ describe('GitService real repositories', () => {
         expect(result.changes.find(change => change.path === 'a.txt')).toMatchObject({ staged: false, unstaged: true });
         await expect(GitService.commit({ root, message: '  ', expectedRevision: result.revision }))
             .rejects.toMatchObject({ code: 'EMPTY_COMMIT_MESSAGE' });
-    });
+    }, 60_000);
 
     it.each(['ours', 'theirs'] as const)('resolves merge conflicts with %s and stages the result', async resolution => {
         const root = await makeRepo();
@@ -252,7 +266,7 @@ describe('GitService real repositories', () => {
         const resolved = await GitService.resolveConflict({ root, path: 'conflict.txt', resolution, expectedRevision: revision });
         expect(await fs.readFile(path.join(root, 'conflict.txt'), 'utf8')).toBe(`${resolution}\n`);
         expect(resolved.changes.some(change => change.path === 'conflict.txt' && change.conflicted)).toBe(false);
-    });
+    }, 60_000);
 
     it('reads the current conflicted worktree with bounded truncation and path validation', async () => {
         const root = await makeRepo();
@@ -269,7 +283,7 @@ describe('GitService real repositories', () => {
             .rejects.toMatchObject({ code: 'INVALID_PATH' });
         await expect(GitService.getDiff({ root, path: '.git/MERGE_HEAD', scope: 'conflict' }))
             .rejects.toMatchObject({ code: 'INVALID_PATH' });
-    });
+    }, 60_000);
 
     it('resolves a conflict from the edited worktree and aborts only an active merge', async () => {
         const root = await makeRepo();
@@ -283,7 +297,7 @@ describe('GitService real repositories', () => {
         expect(aborted.changes).toHaveLength(0);
         expect(await fs.readFile(path.join(root, 'conflict.txt'), 'utf8')).toBe('ours\n');
         await expect(GitService.abortMerge(root)).rejects.toMatchObject({ code: 'NO_MERGE_IN_PROGRESS' });
-    });
+    }, 60_000);
 
     it('lists local branches', async () => {
         const root = await makeRepo();

@@ -26,6 +26,7 @@ import {
     storageStateFile,
     summarizeStorageState,
     withStorageCapability,
+    writeFileAtomic,
     writeFormMemory,
     writeStorageStateFile,
 } from '@/services/PlaywrightStateStore.js';
@@ -350,5 +351,28 @@ describe('页面脚本', () => {
         expect(match).not.toBeNull();
         const payload = JSON.parse(match![1]);
         expect(payload[0].value).toBe('第一行\n第二行 "quoted" \'single\'');
+    });
+});
+
+describe('writeFileAtomic 临时文件清理', () => {
+    let dir = '';
+    beforeEach(async () => { dir = await mkdtemp(path.join(tmpdir(), 'playwright-atomic-')); });
+    afterEach(async () => { await rm(dir, { recursive: true, force: true }); });
+
+    it('正常写入后不残留 .tmp', async () => {
+        const target = path.join(dir, 'state.json');
+        await writeFileAtomic(target, '{"ok":true}');
+        const entries = await readdir(dir);
+        expect(entries).toContain('state.json');
+        expect(entries.some((name) => name.endsWith('.tmp'))).toBe(false);
+    });
+
+    it('rename 两次都失败时抛出且清理临时文件', async () => {
+        const target = path.join(dir, 'state.json');
+        // 目标位置被同名目录占用：两级 rename 均失败
+        await mkdir(target, { recursive: true });
+        await expect(writeFileAtomic(target, '{"bad":true}')).rejects.toThrow();
+        const entries = await readdir(dir);
+        expect(entries.some((name) => name.endsWith('.tmp'))).toBe(false);
     });
 });

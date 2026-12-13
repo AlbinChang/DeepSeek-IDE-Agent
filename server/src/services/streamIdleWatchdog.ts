@@ -7,6 +7,44 @@
  */
 export const STREAM_IDLE_TIMEOUT_MS = 180_000;
 
+export interface StreamIdleWatchdog {
+    /** 传给 `chat.completions.create` 的 signal；空闲超时后 abort。 */
+    signal: AbortSignal;
+    /** 每收到一个 chunk 调用一次，重置计时。 */
+    arm: () => void;
+    /** 停止计时并释放；必须在 finally 里调用（含正常结束与提前 return）。 */
+    dispose: () => void;
+}
+
+/**
+ * 创建可复用的空闲看门狗（对话流与补全流共用）。
+ *
+ * 与 `AgentTurnEngine` 里的内联实现等价，但把计时器收进闭包，避免调用方忘记清理；
+ * 计时器 `unref` 保证不阻止进程退出。
+ */
+export function createStreamIdleWatchdog(
+    timeoutMs: number = STREAM_IDLE_TIMEOUT_MS,
+    message: string = `LLM 流式响应空闲超过 ${STREAM_IDLE_TIMEOUT_MS}ms`,
+): StreamIdleWatchdog {
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const arm = (): void => {
+        if (timer) clearTimeout(timer);
+        timer = setTimeout(() => controller.abort(new Error(message)), timeoutMs);
+        timer.unref?.();
+    };
+    return {
+        signal: controller.signal,
+        arm,
+        dispose: () => {
+            if (timer) {
+                clearTimeout(timer);
+                timer = undefined;
+            }
+        },
+    };
+}
+
 export interface MergedAbortSignal {
     signal: AbortSignal;
     /** 释放监听器；调用方必须在 finally 里执行，避免长会话下监听器累积。 */

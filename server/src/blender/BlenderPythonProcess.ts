@@ -52,6 +52,8 @@ interface PendingRequest {
     finish: (error?: Error, value?: unknown) => void;
     timer?: NodeJS.Timeout;
     onAbort?: () => void;
+    /** 请求所属子进程：旧进程迟到的 exit 只能拒绝它自己的 pending，不能误伤重启后的新请求。 */
+    child?: import('node:child_process').ChildProcessWithoutNullStreams;
 }
 
 const DEFAULT_STOP_GRACE_MS = 1_500;
@@ -162,7 +164,7 @@ export class BlenderPythonProcess {
                 finish(error);
                 this.scheduleKill();
             };
-            const entry: PendingRequest = { finish };
+            const entry: PendingRequest = { finish, child: this.child };
             entry.timer = setTimeout(() => abort(new BlenderToolError(
                 BLENDER_ERROR_CODES.timeout,
                 `Blender ${op} 超时（${Math.round(timeoutMs / 1000)}s），已终止 Python 进程。`,
@@ -220,6 +222,18 @@ export class BlenderPythonProcess {
                 });
                 this.terminate(child);
             }
+            // 宽限到期先返回时旧进程可能仍在退出：立即脱钩并拒绝它的在途请求，
+            // 保证下一次 start() 启动新进程，而不是把请求写给垂死进程后被旧 exit 拒绝。
+            if (this.child === child) {
+                this.child = undefined;
+                this.startPromise = undefined;
+                this.readyInfo = undefined;
+            }
+            this.rejectFor(child, new BlenderToolError(
+                BLENDER_ERROR_CODES.workerExited,
+                'Blender Python 进程已停止。下次请求会自动重启。',
+                this.stderrTail.slice(-2_000),
+            ));
         })().finally(() => { this.stopPromise = undefined; });
         return this.stopPromise;
     }
@@ -321,7 +335,8 @@ export class BlenderPythonProcess {
             this.readyResolve = undefined;
             this.readyReject = undefined;
             if (!this.stopping) this.restarts.push(Date.now());
-            this.rejectAll(new BlenderToolError(
+            // 只拒绝绑定该进程的请求：stop() 宽限到期后可能已启动新进程，旧 exit 不得误伤新请求。
+            this.rejectFor(child, new BlenderToolError(
                 BLENDER_ERROR_CODES.workerExited,
                 `Blender Python 进程退出（code=${code ?? 'null'}, signal=${signal ?? 'null'}）。下次请求会自动重启。`,
                 this.stderrTail.slice(-2_000),
@@ -390,6 +405,15 @@ export class BlenderPythonProcess {
         for (const entry of entries) entry.finish(error);
     }
 
+    /** 只拒绝绑定到指定子进程的请求：旧进程迟到的 exit 不能波及重启后的新进程请求。 */
+    private rejectFor(child: import('node:child_process').ChildProcessWithoutNullStreams, error: BlenderToolError): void {
+        for (const [id, entry] of Array.from(this.pending.entries())) {
+            if (entry.child !== child) continue;
+            this.pending.delete(id);
+            entry.finish(error);
+        }
+    }
+
     private write(message: Record<string, unknown>): boolean {
         const child = this.child;
         if (!child || child.stdin.destroyed || !child.stdin.writable) return false;
@@ -410,6 +434,13 @@ export class BlenderPythonProcess {
             this.terminate(child);
         }, this.options.cancelGraceMs);
         this.killTimer.unref?.();
+        // 超时/取消已决定强杀：立即脱钩，下一次 start() 会启动新进程；
+        // 否则重试会被写进垂死进程，随后被旧 exit 以 WORKER_EXITED 拒绝。
+        if (this.child === child) {
+            this.child = undefined;
+            this.startPromise = undefined;
+            this.readyInfo = undefined;
+        }
     }
 
     private clearKillTimer(): void {

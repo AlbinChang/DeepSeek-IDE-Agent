@@ -433,6 +433,40 @@ it('process 不可用', async () => {
         expect(viaLog.error).toContain('constructor');
     });
 
+    it('拼接字符串绕过语法守卫时，仍被 vm 关闭的字符串代码生成拦住', async () => {
+        // 语法守卫只匹配字面量 `.constructor`；这里改用 ['constr'+'uctor'] 绕开守卫，
+        // 由根因整改（空上下文 + codeGeneration.strings=false）兜住。
+        const built = await calc("return ({})['constr' + 'uctor']['constr' + 'uctor']('return typeof process')()");
+        expect(built.status).toBe('error');
+        expect(String(built.error)).toMatch(/code generation|EvalError|disallowed/i);
+    });
+
+    it('沙箱内捕获的异常来自沙箱 realm，借它的 constructor 也无法执行代码', async () => {
+        // 用拼接写法绕开语法守卫，验证真正兜住的是 realm 隔离 + 关闭代码生成
+        const errorType = await calc("try { require('fs') } catch (error) { return typeof error['constr' + 'uctor']['constr' + 'uctor'] }");
+        expect(errorType.status).toBe('success');
+        expect(errorType.result).toBe('function');
+
+        const rebound = await calc(
+            "try { require('fs') } catch (error) { return error['constr' + 'uctor']['constr' + 'uctor']('return typeof process')() }",
+        );
+        expect(rebound.status).toBe('error');
+        expect(String(rebound.error)).toMatch(/code generation|EvalError|disallowed/i);
+    });
+
+    it('Buffer 包装对象可直接喂给 createHash（跨 realm 字节不失真）', async () => {
+        const r = await calc("return crypto.createHash('md5').update(Buffer.from('abc')).digest('hex')");
+        expect(r.status).toBe('success');
+        expect(r.result).toBe('900150983cd24fb0d6963f7d28e17f72');
+    });
+
+    it('math.unit 的 to()/toNumber() 在根因整改后仍可用', async () => {
+        const r = await calc('const u = math.unit(100, "cm"); return { m: u.to("m").value, cm: u.toNumber("cm") };');
+        expect(r.status).toBe('success');
+        expect(r.result.m).toBeCloseTo(1, 6);
+        expect(r.result.cm).toBeCloseTo(100, 6);
+    });
+
     it('fs 不可用', async () => {
         const r = await calc('return typeof fs');
         expect(r.status).toBe('success');
@@ -556,10 +590,48 @@ describe('calculate — 沙箱限制的报错引导', () => {
         expect(r.error).toContain('run_powershell_command');
     });
 
-    it('普通运行时错误不附加沙箱说明', async () => {
+it('普通运行时错误不附加沙箱说明', async () => {
         const r = await calc('throw new Error("boom");');
         expect(r.status).toBe('error');
         expect(r.error).toContain('boom');
         expect(r.error).not.toContain('沙箱');
+    });
+});
+
+// ═══════════════════════════════════════════════════════════
+// 表达式规模预检：math.evaluate 在宿主同步执行不可中断，
+// 2^1e9 这类输入会卡死事件循环，必须在求值前拒绝。
+// ═══════════════════════════════════════════════════════════
+describe('calculate — 表达式规模预检', () => {
+    it('拒绝超大指数并在毫秒级返回（不阻塞事件循环）', async () => {
+        const started = Date.now();
+        const r = await calc('2^100000000');
+        expect(r.status).toBe('error');
+        expect(r.error).toContain('规模过大');
+        expect(Date.now() - started).toBeLessThan(500);
+    });
+
+    it('拒绝估算超限（位数）的结果', async () => {
+        const r = await calc('10^6000');
+        expect(r.status).toBe('error');
+        expect(r.error).toContain('规模过大');
+    });
+
+    it('变量驱动的超大指数同样被拦截', async () => {
+        const r = await calc('2^n', { n: 1e9 });
+        expect(r.status).toBe('error');
+        expect(r.error).toContain('规模过大');
+    });
+
+    it('拒绝超大阶乘', async () => {
+        const r = await calc('5000!');
+        expect(r.status).toBe('error');
+        expect(r.error).toContain('规模过大');
+    });
+
+    it('正常规模表达式不受影响', async () => {
+        const r = await calc('2^10');
+        expect(r.status).toBe('success');
+        expect(r.result).toBe(1024);
     });
 });

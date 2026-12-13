@@ -84,7 +84,7 @@ describe('Electron file read/write IPC', () => {
     let handlers: Map<string, IpcHandler>;
 
     const invoke = (
-        channel: 'file:read' | 'file:write' | 'file:listJar' | 'file:readJarEntry' | 'file:readBinary' | 'file:exists',
+        channel: 'file:read' | 'file:write' | 'file:list' | 'file:listJar' | 'file:readJarEntry' | 'file:readBinary' | 'file:exists',
         params: Record<string, unknown>,
     ) => {
         const handler = handlers.get(channel);
@@ -106,6 +106,29 @@ describe('Electron file read/write IPC', () => {
     afterEach(async () => {
         vi.clearAllMocks();
         await fs.rm(workspaceRoot, { recursive: true, force: true });
+    });
+
+    it('walks nested directories and merges every child entry (depth>1 path)', async () => {
+        await fs.mkdir(path.join(workspaceRoot, 'dir1', 'deep'), { recursive: true });
+        await fs.writeFile(path.join(workspaceRoot, 'a.txt'), '', 'utf8');
+        await fs.writeFile(path.join(workspaceRoot, 'dir1', 'b.txt'), '', 'utf8');
+        await fs.writeFile(path.join(workspaceRoot, 'dir1', 'deep', 'c.txt'), '', 'utf8');
+
+        const result = await invoke('file:list', { dirPath: workspaceRoot, depth: 3, root: workspaceRoot });
+
+        expect(result.success).toBe(true);
+        const relative = result.files
+            .map((entry: any) => path.relative(workspaceRoot, entry.path).split(path.sep).join('/'))
+            .sort();
+        // 递归合并（逐项 push 而非展开实参）不能漏掉任何层级，也不能重复
+        expect(relative).toEqual([
+            'a.txt',
+            'dir1',
+            'dir1/b.txt',
+            'dir1/deep',
+            'dir1/deep/c.txt',
+        ]);
+        expect(result.totalCount).toBe(5);
     });
 
     it('reads the complete file without changing CRLF or the trailing empty line', async () => {

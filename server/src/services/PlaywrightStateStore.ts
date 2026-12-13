@@ -377,13 +377,18 @@ async function withWriteQueue<T>(filePath: string, task: () => Promise<T>): Prom
 export async function writeFileAtomic(filePath: string, content: string): Promise<void> {
     await fs.mkdir(path.dirname(filePath), { recursive: true });
     const tempPath = `${filePath}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
-    await fs.writeFile(tempPath, content, { encoding: 'utf-8' });
     try {
-        await fs.rename(tempPath, filePath);
-    } catch {
-        // Windows: rename 到已存在文件可能失败，退化为「删除后重命名」
-        await fs.rm(filePath, { force: true }).catch(() => undefined);
-        await fs.rename(tempPath, filePath);
+        await fs.writeFile(tempPath, content, { encoding: 'utf-8' });
+        try {
+            await fs.rename(tempPath, filePath);
+        } catch {
+            // Windows: rename 到已存在文件可能失败，退化为「删除后重命名」
+            await fs.rm(filePath, { force: true }).catch(() => undefined);
+            await fs.rename(tempPath, filePath);
+        }
+    } finally {
+        // 两级 rename 都失败时（目标被占用/只读）不能留下 .tmp：登录态与表单记忆写入频率高，残留会累积。
+        await fs.rm(tempPath, { force: true }).catch(() => undefined);
     }
 }
 

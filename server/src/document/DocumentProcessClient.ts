@@ -28,7 +28,12 @@ export interface DocumentProcessClientOptions extends Partial<DocumentSessionSco
     maxQueueSize?: number;
 }
 export interface DocumentConvertOptions { timeoutMs?: number; signal?: AbortSignal }
-interface PendingRequest { finish: (error?: Error, value?: unknown) => void; timer?: NodeJS.Timeout }
+interface PendingRequest {
+    finish: (error?: Error, value?: unknown) => void;
+    timer?: NodeJS.Timeout;
+    /** 请求所属子进程：旧进程迟到的 exit 只能拒绝它自己的 pending，不能误伤已重启的新进程请求。 */
+    child?: ChildProcessWithoutNullStreams;
+}
 
 const DEFAULT_CONVERT_TIMEOUT_MS = 180_000;
 const DEFAULT_IDLE_TIMEOUT_MS = 120_000;
@@ -235,9 +240,13 @@ export class DocumentProcessClient {
         });
         child.once('exit', (code) => {
             if (!this.stopping) this.restarts.push(Date.now());
-            this.child = undefined;
-            this.startPromise = undefined;
-            this.rejectAll(new DocumentToolError(
+            // stop() 的 800ms 宽限可能先于 exit 到期：此时新进程可能已启动，
+            // 迟到的旧 exit 不能清掉新进程的 child/startPromise，也不能拒绝新进程的请求。
+            if (this.child === child) {
+                this.child = undefined;
+                this.startPromise = undefined;
+            }
+            this.rejectFor(child, new DocumentToolError(
                 DOCUMENT_ERROR_CODES.workerExited,
                 `文档 Worker 退出（code=${code ?? 'null'}）。下次调用会自动重启。`,
                 this.stderrTail.slice(-2000),
@@ -278,6 +287,12 @@ export class DocumentProcessClient {
                 timer.unref?.();
                 child.once('exit', () => { clearTimeout(timer); resolve(); });
             });
+            // 宽限到期先返回时旧进程可能仍在退出：立即脱钩，保证下一次 ensureStarted
+            // 启动新进程而不是把请求写到垂死的旧进程（旧 exit 迟到时由身份守卫跳过清场）。
+            if (this.child === child) {
+                this.child = undefined;
+                this.startPromise = undefined;
+            }
         })().finally(() => { this.stopPromise = undefined; });
         return this.stopPromise;
     }
@@ -318,7 +333,7 @@ export class DocumentProcessClient {
                 finish(new DocumentToolError(DOCUMENT_ERROR_CODES.cancelled, '文档转换已取消。'));
                 void this.stop();
             };
-            const entry: PendingRequest = { finish };
+            const entry: PendingRequest = { finish, child };
             if (signal) signal.addEventListener('abort', onAbort, { once: true });
             entry.timer = setTimeout(() => {
                 this.write({ type: 'cancel', id, ...this.requestScope() });
@@ -377,5 +392,14 @@ export class DocumentProcessClient {
         const entries = Array.from(this.pending.values());
         this.pending.clear();
         for (const entry of entries) entry.finish(error);
+    }
+
+    /** 只拒绝绑定到指定子进程的请求：重启后新进程的 pending 不能被旧进程的 exit 清掉。 */
+    private rejectFor(child: ChildProcessWithoutNullStreams, error: DocumentToolError): void {
+        for (const [id, entry] of Array.from(this.pending.entries())) {
+            if (entry.child !== child) continue;
+            this.pending.delete(id);
+            entry.finish(error);
+        }
     }
 }

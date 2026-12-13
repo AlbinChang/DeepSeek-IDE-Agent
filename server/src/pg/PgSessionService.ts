@@ -656,16 +656,28 @@ return await this.finalize('pg_inspect', lines.join('\n'), result, context);
     /** 超限结果落盘，返回预览 + 文件指针，保证不撑爆模型上下文。 */
     private async finalize(toolName: string, text: string, payload: unknown, context?: PgToolContext): Promise<string> {
         if (Buffer.byteLength(text, 'utf8') <= DEFAULT_MAX_BYTES) return text;
-        const dir = path.join(this.agentScope(context).sessionDir, EXPORT_DIR);
-        await fs.mkdir(dir, { recursive: true });
+const dir = path.join(this.agentScope(context).sessionDir, EXPORT_DIR);
         const stamp = new Date().toISOString().replace(/[:.]/g, '-');
         const filePath = path.join(dir, `${toolName}-${stamp}.json`);
-        await fs.writeFile(filePath, JSON.stringify(payload, null, 2), 'utf8');
         const preview = text.slice(0, 6_000);
+        const byteLength = Buffer.byteLength(text, 'utf8');
+        try {
+            await fs.mkdir(dir, { recursive: true });
+            await fs.writeFile(filePath, JSON.stringify(payload, null, 2), 'utf8');
+        } catch (error) {
+            // 磁盘满/无权限时不能把「超限结果」变成工具调用失败：退化为截断预览，查询结果至少可用。
+            console.warn(`[Pg] 结果落盘失败：${(error as Error).message}`);
+            return [
+                preview,
+                '',
+                `…（结果共 ${formatBytes(byteLength)}，超出上下文预算且落盘失败，已截断）`,
+                '提示：用 pg_query 加 WHERE/LIMIT 缩小结果后重试。',
+            ].join('\n');
+        }
         return [
             preview,
             '',
-            `…（结果共 ${formatBytes(Buffer.byteLength(text, 'utf8'))}，超出上下文预算）`,
+            `…（结果共 ${formatBytes(byteLength)}，超出上下文预算）`,
             `完整结果已写入：${this.toWorkspaceRelative(filePath)}`,
             '提示：用 pg_query 加 WHERE/LIMIT 精确取数，或配合 read_file 分段查看该 JSON。',
         ].join('\n');

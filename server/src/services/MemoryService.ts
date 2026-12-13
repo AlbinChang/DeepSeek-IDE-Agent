@@ -277,10 +277,33 @@ export class MemoryService {
 
         await writeJsonStateAtomic(filePath, records);
 
-        // 回复记忆与指令记忆一一对应：对话被淘汰后同步淘汰其全部回复
+// 回复记忆与指令记忆一一对应：对话被淘汰后同步淘汰其全部回复
         await this.pruneMainAgentReplies(workspaceRoot, records);
 
         return dialogIndex;
+    }
+
+    /**
+     * 会话启动时的容错入口：记忆文件损坏（手工编辑、旧格式、异常中断）不能让
+     * 每一轮对话都失败。读取/写入仍保持严格语义（`getInstructions` 等继续抛错，
+     * 见 `AgentSessionState.test.ts` 的 "reports corrupt JSON" 契约），这里只在
+     * 调用边界兜底并保留原文件，返回 `degraded` 供调用方记录。
+     */
+    static async tryRecordUserInstruction(
+        workspaceRoot: string,
+        instruction: string,
+        options: { resume?: boolean } = {},
+    ): Promise<{ dialogIndex: number; degraded: boolean }> {
+        try {
+            const dialogIndex = await this.recordUserInstruction(workspaceRoot, instruction, options);
+            return { dialogIndex, degraded: false };
+        } catch (error) {
+            console.warn(
+                '[MemoryService] 长期记忆读写失败，本轮按无记忆继续（原文件保留，便于排查/修复）：',
+                error instanceof Error ? error.message : String(error),
+            );
+            return { dialogIndex: 0, degraded: true };
+        }
     }
 
     // ─────────────────── 主 Agent 最终回复记忆 ───────────────────
@@ -427,18 +450,24 @@ export class MemoryService {
             return capped;
         }
 
-        // 超限：从最旧的对话开始整组丢弃
-        const oldestFirst = [...capped].reverse();
+// 超限：从最旧的对话开始整组丢弃。
+        // 先把每条记录序列化一次，按对话累加组字节数（O(n)），避免原实现对每个
+        // 被淘汰对话再全表 filter/reduce 一次（O(n²)、且重复序列化）。
         let bytes = Buffer.byteLength(JSON.stringify(capped), 'utf8');
+        const groupBytes = new Map<number, number>();
+        for (const record of capped) {
+            groupBytes.set(
+                record.dialogIndex,
+                (groupBytes.get(record.dialogIndex) ?? 0) + Buffer.byteLength(JSON.stringify(record), 'utf8'),
+            );
+        }
+        const oldestFirst = [...capped].reverse();
         const droppedDialogs = new Set<number>();
         for (const record of oldestFirst) {
             if (bytes <= this.MAIN_AGENT_REPLY_MAX_FILE_BYTES) break;
             if (droppedDialogs.has(record.dialogIndex)) continue;
-            const groupSize = capped
-                .filter((entry) => entry.dialogIndex === record.dialogIndex)
-                .reduce((total, entry) => total + Buffer.byteLength(JSON.stringify(entry), 'utf8'), 0);
             droppedDialogs.add(record.dialogIndex);
-            bytes -= groupSize;
+            bytes -= groupBytes.get(record.dialogIndex) ?? 0;
         }
         return capped.filter((record) => !droppedDialogs.has(record.dialogIndex));
     }

@@ -33,6 +33,13 @@ process.stdin.on('data', (chunk) => {
             return;
         }
         if (mode === 'hang') continue;
+        if (mode === 'hang-once') {
+            const marker = process.env.STUB_HANG_FILE;
+            if (!marker || !fs.existsSync(marker)) {
+                if (marker) fs.writeFileSync(marker, String(process.pid));
+                continue; // 首个进程挂死（不响应），重启后的进程正常应答
+            }
+        }
         if (mode === 'crash-once') {
             const marker = process.env.STUB_CRASH_FILE;
             if (!fs.existsSync(marker)) { fs.writeFileSync(marker, String(process.pid)); process.exit(3); }
@@ -161,6 +168,18 @@ describe('BlenderProcessClient', () => {
             await new Promise((resolve) => setTimeout(resolve, 50));
         }
         expect(client.isRunning()).toBe(false);
+    }, 30_000);
+
+    it('超时重启后立即重试不会被旧进程迟到的 exit 拒绝', async () => {
+        // 回归：stop() 的 1s 宽限可能先于 exit 到期并启动新进程；
+        // 旧进程稍后 emit('exit') 时曾无差别清空 child/startPromise 并 rejectAll，
+        // 把新进程正在执行的请求以 WORKER_EXITED 终结。
+        const marker = path.join(root, `hang-${Date.now()}.marker`);
+        const client = create({ env: { STUB_MODE: 'hang-once', STUB_HANG_FILE: marker } });
+        await expectToolError(client.request('info', {}, { timeoutMs: 800 }), BLENDER_ERROR_CODES.timeout);
+        const result = await client.request('info') as { pid: number };
+        expect(result.pid).toBeGreaterThan(0);
+        expect(client.isRunning()).toBe(true);
     }, 30_000);
 
     it('fails in-flight requests when the worker crashes and restarts on the next call', async () => {

@@ -78,6 +78,16 @@ export function classifyRetryableError(error: any): RetryVerdict {
     const code: string = String(error?.code || error?.cause?.code || '');
     const message: string = String(error?.message || error?.cause?.message || '');
 
+    // 主动取消（用户点停止 / 补全 cancel / 本地 deadline）绝不能重试：
+    // 否则取消后仍会按退避再发 3 次请求（约 1s+2s+4s），超时也会被重复放大。
+    const isAbort = error?.name === 'AbortError'
+        || error?.cause?.name === 'AbortError'
+        || code === 'ABORT_ERR'
+        || /(?:request|operation) was aborted|aborted by/i.test(message);
+    if (isAbort) {
+        return { retryable: false, category: 'non_retryable', reason: 'aborted', status: -1 };
+    }
+
     const statusRaw = error?.status ?? error?.response?.status;
     let status: number;
     if (typeof statusRaw === 'number') {
