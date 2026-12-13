@@ -293,6 +293,8 @@ export class TerminalWorkerCore {
         if (!session) return;
         session.explicitlyDestroyed = true;
         if (session.flushTimer) clearTimeout(session.flushTimer);
+        // 先 flush 最后一批输出，避免 destroy 丢掉最后 4ms 批窗口内的内容。
+        this.flushOutput(session);
         if (session.initialPromptTimer) clearTimeout(session.initialPromptTimer);
         this.sessions.delete(sessionId);
         try { session.ptyProcess.kill(); } catch { /* 已退出 */ }

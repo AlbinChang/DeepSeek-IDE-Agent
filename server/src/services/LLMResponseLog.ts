@@ -119,7 +119,17 @@ export class LLMResponseLog {
             const counter = await this.getNextCounter(directoryKey, directory);
             const fileName = `response-${counter}.json`;
             const metadata = { counter, file: fileName, ...entry.metadata };
-            const body = `${JSON.stringify(metadata)}\n${JSON.stringify(entry.result)}\n`;
+            // 单文件上限 512KB：超长响应（大表/HTML 快照）不应整份落盘并长期驻留会话目录。
+            const MAX_RESULT_CHARS = 512 * 1024;
+            const rawResult = JSON.stringify(entry.result);
+            const resultText = rawResult.length > MAX_RESULT_CHARS
+                ? JSON.stringify({
+                    truncated: true,
+                    originalChars: rawResult.length,
+                    preview: rawResult.slice(0, MAX_RESULT_CHARS),
+                })
+                : rawResult;
+            const body = `${JSON.stringify(metadata)}\n${resultText}\n`;
 
             try {
                 await fs.writeFile(path.join(directory, fileName), body, { encoding: "utf8", flag: "wx" });

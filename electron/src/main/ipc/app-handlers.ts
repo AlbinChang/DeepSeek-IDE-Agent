@@ -9,6 +9,7 @@ import * as fs from 'fs';
 import { WorkspaceRegistry } from '@/services/WorkspaceRegistry.js';
 import { PROJECT_ROOT, ELECTRON_ROOT } from '../index.js';
 import { WorkflowRuntime } from '../workflow/workflow-runtime.js';
+import { sendToRenderer } from '../renderer-events.js';
 import {
     isSameWorkspaceRoot,
     WorkspaceAgentRunningError,
@@ -54,8 +55,15 @@ export function registerAppIpc(ipcMain: IpcMain, mainWindow: BrowserWindow) {
 
             // 记录用户工作区（与 AgentService/Workflow 共用同一真值源）
             await assertWorkspaceSwitchAllowed(userId, root);
-            await WorkspaceRegistry.getInstance().switchWorkspace(userId, root);
-            await WorkflowRuntime.getInstance().getService().activateTriggers(userId, root);
+            const registry = WorkspaceRegistry.getInstance();
+            const { previousRoot } = await registry.switchWorkspace(userId, root);
+            try {
+                await WorkflowRuntime.getInstance().getService().activateTriggers(userId, root);
+            } catch (triggerError) {
+                // 触发器激活失败必须回滚注册表，否则 file/git 用旧 root、Agent/Workflow 用新 root，状态分叉。
+                if (previousRoot) await registry.switchWorkspace(userId, previousRoot);
+                throw triggerError;
+            }
             const { LLMRequestJournal } = await import('@/services/LLMRequestJournal.js');
             LLMRequestJournal.getInstance().trackWorkspace(root);
 
@@ -65,13 +73,11 @@ export function registerAppIpc(ipcMain: IpcMain, mainWindow: BrowserWindow) {
                 fs.mkdirSync(llmDir, { recursive: true });
             }
 
-            // 广播工作区就绪事件
-            if (!mainWindow.isDestroyed()) {
-                mainWindow.webContents.send('system:event', {
-                    type: 'workspace_ready',
-                    payload: { userId, root },
-                });
-            }
+// 广播工作区就绪事件（动态发送：窗口重建后仍能送达）
+            sendToRenderer('system:event', {
+                type: 'workspace_ready',
+                payload: { userId, root },
+            });
 
             console.log(`[AppIPC] Workspace initialized: userId=${userId}, root=${root}`);
             return { success: true, root };

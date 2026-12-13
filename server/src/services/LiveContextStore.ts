@@ -103,7 +103,9 @@ export class LiveContextStore {
         this.updateContext(userId, { isFocused: focused }, workspaceRoot || null);
     }
 
-    getContext(userId: string, workspaceRoot?: string | null): UserContext | undefined {
-        return this.contexts.get(this.contextKey(userId, workspaceRoot)) || this.contexts.get(userId);
+getContext(userId: string, workspaceRoot?: string | null): UserContext | undefined {
+        // 指定工作区时严格命中：回退到 userId 键会把其他工作区分支写入的旧选区带进来。
+        if (workspaceRoot) return this.contexts.get(this.contextKey(userId, workspaceRoot));
+        return this.contexts.get(this.contextKey(userId, workspaceRoot ?? null));
     }
 }

@@ -42,11 +42,9 @@ describe('check_svg 工具', () => {
         expect(bad).toContain('[check_svg] ERROR');
     });
 
-    it('文件不存在时返回 ERROR 而不是抛异常', async () => {
-        const result = await SvgCheckTool.execute({ path: 'missing.svg' }, { workspaceRoot });
-
-        expect(result).toContain('[check_svg] ERROR');
-        expect(result).toContain('读取失败');
+it('文件不存在时抛出错误，避免被记为执行成功', async () => {
+        await expect(SvgCheckTool.execute({ path: 'missing.svg' }, { workspaceRoot }))
+            .rejects.toThrow(/读取失败/);
     });
 
     it('同时提供 path 与 content 时以 path 为准', async () => {

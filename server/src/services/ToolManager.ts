@@ -124,6 +124,14 @@ export class ToolManager {
         this.tools.set(tool.name, tool);
     }
 
+    /**
+     * 反注册工具：动态注册的 MCP 工具在服务器被移除/改名后必须真正下线，
+     * 否则失效 schema 仍会发给模型，调用必然失败并进入重试循环。
+     */
+    unregisterTool(name: string): boolean {
+        return this.tools.delete(name);
+    }
+
     getTool(name: string): ToolDefinition | undefined {
         return this.tools.get(resolveToolName(name));
     }

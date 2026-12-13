@@ -20,6 +20,8 @@ export type { DiagnosticEntry, DiagnosticsResult } from './diagnosticsWorkerProt
 const COMMAND_TIMEOUT_MS = 15_000;
 /** 诊断结果中保留的最大错误条数 */
 const MAX_DIAGNOSTICS = 30;
+/** 单条诊断命令允许保留的最大输出字符数（stdout/stderr 各自计） */
+const MAX_COMMAND_OUTPUT_CHARS = 1_000_000;
 
 /** 非代码文件扩展名（二进制/媒体/文档），无需诊断检查 */
 const NON_CODE_EXTENSIONS = new Set([
@@ -59,42 +61,57 @@ function offsetToLineColumn(source: string, offset: number): { line: number; col
     return { line: lines.length, column: lines[lines.length - 1].length + 1 };
 }
 
-async function runCommand(
+export async function runCommand(
     command: string,
     args: string[],
     cwd: string,
     timeoutMs: number = COMMAND_TIMEOUT_MS,
     input?: string
-): Promise<{ code: number; stdout: string; stderr: string; timedOut: boolean }> {
+): Promise<{ code: number; stdout: string; stderr: string; timedOut: boolean; outputTruncated: boolean }> {
     const { spawn } = await import('child_process');
     return new Promise((resolve) => {
         const child = spawn(command, args, { cwd, windowsHide: true });
         let stdout = '';
         let stderr = '';
         let done = false;
+        // 诊断命令（python -m py_compile / javac）出错时会一口气打出成百上千行；
+        // 不设上限时 worker 会把整段输出攒在内存里，再经 IPC 传回主进程。
+        let outputTruncated = false;
+        const append = (current: string, chunk: Buffer): string => {
+            if (current.length >= MAX_COMMAND_OUTPUT_CHARS) {
+                outputTruncated = true;
+                return current;
+            }
+            const next = current + chunk.toString('utf-8');
+            if (next.length > MAX_COMMAND_OUTPUT_CHARS) {
+                outputTruncated = true;
+                return next.slice(0, MAX_COMMAND_OUTPUT_CHARS);
+            }
+            return next;
+        };
 
         const timer = setTimeout(() => {
             if (done) return;
             done = true;
             try { child.kill(); } catch {}
-            resolve({ code: -1, stdout, stderr, timedOut: true });
+            resolve({ code: -1, stdout, stderr, timedOut: true, outputTruncated });
         }, timeoutMs);
 
-        child.stdout.on('data', (d: Buffer) => { stdout += d.toString('utf-8'); });
-        child.stderr.on('data', (d: Buffer) => { stderr += d.toString('utf-8'); });
+child.stdout.on('data', (d: Buffer) => { stdout = append(stdout, d); });
+        child.stderr.on('data', (d: Buffer) => { stderr = append(stderr, d); });
 
         child.on('close', (code: number | null) => {
             if (done) return;
             done = true;
             clearTimeout(timer);
-            resolve({ code: code ?? -1, stdout, stderr, timedOut: false });
+            resolve({ code: code ?? -1, stdout, stderr, timedOut: false, outputTruncated });
         });
 
         child.on('error', () => {
             if (done) return;
             done = true;
             clearTimeout(timer);
-            resolve({ code: 127, stdout, stderr, timedOut: false });
+            resolve({ code: 127, stdout, stderr, timedOut: false, outputTruncated });
         });
 
         child.stdin.on('error', () => { /* spawn/close 错误由上方统一处理 */ });

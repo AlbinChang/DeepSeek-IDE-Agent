@@ -283,11 +283,17 @@ export async function loadLikeC4Snapshot(root: string, options: LikeC4LoadOption
     const timeoutMs = resolveTimeout(options.timeoutMs, DEFAULT_LOAD_TIMEOUT_MS);
     return await runLikeC4Exclusive(root, async () => {
         const { LikeC4 } = await import('likec4');
-        const instance = await withLikeC4Timeout(
-            LikeC4.fromWorkspace(directory, { logger: false }),
-            timeoutMs,
-            'LikeC4 解析',
-        );
+        const instancePromise = LikeC4.fromWorkspace(directory, { logger: false });
+        let instance: Awaited<typeof instancePromise>;
+        try {
+            instance = await withLikeC4Timeout(instancePromise, timeoutMs, 'LikeC4 解析');
+        } catch (error) {
+            // 超时后底层解析仍会继续；等它落定并 dispose，避免下一次解析撞上未释放的 LanguageServices。
+            await withLikeC4Timeout(instancePromise, timeoutMs, 'LikeC4 清理')
+                .then((late) => late?.dispose?.())
+                .catch(() => undefined);
+            throw error;
+        }
         try {
             const errors: LikeC4ErrorInfo[] = [];
             let views: any[] = [];

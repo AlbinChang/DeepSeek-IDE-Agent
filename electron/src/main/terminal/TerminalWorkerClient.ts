@@ -43,6 +43,8 @@ export class TerminalWorkerClient {
     private sequence = 0;
     private readonly pending = new Map<string, PendingRequest>();
     private readonly activeSessions = new Set<string>();
+    /** 已通知过 UI 的失效会话，避免每次按键都重复报 exit。 */
+    private readonly lostSessions = new Set<string>();
     private readonly outputTail: string[] = [];
     private readonly startupTimeoutMs: number;
     private readonly requestTimeoutMs: number;
@@ -67,11 +69,29 @@ export class TerminalWorkerClient {
     }
 
     public input(sessionId: string, data: string): void {
+        if (!this.ensureSessionAlive(sessionId)) return;
         this.send({ type: 'terminal.input', sessionId, data });
     }
 
     public resize(sessionId: string, cols: number, rows: number): void {
+        if (!this.ensureSessionAlive(sessionId)) return;
         this.send({ type: 'terminal.resize', sessionId, cols, rows });
+    }
+
+    /**
+     * worker 重启后旧会话已不存在：不能再把按键静默丢进空 worker。
+     * 首次发现时通知 UI 一次（复用 terminal.exit 事件），由前端重建会话。
+     */
+    private ensureSessionAlive(sessionId: string): boolean {
+        if (this.activeSessions.has(sessionId)) {
+            this.lostSessions.delete(sessionId);
+            return true;
+        }
+        if (!this.lostSessions.has(sessionId)) {
+            this.lostSessions.add(sessionId);
+            this.options.onEvent({ type: 'terminal.exit', sessionId, exitCode: 1 });
+        }
+        return false;
     }
 
     public destroy(sessionId: string): void {
@@ -217,7 +237,13 @@ export class TerminalWorkerClient {
         }
         if (message.type === 'worker.ready') return;
         const pending = this.pending.get(message.requestId);
-        if (!pending) return;
+        if (!pending) {
+            // create 请求已超时、结果迟到：立即销毁该会话，避免 worker 内留下无人管理的 pty。
+            if (message.type === 'terminal.create.result' && message.result.success) {
+                this.send({ type: 'terminal.destroy', sessionId: message.result.sessionId });
+            }
+            return;
+        }
         clearTimeout(pending.timer);
         this.pending.delete(message.requestId);
         if (message.type === 'terminal.create.result' && message.result.success) {
@@ -241,6 +267,8 @@ export class TerminalWorkerClient {
             }
         }
         this.activeSessions.clear();
+        // 新 worker 上任后允许重新通知失效会话。
+        this.lostSessions.clear();
     }
 
     private rejectPending(error: Error): void {

@@ -90,6 +90,24 @@ async function countRecordLines(filePath: string): Promise<number> {
     }
 }
 
+const historyWriteQueues = new Map<string, Promise<unknown>>();
+
+/**
+ * 同一历史文件的写入串行化。
+ * 并发 append 会让行数缓存与裁剪互相踩（两个 append 都读到旧计数，实际行数超出缓存），
+ * 固定 tmp 名 `*.tmp` 在并发裁剪时还会互相覆盖、可能丢记录。
+ */
+function withHistoryQueue<T>(filePath: string, task: () => Promise<T>): Promise<T> {
+    const previous = historyWriteQueues.get(filePath) ?? Promise.resolve();
+    const next = previous.then(task, task);
+    const tail = next.then(() => undefined, () => undefined);
+    historyWriteQueues.set(filePath, tail);
+    tail.finally(() => {
+        if (historyWriteQueues.get(filePath) === tail) historyWriteQueues.delete(filePath);
+    });
+    return next;
+}
+
 export async function appendHistory(
     workspaceRoot: string,
     config: EsbTcpHistoryConfig,
@@ -97,6 +115,14 @@ export async function appendHistory(
 ): Promise<string> {
     const filePath = esbTcpHistoryPath(workspaceRoot);
     if (!records.length) return filePath;
+    return withHistoryQueue(filePath, () => appendHistoryLocked(filePath, config, records));
+}
+
+async function appendHistoryLocked(
+    filePath: string,
+    config: EsbTcpHistoryConfig,
+    records: readonly EsbTcpHistoryRecord[],
+): Promise<string> {
     await fs.mkdir(path.dirname(filePath), { recursive: true });
     const payload = records.map((record) => `${JSON.stringify(record)}\n`).join('');
     await fs.appendFile(filePath, payload, 'utf8');
@@ -115,7 +141,7 @@ export async function appendHistory(
         return filePath;
     }
     const kept = lines.slice(-config.maxRecords);
-    const tmpPath = `${filePath}.tmp`;
+    const tmpPath = `${filePath}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`;
     await fs.writeFile(tmpPath, `${kept.join('\n')}\n`, 'utf8');
     await fs.rename(tmpPath, filePath);
     historyLineCounts.set(filePath, kept.length);

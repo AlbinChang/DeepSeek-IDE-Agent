@@ -628,7 +628,15 @@ export class SessionStore {
         }
         for (const entry of entries) {
             if (!entry.isDirectory()) continue;
-            const userId = decodeURIComponent(entry.name);
+            let userId: string;
+            try {
+                userId = decodeURIComponent(entry.name);
+            } catch {
+                // 目录名含非法 percent 编码（如 "%zz"）时 decodeURIComponent 会抛 URIError；
+                // 单个坏目录不应让整份会话列表读取失败。
+                console.warn('[SessionStore] Skipping undecodable user directory:', entry.name);
+                continue;
+            }
             result.set(userId, await this.readSessions(userId));
         }
         return result;

@@ -175,6 +175,20 @@ function sanitizeStderr(raw: string): string {
         .trim();
 }
 
+/** 取消/超时必须杀掉整棵进程树：Windows 上 spawn 的是 cmd/npm 壳，只 kill 壳会留下真正的子进程占用文件锁。 */
+function killProcessTree(child: ChildProcess): void {
+    try {
+        if (process.platform === 'win32' && typeof child.pid === 'number') {
+            spawn('taskkill', ['/F', '/T', '/PID', String(child.pid)], { windowsHide: true, stdio: 'ignore' })
+                .on('error', () => { killProcessTree(child); });
+            return;
+        }
+        child.kill('SIGKILL');
+    } catch {
+        killProcessTree(child);
+    }
+}
+
 export class OfficeCliService {
     private static instance: OfficeCliService | null = null;
 
@@ -529,7 +543,7 @@ export class OfficeCliService {
             };
 
             const timer = setTimeout(() => {
-                try { child.kill(); } catch { /* ignore */ }
+                killProcessTree(child);
                 if (!settled) {
                     settled = true;
                     options.signal?.removeEventListener('abort', onAbort);
@@ -544,7 +558,7 @@ export class OfficeCliService {
             }, timeoutMs);
 
 const onAbort = () => {
-                try { child.kill(); } catch { /* ignore */ }
+                killProcessTree(child);
                 // 取消不是启动失败：显式给出 cancelled 码，避免调用方按 spawn_failed 处理
                 if (settled) return;
                 settled = true;
@@ -618,7 +632,7 @@ const onAbort = () => {
                 const child = this.spawnNpm(['root', '-g']);
                 const chunks: Buffer[] = [];
                 const timer = setTimeout(() => {
-                    try { child.kill(); } catch { /* ignore */ }
+                    killProcessTree(child);
                     resolve(null);
                 }, 8000);
                 child.stdout?.on('data', (chunk: Buffer) => chunks.push(chunk));
@@ -726,7 +740,7 @@ const onAbort = () => {
             const child = this.spawnNpm(args);
             const chunks: Buffer[] = [];
             const timer = setTimeout(() => {
-                try { child.kill(); } catch { /* ignore */ }
+                killProcessTree(child);
                 reject(new Error(`npm install 超时（${config.officeCli.installTimeoutMs}ms）`));
             }, config.officeCli.installTimeoutMs);
             child.stdout?.on('data', (chunk: Buffer) => chunks.push(chunk));

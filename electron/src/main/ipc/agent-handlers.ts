@@ -9,6 +9,7 @@ import type {
 } from '@/session/types.js';
 import { configureAgentSessionRuntime } from '../agent/agent-runtime.js';
 import { getLikeC4Runtime } from '../likec4/likec4-runtime.js';
+import { sendToRenderer } from '../renderer-events.js';
 
 function errorResult(error: unknown): { success: false; error: string } {
     return { success: false, error: error instanceof Error ? error.message : String(error) };
@@ -24,7 +25,9 @@ export function registerAgentIpc(ipcMain: IpcMain, mainWindow: BrowserWindow) {
                 });
             }
         }
-        if (!mainWindow.isDestroyed()) mainWindow.webContents.send('agent:event', event);
+        // 动态读取当前窗口：注册期捕获的 mainWindow 在窗口重建后会失效。
+        void mainWindow;
+        sendToRenderer('agent:event', event);
     });
 
     ipcMain.handle('agent:session:create', async (_event, params: CreateAgentSessionParams) => {

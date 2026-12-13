@@ -1362,9 +1362,11 @@ const AgentChatInner: React.FC<AgentChatProps> = ({ sessionId, controller, onTit
                     <p className='text-[8px] text-white/60 mt-2 uppercase tracking-tighter'>当前节点: {(activeProviderConfig?.name || provider || 'N/A')} / {(model || activeProviderConfig?.modelId || 'N/A')}</p>
                 </div>
             ) : (
-                <Virtuoso
+<Virtuoso
                     ref={virtuosoRef}
                     data={messages}
+                    // 用消息 id 作为稳定 key：历史裁剪从头部删条时避免整列表重挂载与滚动跳变。
+                    computeItemKey={(_, item) => item.id}
                     itemContent={itemContent}
                     components={virtuosoComponents}
                     className='flex-1 scrollbar-thin scrollbar-thumb-white/10 scrollbar-track-transparent'

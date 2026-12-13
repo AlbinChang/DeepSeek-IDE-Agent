@@ -346,6 +346,31 @@ function hasTopLevelReturn(script: string): boolean {
  *   "let s=0;\nfor..."  → vm 会返回最后一条语句的值（通常是 undefined），
  *                         此时用户应使用 return 或尾部表达式
  */
+/**
+ * 沙箱越狱语法守卫（纵深防御）。
+ *
+ * 脚本模式仍会注入少量宿主函数（crypto/Buffer/math/log），任何宿主函数的
+ * `.constructor` 都能取到宿主 Function 进而拿到 process/fs。在彻底移除宿主注入前，
+ * 先拒绝这类入口语法；正常计算脚本不会用到它们。
+ */
+const SANDBOX_ESCAPE_PATTERNS: Array<{ label: string; pattern: RegExp }> = [
+    { label: '.constructor', pattern: /\.\s*constructor\b/ },
+    { label: '__proto__', pattern: /__proto__/ },
+    { label: '.prototype', pattern: /\.\s*prototype\b/ },
+    { label: 'globalThis', pattern: /\bglobalThis\b/ },
+    // 只拦属性访问（process.env/x），允许 `typeof process` 这类安全探测。
+    { label: 'process', pattern: /\bprocess\s*[.[]/ },
+    { label: 'eval()', pattern: /\beval\s*\(/ },
+    { label: 'Function()', pattern: /\bFunction\s*\(/ },
+];
+
+function findSandboxEscape(script: string): string | null {
+    for (const { label, pattern } of SANDBOX_ESCAPE_PATTERNS) {
+        if (pattern.test(script)) return label;
+    }
+    return null;
+}
+
 function executeAndCapture(script: string, sandbox: Record<string, any>, timeout: number, logs: string[]): any {
     const trimmed = script.trim();
     if (!trimmed) {
@@ -507,7 +532,16 @@ export const CalculatorTool: ToolDefinition = {
             }
         }
 
-        // ═══ 模式二：JS 脚本沙箱执行 ═══
+// ═══ 模式二：JS 脚本沙箱执行 ═══
+        const escapeAttempt = findSandboxEscape(expression);
+        if (escapeAttempt) {
+            return {
+                error: `脚本包含沙箱禁止的语法 "${escapeAttempt}"：calculate 只做纯计算，不允许访问 constructor/prototype/globalThis/process 等可越权入口。`,
+                status: 'error',
+                mode: 'javascript',
+            };
+        }
+
         const logs: string[] = [];
         let sandbox: Record<string, any> | null = null;
 

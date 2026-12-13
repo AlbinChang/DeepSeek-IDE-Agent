@@ -121,14 +121,14 @@ export const SvgCheckTool: ToolDefinition = {
             try {
                 fullPath = PathUtils.resolveReadPath(path, workspaceRoot);
             } catch (error: any) {
-                return `[check_svg] ERROR | ${path} | 路径非法：${clip(error?.message || '解析失败', MESSAGE_CLIP)}`;
+                throw new Error(`check_svg 路径非法：${path}（${clip(error?.message || '解析失败', MESSAGE_CLIP)}）`);
             }
             let source: string;
             try {
                 const raw = await fs.readFile(fullPath);
                 source = FileIO.decodeBuffer(raw).content;
             } catch (error: any) {
-                return `[check_svg] ERROR | ${path} | 读取失败：${clip(error?.message || '文件不存在或无权限', MESSAGE_CLIP)}`;
+                throw new Error(`check_svg 读取失败：${path}（${clip(error?.message || '文件不存在或无权限', MESSAGE_CLIP)}）`);
             }
             const report = SvgCheckService.checkSource(source, options);
             const extra = content.trim() ? '\n（已忽略 content：path 优先）' : '';

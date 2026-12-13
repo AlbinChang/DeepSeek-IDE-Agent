@@ -417,10 +417,20 @@ describe('calculate — 安全隔离', () => {
         expect(blocked.error).toContain('fs');
     });
 
-    it('process 不可用', async () => {
+it('process 不可用', async () => {
         const r = await calc('return typeof process');
         expect(r.status).toBe('success');
         expect(r.result).toBe('undefined');
+    });
+
+    it('拒绝通过 constructor 链取宿主 process', async () => {
+        const viaJson = await calc("return JSON.stringify.constructor('return process')()");
+        expect(viaJson.status).toBe('error');
+        expect(viaJson.error).toContain('constructor');
+
+        const viaLog = await calc("return log.constructor('return process')()");
+        expect(viaLog.status).toBe('error');
+        expect(viaLog.error).toContain('constructor');
     });
 
     it('fs 不可用', async () => {

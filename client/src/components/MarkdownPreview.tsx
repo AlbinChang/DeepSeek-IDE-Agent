@@ -6,6 +6,7 @@ import { Search, ChevronUp, ChevronDown, X } from 'lucide-react';
 import { LazySyntaxHighlighter } from './LazySyntaxHighlighter';
 import { electronBridge } from '@/services/electron-bridge';
 import { resolveMarkdownLinkCandidates } from '@/utils/markdownLinks';
+import { estimateBase64Bytes } from '@/utils/officePreview';
 
 const Mermaid = lazy(() => import('@/components/Mermaid').then((mod) => ({ default: mod.Mermaid })));
 
@@ -1289,6 +1290,11 @@ const MarkdownImage: React.FC<MarkdownImageProps> = ({ src, alt, filePath, works
           if (cancelled) return;
 
           if (result?.success && result.base64) {
+            // 单图上限 30MB：整文件 base64 会同时驻留字符串与 DOM，大图文档可占数百 MB。
+            if (estimateBase64Bytes(result.base64) > 30 * 1024 * 1024) {
+              if (!cancelled) setError(true);
+              return;
+            }
             const mime = result.mimeType || guessMimeFromExt(candidate);
             setResolvedSrc(`data:${mime};base64,${result.base64}`);
             return;

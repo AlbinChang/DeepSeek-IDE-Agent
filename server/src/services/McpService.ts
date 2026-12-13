@@ -227,17 +227,43 @@ export class McpService {
             return;
         }
 
-        // 只断开当前 session，不影响同 user/workspace 的其他 session。
-        await this.disconnectAll(userId, workspaceRoot, scope);
+        // 部分复用：只保留仍存活且配置指纹一致的 state，缺失或改配的服务器单独重连。
+        // 旧实现一旦有任何服务器失败就 disconnectAll 整组重来，一个 npx 服务器起不来
+        // 会把同组正常服务器的进程和会话状态一起清掉。
+        const reusable = new Map<string, McpClientState>();
+        for (const state of existing) {
+            if (state.connected) reusable.set(McpService.configFingerprint(state.config), state);
+        }
 
-        if (configs.length === 0) return;
-
+        const reused = new Set<McpClientState>();
         const states: McpClientState[] = [];
         for (const config of configs) {
-            const state = await this.connectOne(config, scope);
-            states.push(state);
+            const fingerprint = McpService.configFingerprint(config);
+            const match = reusable.get(fingerprint);
+            if (match) {
+                reusable.delete(fingerprint);
+                reused.add(match);
+                states.push(match);
+                continue;
+            }
+            states.push(await this.connectOne(config, scope));
         }
-        this.sessionClients.set(key, states);
+
+        if (configs.length === 0) {
+            // 只断开当前 session，不影响同 user/workspace 的其他 session。
+            if (this.sessionClients.get(key) === existing) this.sessionClients.delete(key);
+        } else {
+            this.sessionClients.set(key, states);
+        }
+
+        // 配置已删除 / 指纹变化 / 上次未连上的旧 state：单独关闭，不波及复用下来的服务器。
+        for (const state of existing) {
+            if (reused.has(state)) continue;
+            try { await state.transport?.close(); } catch {}
+            try { await state.client?.close(); } catch {}
+        }
+
+        if (configs.length === 0) return;
 
         const connectedCount = states.filter((s) => s.connected).length;
         console.log(`${getTS()} [McpService] Connected ${connectedCount}/${states.length} MCP servers for user ${userId} @ ${workspaceRoot}`);
@@ -556,7 +582,10 @@ export class McpService {
             return this.formatMcpResult(result);
         } catch (err: any) {
             const duration = Date.now() - startedAt;
-            state.errorCount += 1;
+            // 超时只代表本次调用慢，不应累计连接熔断计数；否则偶发超时会让服务器被永久判定为断线。
+            if (!/timed out|超时/i.test(String(err?.message || err))) {
+                state.errorCount += 1;
+            }
             state.lastError = String(err?.message || err);
             console.error(`${getTS()} [McpService] ❌ ${agentToolName} failed (${duration}ms): ${state.lastError}`);
 
@@ -599,6 +628,11 @@ export class McpService {
             const text = textParts.join('\n');
             if (isError) {
                 return `[MCP Error] ${text || 'Unknown error'}`;
+            }
+            // 单条结果必须有上限：无界文本会撑爆上下文并触发网关 400，且历史裁剪只按整条消息丢弃。
+            const limit = 60_000;
+            if (text.length > limit) {
+                return `${text.slice(0, limit)}\n\n[... 结果过长已截断：原始 ${text.length} 字符，仅保留前 ${limit} 字符]`;
             }
             // 成功路径：纯文本 string → AgentTurnEngine 跳过 JSON.stringify
             return text;

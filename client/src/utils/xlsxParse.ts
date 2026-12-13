@@ -62,7 +62,13 @@ export function parseXlsxForPreview(buffer: ArrayBuffer, options: ParseXlsxOptio
         }
 
         const range = XLSX.utils.decode_range(reference);
-        const sourceRows = range.e.r - range.s.r + 1;
+        // sheetRows 截断时 SheetJS 把完整范围写到 !fullref，!ref 只剩前 N 行；
+        // 不读 fullref 会让真实行数丢失，截断提示永远不出现。
+        const fullReference = sheet['!fullref'];
+        const fullRange = typeof fullReference === 'string' && fullReference.length > 0
+            ? XLSX.utils.decode_range(fullReference)
+            : range;
+        const sourceRows = fullRange.e.r - fullRange.s.r + 1;
         const sourceColumns = range.e.c - range.s.c + 1;
         const columnsToRead = Math.min(sourceColumns, maxColumns);
 

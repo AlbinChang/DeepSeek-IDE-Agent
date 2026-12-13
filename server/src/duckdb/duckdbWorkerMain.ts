@@ -16,6 +16,7 @@ import {
     type DuckDbWorkerMessage,
 } from './duckdbProtocol.js';
 import { DuckDbWorkerCore } from './DuckDbWorkerCore.js';
+import { shouldInterruptActive } from './cancelTargeting.js';
 
 const startedAt = Date.now();
 
@@ -49,6 +50,8 @@ const agentSessionDir = path.resolve(rawSessionDir);
 
 const core = new DuckDbWorkerCore({ log: sendLog });
 const inFlight = new Map<number, { timer?: NodeJS.Timeout }>();
+/** 当前真正进入 core.handle 的请求；interrupt 是连接级，只有它才能被取消/超时打断。 */
+let activeRequestId: number | null = null;
 let closing = false;
 
 function scopeError(message: { agentSessionId?: string; agentSessionDir?: string }): DuckDbToolError | undefined {
@@ -96,9 +99,14 @@ async function handleLine(line: string): Promise<void> {
     }
 
     if ('type' in parsed) {
-        if (parsed.type === 'cancel' && inFlight.has(parsed.id)) {
-            sendLog('info', `interrupting request #${parsed.id}`);
-            core.interrupt();
+if (parsed.type === 'cancel' && inFlight.has(parsed.id)) {
+            if (shouldInterruptActive(activeRequestId, parsed.id)) {
+                sendLog('info', `interrupting request #${parsed.id}`);
+                core.interrupt();
+            } else {
+                // 目标还在排队：DuckDB 的 interrupt 是连接级，此刻调用会打断正在执行的另一条查询。
+                sendLog('info', `request #${parsed.id} cancelled before start; skip interrupt`);
+            }
         }
         return;
     }
@@ -106,14 +114,19 @@ async function handleLine(line: string): Promise<void> {
     const request = parsed;
     const timeoutMs = Number(request.timeoutMs);
     const timer = Number.isFinite(timeoutMs) && timeoutMs > 0
-        ? setTimeout(() => {
-            sendLog('warn', `request #${request.id} (${request.op}) exceeded ${timeoutMs}ms, interrupting`);
-            core.interrupt();
+? setTimeout(() => {
+            if (shouldInterruptActive(activeRequestId, request.id)) {
+                sendLog('warn', `request #${request.id} (${request.op}) exceeded ${timeoutMs}ms, interrupting`);
+                core.interrupt();
+            } else {
+                sendLog('warn', `request #${request.id} (${request.op}) exceeded ${timeoutMs}ms while queued; skip interrupt`);
+            }
         }, timeoutMs)
         : undefined;
     if (timer) timer.unref?.();
     // 即使未设置 timeout 也必须登记，否则 cancel 无法 interrupt 长查询。
-    inFlight.set(request.id, { timer });
+inFlight.set(request.id, { timer });
+    activeRequestId = request.id;
 
     let response: DuckDbResponse;
     try {
@@ -142,7 +155,8 @@ async function handleLine(line: string): Promise<void> {
                 (error as Error)?.stack,
             );
         response = { id: request.id, ok: false, error: toolError.toPayload() };
-    } finally {
+} finally {
+        if (activeRequestId === request.id) activeRequestId = null;
         const entry = inFlight.get(request.id);
         if (entry?.timer) clearTimeout(entry.timer);
         inFlight.delete(request.id);

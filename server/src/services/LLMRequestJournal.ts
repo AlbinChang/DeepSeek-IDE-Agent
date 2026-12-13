@@ -3,6 +3,7 @@ import { promises as fs } from "node:fs";
 import type { FileHandle } from "node:fs/promises";
 import path from "node:path";
 import { getAgentSessionStateDir } from "@/utils/AgentSessionState.js";
+import { redactSensitiveText } from "@/utils/LogRedaction.js";
 
 export type AgentStage = "主Agent" | "评估Agent" | "工作流步骤";
 export type LLMRequestStatus = "pending" | "completed" | "discarded" | "cancelled";
@@ -152,7 +153,8 @@ export class LLMRequestJournal {
             if (requestIndex === undefined) {
                 requestIndex = await this.restoreNextRequestIndex(directory);
             }
-            const rawPayload = JSON.stringify(options.payload);
+            // 诊断副本必须脱敏：payload 里可能带 apiKey/token，或 read_file 读到的密钥。
+            const rawPayload = redactSensitiveText(JSON.stringify(options.payload));
             if (!rawPayload) {
                 throw new Error("LLM request payload cannot be serialized to JSON");
             }

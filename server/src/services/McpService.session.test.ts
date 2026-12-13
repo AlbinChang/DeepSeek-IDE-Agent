@@ -134,4 +134,29 @@ describe('McpService real stdio session isolation', () => {
         await service.connectAll('u', root, scopeA);
         expect(await readPid()).not.toBe(firstPid);
     });
+
+    it('keeps healthy MCP servers connected when another server fails to start', async () => {
+        await writeFile(path.join(root, '.mcp', 'probe.json'), JSON.stringify({
+            mcpServers: {
+                probe: { command: process.execPath, args: ['-e', MCP_PROBE_SOURCE] },
+                broken: { command: 'definitely-not-a-real-command-xyz', args: [] },
+            },
+        }), 'utf8');
+        service.invalidateConfigCache(root);
+
+        const readProbePid = async () => {
+            const definitions = service.getBridgeToolDefinitions('u', root, scopeA);
+            const probe = definitions.find((definition) => definition.name.includes('probe'));
+            expect(probe).toBeTruthy();
+            const parsed = JSON.parse(String(await probe!.execute({}, { userId: 'u', workspaceRoot: root, ...scopeA })));
+            return parsed.pid as number;
+        };
+
+        await service.connectAll('u', root, scopeA);
+        const firstPid = await readProbePid();
+
+        // broken 仍然起不来：probe 必须复用原进程，不能被整组重启。
+        await service.connectAll('u', root, scopeA);
+        expect(await readProbePid()).toBe(firstPid);
+    }, 60_000);
 });

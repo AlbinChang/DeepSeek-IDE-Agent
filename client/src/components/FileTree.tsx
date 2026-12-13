@@ -23,6 +23,22 @@ import { createRefreshGate } from '@/services/refreshGate';
 
 type FileNode = FileTreeNode;
 
+/** FileTree 的 IPC 看门狗：worker/主进程卡死时不能让队列与轮询永久挂起。 */
+const FILE_TREE_COMPUTE_TIMEOUT_MS = 20_000;
+const FILE_TREE_LIST_TIMEOUT_MS = 10_000;
+const FILE_TREE_MAX_FAILURES = 3;
+
+function withFileTreeTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`${label} 超时（${ms}ms）`)), ms);
+    (timer as any).unref?.();
+    promise.then(
+      (value) => { clearTimeout(timer); resolve(value); },
+      (error) => { clearTimeout(timer); reject(error); },
+    );
+  });
+}
+
 /** 判断文件名是否为支持的归档格式（JAR/WAR/EAR） */
 const isArchiveFile = (fileName: string): boolean => {
   const lower = fileName.toLowerCase();
@@ -78,6 +94,8 @@ export const FileTree: React.FC<FileTreeProps> = ({ onFileSelect, activeFile, is
   const rootFailureRef = useRef(0);
   /** 同目录刷新节流，避免轮询与 Agent 事件同时触发重复 IPC */
   const refreshStartedAtRef = useRef<Map<string, number>>(new Map());
+  /** 子目录连续失败计数：达到上限后暂停自动刷新，避免每轮轮询重复失败。 */
+  const directoryFailuresRef = useRef<Map<string, number>>(new Map());
   /** 工作区/组件代次：旧 Worker 结果不得覆盖新工作区状态。 */
   const treeEpochRef = useRef(0);
   useEffect(() => () => { treeEpochRef.current++; }, []);
@@ -99,10 +117,14 @@ export const FileTree: React.FC<FileTreeProps> = ({ onFileSelect, activeFile, is
     const root = workspaceRoot;
     const queued = treeComputeQueueRef.current.catch(() => undefined).then(async () => {
       if (!root || epoch !== treeEpochRef.current) return null;
-      const response = await electronBridge.computeFileTree({
-        workspaceRoot: root,
-        operation: makeOperation(nodesRef.current),
-      });
+      const response = await withFileTreeTimeout(
+        electronBridge.computeFileTree({
+          workspaceRoot: root,
+          operation: makeOperation(nodesRef.current),
+        }),
+        FILE_TREE_COMPUTE_TIMEOUT_MS,
+        'File tree 计算',
+      );
       if (epoch !== treeEpochRef.current) return null;
       if (!response.success) throw new Error(response.error || 'File tree worker compute failed');
       return response.result ?? null;
@@ -592,17 +614,26 @@ export const FileTree: React.FC<FileTreeProps> = ({ onFileSelect, activeFile, is
       void (async () => {
         const openPaths = await collectOpenPaths();
         if (controller.signal.aborted) return;
-        const pathsToRefresh = ['.', ...openPaths].slice(0, MAX_AUTO_REFRESH_PATHS);
+        const pathsToRefresh = [
+          '.',
+          ...openPaths.filter((p) => (directoryFailuresRef.current.get(p) ?? 0) < FILE_TREE_MAX_FAILURES),
+        ].slice(0, MAX_AUTO_REFRESH_PATHS);
         const results = await Promise.all(pathsToRefresh.map(async (p) => {
           try {
             const knownVersion = directoryVersionsRef.current.get(p);
-            const result = await electronBridge.listFiles({
-              dirPath: p,
-              depth: 1,
-              root: workspaceRoot,
-              knownVersion,
-            });
+            const result = await withFileTreeTimeout(
+              electronBridge.listFiles({
+                dirPath: p,
+                depth: 1,
+                root: workspaceRoot,
+                knownVersion,
+              }),
+              FILE_TREE_LIST_TIMEOUT_MS,
+              'File tree 列表',
+            );
             if (result.success === false) return null;
+            // 列表成功即清零该目录的失败计数。
+            directoryFailuresRef.current.delete(p);
             if (result.unchanged) return { path: p, unchanged: true as const };
             if (!Array.isArray(result.files)) return { path: p, unchanged: true as const };
             if (typeof result.version === 'string') directoryVersionsRef.current.set(p, result.version);
@@ -613,6 +644,8 @@ export const FileTree: React.FC<FileTreeProps> = ({ onFileSelect, activeFile, is
             }));
             return { path: p, unchanged: false as const, children };
           } catch {
+            // 子目录被删除/权限收回时，连续失败到上限后停止自动刷新，避免每 15s 重复失败。
+            directoryFailuresRef.current.set(p, (directoryFailuresRef.current.get(p) ?? 0) + 1);
             return null;
           }
         }));

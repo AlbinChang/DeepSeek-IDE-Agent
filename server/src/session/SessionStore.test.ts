@@ -280,4 +280,16 @@ describe('SessionStore', () => {
         ));
         await expect(Promise.all(ops)).resolves.toBeDefined();
     });
+
+    it('skips user directories with undecodable names instead of failing the whole listing', async () => {
+        const store = new SessionStore({ rootDir: path.join(tempDir, 'state') });
+        await store.create({ userId: 'user', root: tempDir, sessionId: 's-ok' });
+        // 目录名含非法 percent 编码：decodeURIComponent('%zz') 会抛 URIError
+        await fs.mkdir(path.join(store.rootDir, 'users', '%zz'), { recursive: true });
+        const all = await (store as unknown as {
+            readAllSessions(): Promise<Map<string, unknown[]>>;
+        }).readAllSessions();
+        expect(all.has('user')).toBe(true);
+        expect(all.has('%zz')).toBe(false);
+    });
 });

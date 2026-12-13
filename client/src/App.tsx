@@ -437,6 +437,10 @@ function App() {
                 setActiveFileIndex(-1);
                 setTabStates({});
                 setCommitReview(null);
+                // 导航历史保存的是旧工作区路径，必须一并清空，否则后退/前进会打开不存在文件。
+                setHistory([]);
+                historyIndexRef.current = -1;
+                setHistoryIndex(-1);
               } catch (e: any) {
                 const errMsg = e?.message || String(e || '未知错误');
                 console.error('[WorkspaceSwitch] 切换失败:', errMsg);

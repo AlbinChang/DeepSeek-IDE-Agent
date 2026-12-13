@@ -40,7 +40,7 @@ import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { config as globalConfig } from '@/config/index.js';
 import { SyntaxCheckService } from '@/services/SyntaxCheckService.js';
-import { readJsonState, writeJsonStateAtomic } from '@/utils/AgentSessionState.js';
+import { quarantineStateFile, readJsonState, writeJsonStateAtomic } from '@/utils/AgentSessionState.js';
 import { prepareToolVisionImages, type VisionTurnState } from '@/services/AgentVisionService.js';
 import { sanitizeHistoryForPersistence } from '@/services/VisionHistorySanitizer.js';
 
@@ -1128,12 +1128,12 @@ case 'pg_inspect': return await tools.inspect(params, context);
      * 清理当前 workspace 的所有 MCP 工具（从 ToolManager 中移除）
      * MCP 工具名以服务器名为前缀，通过 currentMcpToolNames 追踪
      */
-    private clearMcpTools(): void {
-        // ToolManager 没有 unregister 方法，但 registerTool 会覆盖同名工具。
-        // 切换 workspace 时，新 workspace 的 MCP 工具会覆盖旧的；
-        // 若新 workspace 没有 MCP 工具（服务器名不同），旧工具残留不会造成问题：
-        //   - execute 中通过 context.workspaceRoot 定位正确的 MCP 连接
-        //   - 旧 workspace 的 MCP 连接已断开，调用会返回错误
+private clearMcpTools(): void {
+        // 真正从 ToolManager 移除：只清 Set 会让失效工具继续出现在 schema 中，
+        // 模型调用必然失败并进入重试循环（切换 workspace/删除 MCP 配置时尤其明显）。
+        for (const name of this.currentMcpToolNames) {
+            this.toolManager.unregisterTool(name);
+        }
         this.currentMcpToolNames.clear();
     }
 
@@ -1306,16 +1306,26 @@ case 'pg_inspect': return await tools.inspect(params, context);
     public async restoreSessionHistory(userId: string, workspaceRoot?: string): Promise<void> {
         const file = this.getSessionHistoryFile();
         if (!file) return;
-        const stored = await readJsonState(file);
+        let stored: unknown;
+        try {
+            stored = await readJsonState(file);
+        } catch (error) {
+            // 语法损坏（截断/手工编辑）：隔离后按空历史继续，不让坏文件永久阻断每轮对话。
+            await quarantineStateFile(file, error);
+            return;
+        }
         if (stored === undefined) return;
         if (!stored || typeof stored !== 'object' || Array.isArray(stored)
             || (stored as any).version !== 1 || typeof (stored as any).histories !== 'object') {
-            throw new Error(`Invalid session chat history file: ${file}`);
+            // 结构不符（如旧版本格式）同理：隔离而不是抛错。
+            await quarantineStateFile(file, new Error('unexpected session history structure'));
+            return;
         }
         const key = this.getWorkspaceStateKey(userId, workspaceRoot);
         const history = (stored as any).histories[key];
         if (history !== undefined && !Array.isArray(history)) {
-            throw new Error(`Invalid session chat history entry in ${file}`);
+            await quarantineStateFile(file, new Error(`invalid session history entry for ${key}`));
+            return;
         }
         this.userHistories.set(key, this.trimSessionHistory(history || []));
     }

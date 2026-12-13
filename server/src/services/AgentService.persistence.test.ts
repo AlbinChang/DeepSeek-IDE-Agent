@@ -128,6 +128,23 @@ describe('AgentService persisted session history', () => {
         expect(service.getSessionHistory('u', root)).toEqual([{ role: 'user', content: 'one only' }]);
     });
 
+    it('quarantines a corrupted history file instead of blocking every chat', async () => {
+        const sessionDir = path.join(tempDir, 'session-corrupt');
+        process.env.AGENT_SESSION_DIR = sessionDir;
+        const root = path.join(tempDir, 'workspace');
+        const file = path.join(sessionDir, 'chat-history', 'history.json');
+        await fs.mkdir(path.dirname(file), { recursive: true });
+        // 结构不符的合法 JSON（旧版本 / 手工编辑）与语法损坏都要能降级。
+        await fs.writeFile(file, JSON.stringify({ version: 999, histories: {} }), 'utf8');
+
+        const service = freshService();
+        await expect(service.restoreSessionHistory('u', root)).resolves.toBeUndefined();
+        expect(service.getSessionHistory('u', root)).toEqual([]);
+
+        const entries = await fs.readdir(path.dirname(file));
+        expect(entries.some((name) => name.startsWith('history.json.corrupt-'))).toBe(true);
+    });
+
     it('keeps the original synchronous in-memory behavior without a session directory', async () => {
         delete process.env.AGENT_SESSION_DIR;
         const root = path.join(tempDir, 'workspace');

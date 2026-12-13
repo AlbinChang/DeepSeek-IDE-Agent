@@ -38,6 +38,7 @@ import {
     repairVisionToolMessageSequence,
 } from "@/services/MessagePreparationService.js";
 import { accumulateTokenUsage, normalizeTokenUsage, type TokenUsage } from "@/utils/TokenUsage.js";
+import { mergeAbortSignals, STREAM_IDLE_TIMEOUT_MS } from "@/services/streamIdleWatchdog.js";
 import {
     LLMRequestJournal,
     type AgentStage,
@@ -583,9 +584,25 @@ export class AgentTurnEngine {
             let finishReason: string | null = null;
             let localUsage: TokenUsage | null = null;
             let responseCompleted = false;
+            let idleTimer: NodeJS.Timeout | undefined;
+            let mergeCleanup: (() => void) | undefined;
             try {
-                const response = await options.client.chat.completions.create(payload, { signal: options.abortSignal });
+                // “连接还在、服务端不再吐 token”的挂死，client 的 600s 总超时太粗：
+                // 收到任意 chunk 就重置空闲计时，超过阈值直接 abort 本次流，交给上层重试/报错。
+                const idleController = new AbortController();
+                const resetIdleTimer = (): void => {
+                    if (idleTimer) clearTimeout(idleTimer);
+                    idleTimer = setTimeout(() => {
+                        idleController.abort(new Error(`LLM 流式响应空闲超过 ${STREAM_IDLE_TIMEOUT_MS}ms`));
+                    }, STREAM_IDLE_TIMEOUT_MS);
+                    idleTimer.unref?.();
+                };
+                const merged = mergeAbortSignals(options.abortSignal, idleController.signal);
+                mergeCleanup = merged.cleanup;
+                resetIdleTimer();
+                const response = await options.client.chat.completions.create(payload, { signal: merged.signal });
                 for await (const chunk of response as any) {
+                    resetIdleTimer();
                     throwIfAborted(options.abortSignal);
                     if (chunk.usage) localUsage = normalizeTokenUsage(chunk.usage) || localUsage;
                     const choice = chunk.choices?.[0];
@@ -616,6 +633,9 @@ export class AgentTurnEngine {
                         );
                     }
                 }
+                if (idleTimer) { clearTimeout(idleTimer); idleTimer = undefined; }
+                mergeCleanup?.();
+                mergeCleanup = undefined;
                 return {
                     activeHistory: [
                         ...options.activeHistory,
@@ -628,6 +648,9 @@ export class AgentTurnEngine {
                     finishReason,
                 };
             } catch (error: any) {
+                if (idleTimer) { clearTimeout(idleTimer); idleTimer = undefined; }
+                mergeCleanup?.();
+                mergeCleanup = undefined;
                 throwIfAborted(options.abortSignal);
                 if (responseCompleted) {
                     if (error instanceof ModelOutputQualityError) {
@@ -1093,16 +1116,21 @@ export class AgentTurnEngine {
                 }
 
                 if (!skipJournal) {
-                    await LLMRequestJournal.getInstance().recordRequest({
-                        root,
-                        userId,
-                        modelId: typeof requestPayload.model === "string" ? requestPayload.model : finalModelId,
-                        providerId: options.provider?.id,
-                        agentStage: options.agentStage ?? "主Agent",
-                        traceId: currentTraceId,
-                        recoveryContext: options.recoveryContext,
-                        payload: requestPayload,
-                    });
+                    try {
+                        await LLMRequestJournal.getInstance().recordRequest({
+                            root,
+                            userId,
+                            modelId: typeof requestPayload.model === "string" ? requestPayload.model : finalModelId,
+                            providerId: options.provider?.id,
+                            agentStage: options.agentStage ?? "主Agent",
+                            traceId: currentTraceId,
+                            recoveryContext: options.recoveryContext,
+                            payload: requestPayload,
+                        });
+                    } catch (journalError) {
+                        // 请求日志是诊断用途：磁盘满/目录只读时只告警，绝不能中断整轮对话。
+                        console.warn(`${getTS()} [AgentTurnEngine] LLM request journal write failed:`, journalError);
+                    }
                 }
 
                 /**
@@ -1180,14 +1208,35 @@ export class AgentTurnEngine {
                 };
 
                 await options.beforeApiRequest?.();
+                let turnIdleTimer: NodeJS.Timeout | undefined;
+                let turnMergeCleanup: (() => void) | undefined;
+                const clearTurnIdle = (): void => {
+                    if (turnIdleTimer) { clearTimeout(turnIdleTimer); turnIdleTimer = undefined; }
+                    turnMergeCleanup?.();
+                    turnMergeCleanup = undefined;
+                };
                 try {
+                    // 与 runSingleResponse 同一套空闲看门狗：连接在、服务端不再吐 token 时，
+                    // 600s 总超时过粗，主对话同样需要快速失败并交给既有重试。
+                    const turnIdleController = new AbortController();
+                    const resetTurnIdle = (): void => {
+                        if (turnIdleTimer) clearTimeout(turnIdleTimer);
+                        turnIdleTimer = setTimeout(() => {
+                            turnIdleController.abort(new Error(`LLM 流式响应空闲超过 ${STREAM_IDLE_TIMEOUT_MS}ms`));
+                        }, STREAM_IDLE_TIMEOUT_MS);
+                        turnIdleTimer.unref?.();
+                    };
+                    const turnMerged = mergeAbortSignals(abortSignal, turnIdleController.signal);
+                    turnMergeCleanup = turnMerged.cleanup;
+                    resetTurnIdle();
                     const response = await client.chat.completions.create(
                         requestPayload as any,
-                        { signal: abortSignal },
+                        { signal: turnMerged.signal },
                     );
 
                     if (response) {
                         for await (const chunk of response as any) {
+                            resetTurnIdle();
                             if (chunk.usage) {
                                 localUsage = normalizeTokenUsage(chunk.usage) || localUsage;
                             }
@@ -1359,6 +1408,7 @@ if (outputGuardEnabled && !substitutionAccepted
                     } else if (substitutionRetries > 0) {
                         notifyModelSubstitution({ retries: substitutionRetries, resolved: true });
                     }
+                    clearTurnIdle();
                     emitStreamProgress("complete", 0, undefined, true);
 
                     // 空响应/仅 usage 的响应不会走到增量清除逻辑，这里兜底清除重试状态
@@ -1394,6 +1444,7 @@ if (outputGuardEnabled && !substitutionAccepted
                         lastAssistantReasoning = fullReasoning.trim();
                     }
                 } catch (error: any) {
+                    clearTurnIdle();
                     if (abortSignal?.aborted) {
                         recordAttempt({
                             success: false,

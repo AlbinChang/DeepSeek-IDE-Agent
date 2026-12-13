@@ -387,7 +387,13 @@ export class FileTools {
      * 构建目录树结构 (用于 System Prompt 注入)
      * 限制深度和文件数量，防止 Prompt 过长
      */
-    static async getDirectoryTree(workspaceRoot: string, maxDepth: number = 3): Promise<string> {
+static async getDirectoryTree(workspaceRoot: string, maxDepth: number = 3): Promise<string> {
+        // 目录树会整段注入 System Prompt：没有条目上限时，大仓库（build/vendor/.next 等未忽略目录）
+        // 会产出数万行，直接把上下文挤爆。这里与 list_files 的 1200 上限对齐取 800。
+        const maxItems = 800;
+        let emittedItems = 0;
+        let truncated = false;
+
         const buildTree = async (currentPath: string, depth: number): Promise<string[]> => {
             // 当 maxDepth=0（仅首层）时，必须禁用任何深度穿透，避免额外 IO 与 Prompt 抖动。
             const allowImportantDirDepthBypass = maxDepth > 0;
@@ -395,9 +401,10 @@ export class FileTools {
             const currentRelativePath = PathUtils.getRelativePath(currentPath, workspaceRoot);
             const isImportantDir = allowImportantDirDepthBypass && FileTools.isDirectoryTreeImportantPath(currentRelativePath);
             if (depth > maxDepth && !isImportantDir) return [];
-            
+            if (truncated) return [];
+
             try {
-                
+
                 const entries = await fs.readdir(currentPath, { withFileTypes: true });
                 const lines: string[] = [];
 
@@ -414,6 +421,7 @@ export class FileTools {
                 const ignoreList = ['node_modules', 'dist', '__pycache__'];
                 
                 for (const entry of entries) {
+                    if (truncated) break;
                     if (ignoreList.includes(entry.name)) continue;
 
                     // 点目录只展示工作区白名单（.workflow/.rules/.command/.evaluate/.skills/.temp 等）；
@@ -423,6 +431,8 @@ export class FileTools {
                     const indent = '  '.repeat(depth);
                     if (entry.isDirectory()) {
                         lines.push(`${indent}📁 ${entry.name}/`);
+                        emittedItems += 1;
+                        if (emittedItems >= maxItems) { truncated = true; break; }
                         const subTree = await buildTree(path.join(currentPath, entry.name), depth + 1);
                         lines.push(...subTree);
                     } else {
@@ -430,6 +440,8 @@ export class FileTools {
                         // 普通目录仍只展示目录，减少超大项目下的 IO 与 context 过载
                         if (FileTools.isDirectoryTreeImportantPath(currentRelativePath)) {
                             lines.push(`${indent}📄 ${entry.name}`);
+                            emittedItems += 1;
+                            if (emittedItems >= maxItems) { truncated = true; break; }
                         } else {
                             // 普通目录依然可以忽略文件，以减少超大项目下的 IO 和 context 过载
                         }
@@ -442,7 +454,11 @@ export class FileTools {
         };
 
         const treeLines = await buildTree(workspaceRoot, 0);
-        return treeLines.length > 0 ? treeLines.join('\n') : " (Empty or access denied)";
+        if (treeLines.length === 0) return " (Empty or access denied)";
+        const joined = treeLines.join('\n');
+        return truncated
+            ? `${joined}\n... [目录树已截断：条目超过 ${maxItems}，请用 list_files 查看具体子目录]`
+            : joined;
     }
 
     /** 记录/更新重复读取签名（超过上限时清理最旧条目）。 */
@@ -748,7 +764,7 @@ export class FileTools {
             const existStats = await fs.stat(fullPath);
             const MAX_DETECT_SIZE = 5 * 1024 * 1024;
             if (existStats.size > 0 && existStats.size <= MAX_DETECT_SIZE) {
-                const rawBuffer = await fs.readFile(fullPath);
+const rawBuffer = await fs.readFile(fullPath);
                 const { encoding: detectedEncoding, content: rawContent } = FileIO.decodeBuffer(rawBuffer);
                 targetEncoding = detectedEncoding;
                 // 多数投票法：与 patchFileByLines 保持完全一致的 EOL 检测策略
@@ -829,16 +845,15 @@ export class FileTools {
                 };
             }
 
-            let wasNewFile = false;
-            try { 
-                await fs.access(fullPath); 
-            } catch { 
+let wasNewFile = false;
+            try {
+                await fs.access(fullPath);
+            } catch {
                 wasNewFile = true;
-                // 使用原子写入创建空文件（FileIO.writeFile 内部已包含 mkdir）
-                await FileIO.writeFile(unsafePath, workspaceRoot, '');
             }
 
-            const stats = await fs.stat(fullPath);
+            // 先校验再落盘：新建文件不在校验前预创建，避免校验失败在磁盘上留下 0 字节半成品。
+            const stats = wasNewFile ? { size: 0 } : await fs.stat(fullPath);
             const MAX_UI_READ_SIZE = 5 * 1024 * 1024; // 5MB
             if (stats.size > MAX_UI_READ_SIZE) {
                 return { 
@@ -849,8 +864,8 @@ export class FileTools {
                 };
             }
 
-            const rawBuffer = await fs.readFile(fullPath);
-            
+const rawBuffer = wasNewFile ? Buffer.alloc(0) : await fs.readFile(fullPath);
+
             try {
                 FileIO.checkBinaryHeader(rawBuffer);
             } catch (e) {
@@ -1384,8 +1399,18 @@ static async deletePath(workspaceRoot: string, unsafePath: string, recursive: bo
         if (topLevelEntry === '.git' || topLevelEntry === '.workflow' || topLevelEntry === '.evaluate' || topLevelEntry === '.memory') {
             return { status: 'error', error: 'PROTECTED_PATH', message: `不允许删除受保护目录 "${topLevelEntry}"。` };
         }
-        await fs.rm(fullPath, { recursive, force: true });
-        return { status: 'success' };
+        try {
+            await fs.rm(fullPath, { recursive, force: true });
+            return { status: 'success' };
+        } catch (error: any) {
+            // 与其它文件工具保持一致：失败返回结构化错误，而不是把异常抛给调用方。
+            return {
+                status: 'error',
+                path: unsafePath,
+                error: error?.code || 'DELETE_FAILED',
+                message: error?.message || String(error),
+            };
+        }
     }
 
 /**

@@ -172,10 +172,20 @@ export class SettingsService {
         return path.join(workspaceRoot, '.ide-agent', 'users', userId, 'settings.json');
     }
 
-    private static async writeSettingsFile(settingsPath: string, settings: UserSettings): Promise<void> {
+private static async writeSettingsFile(settingsPath: string, settings: UserSettings): Promise<void> {
         const settingsDir = path.dirname(settingsPath);
         await fs.mkdir(settingsDir, { recursive: true });
-        await fs.writeFile(settingsPath, JSON.stringify(settings, null, 2), 'utf8');
+        // 原子写：进程中断时只留 .tmp 残留，不会留下半截 settings.json；直写若被截断，
+        // 下次读取 JSON 解析失败，用户的 provider / 模型配置会整体丢失。
+        const tempPath = `${settingsPath}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+        await fs.writeFile(tempPath, JSON.stringify(settings, null, 2), 'utf8');
+        try {
+            await fs.rename(tempPath, settingsPath);
+        } catch {
+            // Windows: 目标已存在时 rename 可能失败，退化为删除后重命名
+            await fs.rm(settingsPath, { force: true }).catch(() => undefined);
+            await fs.rename(tempPath, settingsPath);
+        }
     }
 
     /**

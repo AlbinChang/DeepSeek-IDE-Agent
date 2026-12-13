@@ -47,6 +47,17 @@ function resolveMinLevel(): LogLevel | 'SILENT' {
     return 'INFO'; // 默认
 }
 
+/**
+ * 未捕获异常后是否应由日志模块退出进程。
+ *
+ * `process.on('uncaughtException')` 只要存在监听器，Node 就不会按默认语义崩溃退出。
+ * 如果日志模块是唯一的监听者（宿主没装兜底），记录完就应退出，否则会留下
+ * “界面还在、IPC 全失效”的僵尸进程；worker 各自有 shutdown 处理器，计数会大于 1。
+ */
+export function shouldExitAfterUncaughtException(listenerCount: number): boolean {
+    return listenerCount <= 1;
+}
+
 class FileLogger {
     private static instance: FileLogger;
     private currentDate: string = '';   // YYYY-MM-DD
@@ -83,9 +94,13 @@ class FileLogger {
 // 进程退出时刷盘；不接管 SIGINT/SIGTERM —— 日志模块自行 process.exit(0)
         // 会跳过宿主（Agent worker / 主进程）的优雅关闭，并把被信号终止的退出码变成 0。
         process.on('exit', () => this.flushSync());
-        process.on('uncaughtException', (err) => {
+process.on('uncaughtException', (err) => {
             this.write('ERROR', `[Process] uncaughtException: ${err?.message || err}`);
             this.flushSync();
+            // 宿主没有自己的兜底处理器时，按 Node 默认语义退出（日志已刷盘，不丢信息）。
+            if (shouldExitAfterUncaughtException(process.listenerCount('uncaughtException'))) {
+                process.exit(1);
+            }
         });
     }
 
@@ -233,9 +248,12 @@ private openStream(): void {
         }
     }
 
-    private startFlushTimer(): void {
+private startFlushTimer(): void {
         if (this.flushTimer) return;
         this.flushTimer = setInterval(() => this.flush(), FLUSH_INTERVAL_MS);
+        // 常驻型定时器会阻止宿主进程自然退出（worker/CLI 退出时最明显）；
+        // 刷盘由 process 'exit' 钩子兜底，定时器本身无需 hold 事件循环。
+        this.flushTimer.unref?.();
     }
 }
 

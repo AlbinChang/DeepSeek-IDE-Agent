@@ -478,8 +478,10 @@ export function findDestructiveCommand(command: string): string | null {
 export class SystemTools {
     /** 命令输出持久化目录（相对于工作区根目录） */
     private static readonly COMMAND_OUTPUT_DIR = '.command';
-    /** 单文件输出路径（每次命令执行覆盖写入） */
+    /** 固定别名文件：始终保存最新一次命令输出，供 Agent 按提示词 `.command/output.txt` 回读。 */
     private static readonly COMMAND_OUTPUT_FILE = 'output.txt';
+    /** 单文件输出路径（每次命令执行覆盖写入） */
+    /** 命令输出改为每次独立 `output-<ts>-<rand>.txt`，避免固定文件名互相覆盖。 */
 
     private static readonly SHELL_WRAPPER_PATTERNS = [
         /^(?:cmd|cmd\.exe)\s+\/[cCdDsS]/i,
@@ -572,7 +574,8 @@ export class SystemTools {
         try {
             const dir = path.join(resolveAgentStateRoot(workspaceRoot, 'command'), this.COMMAND_OUTPUT_DIR);
             await fs.mkdir(dir, { recursive: true });
-            const filePath = path.join(dir, this.COMMAND_OUTPUT_FILE);
+            // 每次命令独立文件：固定文件名会让上一条命令的输出被覆盖，模型回读时拿到错误内容。
+            const filePath = path.join(dir, `output-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.txt`);
 
             const timestamp = new Date().toISOString();
             const durationSec = (durationMs / 1000).toFixed(2);
@@ -594,6 +597,21 @@ export class SystemTools {
             ].join('\n');
 
             await fs.writeFile(filePath, content, 'utf-8');
+            // 固定别名 output.txt 始终指向最新一次输出：Agent 提示词与 `.command` 读取约定都按该路径回读。
+            try {
+                await fs.writeFile(path.join(dir, this.COMMAND_OUTPUT_FILE), content, 'utf-8');
+            } catch {
+                // 别名写入失败不影响本次结果（独立文件已落盘）
+            }
+            // 只保留最近 50 份命令输出，避免会话目录无限增长。
+            try {
+                const entries = (await fs.readdir(dir)).filter((name) => /^output-.*\.txt$/.test(name)).sort();
+                for (const name of entries.slice(0, Math.max(0, entries.length - 50))) {
+                    await fs.rm(path.join(dir, name), { force: true });
+                }
+            } catch {
+                // 清理失败不影响本次输出
+            }
             return filePath;
         } catch (err) {
             console.error('[SystemTools] 持久化命令输出失败:', err);
@@ -1128,9 +1146,9 @@ export class SystemTools {
         }
 
         // 仅当输出被截断或熔断时才追加简短提示，避免每次命令执行都浪费 ~150 字符
-        // 完整输出始终持久化到 .command/output.txt（已在系统提示词中说明）
+        // 完整输出始终持久化到 .command/output-<ts>-<rand>.txt（已在系统提示词中说明）
         const fileHint = (outputFilePath && (output.isTruncated || hardKilled))
-            ? `\n[截断，完整日志: ${this.COMMAND_OUTPUT_DIR}/${this.COMMAND_OUTPUT_FILE}]`
+            ? `\n[截断，完整日志: ${this.COMMAND_OUTPUT_DIR}/${path.basename(outputFilePath)}]`
             : '';
 
         return {

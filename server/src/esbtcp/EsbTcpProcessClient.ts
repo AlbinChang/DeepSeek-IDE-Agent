@@ -242,7 +242,9 @@ class WorkspaceWorker {
     private stopping = false;
     private stopPromise?: Promise<void>;
     private pidValue?: number;
-    private startedAtValue?: number;
+private startedAtValue?: number;
+    /** 进程代际：旧 worker 的 exit 回调不得修改新 worker 的状态。 */
+    private generation = 0;
 
     constructor(
         public readonly agentScope: EsbTcpAgentSessionScope,
@@ -319,8 +321,10 @@ class WorkspaceWorker {
         }
     }
 
-    private async stopInternal(): Promise<void> {
+private async stopInternal(): Promise<void> {
         this.stopping = true;
+        // 旧进程的 exit 回调失效，避免误清新 worker 的引用。
+        this.generation += 1;
         if (this.idleTimer) clearTimeout(this.idleTimer);
         this.idleTimer = undefined;
         this.rejectAll(new EsbTcpError(ESB_TCP_ERROR_CODES.workerExited, 'TCP Worker 已关闭。'));
@@ -367,8 +371,9 @@ class WorkspaceWorker {
         await this.startPromise;
     }
 
-    private async start(): Promise<void> {
+private async start(): Promise<void> {
         this.stopping = false;
+        const generation = ++this.generation;
         const now = Date.now();
         this.restarts = this.restarts.filter((timestamp) => now - timestamp < RESTART_WINDOW_MS);
         if (this.restarts.length >= MAX_RESTARTS_IN_WINDOW) {
@@ -471,7 +476,9 @@ class WorkspaceWorker {
             });
         });
 
-        child.once('exit', (code) => {
+child.once('exit', (code) => {
+            // 旧代进程退出（宽限期后 kill、新 worker 已启动）不得清除新 worker 的状态。
+            if (this.generation !== generation || this.child !== child) return;
             // 只有非预期退出才计入崩溃窗口；空闲回收/主动关闭不算。
             if (!this.stopping) this.restarts.push(Date.now());
             this.child = undefined;

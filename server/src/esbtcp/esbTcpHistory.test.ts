@@ -90,11 +90,33 @@ describe('esb-tcp 执行历史', () => {
         expect(result.records.every((item) => item.traceId !== 't0')).toBe(true);
     });
 
-    it('历史文件不存在时返回空结果而不是报错', async () => {
+it('历史文件不存在时返回空结果而不是报错', async () => {
         const root = await makeWorkspace();
         const result = await readHistory(root, { limit: 5 });
         expect(result.records).toEqual([]);
         expect(result.total).toBe(0);
         expect(result.path).toContain('.esb-tcp');
+    });
+
+    it('serializes concurrent appends so the cap and record order stay consistent', async () => {
+        const root = await makeWorkspace();
+        const limits = { enabled: true, maxRecords: 20, maxRequestChars: 1024 };
+
+        // 同一历史文件 30 路并发追加：串行化后最终只保留最近 20 条，且最后写入的必须在。
+        await Promise.all(Array.from({ length: 30 }, (_, index) => appendHistory(root, limits, [
+            record({ traceId: `c${String(index).padStart(2, '0')}` }),
+        ])));
+
+        const raw = await fs.readFile(esbTcpHistoryPath(root), 'utf8');
+        const lines = raw.split(/\r?\n/).filter(Boolean);
+        expect(lines.length).toBeLessThanOrEqual(20);
+
+        const result = await readHistory(root, { limit: 50 });
+        expect(result.total).toBeLessThanOrEqual(20);
+        expect(result.records.map((item) => item.traceId)).toContain('c29');
+
+        // 并发裁剪不得留下临时文件
+        const leftovers = await fs.readdir(path.dirname(esbTcpHistoryPath(root)));
+        expect(leftovers.filter((name) => name.endsWith('.tmp'))).toEqual([]);
     });
 });

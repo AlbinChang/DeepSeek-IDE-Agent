@@ -132,9 +132,10 @@ export class TodoService {
      * 非规范值；统一映射到规范词表，避免脏状态回流到模型上下文。
      */
     static async getTodos(workspaceRoot: string, userId: string): Promise<TodoItem[]> {
-        const filePath = this.getTodoFile(workspaceRoot, userId);
+const filePath = this.getTodoFile(workspaceRoot, userId);
         const parsed = await readJsonState(filePath);
         if (parsed === undefined) return [];
+        // 有意保持“报错而非静默清空”：任务列表被静默当作空会让 Agent 重复执行已完成的工作。
         if (!Array.isArray(parsed)) throw new Error(`Invalid TODO state file ${filePath}: expected an array`);
         return parsed
             .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === 'object')

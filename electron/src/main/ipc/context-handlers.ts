@@ -7,6 +7,7 @@
  */
 import { IpcMain, BrowserWindow } from 'electron';
 import { CompletionService } from '@/services/CompletionService.js';
+import { sendToRenderer } from '../renderer-events.js';
 
 interface EditorContext {
     sessionId?: string;
@@ -23,7 +24,7 @@ interface EditorContext {
 }
 
 
-export function registerContextIpc(ipcMain: IpcMain, mainWindow: BrowserWindow) {
+export function registerContextIpc(ipcMain: IpcMain, _mainWindow: BrowserWindow) {
 
     // ── 更新编辑器上下文 ──
     ipcMain.on('context:update', (_event, context: EditorContext) => {
@@ -38,10 +39,8 @@ export function registerContextIpc(ipcMain: IpcMain, mainWindow: BrowserWindow) 
             console.warn('[ContextIPC] Failed to update editor context:', error);
         });
 
-        // 广播给其他窗口（如果有）
-        if (!mainWindow.isDestroyed()) {
-            mainWindow.webContents.send('context:broadcast', context);
-        }
+// 广播给当前活跃窗口（窗口重建后注册期引用会失效）
+        sendToRenderer('context:broadcast', context);
     });
 
     // ── 获取当前上下文 ──
@@ -62,7 +61,7 @@ export function registerContextIpc(ipcMain: IpcMain, mainWindow: BrowserWindow) 
 }
 
 // ── 代码补全（对接 CompletionService） ──
-export function registerCompletionIpc(ipcMain: IpcMain, mainWindow: BrowserWindow) {
+export function registerCompletionIpc(ipcMain: IpcMain, _mainWindow: BrowserWindow) {
     
     const activeCompletions = new Map<string, AbortController>();
 
@@ -90,8 +89,8 @@ export function registerCompletionIpc(ipcMain: IpcMain, mainWindow: BrowserWindo
                         suffix: '',
                         filePath: params.filePath,
                     });
-                    if (!mainWindow.isDestroyed() && !controller.signal.aborted) {
-                        mainWindow.webContents.send('completion:result', {
+if (!controller.signal.aborted) {
+                        sendToRenderer('completion:result', {
                             completionId,
                             text: text || '',
                             isFinal: true,
@@ -99,8 +98,8 @@ export function registerCompletionIpc(ipcMain: IpcMain, mainWindow: BrowserWindo
                     }
                 } catch (err: any) {
                     console.error('[CompletionIPC] Completion error:', err);
-                    if (!mainWindow.isDestroyed() && !controller.signal.aborted) {
-                        mainWindow.webContents.send('completion:result', {
+if (!controller.signal.aborted) {
+                        sendToRenderer('completion:result', {
                             completionId,
                             text: '',
                             error: err?.message || 'Completion failed',
@@ -112,14 +111,12 @@ export function registerCompletionIpc(ipcMain: IpcMain, mainWindow: BrowserWindo
                 }
             })();
         } else {
-            setTimeout(() => {
-                if (!mainWindow.isDestroyed()) {
-                    mainWindow.webContents.send('completion:result', {
-                        completionId,
-                        text: '',
-                        isFinal: true,
-                    });
-                }
+setTimeout(() => {
+                sendToRenderer('completion:result', {
+                    completionId,
+                    text: '',
+                    isFinal: true,
+                });
             }, 50);
         }
 

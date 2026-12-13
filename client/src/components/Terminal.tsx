@@ -38,6 +38,8 @@ export const Terminal: React.FC = () => {
     const sessionIdRef = useRef<string>('');
     const lastDimsRef = useRef<{ cols: number; rows: number } | null>(null);
     const resizeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const reconnectAttemptsRef = useRef(0);
     const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const [contextMenu, setContextMenu] = useState<{ x: number; y: number; hasSelection: boolean } | null>(null);
     const [notice, setNotice] = useState('');
@@ -193,12 +195,25 @@ export const Terminal: React.FC = () => {
         const outputUnsub = electronBridge.onTerminalOutput((output: any) => {
             if (disposed || output.sessionId !== sessionId) return;
 
-            if (output.type === 'exit') {
+if (output.type === 'exit') {
                 term.write(`\r\n\x1b[33m[进程已退出，退出码: ${output.exitCode ?? '?'}]\x1b[0m\r\n`);
-                // 自动重连
-                setTimeout(() => { if (!disposed) createPty(); }, 500);
+                // shell 每次拉起即退出（配置错误/目录异常）时不能每 500ms 无脑重建：
+                // 指数退避到 30s，并纳入清理，避免刷屏与进程风暴。
+                if (reconnectTimerRef.current) return;
+                reconnectAttemptsRef.current += 1;
+                const delay = Math.min(500 * 2 ** (reconnectAttemptsRef.current - 1), 30_000);
+                if (reconnectAttemptsRef.current > 1) {
+                    term.write(`\x1b[33m[${Math.round(delay / 1000)}s 后重试（第 ${reconnectAttemptsRef.current} 次）]\x1b[0m\r\n`);
+                }
+                reconnectTimerRef.current = setTimeout(() => {
+                    reconnectTimerRef.current = null;
+                    if (!disposed) createPty();
+                }, delay);
                 return;
             }
+
+            // 收到正常输出说明会话可用，重置退避计数。
+            reconnectAttemptsRef.current = 0;
 
             const wasAtBottom = isAtBottom();
             term.write(output.data, () => {
@@ -277,7 +292,9 @@ export const Terminal: React.FC = () => {
             outputUnsub();
             dataDisposer.dispose();
             resizeObserver.disconnect();
-            if (resizeTimerRef.current) clearTimeout(resizeTimerRef.current);
+if (resizeTimerRef.current) clearTimeout(resizeTimerRef.current);
+            if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
+            reconnectTimerRef.current = null;
             window.removeEventListener('ui:terminal:data', onAgentEcho);
             electronBridge.destroyTerminal(sessionId);
             term.dispose();

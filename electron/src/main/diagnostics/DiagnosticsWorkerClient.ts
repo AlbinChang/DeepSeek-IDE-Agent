@@ -152,6 +152,8 @@ export class DiagnosticsWorkerClient {
             });
             child.on('exit', (code) => {
                 clearTimeout(startupTimer);
+                // 旧代进程退出（超时路径已复位并 kill）不得误 reject 新 worker 的在飞请求。
+                if (this.child !== child) return;
                 const error = new Error(`Diagnostics worker exited (code=${code ?? 'unknown'}). ${this.getLogTail()}`.trim());
                 if (!this.ready) {
                     this.startupReject = undefined;
@@ -202,6 +204,8 @@ export class DiagnosticsWorkerClient {
         this.child = undefined;
         this.ready = false;
         if (stuck) this.killChild(stuck);
+        // 杀掉卡死 worker 后立即派发队列，避免整批排队请求各自等到超时。
+        setImmediate(() => { void this.pump(); });
     }
 
     private rejectPending(error: Error): void {

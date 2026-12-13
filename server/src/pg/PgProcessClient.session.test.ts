@@ -43,6 +43,27 @@ describe('PgProcessClient Agent session isolation (real Worker)', () => {
         expect((await client.run(scopeB, root, connection, 'ping') as any).workerPid).toBe(pingB.workerPid);
     }, 30_000);
 
+    it('rejects queued calls on a closed session instead of reconnecting', async () => {
+        const root = await fs.mkdtemp(path.join(os.tmpdir(), 'pg-closed-session-'));
+        roots.push(root);
+        const client = new PgProcessClient({ entryPath, idleTimeoutMs: 60_000 });
+        clients.push(client);
+        const scope = { sessionId: 'agent-closed', sessionDir: path.join(root, 'sessions', 'closed') };
+        const connection = {
+            id: 'closed-conn', host: '127.0.0.1', port: 5432,
+            database: 'unused_for_ping', schema: 'public', user: 'unused_for_ping',
+        } as PgConnectionConfig;
+
+        await client.run(scope, root, connection, 'ping');
+        const session = Array.from((client as any).sessions.values())[0] as any;
+        await client.closeAgentSession(scope);
+
+        // 会话关闭后，仍持有旧引用的排队/重试请求必须失败，而不是拉起新 worker（否则会出现双 worker）。
+        await expect(session.run('ping', {}, 5_000)).rejects.toMatchObject({ code: 'WORKER_EXITED' });
+        await expect(session.run('ping', {}, 5_000)).rejects.toThrow(/会话已关闭/);
+        expect(client.listSessions(scope, root)).toEqual([]);
+    }, 30_000);
+
     it('rejects missing Agent scope before spawning a Worker', async () => {
         const root = await fs.mkdtemp(path.join(os.tmpdir(), 'pg-agent-scope-required-'));
         roots.push(root);

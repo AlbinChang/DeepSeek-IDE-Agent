@@ -24,6 +24,9 @@ let requestId = 0;
 /** Worker 不可用（受限 CSP / 测试环境）时的降级解析行数：避免把整份大表同步砸在主线程。 */
 export const XLSX_FALLBACK_MAX_ROWS = 2_000;
 
+/** Worker 解析超时：畸形压缩包或 Worker 被 OOM 杀掉时不能永久停在 loading。 */
+export const XLSX_PARSE_TIMEOUT_MS = 20_000;
+
 function fallbackOptions(options: ParseXlsxOptions): ParseXlsxOptions {
     return {
         ...options,
@@ -56,8 +59,13 @@ export function parseXlsxForPreviewAsync(
         }
 
         const currentId = ++requestId;
+        let settled = false;
+        let timeout: ReturnType<typeof setTimeout> | undefined;
         const handleAbort = () => finish(() => reject(new Error('xlsx 预览已取消')));
         const finish = (callback: () => void) => {
+            if (settled) return;
+            settled = true;
+            if (timeout) clearTimeout(timeout);
             worker.onmessage = null;
             worker.onerror = null;
             signal?.removeEventListener('abort', handleAbort);
@@ -80,6 +88,11 @@ export function parseXlsxForPreviewAsync(
             finish(() => reject(new Error(event.message || 'xlsx 解析 Worker 异常退出')));
         };
         signal?.addEventListener('abort', handleAbort, { once: true });
+        timeout = setTimeout(() => {
+            finish(() => reject(new Error(
+                `xlsx 预览解析超时（${Math.round(XLSX_PARSE_TIMEOUT_MS / 1000)}s），已终止 Worker`,
+            )));
+        }, XLSX_PARSE_TIMEOUT_MS);
 
         worker.postMessage({
             id: currentId,

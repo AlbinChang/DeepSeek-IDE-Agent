@@ -270,6 +270,8 @@ export const Mermaid: React.FC<MermaidProps> = ({ chart }) => {
         const blob = new Blob([htmlContent], { type: 'text/html;charset=utf-8' });
         const url = URL.createObjectURL(blob);
         window.open(url, '_blank');
+        // 新窗口需要时间加载，稍后释放 blob，避免每次导出泄漏整页 HTML。
+        setTimeout(() => URL.revokeObjectURL(url), 60_000);
     };
 
     // 错误状态反馈

@@ -188,7 +188,7 @@ export class PgProcessClient {
             if (connectionId && session.connectionId !== connectionId) continue;
             this.sessions.delete(key);
             this.keepAliveCounts.delete(agentRootKey(scope, root));
-            await session.stop();
+            await session.close();
             closed.push(session.connectionId);
         }
         return closed;
@@ -207,14 +207,14 @@ export class PgProcessClient {
             const parsed = JSON.parse(key) as [string, string, string];
             if (parsed[0] === scope.sessionId && parsed[1] === scope.sessionDir) this.keepAliveCounts.delete(key);
         }
-        await Promise.all(entries.map(([, session]) => session.stop()));
+        await Promise.all(entries.map(([, session]) => session.close()));
     }
 
     public async shutdownAll(): Promise<void> {
         const sessions = Array.from(this.sessions.values());
         this.sessions.clear();
         this.keepAliveCounts.clear();
-        await Promise.all(sessions.map((session) => session.stop()));
+        await Promise.all(sessions.map((session) => session.close()));
     }
 
     /** 只读诊断：当前存活/曾打开的会话。 */
@@ -298,7 +298,7 @@ export class PgProcessClient {
                 .sort((left, right) => left[1].lastUsedAt - right[1].lastUsedAt)[0];
             if (idle) {
                 this.sessions.delete(idle[0]);
-                void idle[1].stop();
+void idle[1].close();
                 console.log(`[PgWorker] evicted idle session ${idle[1].connectionId}`);
             }
         }
@@ -339,8 +339,12 @@ class PgSession {
     private stopping = false;
     private stopPromise?: Promise<void>;
     private pidValue?: number;
-    private startedAtValue?: number;
+private startedAtValue?: number;
     private connected = false;
+    /** 进程代际：旧 worker 的 exit 回调不得修改新 worker 的状态。 */
+    private generation = 0;
+    /** 会话是否已关闭；关闭后排队中的请求不再自动重连。 */
+    private closed = false;
 
     constructor(
         public readonly agentScope: PgAgentSessionScope,
@@ -407,7 +411,10 @@ class PgSession {
         if (signal?.aborted) {
             throw new PgToolError(PG_ERROR_CODES.interrupted, '请求已被取消。');
         }
-        const task = async () => {
+const task = async () => {
+            if (this.closed) {
+                throw new PgToolError(PG_ERROR_CODES.workerExited, 'PostgreSQL 会话已关闭，请重新打开连接。');
+            }
             this.busy = true;
             try {
                 await this.ensureStarted();
@@ -433,6 +440,12 @@ class PgSession {
         return await result;
     }
 
+/** 关闭会话：置 closed 后停止 worker，排队中的请求不会再触发重连。 */
+    public async close(): Promise<void> {
+        this.closed = true;
+        await this.stop();
+    }
+
     public async stop(): Promise<void> {
         if (this.stopPromise) return await this.stopPromise;
         this.stopPromise = this.stopInternal();
@@ -443,8 +456,10 @@ class PgSession {
         }
     }
 
-    private async stopInternal(): Promise<void> {
+private async stopInternal(): Promise<void> {
         this.stopping = true;
+        // 使旧进程的 exit 回调失效：宽限期后 kill 的进程可能晚于新 worker 启动才真正退出。
+        this.generation += 1;
         this.connected = false;
         if (this.idleTimer) clearTimeout(this.idleTimer);
         this.idleTimer = undefined;
@@ -492,8 +507,9 @@ class PgSession {
         await this.startPromise;
     }
 
-    private async start(): Promise<void> {
+private async start(): Promise<void> {
         this.stopping = false;
+        const generation = ++this.generation;
         const now = Date.now();
         this.restarts = this.restarts.filter((timestamp) => now - timestamp < RESTART_WINDOW_MS);
         if (this.restarts.length >= MAX_RESTARTS_IN_WINDOW) {
@@ -601,7 +617,9 @@ class PgSession {
             });
         });
 
-        child.once('exit', (code) => {
+child.once('exit', (code) => {
+            // 旧代进程退出（宽限期后 kill、新 worker 已启动）不得清除新 worker 的状态。
+            if (this.generation !== generation || this.child !== child) return;
             // 只有非预期退出才计入崩溃窗口；空闲回收/主动关闭不算。
             if (!this.stopping) this.restarts.push(Date.now());
             const detail = redactSecrets(this.stderrTail, [this.connection.password]).slice(-2000);

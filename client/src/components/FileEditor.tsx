@@ -24,7 +24,7 @@ import { CsvParseWorkerClient, StaleCsvParseError } from '@/utils/csvParserClien
 import type { CsvPage } from '@/utils/csvParserClient';
 import { readContentAfterModelChange, isModelDirtyAtSavedVersion } from '@/utils/monacoContent';
 import { CsvTableView } from '@/components/CsvTableView';
-import { resolveOfficePreviewKind } from '@/utils/officePreview';
+import { OFFICE_PREVIEW_MAX_BYTES, estimateBase64Bytes, resolveOfficePreviewKind } from '@/utils/officePreview';
 import type { GitDiffAnalysis, GitDiffResult, GitDiffScope } from '@/types/git';
 
 
@@ -251,7 +251,7 @@ export const FileEditor: React.FC<FileEditorProps> = ({
   });
   const [fileEncoding, setFileEncoding] = useState<string>(() => {
     if (!activeFile) return 'utf8';
-    return fileEncodingCache.get(activeFile) || 'utf8';
+    return fileEncodingCache.get(normalizeEditorCacheKey(activeFile, workspaceRoot)) || 'utf8';
   });
   const [isDirty, setIsDirty] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
@@ -299,7 +299,7 @@ export const FileEditor: React.FC<FileEditorProps> = ({
       const existingModel = monaco.editor.getModel(mainUri);
       const cachedContent = existingModel ? existingModel.getValue() : fileContentCache.get(normalizeEditorCacheKey(activeFile, workspaceRoot));
       const cachedSaved = fileSavedContentCache.get(normalizeEditorCacheKey(activeFile, workspaceRoot));
-      const cachedEncoding = fileEncodingCache.get(activeFile) || 'utf8';
+      const cachedEncoding = fileEncodingCache.get(normalizeEditorCacheKey(activeFile, workspaceRoot)) || 'utf8';
 
       if (cachedContent !== undefined) {
         setFileContent(cachedContent);
@@ -597,7 +597,7 @@ export const FileEditor: React.FC<FileEditorProps> = ({
     if (model) fileSavedVersionCache.set(cacheKey, model.getAlternativeVersionId());
     fileContentCache.set(cacheKey, pending.content);
     fileSavedContentCache.set(cacheKey, pending.content);
-    fileEncodingCache.set(pending.filePath, pending.encoding);
+    fileEncodingCache.set(normalizeEditorCacheKey(pending.filePath, workspaceRoot), pending.encoding);
     setFileContent(pending.content);
     setSavedContent(pending.content);
     setFileEncoding(pending.encoding);
@@ -898,6 +898,10 @@ export const FileEditor: React.FC<FileEditorProps> = ({
       .then((result: any) => {
         if (cancelled) return;
         if (result?.success && result.base64) {
+          if (estimateBase64Bytes(result.base64) > OFFICE_PREVIEW_MAX_BYTES) {
+            setPdfError(`PDF 超过 ${Math.round(OFFICE_PREVIEW_MAX_BYTES / 1024 / 1024)}MB 预览上限，已停止加载以避免主线程阻塞。`);
+            return;
+          }
           setPdfBase64(result.base64);
         } else {
           const message = result?.error || 'PDF 文件读取失败';
@@ -989,6 +993,10 @@ export const FileEditor: React.FC<FileEditorProps> = ({
       .then((result: any) => {
         if (cancelled) return;
         if (result?.success && result.base64) {
+          if (estimateBase64Bytes(result.base64) > OFFICE_PREVIEW_MAX_BYTES) {
+            setImageError(`图片超过 ${Math.round(OFFICE_PREVIEW_MAX_BYTES / 1024 / 1024)}MB 预览上限，已停止加载以避免主线程阻塞。`);
+            return;
+          }
           setImageBase64(result.base64);
           setImageMimeType(result.mimeType || '');
         } else {
@@ -1094,7 +1102,7 @@ export const FileEditor: React.FC<FileEditorProps> = ({
     // 避免重复从磁盘拉取导致的白屏/黑屏闪烁，同时完整保留未保存的编辑内容与光标/撤销栈。
     if (cachedContent !== undefined) {
       const saved = fileSavedContentCache.get(normalizeEditorCacheKey(activeFile, workspaceRoot));
-      const encoding = fileEncodingCache.get(activeFile) || 'utf8';
+      const encoding = fileEncodingCache.get(normalizeEditorCacheKey(activeFile, workspaceRoot)) || 'utf8';
       const isAtSavedContent = saved !== undefined && cachedContent === saved;
       if (existingModel && isAtSavedContent && !fileSavedVersionCache.has(normalizeEditorCacheKey(activeFile, workspaceRoot))) {
         fileSavedVersionCache.set(normalizeEditorCacheKey(activeFile, workspaceRoot), existingModel.getAlternativeVersionId());
@@ -1145,7 +1153,7 @@ export const FileEditor: React.FC<FileEditorProps> = ({
             const encoding = jarResult.encoding || 'utf8';
             fileContentCache.set(normalizeEditorCacheKey(activeFile, workspaceRoot), content);
             fileSavedContentCache.set(normalizeEditorCacheKey(activeFile, workspaceRoot), content);
-            fileEncodingCache.set(activeFile, encoding);
+            fileEncodingCache.set(normalizeEditorCacheKey(activeFile, workspaceRoot), encoding);
 
             // 精准同步/创建对应 activeFile 的 Model
             const targetUri = getFixedUri(activeFile, 'file');
@@ -1193,7 +1201,7 @@ export const FileEditor: React.FC<FileEditorProps> = ({
           const encoding = result.encoding || 'utf8';
           fileContentCache.set(normalizeEditorCacheKey(activeFile, workspaceRoot), content);
           fileSavedContentCache.set(normalizeEditorCacheKey(activeFile, workspaceRoot), content);
-          fileEncodingCache.set(activeFile, encoding);
+          fileEncodingCache.set(normalizeEditorCacheKey(activeFile, workspaceRoot), encoding);
 
           // 精准同步/创建对应 activeFile 的 Model
           const targetUri = getFixedUri(activeFile, 'file');
@@ -1254,7 +1262,7 @@ export const FileEditor: React.FC<FileEditorProps> = ({
       fileContentCache.delete(normalizeEditorCacheKey(closedPath, workspaceRoot));
       fileSavedContentCache.delete(normalizeEditorCacheKey(closedPath, workspaceRoot));
       fileSavedVersionCache.delete(normalizeEditorCacheKey(closedPath, workspaceRoot));
-      fileEncodingCache.delete(closedPath);
+      fileEncodingCache.delete(normalizeEditorCacheKey(closedPath, workspaceRoot));
 
       fileViewModeCache.delete(closedPath);
     };
@@ -1518,7 +1526,7 @@ export const FileEditor: React.FC<FileEditorProps> = ({
                 fileContentCache.delete(key);
                 fileSavedContentCache.delete(key);
                 fileSavedVersionCache.delete(key);
-                fileEncodingCache.delete(key);
+                fileEncodingCache.delete(normalizeEditorCacheKey(key, effectiveRoot));
 
                 editorViewStateCache.delete(key);
               }
@@ -1567,23 +1575,23 @@ export const FileEditor: React.FC<FileEditorProps> = ({
           if (isSameFilePath(key, targetPath, effectiveRoot) && !isDirtyPath(key)) {
             fileContentCache.set(key, newContent);
             fileSavedContentCache.set(key, newContent);
-            fileEncodingCache.set(key, encoding);
+            fileEncodingCache.set(normalizeEditorCacheKey(key, effectiveRoot), encoding);
           }
         }
         if (detail.path && !isDirtyPath(String(detail.path))) {
           fileContentCache.set(normalizeEditorCacheKey(detail.path, effectiveRoot), newContent);
           fileSavedContentCache.set(normalizeEditorCacheKey(detail.path, effectiveRoot), newContent);
-          fileEncodingCache.set(detail.path, encoding);
+          fileEncodingCache.set(normalizeEditorCacheKey(String(detail.path), effectiveRoot), encoding);
         }
         if (detail.absolutePath && !isDirtyPath(String(detail.absolutePath))) {
           fileContentCache.set(normalizeEditorCacheKey(detail.absolutePath, effectiveRoot), newContent);
           fileSavedContentCache.set(normalizeEditorCacheKey(detail.absolutePath, effectiveRoot), newContent);
-          fileEncodingCache.set(detail.absolutePath, encoding);
+          fileEncodingCache.set(normalizeEditorCacheKey(String(detail.absolutePath), effectiveRoot), encoding);
         }
         if (activeFileRef.current && isSameFilePath(activeFileRef.current, targetPath, effectiveRoot) && !isDirtyPath(activeFileRef.current)) {
           fileContentCache.set(normalizeEditorCacheKey(activeFileRef.current, effectiveRoot), newContent);
           fileSavedContentCache.set(normalizeEditorCacheKey(activeFileRef.current, effectiveRoot), newContent);
-          fileEncodingCache.set(activeFileRef.current, encoding);
+          fileEncodingCache.set(normalizeEditorCacheKey(activeFileRef.current, effectiveRoot), encoding);
         }
 
         // 2. 同步更新所有已存在的 Monaco 模型（覆盖当前激活和后台已打开的 Tab）
@@ -1732,7 +1740,8 @@ export const FileEditor: React.FC<FileEditorProps> = ({
             });
             
             if (input.resource && input.resource.path) {
-                let rawPath = input.resource.path;
+                // uri.path 是 URL 编码形式（如 /d%3A/ws/a.ts），不解码会在 Windows 打开错误路径。
+                let rawPath = decodeURIComponent(input.resource.path);
                 let normalizedPath = rawPath.replace(/\\/g, '/');
                 
                 // 工业级修复：处理各种路径格式 (对齐 33.1 & 30.0 节)
@@ -2237,7 +2246,7 @@ export const FileEditor: React.FC<FileEditorProps> = ({
               </div>
             }>
               {pdfBase64 ? (
-                <PdfPreview base64={pdfBase64} />
+                <PdfPreview key={activeFile || 'pdf'} base64={pdfBase64} />
               ) : pdfLoading ? (
                 <div className="flex items-center justify-center h-full bg-[#eef0f3] text-slate-500 text-[9pt]">
                   正在读取 PDF 文件...
@@ -2261,6 +2270,7 @@ export const FileEditor: React.FC<FileEditorProps> = ({
               </div>
             }>
               <OfficePreview
+                key={activeFile || 'office'}
                 filePath={activeFile}
                 base64={officeBase64}
                 loading={officeLoading}

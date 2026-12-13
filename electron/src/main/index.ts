@@ -48,6 +48,21 @@ export const CLIENT_DIST = isPackaged
 /** 日志目录 */
 export const LOG_DIR = path.join(PROJECT_ROOT, 'logs');
 
+/** 记录主进程异常；打包态没有控制台，必须落盘才能排查。 */
+function logMainProcessError(kind: string, detail: unknown): void {
+    const message = detail instanceof Error ? `${detail.message}\n${detail.stack || ''}` : String(detail);
+    console.error(`[Electron] ${kind}:`, detail);
+    try {
+        fs.mkdirSync(LOG_DIR, { recursive: true });
+        fs.appendFileSync(path.join(LOG_DIR, 'main-process.log'), `[${new Date().toISOString()}] ${kind}: ${message}\n`);
+    } catch {
+        // 日志不可写不影响主流程
+    }
+}
+
+process.on('uncaughtException', (error) => logMainProcessError('uncaughtException', error));
+process.on('unhandledRejection', (reason) => logMainProcessError('unhandledRejection', reason));
+
 /** Preload 脚本路径（编译后在 electron/dist/preload.cjs）。Electron preload 在 type=module 包内需要 .cjs。 */
 export const PRELOAD_PATH = path.join(ELECTRON_ROOT, 'dist', 'preload.cjs');
 
@@ -195,14 +210,24 @@ function createMainWindow(options: { deferLoad?: boolean } = {}): BrowserWindow 
 
     // 加载页面（可延后到 IPC 注册完成，避免首屏请求打到尚未注册的 handler）
     const performLoad = () => {
+    // 加载失败时窗口默认永不显示（只等 ready-to-show），用户表现为“双击没反应”；
+    // 统一捕获并在非 E2E 场景显示窗口 + 提示。
+    const onLoadFailure = (error: unknown) => {
+        logMainProcessError('page load failed', error);
+        if (win.isDestroyed()) return;
+        win.show();
+        if (!e2eUrl) {
+            dialog.showErrorBox('界面加载失败', `无法加载应用界面：${error instanceof Error ? error.message : String(error)}`);
+        }
+    };
     if (e2eUrl) {
         console.log(`[Electron] E2E mode: loading ${e2eUrl}`);
-        win.loadURL(e2eUrl);
+        win.loadURL(e2eUrl).catch(onLoadFailure);
     } else if (isDev) {
         const devPort = process.env.VITE_DEV_PORT || '5174';
         const devUrl = `http://localhost:${devPort}`;
         console.log(`[Electron] Dev mode: loading ${devUrl}`);
-        win.loadURL(devUrl);
+        win.loadURL(devUrl).catch(onLoadFailure);
 
         // 默认不自动打开 DevTools：自动打开会触发 Chromium DevTools 内部的
         // "Unknown VE context / Autofill.enable" 等无意义的控制台错误噪音。
@@ -224,7 +249,7 @@ function createMainWindow(options: { deferLoad?: boolean } = {}): BrowserWindow 
         const indexPath = path.join(CLIENT_DIST, 'index.html');
         if (fs.existsSync(indexPath)) {
             console.log(`[Electron] Production mode: loading ${indexPath}`);
-            win.loadFile(indexPath);
+            win.loadFile(indexPath).catch(onLoadFailure);
         } else if (app.isPackaged) {
             // 打包态缺前端资源就是打包缺陷：静默回退 localhost 只会留下一个连不上的白窗口。
             dialog.showErrorBox(
@@ -236,7 +261,7 @@ function createMainWindow(options: { deferLoad?: boolean } = {}): BrowserWindow 
             return;
         } else {
             console.error(`[Electron] Build not found at ${indexPath}, falling back to dev`);
-            win.loadURL('http://localhost:5174');
+            win.loadURL('http://localhost:5174').catch(onLoadFailure);
         }
     }
     };
@@ -256,6 +281,16 @@ function createMainWindow(options: { deferLoad?: boolean } = {}): BrowserWindow 
     win.on('closed', () => {
         mainWindow = null;
     });
+
+    // 极端情况下 ready-to-show 不触发（加载挂起），也要让窗口可见，避免“进程活着但没窗口”。
+    const showFallbackTimer = setTimeout(() => {
+        if (!win.isDestroyed() && !win.isVisible()) {
+            console.warn('[Electron] ready-to-show timeout, showing window anyway');
+            win.show();
+        }
+    }, 15000);
+    showFallbackTimer.unref?.();
+    win.once('closed', () => clearTimeout(showFallbackTimer));
 
     return win;
 }
