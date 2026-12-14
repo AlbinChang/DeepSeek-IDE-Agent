@@ -317,6 +317,8 @@ web-ide-agent/
 ├── DEPLOYMENT.md                 # 生产打包与分发部署说明
 ├── docs/                         # 技术架构与规范文档
 │   ├── STARTUP.md                # 启动与调试指南
+│   ├── build-and-package.md      # 编译打包使用说明（流水线、分层部署、回滚、排错）
+│   ├── layered-packaging.md       # 产物分层设计与体积实测
 │   ├── deepseek-rate-limit.md    # API 限流与重试策略
 │   ├── deepseek-tool-calls.md    # 工具调用与思维链协议
 │   ├── deepseek_official_stream_response.md # SSE 流响应格式
@@ -367,25 +369,35 @@ pnpm test                 # 运行全量后端及工具链 Vitest 单元测试
 ### 本地构建
 
 ```powershell
-pnpm run electron:build   # 构建 preload + main + renderer
+pnpm run electron:build   # 输入预检 → 清理 → 并行编译 19 个入口 → 主进程 → 渲染层
 ```
 
 构建产物：
 ```
 electron/dist/preload.cjs        # 编译后的 preload 脚本
 electron/dist/main/index.js      # 编译后的主进程
-client/dist/                     # Vite 构建的前端静态资源
+electron/dist/workers/*.cjs      # 18 个 worker
+electron/dist/three/             # 3D 运行时
+electron/dist/renderer/          # Vite 构建的前端静态资源（由 client/dist 同步）
+client/dist/                     # Vite 原始输出
 ```
 
-### 生成安装包
+### 生成安装包 / 绿色版
 
 ```powershell
-pnpm run electron:dist    # 生成 Windows 桌面安装包 (.exe)
-
-# 产物输出至 electron/release/
+pnpm run electron:dist    # 编译 → NSIS 安装包 → 产物自检（34 项）→ 产物分层
+pnpm run electron:pack    # 编译 → 绿色版目录 → 产物自检 → 产物分层
 ```
 
-> 📦 详细打包与部署配置见 [DEPLOYMENT.md](DEPLOYMENT.md) 与 [electron/electron-builder.yml](electron/electron-builder.yml)
+产物输出至 `electron/release/`：安装包、`win-unpacked/`、`layers/{static,app}`。
+后续代码更新只需部署 `layers/app`（约 172MB，压缩后约 14MB）：
+
+```powershell
+pnpm run electron:deploy -- --target "D:\apps\DeepSeek IDE Agent" --layer app --verify
+```
+
+> 📦 编译打包全流程、分层部署、回滚与故障排查见 [docs/build-and-package.md](docs/build-and-package.md)，
+> 生产安装与分发见 [DEPLOYMENT.md](DEPLOYMENT.md)，打包配置见 [electron/electron-builder.yml](electron/electron-builder.yml)
 
 ---
 

@@ -9,8 +9,10 @@
     "electron:build": "pnpm --filter deepseek-ide-agent-electron run build",
     "electron:build:preload": "pnpm --filter deepseek-ide-agent-electron run build:preload",
     "electron:build:main": "pnpm --filter deepseek-ide-agent-electron run build:main",
-    "electron:dist": "pnpm run electron:build && pnpm --filter deepseek-ide-agent-electron run dist",
-    "electron:pack": "pnpm run electron:build && pnpm --filter deepseek-ide-agent-electron run pack"
+    "electron:dist": "pnpm --filter deepseek-ide-agent-electron run dist",
+    "electron:pack": "pnpm --filter deepseek-ide-agent-electron run pack",
+    "electron:layers": "pnpm --filter deepseek-ide-agent-electron run pack:layers",
+    "electron:deploy": "pnpm --filter deepseek-ide-agent-electron run deploy:layers"
   },
   "dependencies": {
     "sharp": "^0.35.6"

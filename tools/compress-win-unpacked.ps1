@@ -1,5 +1,7 @@
 ﻿[CmdletBinding()]
 param(
+    [ValidateSet('full', 'static', 'app')]
+    [string]$Layer = 'full',
     [string]$Source,
     [string]$OutputDir,
     [ValidateRange(1, 1024)]
@@ -78,7 +80,12 @@ function Install-Portable7zr {
 
 try {
     if (-not $Source) {
-        $Source = Join-Path $repoRoot 'electron\release\win-unpacked'
+        $Source = if ($Layer -eq 'full') {
+            Join-Path $repoRoot 'electron\release\win-unpacked'
+        }
+        else {
+            Join-Path $repoRoot "electron\release\layers\$Layer"
+        }
     }
     if (-not $OutputDir) {
         $OutputDir = Join-Path $repoRoot 'electron\release\7z-package'
@@ -90,11 +97,23 @@ try {
     if (-not (Test-Path -LiteralPath $Source -PathType Container)) {
         throw "源目录不存在：$Source"
     }
-    if (-not (Test-Path -LiteralPath (Join-Path $Source 'resources\app.asar') -PathType Leaf)) {
-        throw "源目录不像完整的 win-unpacked：缺少 resources\app.asar。"
+    if ($Layer -eq 'full') {
+        if (-not (Test-Path -LiteralPath (Join-Path $Source 'resources\app.asar') -PathType Leaf)) {
+            throw "源目录不像完整的 win-unpacked：缺少 resources\app.asar。"
+        }
+        if (-not (Get-ChildItem -LiteralPath $Source -Filter '*.exe' -File -ErrorAction SilentlyContinue)) {
+            throw "源目录根层没有 exe 文件，已拒绝压缩：$Source"
+        }
     }
-    if (-not (Get-ChildItem -LiteralPath $Source -Filter '*.exe' -File -ErrorAction SilentlyContinue)) {
-        throw "源目录根层没有 exe 文件，已拒绝压缩：$Source"
+    else {
+        # 分层包只含 resources 下的条目，解压到安装目录即可覆盖；没有 exe 属正常。
+        if (-not (Test-Path -LiteralPath (Join-Path $Source 'resources') -PathType Container)) {
+            throw "分层目录缺少 resources：$Source（先执行 node scripts/pack-layers.mjs）"
+        }
+        $layerManifest = Join-Path (Split-Path -Parent $Source) 'manifest.json'
+        if (-not (Test-Path -LiteralPath $layerManifest -PathType Leaf)) {
+            throw "分层目录缺少层清单：$layerManifest"
+        }
     }
     if (
         $OutputDir.Equals($Source, [StringComparison]::OrdinalIgnoreCase) -or
@@ -138,9 +157,10 @@ try {
         New-Item -ItemType Directory -Path $OutputDir -Force | Out-Null
     }
 
-    $archiveBase = Join-Path $OutputDir 'win-unpacked.7z'
+    $archiveName = if ($Layer -eq 'full') { 'win-unpacked' } else { "layers-$Layer" }
+    $archiveBase = Join-Path $OutputDir "$archiveName.7z"
     $oldOutputs = Get-ChildItem -LiteralPath $OutputDir -File -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -eq 'win-unpacked.7z' -or $_.Name -like 'win-unpacked.7z.*' }
+        Where-Object { $_.Name -eq "$archiveName.7z" -or $_.Name -like "$archiveName.7z.*" }
 
     if ($oldOutputs) {
         Write-Host '清理上次脚本生成的旧分卷...' -ForegroundColor Yellow
@@ -148,6 +168,9 @@ try {
     }
 
     $logPath = Join-Path $OutputDir 'compress.log'
+    # 分层包以层目录为根（归档内直接是 resources\...），解压到安装目录即可覆盖；
+    # 完整包保持原行为（归档内是 win-unpacked\...）。
+    $addTarget = if ($Layer -eq 'full') { $Source } else { '*' }
     $sevenZipArgs = @(
         'a',
         '-t7z',
@@ -160,10 +183,11 @@ try {
         '-bsp1',
         '-y',
         $archiveBase,
-        $Source
+        $addTarget
     )
 
     Write-Host '开始压缩生产包...' -ForegroundColor Cyan
+    Write-Host ("  层：{0}" -f $Layer)
     Write-Host ("  源目录：{0}" -f $Source)
     Write-Host ("  输出：{0}" -f $archiveBase)
     Write-Host ("  参数：LZMA2 {0} MiB 字典 / 固实块 / {1} 线程 / {2} MiB 分卷" -f $DictionaryMB, $Threads, $VolumeSizeMB)
@@ -179,8 +203,20 @@ try {
     }
 
     $startedAt = Get-Date
-    & $sevenZip @sevenZipArgs
-    $exitCode = $LASTEXITCODE
+    if ($Layer -ne 'full') {
+        Push-Location -LiteralPath $Source
+        try {
+            & $sevenZip @sevenZipArgs
+            $exitCode = $LASTEXITCODE
+        }
+        finally {
+            Pop-Location
+        }
+    }
+    else {
+        & $sevenZip @sevenZipArgs
+        $exitCode = $LASTEXITCODE
+    }
     $elapsedSeconds = ((Get-Date) - $startedAt).TotalSeconds
 
     if ($transcriptStarted) {
@@ -196,11 +232,11 @@ try {
 
     $volumes = @(
         Get-ChildItem -LiteralPath $OutputDir -File |
-            Where-Object { $_.Name -match '^win-unpacked\.7z\.\d+$' } |
+            Where-Object { $_.Name -match "^$([regex]::Escape($archiveName))\.7z\.\d+$" } |
             Sort-Object Name
     )
     if ($volumes.Count -eq 0) {
-        throw "压缩结束但未找到 win-unpacked.7z.001 等分卷。"
+        throw "压缩结束但未找到 $archiveName.7z.001 等分卷。"
     }
 
     $archiveBytes = [int64](($volumes | Measure-Object -Property Length -Sum).Sum)
@@ -224,7 +260,8 @@ try {
         }
     }
 
-    $hashPath = Join-Path $OutputDir 'SHA256SUMS.txt'
+    $fileSuffix = if ($Layer -eq 'full') { '' } else { "-layers-$Layer" }
+    $hashPath = Join-Path $OutputDir "SHA256SUMS$fileSuffix.txt"
     $hashLines = New-Object System.Collections.Generic.List[string]
     foreach ($volume in $volumes) {
         $hash = (Get-FileHash -LiteralPath $volume.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -234,9 +271,16 @@ try {
 
     $ratio = [math]::Round(($archiveBytes / $sourceBytes) * 100, 2)
     $sevenZipVersion = (Get-Item -LiteralPath $sevenZip).VersionInfo.FileVersion
-    $buildInfoPath = Join-Path $OutputDir 'build-info.txt'
+    $buildInfoPath = Join-Path $OutputDir "build-info$fileSuffix.txt"
+    $manifestSidecar = $null
+    if ($Layer -ne 'full') {
+        # 层清单随包留存，便于核对「这批文件对应哪次构建」。
+        $manifestSidecar = Join-Path $OutputDir "$archiveName-manifest.json"
+        Copy-Item -LiteralPath (Join-Path (Split-Path -Parent $Source) 'manifest.json') -Destination $manifestSidecar -Force
+    }
     $buildInfo = @(
         "Generated: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')"
+        "Layer: $Layer"
         "Source: $Source"
         "SourceBytes: $sourceBytes"
         "ArchiveBytes: $archiveBytes"
@@ -246,11 +290,12 @@ try {
         "ElapsedSeconds: $([math]::Round($elapsedSeconds, 1))"
         "SevenZip: $sevenZip ($sevenZipVersion)"
         "Parameters: -mx=9 -m0=lzma2:d${DictionaryMB}m:fb273:mc=1000 -ms=on -mmt=$Threads -v${VolumeSizeMB}m"
-    )
+    ) + @(if ($manifestSidecar) { "LayerManifest: $manifestSidecar" })
     Set-Content -LiteralPath $buildInfoPath -Value $buildInfo -Encoding UTF8
 
     Write-Host ''
     Write-Host '压缩与校验完成。' -ForegroundColor Green
+    Write-Host ("  层：{0}" -f $Layer)
     Write-Host ("  源目录大小：{0:N2} MiB" -f ($sourceBytes / 1MB))
     Write-Host ("  压缩后大小：{0:N2} MiB" -f ($archiveBytes / 1MB))
     Write-Host ("  压缩率：{0:N2}%（相对源目录）" -f $ratio)

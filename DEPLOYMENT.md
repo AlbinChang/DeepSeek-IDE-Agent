@@ -2,7 +2,8 @@
 
 > 应用已重构为纯 Electron 桌面架构。部署 = 打包 `.exe` 安装包 → 分发安装到 Windows 10/11。
 
-详细打包总结与踩坑适配说明请参阅：[docs/PACKAGING_SUMMARY.md](docs/PACKAGING_SUMMARY.md)。
+- **编译打包使用说明（命令、流水线、分层部署、回滚、故障排查）**：[docs/build-and-package.md](docs/build-and-package.md)
+- 打包适配与历史踩坑记录：[docs/PACKAGING_SUMMARY.md](docs/PACKAGING_SUMMARY.md)
 
 ---
 
@@ -21,27 +22,28 @@ $env:ELECTRON_BUILDER_BINARIES_MIRROR="https://npmmirror.com/mirrors/electron-bu
 # 3. 运行全量测试
 pnpm test
 
-# 4. 生成 Windows 生产桌面安装包（清理 → 并行编译 → electron-builder → 产物自检）
+# 4. 生成 Windows 生产桌面安装包（清理 → 并行编译 → electron-builder → 产物自检 → 产物分层）
 pnpm run electron:dist
+
+# 只出绿色版（不生成 NSIS 安装包，速度更快）
+pnpm run electron:pack
 ```
 
 产物位于 [electron/release/](electron/release/)：
-- **安装包**：`DeepSeek IDE Agent Setup 1.0.0.exe`（推荐）
+- **安装包**：`DeepSeek IDE Agent Setup 1.0.0.exe`（推荐，全量约 490MB，已内置模型/OfficeCLI/ripgrep，无需联网）
 - **绿色便携版**：`win-unpacked/`（文件夹内含 `DeepSeek IDE Agent.exe`）
-- **便携版分卷压缩包**：`win-unpacked.7z.001` … `.7z.011`（每卷 10 MiB，合计约 106 MiB，解压后即 `win-unpacked/`；适合内网传输或 U 盘拷贝）
+- **分层产物**：`layers/static/`（585.6MB，模型/外部二进制/原生模块）+ `layers/app/`（171.7MB，代码）+ `layers/manifest.json`
+- **分卷压缩包**：`7z-package/win-unpacked.7z.001 …`（整包，约 436MB）或 `7z-package/layers-app.7z.001 …`（只含代码层，约 14MB）
 
-> 分卷包与 `win-unpacked/` 必须来自同一次构建：重新 `electron:dist` 后旧分卷即失效，需按下文命令重新生成。
->
-> ```powershell
-> cd d:\web-ide-agent\electron\release
-> Remove-Item .\win-unpacked.7z.* -Force
-> & "..\..\node_modules\.pnpm\7zip-bin@5.2.0\node_modules\7zip-bin\win\x64\7za.exe" a -t7z -v10m -mx=5 win-unpacked.7z win-unpacked
-> ```
+> 压缩包与产物必须来自同一次构建：重新 `electron:pack` / `electron:dist` 后旧压缩包即失效，需重新执行
+> `.\一键压缩生产包.cmd`（整包）或 `.\一键压缩生产包.cmd -Layer app`（只压代码层）。
+> 分层部署的完整用法见 [docs/build-and-package.md](docs/build-and-package.md#5-分层部署)。
 
 ### 构建流水线行为
 
-- `electron:build` 先删除 `electron/dist` 与 `client/dist`，再并行编译 preload、workflow/duckdb/playwright worker 与 3D 运行时，最后编译主进程和渲染层，避免历史残留文件被打进安装包。
-- `electron-builder` 结束后自动执行 `verify:package`：用打包后的 Electron 以 Node 模式加载 `app.asar` / `resources` 中的真实模块（主进程入口、渲染层相对路径、workers、配置与内置技能、DuckDB 查询、ConPTY、Playwright MCP、浏览器 WebGL），任何一项失败都会让打包命令失败。
+- `electron:build` 先校验打包输入（`document-runtime` DLL、`docling-models`）并删除 `electron/dist` 与 `client/dist`，再并行编译 preload 与 18 个 worker（含 3D 运行时），最后编译主进程和渲染层，避免历史残留文件被打进安装包。
+- `electron-builder` 结束后自动执行 `verify:package`：用打包后的 Electron 以 Node 模式加载 `app.asar` / `resources` 中的真实模块（主进程入口、渲染层相对路径、workers、配置与内置技能、DuckDB 查询、ConPTY、Playwright MCP、浏览器 WebGL），共 34 项，任何一项失败都会让打包命令失败。
+- 自检通过后执行 `pack-layers`：把产物拆成 `static` / `app` 两层并做「resources 全条目归层」校验，供增量部署使用。
 - 仅检查已有产物：
 
 ```powershell
@@ -61,13 +63,26 @@ pnpm --filter deepseek-ide-agent-electron run verify:package -- --skip-browser
 
 ## 二、目标生产环境安装 (Windows 10/11)
 
-### 方式 1：安装包分发（推荐）
+### 方式 1：安装包分发（推荐给最终用户）
 直接运行 `DeepSeek IDE Agent Setup 1.0.0.exe` 进行安装，支持自定义安装路径，无需在目标机器安装 Node.js、npm 或 Python。
+安装包始终是全量内容，后续升级同样用新安装包覆盖安装。
 
-### 方式 2：绿色免安装
-将 `electron/release/win-unpacked/` 打包为 zip 发送到目标机器，解压后直接双击 `DeepSeek IDE Agent.exe` 即可运行。
+### 方式 2：绿色免安装（推荐给需要频繁更新的内网环境）
+1. 首次：把 `electron/release/win-unpacked/` 整体拷到目标机（或用 `7z-package/win-unpacked.7z.001…` 全部
+   分卷解压得到完整目录），双击 `DeepSeek IDE Agent.exe` 运行。
+2. 后续代码更新：只部署代码层（约 172MB，压缩后约 14MB）：
 
-或直接拷贝 `electron/release/` 下的 `win-unpacked.7z.001` … `.7z.011` 全部 11 个分卷（必须放在同一目录），用 7-Zip 打开 `.001` 解压即可得到完整的 `win-unpacked/`。
+```powershell
+# 开发机/跳板机上直接推到生产目录（支持映射盘、UNC 路径）
+pnpm run electron:deploy -- --target "D:\apps\DeepSeek IDE Agent" --layer app --verify
+
+# 生产机没有 Node 时：把 7z-package\layers-app.7z.001… 拷过去，解压到安装目录覆盖（归档内直接是 resources\…）
+```
+
+3. 依赖/模型/原生模块升级时才需要同时铺静态层（`--layer static` 或 `--layer all`），Electron 基座升级则整包替换。
+
+> 部署前必须完全退出应用（含托盘）；判断该铺哪一层的对照表、回滚方式和故障排查见
+> [docs/build-and-package.md](docs/build-and-package.md#5-分层部署)。
 
 ---
 

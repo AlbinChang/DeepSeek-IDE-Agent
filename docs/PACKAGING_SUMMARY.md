@@ -7,7 +7,8 @@
 >
 > **2026-11 更新**：构建流水线已改为「清理 → 并行编译 workers/3D 运行时 → 主进程 → 渲染层 → electron-builder → 产物离线自检」，
 > `pnpm run electron:dist` 会在打包后自动执行 `verify:package` 校验 asar/resources 中的真实模块（DuckDB、ConPTY、Playwright MCP、浏览器 WebGL 等）。
-> 最新命令与离线说明以 [DEPLOYMENT.md](../DEPLOYMENT.md) 为准；本文其余内容为历史打包记录。
+> **2026-12 更新**：自检之后新增 `pack-layers`，产物按 `static` / `app` 两层输出，支持增量部署。
+> 最新命令、分层部署与排错见 [build-and-package.md](./build-and-package.md)；本文其余内容为历史打包记录。
 
 ---
 

@@ -40,11 +40,11 @@
     "test:filetree-e2e": "node scripts/test-filetree-worker.mjs",
     "test:git-diff-e2e": "node scripts/test-git-diff-worker.mjs",
     "start": "electron .",
-"pack": "pnpm run build && electron-builder --dir && node scripts/verify-package.mjs && node scripts/pack-layers.mjs",
+    "pack": "pnpm run build && electron-builder --dir && node scripts/verify-package.mjs && node scripts/pack-layers.mjs",
     "dist": "pnpm run build && electron-builder && node scripts/verify-package.mjs && node scripts/pack-layers.mjs",
     "pack:layers": "node scripts/pack-layers.mjs",
     "deploy:layers": "node scripts/deploy-layers.mjs",
-    "dist:win": "electron-builder --win && node scripts/verify-package.mjs",
+    "dist:win": "electron-builder --win && node scripts/verify-package.mjs && node scripts/pack-layers.mjs",
     "dist:mac": "electron-builder --mac",
     "dist:linux": "electron-builder --linux"
   },

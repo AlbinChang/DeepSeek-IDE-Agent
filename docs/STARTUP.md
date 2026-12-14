@@ -117,8 +117,11 @@ pnpm run electron:build
 ```
 electron/dist/
 ├── preload.cjs             # 编译后的 preload 脚本
-└── main/
-    └── index.js            # 编译后的主进程（含 server 模块）
+├── main/
+│   └── index.js            # 编译后的主进程（含 server 模块）
+├── workers/                # 18 个 worker（extraResources → resources/workers）
+├── three/                  # 3D 运行时（→ resources/three）
+└── renderer/               # 渲染层静态资源（由 client/dist 同步）
 client/dist/                # Vite 构建的前端静态文件
 ```
 
@@ -127,12 +130,15 @@ client/dist/                # Vite 构建的前端静态文件
 ```powershell
 cd d:\web-ide-agent
 
-# 仅打包目录（测试用，不生成安装包）
+# 仅打包目录（测试用，不生成安装包）；含 34 项产物自检与产物分层
 pnpm run electron:pack
 
 # 生成安装包
 pnpm run electron:dist       # 当前平台
 ```
+
+打包后可用 `pnpm run electron:deploy -- --target <安装目录> --layer app --verify` 做增量部署，
+具体见 [build-and-package.md](./build-and-package.md)。
 
 平台特定打包：
 ```powershell
