@@ -9,6 +9,12 @@ import type {
 
 const EVENT_STRING_LIMIT = 2000;
 
+export interface WorkflowRunCommit {
+    patch?: Partial<WorkflowRunInfo>;
+    steps?: WorkflowStepInfo[];
+    events?: Array<{ type: string; data?: Record<string, unknown> }>;
+}
+
 export interface WorkflowRunChannel {
     readonly snapshot: WorkflowRunInfo;
     readonly runId: string;
@@ -18,6 +24,8 @@ export interface WorkflowRunChannel {
     emit(type: string, data?: Record<string, unknown>): Promise<void>;
     sanitizeOutput(value: unknown): unknown;
     previewOutput(value: unknown): string;
+    /** 把同一阶段的 patch/step/event 合并成一次快照落盘（可选；缺失时逐个调用）。 */
+    commit?(update: WorkflowRunCommit): Promise<void>;
 }
 
 export function sanitizeOutputValue(value: unknown, maxOutputChars: number): unknown {
@@ -58,6 +66,39 @@ interface PendingSnapshot {
     }>;
 }
 
+function cloneSnapshotForPersistence(snapshot: WorkflowRunInfo): WorkflowRunInfo {
+    const clone: WorkflowRunInfo = {
+        ...snapshot,
+        workflow: { ...snapshot.workflow },
+        inputs: { ...snapshot.inputs },
+        steps: snapshot.steps.map((step) => ({
+            ...step,
+            ...(step.usage ? { usage: { ...step.usage } } : {}),
+        })),
+    };
+    if (snapshot.trigger) clone.trigger = { ...snapshot.trigger };
+    if (snapshot.execution) clone.execution = { ...snapshot.execution };
+    if (snapshot.usage) clone.usage = { ...snapshot.usage };
+    if (snapshot.approval) clone.approval = { ...snapshot.approval };
+    if (snapshot.worker) clone.worker = { ...snapshot.worker };
+    if (snapshot.events) clone.events = snapshot.events.slice();
+    if (snapshot.checkpoint) {
+        clone.checkpoint = {
+            ...snapshot.checkpoint,
+            ...(snapshot.checkpoint.context && typeof snapshot.checkpoint.context === 'object'
+                ? { context: { ...snapshot.checkpoint.context } }
+                : {}),
+            ...(Array.isArray(snapshot.checkpoint.completedPaths)
+                ? { completedPaths: snapshot.checkpoint.completedPaths.slice() }
+                : {}),
+            ...(snapshot.checkpoint.definitionHashes
+                ? { definitionHashes: { ...snapshot.checkpoint.definitionHashes } }
+                : {}),
+        };
+    }
+    return clone;
+}
+
 
 /**
  * 单次 run 的内存快照 + 持久化会话。
@@ -66,6 +107,7 @@ interface PendingSnapshot {
 export class WorkflowRunSession implements WorkflowRunChannel {
     private pendingSnapshot?: PendingSnapshot;
     private snapshotWriter?: Promise<void>;
+    private persistScheduled = false;
     private eventChain: Promise<void> = Promise.resolve();
     private closed = false;
     private readonly stepIndexByPath = new Map<string, number>();
@@ -94,6 +136,11 @@ export class WorkflowRunSession implements WorkflowRunChannel {
     }
 
     public async upsertStep(step: WorkflowStepInfo): Promise<void> {
+        this.upsertStepMemory(step);
+        await this.persist();
+    }
+
+    private upsertStepMemory(step: WorkflowStepInfo): void {
         if (this.indexedSteps !== this.snapshot.steps
             || this.indexedStepCount !== this.snapshot.steps.length) {
             this.rebuildStepIndex();
@@ -110,7 +157,59 @@ export class WorkflowRunSession implements WorkflowRunChannel {
             this.snapshot.steps.push(step);
             this.indexedStepCount = this.snapshot.steps.length;
         }
-        await this.persist();
+    }
+
+    public async commit(update: WorkflowRunCommit): Promise<void> {
+        if (update.patch) {
+            Object.assign(this.snapshot, update.patch);
+            if (update.patch.steps) this.rebuildStepIndex();
+        }
+        if (update.steps) {
+            for (const step of update.steps) this.upsertStepMemory(step);
+        }
+        if (this.closed) return;
+        if (!update.events || update.events.length === 0) {
+            await this.persist();
+            return;
+        }
+        const operation = this.eventChain.then(async () => {
+            for (const spec of update.events!) {
+                const seq = (this.snapshot.lastSeq || 0) + 1;
+                this.snapshot.lastSeq = seq;
+                const sanitizedData = sanitizeForStore(spec.data || {}, EVENT_STRING_LIMIT) as Record<string, unknown>;
+                const event: WorkflowEvent = {
+                    ...sanitizedData,
+                    runId: this.snapshot.runId,
+                    seq,
+                    type: spec.type,
+                    timestamp: Date.now(),
+                };
+                try {
+                    await this.store.appendEvent(this.snapshot.runId, event);
+                } catch (error) {
+                    this.snapshot.lastSeq = seq - 1;
+                    throw error;
+                }
+                try {
+                    this.publish(event);
+                } catch (error) {
+                    console.warn(`[WorkflowRun] Event bus publish failed for ${this.snapshot.runId}:`, error);
+                }
+            }
+            await this.persist();
+        });
+        this.eventChain = operation.catch((error) => {
+            console.warn(`[WorkflowRun] Failed to record event for ${this.snapshot.runId}:`, error);
+        });
+        try {
+            await operation;
+        } catch (error) {
+            if (error instanceof WorkflowPersistenceError) throw error;
+            throw new WorkflowPersistenceError(
+                `Failed to record workflow event: ${error instanceof Error ? error.message : String(error)}`,
+                error,
+            );
+        }
     }
 
     private rebuildStepIndex(): void {
@@ -182,7 +281,7 @@ export class WorkflowRunSession implements WorkflowRunChannel {
 
     public async persist(): Promise<void> {
         if (this.closed) return;
-        const snapshot = JSON.parse(JSON.stringify(this.snapshot)) as WorkflowRunInfo;
+        const snapshot = cloneSnapshotForPersistence(this.snapshot);
         return new Promise<void>((resolve, reject) => {
             const waiter = { resolve, reject };
             if (this.pendingSnapshot) {
@@ -192,7 +291,16 @@ export class WorkflowRunSession implements WorkflowRunChannel {
             } else {
                 this.pendingSnapshot = { snapshot, waiters: [waiter] };
             }
-            if (!this.snapshotWriter) this.snapshotWriter = this.writePendingSnapshots();
+            if (!this.snapshotWriter && !this.persistScheduled) {
+                // 同一轮事件循环内的连续状态更新合并成一次落盘。
+                this.persistScheduled = true;
+                queueMicrotask(() => {
+                    this.persistScheduled = false;
+                    if (!this.snapshotWriter && this.pendingSnapshot) {
+                        this.snapshotWriter = this.writePendingSnapshots();
+                    }
+                });
+            }
         });
     }
 

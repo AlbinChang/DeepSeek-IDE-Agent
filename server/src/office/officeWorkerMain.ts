@@ -2,6 +2,7 @@
 import { createInterface } from 'node:readline';
 import * as path from 'node:path';
 import { OfficeTools } from '@/tools/OfficeTools.js';
+import { OfficeCliService } from '@/services/OfficeCliService.js';
 import {
     OFFICE_ERROR_CODES,
     OFFICE_MAX_MESSAGE_BYTES,
@@ -150,6 +151,7 @@ async function shutdown(code = 0): Promise<void> {
         if (entry.timer) clearTimeout(entry.timer);
     }
     inFlight.clear();
+    await OfficeCliService.getInstance().dispose().catch(() => undefined);
     setTimeout(() => process.exit(code), 25).unref?.();
 }
 

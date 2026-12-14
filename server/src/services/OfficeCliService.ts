@@ -6,8 +6,9 @@
  *    源码/开发环境回退到 `<PROJECT_ROOT>/.officecli/<version>/` 缓存，缓存缺失时才按平台下载
  *    （约 33MB；镜像顺序 d.officecli.ai → ghproxy → gh-proxy → GitHub）。
  * 2. **node 生态兜底**：镜像全部失败时改用 `npm i @officecli/officecli`（默认 registry.npmmirror.com）。
- * 3. **无驻留进程**：所有调用注入 `OFFICECLI_NO_AUTO_RESIDENT=1`，避免后台常驻进程长期占用文件句柄，
- *    导致用户自己的 Word/Excel 打开报「文件被占用」。批量修改走 `batch`（单次 open/save 周期）。
+ * 3. **复用 MCP 进程但不驻留文档**：优先复用 `officecli mcp` stdio 长连接省掉逐条命令的冷启动，
+ *    仍注入 `OFFICECLI_NO_AUTO_RESIDENT=1` + `OFFICECLI_RESIDENT_FLUSH=each`，避免长期占用文件句柄；
+ *    MCP 不可用时自动回退逐条 spawn。批量修改仍走 `batch`（单次 open/save 周期）。
  * 4. **确定性输出**：统一 `--json`，并归一化 `{success,data,error}` 信封为 `OfficeCliRunResult`。
  * 5. **串行化**：同一文档的并发调用会排队（officecli 对同一文件持有写锁，并发只会得到 file_locked）。
  */
@@ -22,6 +23,11 @@ import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { config } from '@/config/index.js';
 import { PROJECT_ROOT } from '@/utils/PathUtils.js';
+import {
+    OfficeMcpClient,
+    OfficeMcpTransportError,
+    type OfficeMcpCallResult,
+} from '@/services/OfficeMcpClient.js';
 
 export type OfficeCliSource = 'env' | 'packaged' | 'cache' | 'npm-global' | 'path';
 
@@ -62,6 +68,8 @@ export interface OfficeCliRunOptions {
     lockKey?: string;
     /** file_locked 重试次数（默认 2 次额外重试） */
     lockRetries?: number;
+    /** 是否允许复用持久 MCP 进程（默认 true；关闭后回退逐条 spawn） */
+    useMcp?: boolean;
 }
 
 const MAX_CAPTURE_BYTES = 1024 * 1024;
@@ -180,12 +188,14 @@ function killProcessTree(child: ChildProcess): void {
     try {
         if (process.platform === 'win32' && typeof child.pid === 'number') {
             spawn('taskkill', ['/F', '/T', '/PID', String(child.pid)], { windowsHide: true, stdio: 'ignore' })
-                .on('error', () => { killProcessTree(child); });
+                .on('error', () => {
+                    try { child.kill('SIGKILL'); } catch { /* 进程可能已退出 */ }
+                });
             return;
         }
         child.kill('SIGKILL');
     } catch {
-        killProcessTree(child);
+        try { child.kill('SIGKILL'); } catch { /* 进程可能已退出 */ }
     }
 }
 
@@ -197,6 +207,11 @@ export class OfficeCliService {
     private versionPromise: Promise<string | null> | null = null;
     private npmRootPromise: Promise<string | null> | null = null;
     private readonly locks = new Map<string, Promise<void>>();
+    private mcpClient: OfficeMcpClient | null = null;
+    private mcpClientKey = '';
+    private mcpDisabledUntil = 0;
+    private mcpFailures = 0;
+    private mcpHasSucceeded = false;
 
     public static getInstance(): OfficeCliService {
         if (!this.instance) {
@@ -339,7 +354,8 @@ export class OfficeCliService {
             const retries = Math.max(0, options.lockRetries ?? 2);
             let last: OfficeCliRunResult | null = null;
             for (let attempt = 0; attempt <= retries; attempt += 1) {
-                last = await this.spawnOnce(status.binaryPath, args, options);
+                const viaMcp = await this.runViaMcp(status.binaryPath, args, options);
+                last = viaMcp ?? await this.spawnOnce(status.binaryPath, args, options);
                 if (last.error?.code !== 'file_locked' || attempt === retries) return last;
                 await delay(300 * (attempt + 1));
             }
@@ -375,9 +391,168 @@ export class OfficeCliService {
         this.resolved = null;
         this.installPromise = null;
         this.versionPromise = null;
+        this.discardMcpClient();
+        this.mcpDisabledUntil = 0;
+        this.mcpFailures = 0;
+        this.mcpHasSucceeded = false;
+    }
+
+    /** 关闭持久 MCP 进程（Office Worker 退出时调用，避免留下孤儿子进程）。 */
+    public async dispose(): Promise<void> {
+        const client = this.mcpClient;
+        this.mcpClient = null;
+        this.mcpClientKey = '';
+        if (client) await client.dispose().catch(() => undefined);
     }
 
     // ---------------------------------------------------------------- internal
+
+    private acquireMcpClient(binaryPath: string, cwd: string): OfficeMcpClient {
+        const key = `${binaryPath}\u0000${cwd}`;
+        if (this.mcpClient && (this.mcpClientKey !== key || this.mcpClient.isDisposed)) {
+            this.discardMcpClient();
+        }
+        if (!this.mcpClient) {
+            this.mcpClient = new OfficeMcpClient({ binaryPath, cwd });
+            this.mcpClientKey = key;
+        }
+        return this.mcpClient;
+    }
+
+    private discardMcpClient(): void {
+        const client = this.mcpClient;
+        this.mcpClient = null;
+        this.mcpClientKey = '';
+        if (client) void client.dispose().catch(() => undefined);
+    }
+
+    private async runViaMcp(
+        binaryPath: string,
+        args: string[],
+        options: OfficeCliRunOptions,
+    ): Promise<OfficeCliRunResult | undefined> {
+        if (options.useMcp === false || args[0] === '--version') return undefined;
+        if (Date.now() < this.mcpDisabledUntil) return undefined;
+
+        const startedAt = Date.now();
+        const timeoutMs = options.timeoutMs ?? config.officeCli.timeoutMs;
+        try {
+            const client = this.acquireMcpClient(binaryPath, options.cwd);
+            const content = await client.callCommand(args, { timeoutMs, signal: options.signal });
+            this.mcpFailures = 0;
+            this.mcpHasSucceeded = true;
+            return this.buildMcpResult(content, options.json !== false, startedAt);
+        } catch (error) {
+            const transport = error instanceof OfficeMcpTransportError
+                ? error
+                : new OfficeMcpTransportError('closed', error instanceof Error ? error.message : String(error), {
+                    phase: 'request',
+                    cause: error,
+                });
+            const stderr = transport.stderr ? sanitizeStderr(transport.stderr) || undefined : undefined;
+            if (transport.code === 'timeout') {
+                this.discardMcpClient();
+                return {
+                    ok: false,
+                    exitCode: null,
+                    error: { code: 'timeout', message: `officecli 执行超时（${timeoutMs}ms）` },
+                    stderr,
+                    durationMs: Date.now() - startedAt,
+                };
+            }
+            if (transport.code === 'cancelled') {
+                this.discardMcpClient();
+                return {
+                    ok: false,
+                    exitCode: null,
+                    error: { code: 'cancelled', message: 'officecli 执行已取消' },
+                    stderr,
+                    durationMs: Date.now() - startedAt,
+                };
+            }
+
+            this.mcpFailures += 1;
+            const canFallback = transport.phase === 'startup'
+                || transport.code === 'rpc_error'
+                || transport.code === 'protocol';
+            if (transport.phase === 'startup' || transport.rpcCode !== undefined || transport.code === 'protocol') {
+                if (this.mcpFailures >= 3) {
+                    this.mcpDisabledUntil = Date.now() + 5 * 60_000;
+                } else if (this.mcpFailures >= 2) {
+                    this.mcpDisabledUntil = Date.now() + 60_000;
+                }
+            } else if (this.mcpFailures >= 3) {
+                this.mcpDisabledUntil = Date.now() + 30_000;
+            }
+            this.discardMcpClient();
+            if (canFallback) return undefined;
+            return {
+                ok: false,
+                exitCode: null,
+                error: { code: 'officecli_mcp_failed', message: transport.message },
+                stderr,
+                durationMs: Date.now() - startedAt,
+            };
+        }
+    }
+
+    private buildMcpResult(
+        content: OfficeMcpCallResult,
+        expectJson: boolean,
+        startedAt: number,
+    ): OfficeCliRunResult {
+        let text = content.text || '';
+        let truncated = false;
+        if (Buffer.byteLength(text, 'utf8') > MAX_CAPTURE_BYTES) {
+            truncated = true;
+            text = Buffer.from(text, 'utf8').subarray(0, MAX_CAPTURE_BYTES).toString('utf8');
+        }
+        const trimmed = text.trim();
+        let payload: unknown;
+        if (expectJson && (trimmed.startsWith('{') || trimmed.startsWith('['))) {
+            try {
+                payload = JSON.parse(trimmed);
+            } catch {
+                payload = undefined;
+            }
+        }
+
+        let normalized: Pick<OfficeCliRunResult, 'ok' | 'data' | 'warnings' | 'error' | 'text'>;
+        if (payload !== undefined) {
+            normalized = normalizeOfficeCliEnvelope(payload, content.isError ? 1 : 0);
+        } else {
+            normalized = { ok: !content.isError, text: trimmed || undefined };
+            if (content.isError) {
+                normalized.error = {
+                    code: 'officecli_error',
+                    message: trimmed || 'officecli 执行失败',
+                };
+            }
+        }
+        if (content.isError && normalized.ok) {
+            normalized = {
+                ...normalized,
+                ok: false,
+                error: normalized.error ?? {
+                    code: 'officecli_error',
+                    message: trimmed || 'officecli 执行失败',
+                },
+            };
+        }
+        const error = normalized.error ?? (!normalized.ok
+            ? { code: 'officecli_error', message: trimmed || 'officecli 执行失败' }
+            : undefined);
+        return {
+            ok: normalized.ok,
+            exitCode: normalized.ok ? 0 : 1,
+            data: normalized.data,
+            text: normalized.text,
+            warnings: normalized.warnings,
+            error,
+            truncated: truncated || undefined,
+            durationMs: Date.now() - startedAt,
+        };
+    }
 
     private async withFileLock<T>(key: string, task: () => Promise<T>, signal?: AbortSignal): Promise<T> {
         const previous = this.locks.get(key) ?? Promise.resolve();

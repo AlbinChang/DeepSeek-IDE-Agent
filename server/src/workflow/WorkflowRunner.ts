@@ -22,7 +22,7 @@ import {
     type WorkflowExpressionContext,
 } from '@/workflow/expressions.js';
 import { WorkflowRegistry } from '@/workflow/WorkflowRegistry.js';
-import type { WorkflowRunChannel } from '@/workflow/WorkflowRunSession.js';
+import type { WorkflowRunChannel, WorkflowRunCommit } from '@/workflow/WorkflowRunSession.js';
 import type { WorkflowStepExecutor, WorkflowStepKind } from '@/workflow/WorkflowStepExecutor.js';
 import type {
     WorkflowApprovalState,
@@ -239,11 +239,16 @@ export class WorkflowRunner {
                     record.finishedAt = Date.now();
                     record.error = `when 条件求值失败: ${error?.message || String(error)}`;
                     this.rememberStep(record);
-                    await this.options.session.upsertStep(record);
-                    await this.options.session.emit('step.failed', {
-                        path: stepPath,
-                        id: name,
-                        error: record.error,
+                    await this.commitState({
+                        steps: [record],
+                        events: [{
+                            type: 'step.failed',
+                            data: {
+                                path: stepPath,
+                                id: name,
+                                error: record.error,
+                            },
+                        }],
                     });
                     throw new WorkflowError(record.error, 'step', stepPath, error);
                 }
@@ -259,7 +264,9 @@ export class WorkflowRunner {
                 }
             }
 
-            const startingContext = isRootStep ? structuredClone(options.context) : undefined;
+            const startingContext = isRootStep && this.isContainerStep(definition)
+                ? structuredClone(options.context)
+                : undefined;
             let result: { output?: unknown; exited?: boolean };
             try {
                 result = await this.executeStep(definition, {
@@ -298,6 +305,15 @@ export class WorkflowRunner {
         return { lastOutput };
     }
 
+    private isContainerStep(definition: Record<string, any>): boolean {
+        return definition.switch !== undefined
+            || definition.for !== undefined
+            || definition.try !== undefined
+            || definition.fork !== undefined
+            || definition.call === 'workflow'
+            || definition.run?.workflow !== undefined;
+    }
+
     private async executeStep(
         definition: Record<string, any>,
         step: {
@@ -311,12 +327,7 @@ export class WorkflowRunner {
         },
     ): Promise<{ output?: unknown; exited?: boolean; tolerated?: boolean }> {
         const previous = this.stepByPath.get(step.stepPath);
-        const isContainer = definition.switch !== undefined
-            || definition.for !== undefined
-            || definition.try !== undefined
-            || definition.fork !== undefined
-            || definition.call === 'workflow'
-            || definition.run?.workflow !== undefined;
+        const isContainer = this.isContainerStep(definition);
         if (this.replayCompletedPaths.has(step.stepPath)
             && previous?.status === 'succeeded' && !isContainer) {
             if (previous.replayOutputUnavailable) {
@@ -356,12 +367,17 @@ export class WorkflowRunner {
                 }
             }
             this.rememberStep(record);
-            await this.options.session.patch({ currentTask: step.stepPath });
-            await this.options.session.upsertStep(record);
-            await this.options.session.emit('step.started', {
-                path: step.stepPath,
-                id: step.name,
-                attempts: record.attempts,
+            await this.commitState({
+                patch: { currentTask: step.stepPath },
+                steps: [record],
+                events: [{
+                    type: 'step.started',
+                    data: {
+                        path: step.stepPath,
+                        id: step.name,
+                        attempts: record.attempts,
+                    },
+                }],
             });
 
             const result = await this.withTimeout(
@@ -396,11 +412,16 @@ export class WorkflowRunner {
                 record.usage = result.usage;
             }
             this.rememberStep(record, result.output);
-            await this.options.session.upsertStep(record);
-            await this.options.session.emit('step.output', {
-                path: step.stepPath,
-                id: step.name,
-                preview: truncate(record.outputPreview || '', 500),
+            await this.commitState({
+                steps: [record],
+                events: [{
+                    type: 'step.output',
+                    data: {
+                        path: step.stepPath,
+                        id: step.name,
+                        preview: truncate(record.outputPreview || '', 500),
+                    },
+                }],
             });
 
             return {
@@ -442,14 +463,19 @@ export class WorkflowRunner {
             }
 
             this.rememberStep(record);
-            await this.options.session.upsertStep(record);
-            await this.options.session.emit(tolerated
-                ? 'step.tolerated'
-                : cancelled ? 'step.cancelled' : 'step.failed', {
-                path: step.stepPath,
-                id: step.name,
-                error: record.error,
-                ...(tolerated ? { tolerated: true } : {}),
+            await this.commitState({
+                steps: [record],
+                events: [{
+                    type: tolerated
+                        ? 'step.tolerated'
+                        : cancelled ? 'step.cancelled' : 'step.failed',
+                    data: {
+                        path: step.stepPath,
+                        id: step.name,
+                        error: record.error,
+                        ...(tolerated ? { tolerated: true } : {}),
+                    },
+                }],
             });
             if (tolerated) {
                 return {
@@ -1253,12 +1279,29 @@ const branchSteps = Object.create(null) as WorkflowExpressionContext['steps'];
             ...(when !== undefined ? { skipReason: truncate(String(when), 500) } : {}),
         };
         this.rememberStep(record);
-        await this.options.session.upsertStep(record);
-        await this.options.session.emit('step.skipped', {
-            path: stepPath,
-            id: name,
-            reason: record.skipReason,
+        await this.commitState({
+            steps: [record],
+            events: [{
+                type: 'step.skipped',
+                data: {
+                    path: stepPath,
+                    id: name,
+                    reason: record.skipReason,
+                },
+            }],
         });
+    }
+
+    private async commitState(update: WorkflowRunCommit): Promise<void> {
+        if (this.options.session.commit) {
+            await this.options.session.commit(update);
+            return;
+        }
+        const tasks: Promise<void>[] = [];
+        if (update.patch) tasks.push(this.options.session.patch(update.patch));
+        for (const step of update.steps || []) tasks.push(this.options.session.upsertStep(step));
+        for (const event of update.events || []) tasks.push(this.options.session.emit(event.type, event.data));
+        if (tasks.length > 0) await Promise.all(tasks);
     }
 
     private matchesErrorFilter(error: any, filter: unknown): boolean {

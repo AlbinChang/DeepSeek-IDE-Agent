@@ -24,28 +24,72 @@ function isSecretKey(key: string): boolean {
     return ['token', 'accesstoken', 'refreshtoken', 'authtoken', 'idtoken', 'bearertoken'].includes(normalized);
 }
 
-export function sanitizeForStore(value: unknown, maxStringChars: number, depth = 0): unknown {
+export interface SanitizeForStoreResult {
+    value: unknown;
+    /** 脱敏/截断后与原值 JSON 序列化结果是否一致（用于恢复安全检查，避免重复 JSON.stringify）。 */
+    preserved: boolean;
+}
+
+export function sanitizeForStoreWithPreservation(
+    value: unknown,
+    maxStringChars: number,
+    depth = 0,
+): SanitizeForStoreResult {
     if (typeof value === 'string') {
         const masked = value.replace(SECRET_PATTERN, 'sk-***');
-        if (masked.length <= maxStringChars) return masked;
-        return `${masked.slice(0, maxStringChars)}…[truncated ${masked.length - maxStringChars} chars]`;
+        if (masked.length <= maxStringChars) {
+            return { value: masked, preserved: masked === value };
+        }
+        return {
+            value: `${masked.slice(0, maxStringChars)}…[truncated ${masked.length - maxStringChars} chars]`,
+            preserved: false,
+        };
     }
-    if (value === null || value === undefined || typeof value !== 'object') return value;
-    if (depth >= MAX_SANITIZE_DEPTH) return '[max-depth]';
+    if (value === null || value === undefined) return { value, preserved: true };
+    if (typeof value !== 'object') {
+        return {
+            value,
+            preserved: typeof value === 'number' || typeof value === 'boolean',
+        };
+    }
+    if (depth >= MAX_SANITIZE_DEPTH) return { value: '[max-depth]', preserved: false };
     if (Array.isArray(value)) {
-        return value.slice(0, MAX_SANITIZE_KEYS).map((item) => sanitizeForStore(item, maxStringChars, depth + 1));
+        const length = value.length;
+        let preserved = length <= MAX_SANITIZE_KEYS;
+        const limit = Math.min(length, MAX_SANITIZE_KEYS);
+        const result = new Array<unknown>(limit);
+        for (let index = 0; index < limit; index++) {
+            const child = sanitizeForStoreWithPreservation(value[index], maxStringChars, depth + 1);
+            result[index] = child.value;
+            if (!child.preserved) preserved = false;
+        }
+        return { value: result, preserved };
     }
 
+    const prototype = Object.getPrototypeOf(value);
+    let preserved = prototype === Object.prototype || prototype === null;
+    const entries = Object.entries(value as Record<string, unknown>);
+    if (entries.length > MAX_SANITIZE_KEYS) preserved = false;
     const result: Record<string, unknown> = Object.create(null);
-    for (const [key, entry] of Object.entries(value as Record<string, unknown>).slice(0, MAX_SANITIZE_KEYS)) {
-        if (FORBIDDEN_OBJECT_KEYS.has(key)) continue;
+    for (const [key, entry] of entries.slice(0, MAX_SANITIZE_KEYS)) {
+        if (FORBIDDEN_OBJECT_KEYS.has(key)) {
+            preserved = false;
+            continue;
+        }
         if (isSecretKey(key)) {
+            if (entry && entry !== '******') preserved = false;
             result[key] = entry ? '******' : entry;
             continue;
         }
-        result[key] = sanitizeForStore(entry, maxStringChars, depth + 1);
+        const child = sanitizeForStoreWithPreservation(entry, maxStringChars, depth + 1);
+        result[key] = child.value;
+        if (!child.preserved) preserved = false;
     }
-    return result;
+    return { value: result, preserved };
+}
+
+export function sanitizeForStore(value: unknown, maxStringChars: number, depth = 0): unknown {
+    return sanitizeForStoreWithPreservation(value, maxStringChars, depth).value;
 }
 
 export function isValidRunId(runId: string): boolean {
@@ -59,6 +103,8 @@ function isSamePath(left: string, right: string): boolean {
 }
 
 export class WorkflowRunStore {
+    private readonly preparedDirectories = new Set<string>();
+
     constructor(private readonly root: string) {}
 
     public get runsDirectory(): string {
@@ -76,14 +122,23 @@ export class WorkflowRunStore {
         return path.join(this.runsDirectory, runId);
     }
 
+    private async ensureRunDirectory(runId: string): Promise<string> {
+        const directory = this.getRunDirectory(runId);
+        if (!this.preparedDirectories.has(directory)) {
+            await fs.mkdir(directory, { recursive: true });
+            this.preparedDirectories.add(directory);
+        }
+        return directory;
+    }
+
     public async create(snapshot: WorkflowRunInfo): Promise<void> {
-        const directory = this.getRunDirectory(snapshot.runId);
+        const directory = await this.ensureRunDirectory(snapshot.runId);
         await fs.mkdir(path.join(directory, 'artifacts'), { recursive: true });
         await this.writeSnapshot(snapshot);
     }
 
     public async save(snapshot: WorkflowRunInfo): Promise<void> {
-        await fs.mkdir(this.getRunDirectory(snapshot.runId), { recursive: true });
+        await this.ensureRunDirectory(snapshot.runId);
         await this.writeSnapshot(snapshot);
     }
 
@@ -141,8 +196,7 @@ const candidates = entries
     }
 
     public async appendEvent(runId: string, event: WorkflowEvent): Promise<void> {
-        const directory = this.getRunDirectory(runId);
-        await fs.mkdir(directory, { recursive: true });
+        const directory = await this.ensureRunDirectory(runId);
         await fs.appendFile(path.join(directory, 'events.jsonl'), `${JSON.stringify(event)}\n`, 'utf8');
     }
 
@@ -216,20 +270,24 @@ let removed = 0;
                 keep.add(latest.runId);
                 continue;
             }
-            await fs.rm(this.getRunDirectory(run.runId), { recursive: true, force: true });
+            const directory = this.getRunDirectory(run.runId);
+            await fs.rm(directory, { recursive: true, force: true });
+            this.preparedDirectories.delete(directory);
             removed++;
         }
         return removed;
     }
 
     public async delete(runId: string): Promise<void> {
-        await fs.rm(this.getRunDirectory(runId), { recursive: true, force: true });
+        const directory = this.getRunDirectory(runId);
+        await fs.rm(directory, { recursive: true, force: true });
+        this.preparedDirectories.delete(directory);
     }
 
     private async writeSnapshot(snapshot: WorkflowRunInfo): Promise<void> {
         const target = path.join(this.getRunDirectory(snapshot.runId), 'run.json');
         const temporary = `${target}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`;
-        await fs.writeFile(temporary, JSON.stringify(snapshot, null, 2), 'utf8');
+        await fs.writeFile(temporary, JSON.stringify(snapshot), 'utf8');
         try {
             for (let attempt = 0; ; attempt++) {
                 try {

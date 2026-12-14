@@ -1,7 +1,7 @@
 import { promises as fs } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { config } from '@/config/index.js';
 import {
     buildOfficeCliAssetUrls,
@@ -11,6 +11,7 @@ import {
     formatOfficeCliFailure,
     OfficeCliService,
 } from '@/services/OfficeCliService.js';
+import { OfficeMcpTransportError } from '@/services/OfficeMcpClient.js';
 
 describe('officecli 平台资产与镜像地址', () => {
     it('按平台/架构解析 release 资产名', () => {
@@ -157,5 +158,118 @@ describe('officecli 随包二进制解析（离线生产）', () => {
             expect(status).toMatchObject({ available: true, source: 'packaged', version: '9.9.9' });
             expect(status.binaryPath).toBe(path.join(resources, 'officecli', '9.9.9', binaryName));
         });
+    });
+});
+
+describe('officecli MCP 持久进程回退与结果归一化', () => {
+    function setupService(cwd: string) {
+        const service = new OfficeCliService();
+        const binaryPath = 'fake-officecli';
+        (service as any).ensureInstalled = async () => ({
+            available: true,
+            version: '1.0.0',
+            binaryPath,
+            source: 'env',
+        });
+        const spawnOnce = vi.fn(async () => ({
+            ok: true,
+            exitCode: 0,
+            data: { fromSpawn: true },
+            durationMs: 1,
+        }));
+        (service as any).spawnOnce = spawnOnce;
+        const attachClient = (client: any) => {
+            (service as any).mcpClient = client;
+            (service as any).mcpClientKey = `${binaryPath}\u0000${cwd}`;
+        };
+        return { service, attachClient, spawnOnce };
+    }
+
+    it('normalizes tool payloads and avoids spawning a cold process', async () => {
+        const cwd = process.cwd();
+        const { service, attachClient, spawnOnce } = setupService(cwd);
+        const callCommand = vi.fn(async () => ({
+            text: JSON.stringify({ success: true, data: { slides: 2 } }),
+            isError: false,
+            content: [],
+        }));
+        attachClient({ callCommand, isDisposed: false, dispose: vi.fn(async () => undefined) });
+
+        const result = await service.run(['view', 'demo.pptx', 'outline', '--json'], { cwd });
+
+        expect(result.ok).toBe(true);
+        expect(result.data).toEqual({ slides: 2 });
+        expect(callCommand).toHaveBeenCalledWith(
+            ['view', 'demo.pptx', 'outline', '--json'],
+            expect.objectContaining({ timeoutMs: config.officeCli.timeoutMs }),
+        );
+        expect(spawnOnce).not.toHaveBeenCalled();
+    });
+
+    it('maps MCP tool-level errors with the structured CLI error code', async () => {
+        const cwd = process.cwd();
+        const { service, attachClient } = setupService(cwd);
+        attachClient({
+            callCommand: async () => ({
+                text: JSON.stringify({
+                    success: false,
+                    error: { code: 'missing_argument', error: 'Either --type or --from must be specified.' },
+                }),
+                isError: true,
+                content: [],
+            }),
+            isDisposed: false,
+            dispose: vi.fn(async () => undefined),
+        });
+
+        const result = await service.run(['add', 'demo.docx', '/body', '--json'], { cwd });
+
+        expect(result.ok).toBe(false);
+        expect(result.error?.code).toBe('missing_argument');
+        expect(result.error?.message).toContain('Either --type or --from');
+    });
+
+    it('falls back to spawnOnce when MCP startup fails and circuit-breaks after repeated failures', async () => {
+        const cwd = process.cwd();
+        const { service, attachClient, spawnOnce } = setupService(cwd);
+        const callCommand = vi.fn(async () => {
+            throw new OfficeMcpTransportError('startup', 'mcp not supported', { phase: 'startup' });
+        });
+        const attachFailingClient = () => {
+            attachClient({ callCommand, isDisposed: false, dispose: vi.fn(async () => undefined) });
+        };
+        attachFailingClient();
+
+        const first = await service.run(['view', 'demo.docx', 'outline', '--json'], { cwd });
+        attachFailingClient();
+        const second = await service.run(['view', 'demo.docx', 'text'], { cwd, json: false });
+        // 第二次失败后进入短暂熔断：后续调用直接走 spawnOnce，不再尝试启动 MCP。
+        const third = await service.run(['view', 'demo.docx', 'outline', '--json'], { cwd });
+
+        expect(first.ok).toBe(true);
+        expect(second.ok).toBe(true);
+        expect(third.ok).toBe(true);
+        expect((first.data as any).fromSpawn).toBe(true);
+        expect(spawnOnce).toHaveBeenCalledTimes(3);
+        expect(callCommand).toHaveBeenCalledTimes(2);
+    });
+
+    it('returns timeout results without falling back to another cold process', async () => {
+        const cwd = process.cwd();
+        const { service, attachClient, spawnOnce } = setupService(cwd);
+        attachClient({
+            callCommand: async () => {
+                throw new OfficeMcpTransportError('timeout', 'timeout', { phase: 'request' });
+            },
+            isDisposed: false,
+            dispose: vi.fn(async () => undefined),
+        });
+
+        const result = await service.run(['view', 'demo.docx', 'outline', '--json'], { cwd, timeoutMs: 50 });
+
+        expect(result.ok).toBe(false);
+        expect(result.error?.code).toBe('timeout');
+        expect(result.exitCode).toBeNull();
+        expect(spawnOnce).not.toHaveBeenCalled();
     });
 });

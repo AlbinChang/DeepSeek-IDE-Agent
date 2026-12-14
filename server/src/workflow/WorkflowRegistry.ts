@@ -4,8 +4,12 @@ import * as path from 'node:path';
 import yaml from 'js-yaml';
 
 import { PathUtils } from '@/utils/PathUtils.js';
-import { buildWorkflowGraph } from '@/workflow/WorkflowGraph.js';
-import { lintWorkflowDocument } from '@/workflow/workflowLint.js';
+import { buildWorkflowGraph, type WorkflowGraph } from '@/workflow/WorkflowGraph.js';
+import {
+    lintWorkflowDocument,
+    type WorkflowLintOptions,
+    type WorkflowLintResult,
+} from '@/workflow/workflowLint.js';
 import { parseWorkflowTriggers } from '@/workflow/WorkflowTriggers.js';
 import { withWorkflowAssetClassification } from '@/workflow/workflowAssetLayout.js';
 import type {
@@ -50,6 +54,61 @@ interface ParsedDocumentResult {
     data?: Record<string, any>;
 }
 
+interface WorkflowFileCacheEntry {
+    raw: string;
+    parsed: ParsedDocumentResult;
+}
+
+interface WorkflowLintCacheEntry {
+    raw: string;
+    result: WorkflowLintResult;
+}
+
+interface DeepCheckCache {
+    subworkflow: Map<string, Promise<boolean>>;
+    assets: Map<string, Promise<boolean>>;
+}
+
+const WORKFLOW_CACHE_LIMIT = 512;
+const parsedFileCache = new Map<string, WorkflowFileCacheEntry>();
+const lintResultCache = new Map<string, WorkflowLintCacheEntry>();
+const graphCache = new WeakMap<ParsedDocumentResult, WorkflowGraph>();
+
+function cacheGet<K, V>(cache: Map<K, V>, key: K): V | undefined {
+    const value = cache.get(key);
+    if (value === undefined) return undefined;
+    cache.delete(key);
+    cache.set(key, value);
+    return value;
+}
+
+function cacheSet<K, V>(cache: Map<K, V>, key: K, value: V): void {
+    if (cache.has(key)) cache.delete(key);
+    cache.set(key, value);
+    if (cache.size > WORKFLOW_CACHE_LIMIT) {
+        const oldest = cache.keys().next().value;
+        if (oldest !== undefined) cache.delete(oldest);
+    }
+}
+
+async function mapWithConcurrency<T, R>(
+    items: readonly T[],
+    limit: number,
+    mapper: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+    const results = new Array<R>(items.length);
+    let cursor = 0;
+    const workers = Array.from({ length: Math.min(Math.max(1, limit), items.length) }, async () => {
+        while (true) {
+            const index = cursor++;
+            if (index >= items.length) return;
+            results[index] = await mapper(items[index], index);
+        }
+    });
+    await Promise.all(workers);
+    return results;
+}
+
 export interface WorkflowRegistryOptions {
     /** 已知工具名，用于 validate_workflow 的 with.tools 链接检查 */
     knownTools?: Iterable<string>;
@@ -70,10 +129,34 @@ export interface WorkflowRegistryOptions {
  * 两者合并到 `validation.issues`，`ok` 只由 error 决定。
  */
 export class WorkflowRegistry {
+    private readonly options: WorkflowRegistryOptions;
+    private readonly knownTools?: Set<string>;
+    private readonly knownWorkflows?: Set<string>;
+    private readonly codes?: string[];
+    private readonly deep: boolean;
+    private readonly optionsKey: string;
+
     constructor(
         private readonly root: string,
-        private readonly options: WorkflowRegistryOptions = {},
-    ) {}
+        options: WorkflowRegistryOptions = {},
+    ) {
+        this.options = options;
+        this.knownTools = options.knownTools
+            ? new Set(Array.from(options.knownTools, (item) => String(item)))
+            : undefined;
+        this.knownWorkflows = options.knownWorkflows
+            ? new Set(Array.from(options.knownWorkflows, (item) => String(item)))
+            : undefined;
+        this.codes = options.codes ? Array.from(options.codes, (item) => String(item)) : undefined;
+        this.deep = options.deep === true;
+        this.optionsKey = JSON.stringify([
+            this.knownTools ? Array.from(this.knownTools).sort() : null,
+            this.knownWorkflows ? Array.from(this.knownWorkflows).sort() : null,
+            this.codes ? [...this.codes].sort() : null,
+            this.deep,
+            options.maxIssues ?? null,
+        ]);
+    }
 
     public get directory(): string {
         return path.join(this.root, WORKFLOW_DIRECTORY);
@@ -81,43 +164,49 @@ export class WorkflowRegistry {
 
     public async list(): Promise<WorkflowSummary[]> {
         const files = await this.scanFiles(this.directory, 0);
-        const summaries: WorkflowSummary[] = [];
-        for (const file of files) {
+        return mapWithConcurrency(files, 16, async (file) => {
             const relativePath = PathUtils.getRelativePath(file, this.root);
             const fallbackName = path.basename(file, path.extname(file));
             try {
-                const raw = await this.readWorkflowFile(file);
-                const parsed = this.parseDocument(raw, fallbackName);
-                summaries.push(withWorkflowAssetClassification(parsed.summary, relativePath));
+                const { parsed } = await this.readParsedFile(file);
+                return withWorkflowAssetClassification(parsed.summary, relativePath);
             } catch (error: any) {
-                summaries.push(withWorkflowAssetClassification({
+                return withWorkflowAssetClassification({
                     name: fallbackName,
                     path: relativePath,
                     title: fallbackName,
                     summary: `无法读取：${error?.message || String(error)}`,
                     inputs: [],
                     stepCount: 0,
-                }, relativePath));
+                }, relativePath);
             }
-        }
-        return summaries;
+        });
     }
 
     public async get(target: string): Promise<WorkflowDetail | null> {
         const filePath = await this.resolveFilePath(target);
         if (!filePath) return null;
+        return this.getByFilePath(filePath);
+    }
 
+    private async getByFilePath(filePath: string): Promise<WorkflowDetail> {
         const relativePath = PathUtils.getRelativePath(filePath, this.root);
-        const fallbackName = path.basename(filePath, path.extname(filePath));
-        const raw = await this.readWorkflowFile(filePath);
-        const parsed = this.parseDocument(raw, fallbackName);
-        const { issues, infos } = await this.collectIssues(parsed, relativePath, false);
-        return {
+        const { raw, parsed } = await this.readParsedFile(filePath);
+        const { issues, infos } = await this.collectIssues(parsed, relativePath, false, raw, filePath);
+        const detail: WorkflowDetail = {
             summary: withWorkflowAssetClassification(parsed.summary, relativePath),
             yaml: raw,
             validation: this.buildValidation(issues, infos),
-            ...(parsed.steps ? { graph: buildWorkflowGraph(parsed.steps) } : {}),
         };
+        if (parsed.steps) {
+            let graph = graphCache.get(parsed);
+            if (!graph) {
+                graph = buildWorkflowGraph(parsed.steps);
+                graphCache.set(parsed, graph);
+            }
+            detail.graph = { ...graph };
+        }
+        return detail;
     }
 
     /** 结构问题 + 编译检查合并；bulk 模式给所有 path 加上文件前缀。 */
@@ -125,31 +214,30 @@ export class WorkflowRegistry {
         parsed: ParsedDocumentResult,
         relativePath: string,
         prefix: boolean,
+        raw: string,
+        filePath: string,
+        deepCache?: DeepCheckCache,
     ): Promise<{ issues: WorkflowValidationIssue[]; infos: WorkflowValidationIssue[] }> {
         const prefixPath = (issuePath: string) => (prefix ? `${relativePath}${issuePath}` : issuePath);
         const issues = parsed.issues.map((issue) => ({ ...issue, path: prefixPath(issue.path) }));
         const infos: WorkflowValidationIssue[] = [];
         if (!parsed.data) return { issues, infos };
-        const lint = await lintWorkflowDocument(parsed.data, {
-            knownTools: this.options.knownTools,
-            knownWorkflows: this.options.knownWorkflows,
-            deep: this.options.deep,
-            maxIssues: this.options.maxIssues,
-            codes: this.options.codes,
-            subworkflowExists: this.options.deep
-                ? async (target) => Boolean(await this.resolveFilePath(target))
-                : undefined,
-            fileExists: this.options.deep
-                ? async (relative) => {
-                    try {
-                        await fs.access(path.resolve(this.root, relative));
-                        return true;
-                    } catch {
-                        return false;
-                    }
-                }
-                : undefined,
-        });
+
+        let lint: WorkflowLintResult;
+        if (!this.deep) {
+            const cacheKey = `${filePath}\u0000${this.optionsKey}`;
+            const cached = cacheGet(lintResultCache, cacheKey);
+            if (cached && cached.raw === raw) {
+                lint = cached.result;
+            } else {
+                lint = await lintWorkflowDocument(parsed.data, this.buildLintOptions());
+                cacheSet(lintResultCache, cacheKey, { raw, result: lint });
+            }
+        } else {
+            const cache = deepCache ?? this.createDeepCheckCache();
+            lint = await lintWorkflowDocument(parsed.data, this.buildLintOptions(cache));
+        }
+
         const toIssue = (diagnostic: { code: string; path: string; message: string; hint?: string; severity: 'error' | 'warning' | 'info' }) => ({
             path: prefixPath(diagnostic.path),
             message: `[${diagnostic.code}] ${diagnostic.message}${diagnostic.hint ? `（${diagnostic.hint}）` : ''}`,
@@ -159,6 +247,74 @@ export class WorkflowRegistry {
         issues.push(...lint.diagnostics.map(toIssue));
         infos.push(...lint.infos.map(toIssue));
         return { issues, infos };
+    }
+
+    private createDeepCheckCache(): DeepCheckCache {
+        return {
+            subworkflow: new Map(),
+            assets: new Map(),
+        };
+    }
+
+    private buildLintOptions(deepCache?: DeepCheckCache): WorkflowLintOptions {
+        if (!this.deep || !deepCache) {
+            return {
+                knownTools: this.knownTools,
+                knownWorkflows: this.knownWorkflows,
+                deep: false,
+                maxIssues: this.options.maxIssues,
+                codes: this.codes,
+            };
+        }
+        return {
+            knownTools: this.knownTools,
+            knownWorkflows: this.knownWorkflows,
+            deep: true,
+            maxIssues: this.options.maxIssues,
+            codes: this.codes,
+            subworkflowExists: (target) => {
+                let pending = deepCache.subworkflow.get(target);
+                if (!pending) {
+                    pending = this.resolveFilePath(target).then((resolved) => Boolean(resolved));
+                    deepCache.subworkflow.set(target, pending);
+                }
+                return pending;
+            },
+            fileExists: (relative) => {
+                let pending = deepCache.assets.get(relative);
+                if (!pending) {
+                    pending = fs.access(path.resolve(this.root, relative))
+                        .then(() => true)
+                        .catch(() => false);
+                    deepCache.assets.set(relative, pending);
+                }
+                return pending;
+            },
+        };
+    }
+
+    private async readParsedFile(filePath: string): Promise<{
+        raw: string;
+        fallbackName: string;
+        parsed: ParsedDocumentResult;
+    }> {
+        const raw = await this.readWorkflowFile(filePath);
+        const fallbackName = path.basename(filePath, path.extname(filePath));
+        const cached = cacheGet(parsedFileCache, filePath);
+        if (cached && cached.raw === raw) {
+            return { raw, fallbackName, parsed: cached.parsed };
+        }
+        const parsed = this.parseDocument(raw, fallbackName);
+        cacheSet(parsedFileCache, filePath, { raw, parsed });
+        return { raw, fallbackName, parsed };
+    }
+
+    private async readWorkflowFile(filePath: string): Promise<string> {
+        const buffer = await fs.readFile(filePath);
+        if (buffer.length > MAX_WORKFLOW_FILE_BYTES) {
+            throw new Error(`Workflow file exceeds ${MAX_WORKFLOW_FILE_BYTES} bytes: ${filePath}`);
+        }
+        return buffer.toString('utf8');
     }
 
     private buildValidation(
@@ -182,26 +338,23 @@ export class WorkflowRegistry {
      * 读取并解析为可执行定义；解析失败时 validation.ok=false，steps 为空。
      */
     public async loadDefinition(target: string): Promise<WorkflowDefinition | null> {
-        const detail = await this.get(target);
-        if (!detail) return null;
-
-        let data: any;
-        try {
-            data = yaml.load(detail.yaml);
-        } catch {
-            data = undefined;
-        }
+        const filePath = await this.resolveFilePath(target);
+        if (!filePath) return null;
+        const relativePath = PathUtils.getRelativePath(filePath, this.root);
+        const { raw, parsed } = await this.readParsedFile(filePath);
+        const { issues, infos } = await this.collectIssues(parsed, relativePath, false, raw, filePath);
+        const data: any = parsed.data;
         const document = (data && typeof data === 'object' && !Array.isArray(data))
             ? data as Record<string, unknown>
             : {};
-        const steps = Array.isArray((data as any)?.do) ? (data as any).do as Record<string, any>[] : [];
+        const steps = Array.isArray(data?.do) ? data.do as Record<string, any>[] : [];
 
         return {
-            summary: detail.summary,
+            summary: withWorkflowAssetClassification(parsed.summary, relativePath),
             document,
             steps,
-            yaml: detail.yaml,
-            validation: detail.validation,
+            yaml: raw,
+            validation: this.buildValidation(issues, infos),
         };
     }
 
@@ -218,35 +371,34 @@ export class WorkflowRegistry {
                     validator: 'builtin',
                 };
             }
-            const detail = await this.get(target);
-            return detail?.validation ?? {
-                ok: false,
-                issues: [{ path: '', message: `Workflow not found: ${target}`, severity: 'error' }],
-                validator: 'builtin',
-            };
+            const detail = await this.getByFilePath(filePath);
+            return detail.validation;
         }
 
         const files = await this.scanFiles(this.directory, 0);
+        const deepCache = this.deep ? this.createDeepCheckCache() : undefined;
+        const collected = await mapWithConcurrency(files, 16, async (file) => {
+            const relativePath = PathUtils.getRelativePath(file, this.root);
+            try {
+                const { raw, parsed } = await this.readParsedFile(file);
+                return await this.collectIssues(parsed, relativePath, true, raw, file, deepCache);
+            } catch (error: any) {
+                return {
+                    issues: [{
+                        path: relativePath,
+                        message: error?.message || String(error),
+                        severity: 'error' as const,
+                    }],
+                    infos: [],
+                };
+            }
+        });
         const issues: WorkflowValidationIssue[] = [];
         const infos: WorkflowValidationIssue[] = [];
-        for (const file of files) {
-            const relativePath = PathUtils.getRelativePath(file, this.root);
-            const fallbackName = path.basename(file, path.extname(file));
-            try {
-                const raw = await this.readWorkflowFile(file);
-                const parsed = this.parseDocument(raw, fallbackName);
-                const collected = await this.collectIssues(parsed, relativePath, true);
-                issues.push(...collected.issues);
-                infos.push(...collected.infos);
-            } catch (error: any) {
-                issues.push({
-                    path: relativePath,
-                    message: error?.message || String(error),
-                    severity: 'error',
-                });
-            }
+        for (const item of collected) {
+            issues.push(...item.issues);
+            infos.push(...item.infos);
         }
-
         return this.buildValidation(issues, infos);
     }
 
@@ -262,28 +414,24 @@ export class WorkflowRegistry {
         }
 
         const files: string[] = [];
+        const subdirectories: Promise<string[]>[] = [];
         for (const entry of entries) {
             if (entry.name.startsWith('.') && entry.isDirectory()) continue;
             if (depth === 0 && entry.isDirectory()
                 && WORKFLOW_ASSET_DIRECTORIES.has(entry.name.toLowerCase())) continue;
             const absolutePath = path.join(directory, entry.name);
             if (entry.isDirectory()) {
-                files.push(...await this.scanFiles(absolutePath, depth + 1));
+                subdirectories.push(this.scanFiles(absolutePath, depth + 1));
                 continue;
             }
             if (entry.isFile() && WORKFLOW_EXTENSIONS.has(path.extname(entry.name).toLowerCase())) {
                 files.push(absolutePath);
             }
         }
-        return files.sort((left, right) => left.localeCompare(right));
-    }
-
-    private async readWorkflowFile(filePath: string): Promise<string> {
-        const stat = await fs.stat(filePath);
-        if (stat.size > MAX_WORKFLOW_FILE_BYTES) {
-            throw new Error(`Workflow file exceeds ${MAX_WORKFLOW_FILE_BYTES} bytes: ${filePath}`);
+        for (const nested of await Promise.all(subdirectories)) {
+            files.push(...nested);
         }
-        return fs.readFile(filePath, 'utf8');
+        return files.sort((left, right) => left.localeCompare(right));
     }
 
     private async resolveFilePath(target: string): Promise<string | undefined> {
@@ -300,30 +448,32 @@ export class WorkflowRegistry {
                 path.join(directory, `${relative}.yml`),
             ];
 
-        for (const candidate of candidates) {
+        const resolved = await Promise.all(candidates.map(async (candidate) => {
             const absolutePath = path.resolve(candidate);
-            if (!this.isInsideDirectory(directory, absolutePath)) continue;
+            if (!this.isInsideDirectory(directory, absolutePath)) return null;
             try {
                 const stat = await fs.stat(absolutePath);
-                if (stat.isFile()) return absolutePath;
+                return stat.isFile() ? absolutePath : null;
             } catch {
-                // 尝试下一个候选
+                return null;
             }
-        }
+        }));
+        const direct = resolved.find((item): item is string => Boolean(item));
+        if (direct) return direct;
 
         // 允许用 document.name 引用（文件路径与流程名不一致时）。
         // 分层后同名资产可能位于不同主题/场景，必须全量确认唯一性，禁止静默执行第一个。
-        const matches: string[] = [];
-        for (const file of await this.scanFiles(directory, 0)) {
+        const files = await this.scanFiles(directory, 0);
+        const matched = await mapWithConcurrency(files, 16, async (file) => {
             try {
-                const raw = await this.readWorkflowFile(file);
-                const parsed: any = yaml.load(raw);
-                const name = parsed?.document?.name;
-                if (typeof name === 'string' && name.trim() === relative) matches.push(file);
+                const { parsed } = await this.readParsedFile(file);
+                const name = parsed.data?.document?.name;
+                return typeof name === 'string' && name.trim() === relative ? file : null;
             } catch {
-                // 忽略无法解析的文件，继续按名称匹配
+                return null;
             }
-        }
+        });
+        const matches = matched.filter((file): file is string => Boolean(file));
         if (matches.length > 1) {
             const paths = matches.map(file => PathUtils.getRelativePath(file, this.root)).join('、');
             throw new Error(`工作流名称 "${relative}" 对应多个资产：${paths}。请使用 .workflow 下的完整相对路径。`);

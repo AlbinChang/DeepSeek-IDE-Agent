@@ -2,7 +2,7 @@ import * as path from 'node:path';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 
-import { sanitizeForStore } from '@/workflow/WorkflowRunStore.js';
+import { sanitizeForStore, sanitizeForStoreWithPreservation } from '@/workflow/WorkflowRunStore.js';
 import { validateJsonSchema } from '@/workflow/schema.js';
 import type {
     WorkflowCheckpoint,
@@ -58,6 +58,15 @@ export type PrepareWorkflowInputsResult =
     | { ok: false; error: string };
 
 export function isReplayValuePreserved(original: unknown, persisted: unknown): boolean {
+    if (original === persisted) return true;
+    if (typeof original === 'number' && typeof persisted === 'number'
+        && Number.isNaN(original) && Number.isNaN(persisted)) {
+        return true;
+    }
+    if (original === null || persisted === null
+        || typeof original !== 'object' || typeof persisted !== 'object') {
+        return false;
+    }
     try {
         return JSON.stringify(original) === JSON.stringify(persisted);
     } catch {
@@ -125,12 +134,13 @@ export function buildCheckpoint(
     replayFromStep = false,
     definitionHashes?: Record<string, string>,
 ): WorkflowCheckpoint {
-    const storedContext = sanitizeForStore(context, maxStringChars) as Record<string, unknown>;
+    const sanitized = sanitizeForStoreWithPreservation(context, maxStringChars);
+    const storedContext = sanitized.value as Record<string, unknown>;
     const unsafeStep = replayFromStep && steps.find((step) =>
         step.path.startsWith(`/do/${nextStepIndex}/`)
         && step.status === 'succeeded'
         && step.replayOutputUnavailable);
-    const resumeError = !isReplayValuePreserved(context, storedContext)
+    const resumeError = !sanitized.preserved
         ? '嵌套审批的上下文已被脱敏或截断，无法安全恢复'
         : unsafeStep
             ? `步骤 ${unsafeStep.path} 的输出已被脱敏或截断，无法安全恢复`

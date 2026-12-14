@@ -51,6 +51,37 @@ describe('WorkflowRunSession', () => {
         await session.close();
     });
 
+    it('commits a patch, step and event as one persisted generation', async () => {
+        const save = vi.spyOn(store, 'save');
+        const published: number[] = [];
+        const session = new WorkflowRunSession(store, run, (event) => published.push(event.seq), 4096);
+        const step = {
+            path: '/do/0/prepare',
+            name: 'prepare',
+            status: 'running' as const,
+            attempts: 1,
+            startedAt: 1,
+        };
+        await session.commit({
+            patch: { currentTask: '/do/0/prepare' },
+            steps: [step],
+            events: [
+                { type: 'step.started', data: { path: step.path } },
+                { type: 'step.log', data: { path: step.path, message: 'started' } },
+            ],
+        });
+        expect(save).toHaveBeenCalledTimes(1);
+        const persisted = await store.read(run.runId);
+        expect(persisted?.currentTask).toBe('/do/0/prepare');
+        expect(persisted?.steps).toHaveLength(1);
+        expect(persisted?.lastSeq).toBe(2);
+        const events = await store.readEvents(run.runId);
+        expect(events.map((event) => event.type)).toEqual(['step.started', 'step.log']);
+        expect(events.map((event) => event.seq)).toEqual([1, 2]);
+        expect(published).toEqual([1, 2]);
+        await session.close();
+    });
+
     it('surfaces a persistence failure and allows a later write to retry', async () => {
         vi.spyOn(console, 'warn').mockImplementation(() => {});
         const save = store.save.bind(store);

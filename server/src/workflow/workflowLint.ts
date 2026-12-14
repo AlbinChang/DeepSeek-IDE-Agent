@@ -108,6 +108,7 @@ interface StepStrings {
 interface LintState {
     diagnostics: WorkflowLintDiagnostic[];
     entries: StepEntry[];
+    entryByName: Map<string, StepEntry>;
     templates: Map<StepEntry, StepStrings[]>;
     expressions: { entry: StepEntry; path: string; source: string; condition: boolean }[];
     declaredInputs: Set<string>;
@@ -115,6 +116,24 @@ interface LintState {
     subworkflowRefs: { path: string; target: string }[];
     knownTools?: Set<string>;
     options: WorkflowLintOptions;
+}
+
+async function mapWithConcurrency<T, R>(
+    items: readonly T[],
+    limit: number,
+    mapper: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+    const results = new Array<R>(items.length);
+    let cursor = 0;
+    const workers = Array.from({ length: Math.min(Math.max(1, limit), items.length) }, async () => {
+        while (true) {
+            const index = cursor++;
+            if (index >= items.length) return;
+            results[index] = await mapper(items[index], index);
+        }
+    });
+    await Promise.all(workers);
+    return results;
 }
 
 function collectDeclaredInputs(document: Record<string, any>): Set<string> {
@@ -311,7 +330,7 @@ function collectTemplates(entry: StepEntry, state: LintState): void {
 function scanReferences(entry: StepEntry, path: string, source: string, state: LintState): void {
     for (const match of source.matchAll(STEP_REFERENCE)) {
         const name = match[1];
-        const target = state.entries.find((item) => item.name === name);
+        const target = state.entryByName.get(name);
         if (!target) {
             state.diagnostics.push({
                 code: 'steps_ref_unknown',
@@ -723,6 +742,7 @@ export async function lintWorkflowDocument(
     const state: LintState = {
         diagnostics: [],
         entries: [],
+        entryByName: new Map(),
         templates: new Map(),
         expressions: [],
         declaredInputs: collectDeclaredInputs(document),
@@ -740,6 +760,7 @@ export async function lintWorkflowDocument(
     // 重名：steps.<name> 是全局命名空间
     const byName = new Map<string, StepEntry[]>();
     for (const entry of state.entries) {
+        if (!state.entryByName.has(entry.name)) state.entryByName.set(entry.name, entry);
         const list = byName.get(entry.name) || [];
         list.push(entry);
         byName.set(entry.name, list);
@@ -794,21 +815,22 @@ export async function lintWorkflowDocument(
     // deep：子工作流存在性
     if (options.deep && state.subworkflowRefs.length) {
         const checked = new Map<string, boolean>();
-        for (const ref of state.subworkflowRefs) {
-            let exists = checked.get(ref.target);
-            if (exists === undefined) {
-                if (options.subworkflowExists) {
-                    exists = await options.subworkflowExists(ref.target);
-                } else if (options.knownWorkflows) {
-                    const known = new Set(Array.from(options.knownWorkflows)
-                        .map((item) => String(item).replace(/\.ya?ml$/i, '')));
-                    exists = known.has(ref.target.replace(/\.ya?ml$/i, ''));
-                } else {
-                    exists = true;
-                }
-                checked.set(ref.target, exists);
+        const targets = Array.from(new Set(state.subworkflowRefs.map((ref) => ref.target)));
+        if (options.subworkflowExists) {
+            const exists = await mapWithConcurrency(targets, 16, (target) => options.subworkflowExists!(target));
+            targets.forEach((target, index) => checked.set(target, exists[index]));
+        } else {
+            const known = options.knownWorkflows
+                ? new Set(Array.from(options.knownWorkflows).map((item) => String(item).replace(/\.ya?ml$/i, '')))
+                : undefined;
+            for (const target of targets) {
+                checked.set(target, known
+                    ? known.has(target.replace(/\.ya?ml$/i, ''))
+                    : true);
             }
-            if (!exists) {
+        }
+        for (const ref of state.subworkflowRefs) {
+            if (checked.get(ref.target) === false) {
                 state.diagnostics.push({
                     code: 'subworkflow_unknown',
                     severity: 'error',
@@ -834,7 +856,8 @@ export async function lintWorkflowDocument(
     }
 
     // deep：资产文件存在性
-    if (options.deep && options.fileExists) {        const checked = new Set<string>();
+    if (options.deep && options.fileExists) {
+        const assetRefs = new Map<string, string>();
         for (const entry of state.entries) {
             const definition = entry.definition;
             const shellCommand = asRecord(asRecord(definition.run)?.shell)?.command
@@ -842,20 +865,24 @@ export async function lintWorkflowDocument(
             if (typeof shellCommand !== 'string') continue;
             for (const match of shellCommand.matchAll(WORKFLOW_ASSET)) {
                 const relative = match[1].replace(/\\/g, '/').replace(/[),.;]+$/, '');
-                if (checked.has(relative)) continue;
-                checked.add(relative);
-                const exists = await options.fileExists(relative);
-                if (!exists) {
-                    state.diagnostics.push({
-                        code: 'asset_missing',
-                        severity: 'error',
-                        path: `${entry.path}/run/shell/command`,
-                        message: `引用的资产不存在：${relative}`,
-                        hint: '把脚本/资产放到 .workflow/tools 或 .workflow/assets 下，并提交到仓库。',
-                    });
+                if (!assetRefs.has(relative)) {
+                    assetRefs.set(relative, `${entry.path}/run/shell/command`);
                 }
             }
         }
+        const assets = Array.from(assetRefs.keys());
+        const exists = await mapWithConcurrency(assets, 16, (relative) => options.fileExists!(relative));
+        assets.forEach((relative, index) => {
+            if (exists[index]) return;
+            const path = assetRefs.get(relative)!;
+            state.diagnostics.push({
+                code: 'asset_missing',
+                severity: 'error',
+                path,
+                message: `引用的资产不存在：${relative}`,
+                hint: '把脚本/资产放到 .workflow/tools 或 .workflow/assets 下，并提交到仓库。',
+            });
+        });
     }
 
     const only = options.codes

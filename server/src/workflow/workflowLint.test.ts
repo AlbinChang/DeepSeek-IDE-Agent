@@ -247,6 +247,43 @@ describe('workflow lint (compile check)', () => {
         expect(result.diagnostics.filter((item) => item.path.startsWith('/do/3/valid'))).toEqual([]);
     });
 
+    it('deduplicates deep checks and resolves large step-reference graphs', async () => {
+        const steps: Record<string, any>[] = [];
+        for (let index = 0; index < 200; index += 1) {
+            steps.push({
+                [`step${index}`]: {
+                    set: {
+                        value: index === 0 ? 'seed' : `\${steps.step${index - 1}.output}`,
+                    },
+                },
+            });
+        }
+        steps.push(
+            { childA: { call: 'workflow', with: { name: 'child' } } },
+            { childB: { call: 'workflow', with: { name: 'child' } } },
+            { assetA: { call: 'shell', with: { command: 'pwsh -File .workflow/tools/shared.ps1' } } },
+            { assetB: { call: 'shell', with: { command: 'pwsh -File .workflow/tools/shared.ps1' } } },
+        );
+        let subworkflowCalls = 0;
+        let assetCalls = 0;
+        const result = await lintWorkflowDocument(doc(steps), {
+            deep: true,
+            subworkflowExists: async (target) => {
+                subworkflowCalls += 1;
+                return target === 'child';
+            },
+            fileExists: async () => {
+                assetCalls += 1;
+                return true;
+            },
+        });
+        expect(result.ok).toBe(true);
+        expect(codes(result)).not.toContain('steps_ref_unknown');
+        expect(subworkflowCalls).toBe(1);
+        expect(assetCalls).toBe(1);
+        expect(result.stepCount).toBe(204);
+    });
+
     it('checks referenced .workflow assets in deep mode', async () => {
         const workflow = doc([
             {

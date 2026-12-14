@@ -376,6 +376,42 @@ do:
         expect(result.ok).toBe(true); // 链接问题按 warning 处理
     });
 
+    it('reuses parse and lint caches and invalidates when content or options change', async () => {
+        await mkdir(path.join(root, '.workflow', 'topic'), { recursive: true });
+        const file = path.join(root, '.workflow', 'topic', 'cache-file.yaml');
+        const initial = validWorkflow.replace('feature-delivery', 'cache-check');
+        await writeFile(file, initial, 'utf8');
+
+        const first = await new WorkflowRegistry(root).loadDefinition('cache-check');
+        const second = await new WorkflowRegistry(root).loadDefinition('cache-check');
+        expect(first?.steps).toHaveLength(2);
+        expect(second?.steps).toHaveLength(2);
+        expect((await new WorkflowRegistry(root).get('cache-check'))?.summary.name).toBe('cache-check');
+
+        // 同长度内容替换，验证缓存不会因内容变化而返回陈旧结果。
+        const changed = initial.replace('cache-check', 'cache-checx');
+        await writeFile(file, changed, 'utf8');
+        const updated = await new WorkflowRegistry(root).get('cache-checx');
+        expect(updated?.summary.name).toBe('cache-checx');
+        expect(updated?.yaml).toContain('cache-checx');
+        expect(await new WorkflowRegistry(root).get('cache-check')).toBeNull();
+
+        const toolWorkflow = `document:
+  dsl: 1.0.0
+  name: tool-cache
+do:
+  - callIt:
+      call: tool
+      with:
+        tool: read_file
+`;
+        await writeFile(path.join(root, '.workflow', 'tool-cache.yaml'), toolWorkflow, 'utf8');
+        const linked = await new WorkflowRegistry(root, { knownTools: ['read_file'] }).validate('tool-cache');
+        expect(linked.issues.map((issue) => issue.code)).not.toContain('tool_unknown');
+        const unlinked = await new WorkflowRegistry(root, { knownTools: ['list_files'] }).validate('tool-cache');
+        expect(unlinked.issues.map((issue) => issue.code)).toContain('tool_unknown');
+    });
+
     it('validates the bundled *.workflow.yaml examples', async () => {
         const registry = new WorkflowRegistry(PROJECT_ROOT);
         const workflows = await registry.list();

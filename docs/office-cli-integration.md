@@ -19,7 +19,7 @@ Agent 通过 [OfficeCLI](https://github.com/iOfficeAI/OfficeCLI) 直接读写真
 关键实测数据（v1.0.163，Windows x64）：
 
 - 二进制 `officecli-win-x64.exe` = 33,583,016 字节，SHA256 `8c351bff88728b538f2754bbfd3a09ea2cf6199c78a9e4feeca717d0135a9f56`；
-- 单条命令冷启动约 0.9–1.1s，因此**同类修改必须合并为一次 `batch`**；
+- 单条命令冷启动约 0.9–1.1s；运行时优先复用 `officecli mcp` 持久 stdio 进程（同进程后续命令约 120–200ms），仍**同类修改合并为一次 `batch`**；
 - `batch` 默认原子：任一 item 失败整体回滚，返回 `results[]` + `summary`；
 - `view issues` 能给出可执行的修复建议（如「Body paragraph missing first-line indent」）；
 - `view pdf` 需 exporter 插件，默认不可用（Markdown→PDF 仍走 `md-to-pdf`）。
@@ -36,10 +36,12 @@ Agent 工具层
 运行时层
   OfficeCliService                                                              ← server/src/services/OfficeCliService.ts
         │  二进制解析 / 安装 / 同文档串行 / 超时 / 中止 / JSON 信封归一化
+        │  MCP 启动失败自动回退逐条 spawn（带短期熔断）
         ▼
-进程层
-  spawn(officecli, args, { OFFICECLI_NO_AUTO_RESIDENT=1, cwd=工作区 })
-        │  每次调用 = 独立进程 + 一次 open/save；不驻留、不长期占用文件句柄
+持久进程层
+  officecli mcp (stdio JSON-RPC)                                                ← server/src/services/OfficeMcpClient.ts
+        │  按 binary+cwd 复用同一子进程；串行请求；超时/中止/crash 自动重建
+        │  仍注入 OFFICECLI_NO_AUTO_RESIDENT=1 + OFFICECLI_RESIDENT_FLUSH=each
         ▼
 文档层
   .docx / .xlsx / .pptx  （officecli 内部：Document DOM → OOXML）
@@ -87,27 +89,31 @@ https://github.com/iOfficeAI/OfficeCLI/...                                  ← 
 - 全部镜像失败 → `npm install --prefix <home>/npm @officecli/officecli@<version> --registry=<npmRegistry>`（默认 `registry.npmmirror.com`），装到独立前缀目录，不污染用户全局 `node_modules`。
 - 资产名按平台/架构映射（win-x64 / win-arm64 / mac-x64 / mac-arm64 / linux-x64 / linux-arm64）。
 
-### 3.3 为什么禁用驻留模式
+### 3.3 为什么禁用文档驻留、但复用 MCP 进程
 
 officecli 默认会把文档留在后台 resident 进程里（后续命令近零延迟），代价是**长期持有文件句柄**：
-用户随后用 Word/Excel 打开会提示占用，`git` 打包或上传也可能读到旧内容。
-
-因此所有调用注入：
+用户随后用 Word/Excel 打开会提示占用，`git` 打包或上传也可能读到旧内容。因此 MCP 子进程仍注入：
 
 ```
 OFFICECLI_NO_AUTO_RESIDENT=1
 OFFICECLI_RESIDENT_FLUSH=each
 ```
 
-代价是每条命令约 1s 冷启动 —— 通过「一次 batch 提交全部修改」抵消。
+每次命令结束都会刷新并释放文档句柄。性能来自复用同一个 `officecli mcp` 子进程（省掉每条命令约 0.8–1s 的进程冷启动），而不是保留文档 resident：
+
+- 首次调用直接 `tools/call`（实测服务端接受，省掉一次 `initialize` 往返）；严格实现返回 JSON-RPC 错误时会补 `initialize` 后重试一次；
+- 按 `binaryPath + cwd` 复用子进程，cwd 变化时重建；
+- 请求在客户端内串行；超时/取消会终止子进程并在下一次调用重建；
+- MCP 不可用或握手失败时回退逐条 `spawnOnce`，并短暂熔断避免每条命令都重复尝试；
+- Office Worker 关闭时 `OfficeCliService.dispose()` 终止 MCP 子进程，防止遗留孤儿进程。
 
 ### 3.4 并发与超时
 
 - 同一文档路径的调用进入内存队列串行执行（`withFileLock`），避免 `file_locked`；
 - `file_locked` 仍出现时自动重试 2 次（300/600ms）；
 - 普通命令 60s、渲染 180s、安装 300s，均可配；
-- 支持 `AbortSignal`：用户停止本轮时立即 kill 子进程；
-- stdout 累计上限 1MB，超出标记 `truncated`；工具层再按 `OFFICECLI_MAX_OUTPUT_CHARS` 截断并提示缩小查询范围。
+- 支持 `AbortSignal`：用户停止本轮时立即 kill MCP 子进程 / 回退进程；
+- MCP 响应或 stdout 累计上限 1MB，超出标记 `truncated`；工具层再按 `OFFICECLI_MAX_OUTPUT_CHARS` 截断并提示缩小查询范围。
 
 ---
 
@@ -195,12 +201,11 @@ OFFICECLI_RESIDENT_FLUSH=each
 | 6 | 技能重构：新增 `office-docs`，三处路由 | `config/skills/*`、`config/main-agent.json` |
 | 7 | 测试与文档 | `*.test.ts`、本文、`README.md` |
 
-后续可选演进：
+已完成 MCP stdio 持久进程复用（见 3.3）。后续可选演进：
 
-1. **MCP 模式**：`officecli mcp stdio` 可挂到 `McpService`，长会话下省掉每条命令的进程启动；当前实现优先「无状态 + 无驻留」的可预测性。
-2. **预览集成**：`office_render(html)` 产物可交给 IDE 内置浏览器/Playwright 打开，做可视化回归。
-3. **插件生态**：`.doc/.hwpx/.pdf` 导出走 `officecli plugins`，需要时在应用启动阶段预装 exporter。
-4. **版本灰度**：`OFFICECLI_VERSION` 已参数化，可对特定用户群灰度新版本并保留旧版本缓存目录。
+1. **预览集成**：`office_render(html)` 产物可交给 IDE 内置浏览器/Playwright 打开，做可视化回归。
+2. **插件生态**：`.doc/.hwpx/.pdf` 导出走 `officecli plugins`，需要时在应用启动阶段预装 exporter。
+3. **版本灰度**：`OFFICECLI_VERSION` 已参数化，可对特定用户群灰度新版本并保留旧版本缓存目录。
 
 ---
 
