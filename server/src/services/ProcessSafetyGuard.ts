@@ -889,28 +889,39 @@ export class ProcessSafetyGuard {
      * 检测命令是否试图启动用户服务并绑定 Agent 受保护端口。
      * 只拦截高置信启动/监听形态，避免影响 netstat/curl 等只读诊断命令。
      */
+    private portCheckPatterns = new Map<number, RegExp[]>();
+
+    private getPortCheckPatterns(port: number): RegExp[] {
+        const cached = this.portCheckPatterns.get(port);
+        if (cached) return cached;
+        const portText = String(port);
+        const patterns = [
+            new RegExp(`(?:--port|--dev-port|--listen|--host-port|-p|-l)\\s*[=:]?\\s*['\"]?${portText}\\b`, 'i'),
+            new RegExp(`\\$env:(?:PORT|VITE_PORT|DEV_PORT|SERVER_PORT|HOST_PORT)\\s*=\\s*['\"]?${portText}\\b`, 'i'),
+            new RegExp(`\\b(?:PORT|VITE_PORT|DEV_PORT|SERVER_PORT|HOST_PORT)\\s*=\\s*['\"]?${portText}\\b`, 'i'),
+            new RegExp(`\\b(?:python|python3|py)\\b[^|;&\\n\\r]*\\bhttp\\.server\\b[^|;&\\n\\r]*\\b${portText}\\b`, 'i'),
+            new RegExp(`\\b(?:vite|next|nuxt|astro|webpack-dev-server|http-server|live-server)\\b[^|;&\\n\\r]*(?:--port|-p|--listen|-l)?[^|;&\\n\\r]*\\b${portText}\\b`, 'i'),
+            new RegExp(`\\bserve\\b[^|;&\\n\\r]*(?:-l|--listen|--port|-p)\\s*${portText}\\b`, 'i'),
+            new RegExp(`\\bdocker\\b[^|;&\\n\\r]*(?:-p|--publish)\\s+${portText}:\\d+\\b`, 'i'),
+        ];
+        this.portCheckPatterns.set(port, patterns);
+        return patterns;
+    }
+
     evaluateProtectedPortUsage(command: string): ProtectedPortUsageVerdict {
         this.refreshProtectedPorts();
         const blockedPorts: number[] = [];
-
-        const addIfMatched = (port: number, patterns: RegExp[]) => {
-            if (patterns.some(pattern => pattern.test(command))) {
-                this.addUniqueNumber(blockedPorts, port);
-            }
-        };
+        // 每条命令都会过安全检查：先做 O(1) 字符串预筛，绝大多数命令不包含受保护端口号，
+        // 直接跳过全部正则匹配（也避免每次调用临时编译 7×N 个正则）。
+        const commandText = String(command ?? '');
 
         for (const port of this.protectedPorts) {
             const portText = String(port);
-            const patterns = [
-                new RegExp(`(?:--port|--dev-port|--listen|--host-port|-p|-l)\\s*[=:]?\\s*['\"]?${portText}\\b`, 'i'),
-                new RegExp(`\\$env:(?:PORT|VITE_PORT|DEV_PORT|SERVER_PORT|HOST_PORT)\\s*=\\s*['\"]?${portText}\\b`, 'i'),
-                new RegExp(`\\b(?:PORT|VITE_PORT|DEV_PORT|SERVER_PORT|HOST_PORT)\\s*=\\s*['\"]?${portText}\\b`, 'i'),
-                new RegExp(`\\b(?:python|python3|py)\\b[^|;&\\n\\r]*\\bhttp\\.server\\b[^|;&\\n\\r]*\\b${portText}\\b`, 'i'),
-                new RegExp(`\\b(?:vite|next|nuxt|astro|webpack-dev-server|http-server|live-server)\\b[^|;&\\n\\r]*(?:--port|-p|--listen|-l)?[^|;&\\n\\r]*\\b${portText}\\b`, 'i'),
-                new RegExp(`\\bserve\\b[^|;&\\n\\r]*(?:-l|--listen|--port|-p)\\s*${portText}\\b`, 'i'),
-                new RegExp(`\\bdocker\\b[^|;&\\n\\r]*(?:-p|--publish)\\s+${portText}:\\d+\\b`, 'i'),
-            ];
-            addIfMatched(port, patterns);
+            if (!commandText.includes(portText)) continue;
+            const patterns = this.getPortCheckPatterns(port);
+            if (patterns.some(pattern => pattern.test(commandText))) {
+                this.addUniqueNumber(blockedPorts, port);
+            }
         }
 
         if (blockedPorts.length > 0) {

@@ -133,6 +133,19 @@ const trimMessagesForMemory = (items: Message[]): Message[] => {
 const liveTruncationNotice = (label: string, chars: number) =>
     `\n\n[${label}过长，前端已停止追加显示；已接收 ${chars.toLocaleString('zh-CN')} 字符，后续仅保留实时计数以避免页面内存溢出。]`;
 
+const isSameLiveTextMeta = (
+    a?: Partial<LiveTextMeta>,
+    b?: Partial<LiveTextMeta>
+): boolean => {
+    if (a === b) return true;
+    if (!a || !b) return false;
+    return a.totalChars === b.totalChars
+        && a.visibleChars === b.visibleChars
+        && !!a.truncated === !!b.truncated
+        && a.limit === b.limit
+        && a.label === b.label;
+};
+
 const appendLimitedLiveText = (
     currentContent: string,
     incoming: string,
@@ -1136,18 +1149,39 @@ export function useAgentSSE(sessionId: string, active = true, workspaceRootOverr
                         } else if (op.op === 'text') {
                             const partIndex = last.parts.length - 1;
                             const currentPart = last.parts[partIndex];
+                            const messageContent = last.content || '';
+                            const messageMeta = (last as any).contentMeta;
                             if (!currentPart || currentPart.type !== 'text' || (op.turn !== undefined && (currentPart as any).turn !== op.turn)) {
                                 const limited = appendLimitedLiveText('', op.content, '回复正文', LIVE_TEXT_PART_LIMIT);
                                 const nextPart: MessagePart = { id: createClientId(), type: 'text', content: limited.content, params: { liveText: limited.meta }, timestamp: Date.now() };
                                 (nextPart as any).turn = op.turn;
                                 last.parts.push(nextPart);
+                                if (messageContent === '' && isSameLiveTextMeta(messageMeta, undefined)) {
+                                    last.content = limited.content;
+                                    (last as any).contentMeta = { ...limited.meta };
+                                } else {
+                                    const contentLimited = appendLimitedLiveText(messageContent, op.content, '回复正文', LIVE_TEXT_PART_LIMIT, messageMeta);
+                                    last.content = contentLimited.content;
+                                    (last as any).contentMeta = contentLimited.meta;
+                                }
                             } else {
-                                const limited = appendLimitedLiveText(currentPart.content || '', op.content, '回复正文', LIVE_TEXT_PART_LIMIT, currentPart.params?.liveText);
+                                const currentPartContent = currentPart.content || '';
+                                const currentPartMeta = currentPart.params?.liveText;
+                                const shared = currentPartContent === messageContent
+                                    && isSameLiveTextMeta(currentPartMeta, messageMeta)
+                                    ? appendLimitedLiveText(currentPartContent, op.content, '回复正文', LIVE_TEXT_PART_LIMIT, currentPartMeta)
+                                    : null;
+                                const limited = shared ?? appendLimitedLiveText(currentPartContent, op.content, '回复正文', LIVE_TEXT_PART_LIMIT, currentPartMeta);
                                 last.parts[partIndex] = { ...currentPart, content: limited.content, params: { ...(currentPart.params || {}), liveText: limited.meta } };
+                                if (shared) {
+                                    last.content = shared.content;
+                                    (last as any).contentMeta = { ...shared.meta };
+                                } else {
+                                    const contentLimited = appendLimitedLiveText(messageContent, op.content, '回复正文', LIVE_TEXT_PART_LIMIT, messageMeta);
+                                    last.content = contentLimited.content;
+                                    (last as any).contentMeta = contentLimited.meta;
+                                }
                             }
-                            const contentLimited = appendLimitedLiveText(last.content || '', op.content, '回复正文', LIVE_TEXT_PART_LIMIT, (last as any).contentMeta);
-                            last.content = contentLimited.content;
-                            (last as any).contentMeta = contentLimited.meta;
                         } else if (op.op === 'notice') {
                             last.parts.push({
                                 id: createClientId(),

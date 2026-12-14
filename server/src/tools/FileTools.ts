@@ -768,9 +768,8 @@ const rawBuffer = await fs.readFile(fullPath);
                 const { encoding: detectedEncoding, content: rawContent } = FileIO.decodeBuffer(rawBuffer);
                 targetEncoding = detectedEncoding;
                 // 多数投票法：与 patchFileByLines 保持完全一致的 EOL 检测策略
-                const crlfCount = (rawContent.match(/\r\n/g) || []).length;
-                const lfOnlyCount = (rawContent.match(/(?<!\r)\n/g) || []).length;
-                isCRLF = crlfCount > 0 && crlfCount >= lfOnlyCount;
+                const { crlf, lfOnly } = FileIO.countLineEndings(rawContent);
+                isCRLF = crlf > 0 && crlf >= lfOnly;
             } else if (existStats.size > MAX_DETECT_SIZE) {
                 // 超大现有文件无法全量读取，回退到 64KB 头部采样
                 const profile = await FileIO.detectFileProfile(fullPath);
@@ -909,9 +908,8 @@ const rawBuffer = wasNewFile ? Buffer.alloc(0) : await fs.readFile(fullPath);
             
             // 多数投票法：统计行尾 \r\n 与纯 \n 的数量，以多数决定 EOL 风格
             // 避免代码中字符串字面量含 \r\n 导致误判整个文件为 CRLF 风格
-            const crlfCount = (rawContent.match(/\r\n/g) || []).length;
-            const lfOnlyCount = (rawContent.match(/(?<!\r)\n/g) || []).length;
-            const isCRLF = crlfCount > 0 && crlfCount >= lfOnlyCount;
+            const { crlf, lfOnly } = FileIO.countLineEndings(rawContent);
+            const isCRLF = crlf > 0 && crlf >= lfOnly;
             const eol = isCRLF ? '\r\n' : '\n';
             
             // 扩展行拆分正则，支持 Unicode 行分隔符 \u2028/\u2029
@@ -1080,7 +1078,8 @@ const rawBuffer = wasNewFile ? Buffer.alloc(0) : await fs.readFile(fullPath);
             }
 
             // 归一化文本匹配：屏蔽换行符（CRLF vs LF）差异，使 LLM 对底层换行符透明
-            const { normContent, normToRawMap } = FileIO.normalizeWithMapping(rawContent);
+            const normalizedIndex = FileIO.createNormalizedIndex(rawContent);
+            const normContent = normalizedIndex.normContent;
             const normOldText = oldText.replace(/\r\n/g, '\n');
 
             // 统计 normOldText 出现次数，记录各次出现的位移（基于 normContent）
@@ -1134,12 +1133,11 @@ const rawBuffer = wasNewFile ? Buffer.alloc(0) : await fs.readFile(fullPath);
             // 精准映射回 rawContent 的物理字符区间
             const normStart = normOccurrences[0];
             const normEnd = normStart + normOldText.length;
-            const { rawStart, rawEnd } = FileIO.getRawRange(rawContent, normToRawMap, normStart, normEnd);
+            const { rawStart, rawEnd } = FileIO.mapNormalizedRange(rawContent, normalizedIndex, normStart, normEnd);
 
             // 智能适配 EOL 换行风格：优先匹配原目标片段/原文件的换行符类型
-            const crlfCount = (rawContent.match(/\r\n/g) || []).length;
-            const lfOnlyCount = (rawContent.match(/(?<!\r)\n/g) || []).length;
-            const fileIsCRLF = crlfCount > 0 && crlfCount >= lfOnlyCount;
+            const { crlf, lfOnly } = FileIO.countLineEndings(rawContent);
+            const fileIsCRLF = crlf > 0 && crlf >= lfOnly;
 
             const matchedRaw = rawContent.slice(rawStart, rawEnd);
             const targetIsCRLF = matchedRaw.includes('\r\n') || (matchedRaw.indexOf('\n') === -1 && fileIsCRLF);
@@ -1284,7 +1282,8 @@ const rawBuffer = wasNewFile ? Buffer.alloc(0) : await fs.readFile(fullPath);
             }
 
             // 归一化文本匹配：屏蔽换行符（CRLF vs LF）差异
-            const { normContent, normToRawMap } = FileIO.normalizeWithMapping(rawContent);
+            const normalizedIndex = FileIO.createNormalizedIndex(rawContent);
+            const normContent = normalizedIndex.normContent;
             const normOldText = oldText.replace(/\r\n/g, '\n');
 
             // 统计 normOldText 出现位置
@@ -1323,26 +1322,25 @@ const rawBuffer = wasNewFile ? Buffer.alloc(0) : await fs.readFile(fullPath);
                 return lo + 1;
             });
 
-            const crlfCount = (rawContent.match(/\r\n/g) || []).length;
-            const lfOnlyCount = (rawContent.match(/(?<!\r)\n/g) || []).length;
-            const fileIsCRLF = crlfCount > 0 && crlfCount >= lfOnlyCount;
+            const { crlf, lfOnly } = FileIO.countLineEndings(rawContent);
+            const fileIsCRLF = crlf > 0 && crlf >= lfOnly;
+            const crlfNewText = newText.replace(/\r?\n/g, '\r\n');
+            const lfNewText = newText.replace(/\r\n/g, '\n');
 
-            // 执行全局替换（从后往前替换，保证前面物理偏移不影响）
-            let newContent = rawContent;
-            for (let i = normOccurrences.length - 1; i >= 0; i--) {
-                const normStart = normOccurrences[i];
-                const normEnd = normStart + normOldText.length;
-                const { rawStart, rawEnd } = FileIO.getRawRange(rawContent, normToRawMap, normStart, normEnd);
-
+            // 单遍拼接输出（O(n)）：旧实现从后往前对整串反复 slice + 拼接，k 处替换会复制 k 次全文。
+            const chunks: string[] = [];
+            let cursor = 0;
+            for (const normOffset of normOccurrences) {
+                const normEnd = normOffset + normOldText.length;
+                const { rawStart, rawEnd } = FileIO.mapNormalizedRange(rawContent, normalizedIndex, normOffset, normEnd);
                 const matchedRaw = rawContent.slice(rawStart, rawEnd);
                 const targetIsCRLF = matchedRaw.includes('\r\n') || (matchedRaw.indexOf('\n') === -1 && fileIsCRLF);
-
-                const formattedNewText = targetIsCRLF
-                    ? newText.replace(/\r?\n/g, '\r\n')
-                    : newText.replace(/\r\n/g, '\n');
-
-                newContent = newContent.slice(0, rawStart) + formattedNewText + newContent.slice(rawEnd);
+                if (rawStart > cursor) chunks.push(rawContent.slice(cursor, rawStart));
+                chunks.push(targetIsCRLF ? crlfNewText : lfNewText);
+                cursor = rawEnd;
             }
+            if (cursor < rawContent.length) chunks.push(rawContent.slice(cursor));
+            const newContent = chunks.join('');
 
             // 编码并写入（复用底层原子化写出）
             const finalBuffer = FileIO.encodeString(newContent, encoding);

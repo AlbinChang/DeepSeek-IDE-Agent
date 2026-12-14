@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+    clearExpressionTokenCache,
     evaluateExpression,
     parseDurationMs,
     resolveDeep,
@@ -94,5 +95,24 @@ describe('workflow expressions', () => {
     it('rejects oversized expressions', () => {
         const ctx = createContext();
         expect(() => evaluateExpression(`'${'a'.repeat(5000)}'`, ctx)).toThrow('超过');
+    });
+
+    it('reuses tokenized expressions across contexts without pinning old values', () => {
+        clearExpressionTokenCache();
+        const first = createContext();
+        const second = createContext();
+        second.inputs.count = 42;
+        second.context.branch = 'feature';
+
+        expect(evaluateExpression('.inputs.count * 2', first)).toBe(10);
+        expect(evaluateExpression('.inputs.count * 2', second)).toBe(84);
+        expect(evaluateExpression('.context.branch', first)).toBe('main');
+        expect(evaluateExpression('.context.branch', second)).toBe('feature');
+
+        // 超过缓存上限时必须清空并继续返回正确结果。
+        for (let i = 0; i < 600; i += 1) {
+            expect(evaluateExpression(`.inputs.count + ${i}`, first)).toBe(5 + i);
+        }
+        expect(evaluateExpression('.inputs.count > 3', second)).toBe(true);
     });
 });

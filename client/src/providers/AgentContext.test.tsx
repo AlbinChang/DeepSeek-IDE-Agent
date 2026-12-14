@@ -23,7 +23,7 @@ vi.mock('@/services/RecentWorkspaces', () => ({
   addRecentWorkspace: mocks.addRecentWorkspace,
 }));
 
-import { AgentProvider, useAgentContext } from './AgentContext';
+import { AgentProvider, useAgentContext, useProblemContext, useTodoContext } from './AgentContext';
 
 function WorkspaceStateProbe() {
   const {
@@ -101,5 +101,55 @@ describe('AgentProvider workspace restoration', () => {
     await waitFor(() => expect(screen.getByTestId('workspace-ready')).toHaveTextContent('true'));
     expect(screen.getByTestId('workspace-error')).toHaveTextContent('');
     expect(mocks.initWorkspace).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps useAgentContext consumers stable when todos or problems update', () => {
+    let agentRenders = 0;
+    let latestContext: ReturnType<typeof useAgentContext> | null = null;
+
+    function AgentProbe() {
+      agentRenders += 1;
+      latestContext = useAgentContext();
+      return <div data-testid="agent-provider">{latestContext.provider}</div>;
+    }
+
+    function TodoDriver() {
+      const { setTodos } = useTodoContext();
+      return <button onClick={() => setTodos([{ id: 'todo-1' }])}>set todos</button>;
+    }
+
+    function ProblemDriver() {
+      const { addProblems } = useProblemContext();
+      return (
+        <button onClick={() => addProblems([{
+          filePath: 'src/app.ts',
+          line: 1,
+          message: 'error',
+          severity: 'error',
+          timestamp: 1,
+        }])}>add problem
+        </button>
+      );
+    }
+
+    render(
+      <AgentProvider>
+        <AgentProbe />
+        <TodoDriver />
+        <ProblemDriver />
+      </AgentProvider>,
+    );
+
+    const initialContext = latestContext;
+    const initialRenders = agentRenders;
+    expect(initialRenders).toBeGreaterThan(0);
+
+    fireEvent.click(screen.getByRole('button', { name: 'set todos' }));
+    expect(agentRenders).toBe(initialRenders);
+    expect(latestContext).toBe(initialContext);
+
+    fireEvent.click(screen.getByRole('button', { name: 'add problem' }));
+    expect(agentRenders).toBe(initialRenders);
+    expect(latestContext).toBe(initialContext);
   });
 });

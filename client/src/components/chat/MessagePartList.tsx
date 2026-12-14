@@ -219,6 +219,63 @@ export const MessagePartView = React.memo(({
     return true;
 });
 
+interface StablePartRowsProps {
+    parts: MessagePart[];
+    role: 'user' | 'assistant';
+    isStreaming: boolean;
+    isActiveStream: boolean;
+    isThinkingExpanded: boolean;
+    hasMessageText: boolean;
+    onToggleThinking: () => void;
+    markdownComponentsWithCode: any;
+}
+
+/**
+ * 已完成的前缀 part 列表。
+ * 流式 delta 只替换最后一个 part，前缀数组内容引用稳定；用自定义比较避免每帧重建上百个元素。
+ */
+const StablePartRows = React.memo(({
+    parts,
+    role,
+    isStreaming,
+    isActiveStream,
+    isThinkingExpanded,
+    hasMessageText,
+    onToggleThinking,
+    markdownComponentsWithCode,
+}: StablePartRowsProps) => (
+    <>
+        {parts.map((part) => (
+            <div key={part.id} className='mb-3 last:mb-0'>
+                <MessagePartView
+                    part={part}
+                    role={role}
+                    isStreaming={isStreaming}
+                    isLivePart={false}
+                    isThinkingExpanded={isThinkingExpanded}
+                    showReasoningCaret={isActiveStream && !!part.content && !hasMessageText}
+                    onToggleThinking={onToggleThinking}
+                    markdownComponentsWithCode={markdownComponentsWithCode}
+                />
+            </div>
+        ))}
+    </>
+), (prev, next) => {
+    if (prev.role !== next.role) return false;
+    if (prev.isStreaming !== next.isStreaming) return false;
+    if (prev.isActiveStream !== next.isActiveStream) return false;
+    if (prev.isThinkingExpanded !== next.isThinkingExpanded) return false;
+    if (prev.hasMessageText !== next.hasMessageText) return false;
+    if (prev.onToggleThinking !== next.onToggleThinking) return false;
+    if (prev.markdownComponentsWithCode !== next.markdownComponentsWithCode) return false;
+    if (prev.parts === next.parts) return true;
+    if (prev.parts.length !== next.parts.length) return false;
+    for (let i = 0; i < prev.parts.length; i++) {
+        if (prev.parts[i] !== next.parts[i]) return false;
+    }
+    return true;
+});
+
 interface MessagePartListProps {
     parts: MessagePart[];
     role: 'user' | 'assistant';
@@ -250,6 +307,11 @@ export const MessagePartList = React.memo(({
         return { visibleParts: parts.slice(-visibleLimit), hiddenCount: parts.length - visibleLimit };
     }, [parts, visibleLimit]);
 
+    const livePart = isActiveStream && visibleParts.length > 0
+        ? visibleParts[visibleParts.length - 1]
+        : null;
+    const stableParts = livePart ? visibleParts.slice(0, -1) : visibleParts;
+
     return (
         <>
             {hiddenCount > 0 && (
@@ -263,20 +325,30 @@ export const MessagePartList = React.memo(({
                     已折叠更早的 {partNumberFormatter.format(hiddenCount)} 条记录（点击展开 {partNumberFormatter.format(Math.min(PART_EXPAND_STEP, hiddenCount))} 条）
                 </button>
             )}
-            {visibleParts.map((part, index) => (
-                <div key={part.id} className='mb-3 last:mb-0'>
+            <StablePartRows
+                parts={stableParts}
+                role={role}
+                isStreaming={isStreaming}
+                isActiveStream={isActiveStream}
+                isThinkingExpanded={isThinkingExpanded}
+                hasMessageText={hasMessageText}
+                onToggleThinking={onToggleThinking}
+                markdownComponentsWithCode={markdownComponentsWithCode}
+            />
+            {livePart && (
+                <div key={livePart.id} className='mb-3 last:mb-0'>
                     <MessagePartView
-                        part={part}
+                        part={livePart}
                         role={role}
                         isStreaming={isStreaming}
-                        isLivePart={isActiveStream && index === visibleParts.length - 1}
+                        isLivePart
                         isThinkingExpanded={isThinkingExpanded}
-                        showReasoningCaret={isActiveStream && !!part.content && !hasMessageText}
+                        showReasoningCaret={isActiveStream && !!livePart.content && !hasMessageText}
                         onToggleThinking={onToggleThinking}
                         markdownComponentsWithCode={markdownComponentsWithCode}
                     />
                 </div>
-            ))}
+            )}
         </>
     );
 });

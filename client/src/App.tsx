@@ -1,7 +1,7 @@
-﻿import { useState, useRef, useEffect, useCallback, lazy, Suspense } from 'react';
+﻿import { useState, useRef, useEffect, useCallback, useMemo, lazy, Suspense, memo, type ComponentProps } from 'react';
 import { 
   Files, Box, Cpu, HardDrive, Terminal as TerminalIcon, 
-  RefreshCw, FolderSync, GitBranch, Search, Puzzle, ListTodo, Loader2, Clock, X, FolderOpen, AlertCircle, MoreHorizontal, Workflow
+  RefreshCw, FolderSync, GitBranch, Search, Puzzle, ListTodo, X, AlertCircle, MoreHorizontal, Workflow
 } from 'lucide-react';
 import { TabOverflowMenu } from '@/components/TabOverflowMenu';
 import { 
@@ -12,12 +12,11 @@ import {
 import { FileTree } from '@/components/FileTree';
 import { Header } from '@/components/Header';
 import { StatusBar } from '@/components/StatusBar';
-import { switchWorkspace } from '@/services/WorkspaceSwitchService';
-import { isWorkspaceAgentRunningError } from '@/services/workspaceSwitchGuard';
 import { useAgentContext, useProblemContext } from '@/providers/AgentContext';
 import { GATEWAY_EVENT } from '@/config';
 import { electronBridge } from '@/services/electron-bridge';
-import { getRecentWorkspaces, removeRecentWorkspace, type RecentWorkspaceEntry } from '@/services/RecentWorkspaces';
+import { getRecentWorkspaces, type RecentWorkspaceEntry } from '@/services/RecentWorkspaces';
+import { WorkspaceSwitchDialog, type WorkspaceSwitchInitialMode } from '@/components/WorkspaceSwitchDialog';
 import type { GitDiffResult, GitDiffScope } from '@/types/git';
 
 
@@ -48,6 +47,23 @@ const GitDiffViewer = lazy(() => import('@/components/GitDiffViewer').then((mod)
 const SearchPanel = lazy(() => import('@/components/SearchPanel').then((mod) => ({ default: mod.SearchPanel })));
 const ProblemList = lazy(() => import('@/components/ProblemList').then((mod) => ({ default: mod.ProblemList })));
 const WorkflowPanel = lazy(() => import('@/components/WorkflowPanel').then((mod) => ({ default: mod.WorkflowPanel })));
+
+// App 自身状态（Tab/弹窗/侧栏切换）变化时，避免所有重面板跟着整树重渲染。
+const MemoFileTree = memo(FileTree);
+const MemoHeader = memo(Header);
+const MemoStatusBar = memo(StatusBar);
+const MemoTerminal = memo(function MemoTerminal() { return <Terminal />; });
+const MemoAgentSessionWorkspace = memo(function MemoAgentSessionWorkspace() { return <AgentSessionWorkspace />; });
+const MemoSourceControl = memo(function MemoSourceControl() { return <SourceControl />; });
+const MemoProblemList = memo(function MemoProblemList() { return <ProblemList />; });
+const MemoWorkflowPanel = memo(function MemoWorkflowPanel() { return <WorkflowPanel />; });
+const MemoSearchPanel = memo(SearchPanel);
+const MemoFileEditor = memo(function MemoFileEditor(props: ComponentProps<typeof FileEditor>) {
+  return <FileEditor {...props} />;
+});
+const MemoGitDiffViewer = memo(function MemoGitDiffViewer(props: ComponentProps<typeof GitDiffViewer>) {
+  return <GitDiffViewer {...props} />;
+});
 
 const PanelFallback = ({ label }: { label: string }) => (
   <div className="h-full w-full flex items-center justify-center text-[10px] font-semibold tracking-[0.22em] uppercase text-white/35 bg-black/30">
@@ -153,11 +169,10 @@ function App() {
   const { workspaceRoot, setWorkspaceRoot } = useAgentContext();
   const { problems } = useProblemContext();
   const workspaceRootRef = useRef<string | null>(workspaceRoot);
-  const [isSwitchingWorkspace, setIsSwitchingWorkspace] = useState(false);
-  const [workspaceSwitchModal, setWorkspaceSwitchModal] = useState<'hidden' | 'confirm' | 'input' | 'switching'>('hidden');
-  const [workspaceSwitchInput, setWorkspaceSwitchInput] = useState('');
-  const [workspaceSwitchError, setWorkspaceSwitchError] = useState<string | null>(null);
-  const workspaceSwitchInputRef = useRef<HTMLInputElement>(null);
+  const [workspaceSwitchRequest, setWorkspaceSwitchRequest] = useState<{
+    mode: WorkspaceSwitchInitialMode;
+    path?: string;
+  } | null>(null);
   const [recentWorkspaces, setRecentWorkspaces] = useState<RecentWorkspaceEntry[]>([]);
 
   // 启动时加载最近工作区列表
@@ -278,16 +293,6 @@ function App() {
     return () => clearTimeout(timer);
   }, []);
 
-  // 工作区切换弹窗：自动聚焦输入框 + 加载最近工作区
-  useEffect(() => {
-    if (workspaceSwitchModal === 'input') {
-      const timer = setTimeout(() => workspaceSwitchInputRef.current?.focus(), 50);
-      // 加载最近工作区列表
-      setRecentWorkspaces(getRecentWorkspaces());
-      return () => clearTimeout(timer);
-    }
-  }, [workspaceSwitchModal]);
-
   // 初始同步：状态监控与事件总线 (对齐 15.0 Hot Reattach)
   useEffect(() => {
     // Delay connect by one tick so transient cleanup/re-run cycles do not
@@ -390,13 +395,71 @@ function App() {
     }
   }, []);
 
+  const handleOpenWorkspace = useCallback(() => {
+    if (!electronBridge.isElectron) return;
+    electronBridge.selectWorkspace().then((selectedPath) => {
+      if (!selectedPath) return;
+      setRecentWorkspaces(getRecentWorkspaces());
+      setWorkspaceSwitchRequest({ mode: 'input', path: selectedPath });
+    }).catch(() => {});
+  }, []);
+
+  const handleSwitchWorkspace = useCallback((newPath: string) => {
+    setWorkspaceSwitchRequest({ mode: 'switching', path: newPath });
+  }, []);
+
+  const handleRequestWorkspaceSwitch = useCallback(() => {
+    setWorkspaceSwitchRequest({ mode: 'confirm' });
+  }, []);
+
+  const handleCloseWorkspaceSwitch = useCallback(() => {
+    setWorkspaceSwitchRequest(null);
+  }, []);
+
+  const handleRecentWorkspacesChange = useCallback((entries: RecentWorkspaceEntry[]) => {
+    setRecentWorkspaces(entries);
+  }, []);
+
+  const handleWorkspaceSwitched = useCallback((newRoot: string | null) => {
+    setWorkspaceSwitchRequest(null);
+    setWorkspaceRoot(newRoot);
+    // 切换工作空间时清空所有打开的文件 Tab
+    setOpenFiles([]);
+    setActiveFileIndex(-1);
+    setTabStates({});
+    setCommitReview(null);
+    // 导航历史保存的是旧工作区路径，必须一并清空，否则后退/前进会打开不存在文件。
+    setHistory([]);
+    historyIndexRef.current = -1;
+    setHistoryIndex(-1);
+  }, [setWorkspaceRoot]);
+
+  const handleCommitReviewClose = useCallback(() => setCommitReview(null), []);
+  const handleCommitReviewSelectFile = useCallback((path: string) => {
+    const commitHash = commitReview?.selection?.commitHash;
+    if (!commitHash) return;
+    window.dispatchEvent(new CustomEvent('ui:file:select', {
+      detail: { path, mode: 'diff', diffScope: 'commit', commitHash },
+    }));
+  }, [commitReview]);
+
+  const { problemErrorCount, problemWarningCount } = useMemo(() => {
+    let errors = 0;
+    let warnings = 0;
+    for (const problem of problems) {
+      if (problem.severity === 'error') errors++;
+      else if (problem.severity === 'warning') warnings++;
+    }
+    return { problemErrorCount: errors, problemWarningCount: warnings };
+  }, [problems]);
+
   const isCurrentFileLocked = !!lockedFiles[activeFile];
   // const supportedLspLanguages = ['java', 'python', 'typescript', 'javascript'];
 
   return (
     <div className="flex flex-col h-full w-full bg-black text-white font-sans overflow-hidden antialiased relative">
       <div className="h-[24px] shrink-0 z-50 bg-[#080808] border-b border-white/50 shadow-[0_1px_4px_rgba(0,0,0,0.5)]">
-        <Header 
+        <MemoHeader
           activeFile={activeFile} 
           workspaceRoot={workspaceRoot}
           recentWorkspaces={recentWorkspaces}
@@ -404,53 +467,8 @@ function App() {
           onForward={goForward} 
           canBack={historyIndex > 0} 
           canForward={historyIndex < history.length - 1}
-          onOpenWorkspace={() => {
-            if (electronBridge.isElectron) {
-              electronBridge.selectWorkspace().then((selectedPath) => {
-                if (selectedPath) {
-                  setWorkspaceSwitchInput(selectedPath);
-                  setWorkspaceSwitchError(null);
-                  setWorkspaceSwitchModal('input');
-                  setRecentWorkspaces(getRecentWorkspaces());
-                }
-              }).catch(() => {});
-            }
-          }}
-          onSwitchWorkspace={(newPath: string) => {
-            setWorkspaceSwitchInput(newPath);
-            setWorkspaceSwitchError(null);
-            setWorkspaceSwitchModal('switching');
-            setIsSwitchingWorkspace(true);
-            void (async () => {
-              try {
-                const result = await switchWorkspace(newPath, workspaceRootRef.current);
-                if (!result || result.status !== 'success') {
-                  throw new Error('工作区切换未返回有效结果');
-                }
-                setWorkspaceSwitchModal('hidden');
-                // 缓存键是工作区相对路径；不清空会让新工作区同路径文件误用旧内容。
-                const { clearEditorWorkspaceCaches } = await import('@/components/FileEditor');
-                clearEditorWorkspaceCaches();
-                setWorkspaceRoot(result.workspaceRoot);
-                // 切换工作空间时清空所有打开的文件 Tab
-                setOpenFiles([]);
-                setActiveFileIndex(-1);
-                setTabStates({});
-                setCommitReview(null);
-                // 导航历史保存的是旧工作区路径，必须一并清空，否则后退/前进会打开不存在文件。
-                setHistory([]);
-                historyIndexRef.current = -1;
-                setHistoryIndex(-1);
-              } catch (e: any) {
-                const errMsg = e?.message || String(e || '未知错误');
-                console.error('[WorkspaceSwitch] 切换失败:', errMsg);
-                setWorkspaceSwitchModal('input');
-                setWorkspaceSwitchError(isWorkspaceAgentRunningError(e) ? errMsg : `切换失败: ${errMsg}`);
-              } finally {
-                setIsSwitchingWorkspace(false);
-              }
-            })();
-          }}
+          onOpenWorkspace={handleOpenWorkspace}
+          onSwitchWorkspace={handleSwitchWorkspace}
         />
       </div>
 
@@ -496,12 +514,8 @@ function App() {
                 <div className="ml-auto flex items-center gap-1">
                   {workspaceRoot && (
                     <button 
-                      onClick={() => {
-                        if (isSwitchingWorkspace) return;
-                        setWorkspaceSwitchError(null);
-                        setWorkspaceSwitchModal('confirm');
-                      }}
-                      disabled={isSwitchingWorkspace}
+                      onClick={handleRequestWorkspaceSwitch}
+                      disabled={workspaceSwitchRequest !== null}
                       className="p-1 hover:bg-white/10 rounded-sm transition-colors text-white opacity-80 hover:opacity-100 disabled:opacity-40 disabled:cursor-not-allowed"
                       title="切换工作区 (SWITCH)"
                       data-testid="switch-workspace-btn"
@@ -522,7 +536,7 @@ function App() {
               <div className="flex-1 overflow-hidden min-h-0 bg-[#080808]/40">
                 {/* 保持 FileTree 挂载：切到搜索/源码管理再切回时不丢失展开状态、不重新全量加载 */}
                 <div className={activeSidebarView === 'explorer' ? 'h-full min-h-0' : 'hidden'}>
-                  <FileTree
+                  <MemoFileTree
                     activeFile={activeFile}
                     onFileSelect={handleFileSelect}
                     isVisible={activeSidebarView === 'explorer'}
@@ -530,15 +544,15 @@ function App() {
                 </div>
                 {activeSidebarView === 'explorer' ? null : activeSidebarView === 'git' ? (
                   <Suspense fallback={<PanelFallback label="Loading Git" />}>
-                    <SourceControl />
+                    <MemoSourceControl />
                   </Suspense>
                 ) : activeSidebarView === 'search' ? (
                   <Suspense fallback={<PanelFallback label="Loading Search" />}>
-                    <SearchPanel activeFile={activeFile} onFileSelect={handleFileSelect} />
+                    <MemoSearchPanel activeFile={activeFile} onFileSelect={handleFileSelect} />
                   </Suspense>
                 ) : activeSidebarView === 'workflow' ? (
                   <Suspense fallback={<PanelFallback label="Loading Workflows" />}>
-                    <WorkflowPanel />
+                    <MemoWorkflowPanel />
                   </Suspense>
                 ) : (
                   <div className="h-full flex flex-col p-6 items-center justify-center opacity-[0.05] pointer-events-none select-none animate-pulse">
@@ -632,26 +646,20 @@ function App() {
                 )}
                 {commitReview ? (
                   <Suspense fallback={<PanelFallback label="Loading Commit Diff" />}>
-                    <GitDiffViewer
+                    <MemoGitDiffViewer
                       diff={commitReview.diff}
                       isLoading={false}
                       error={null}
-                      onClose={() => setCommitReview(null)}
-                      onSelectFile={(path) => {
-                        const commitHash = commitReview.selection?.commitHash;
-                        if (!commitHash) return;
-                        window.dispatchEvent(new CustomEvent('ui:file:select', {
-                          detail: { path, mode: 'diff', diffScope: 'commit', commitHash },
-                        }));
-                      }}
+                      onClose={handleCommitReviewClose}
+                      onSelectFile={handleCommitReviewSelectFile}
                       central
                     />
                   </Suspense>
                 ) : activeFile ? (
                   <Suspense fallback={<PanelFallback label="Loading Editor" />}>
-                    <FileEditor 
-                      activeFile={activeFile} 
-                      isLocked={isCurrentFileLocked} 
+                    <MemoFileEditor
+                      activeFile={activeFile}
+                      isLocked={isCurrentFileLocked}
                       mode={editorMode}
                       diffScope={activeTabState?.diffScope || 'worktree'}
                       commitHash={activeTabState?.commitHash}
@@ -688,8 +696,8 @@ function App() {
                     { id: 'problems' as const, icon: AlertCircle, label: '问题' },
                   ].map((tab) => {
                     const isActive = bottomPanelTab === tab.id;
-                    const errorCount = tab.id === 'problems' ? problems.filter(p => p.severity === 'error').length : 0;
-                    const warnCount = tab.id === 'problems' ? problems.filter(p => p.severity === 'warning').length : 0;
+                    const errorCount = tab.id === 'problems' ? problemErrorCount : 0;
+                    const warnCount = tab.id === 'problems' ? problemWarningCount : 0;
                     return (
                       <button
                         key={tab.id}
@@ -724,12 +732,12 @@ function App() {
                 <div className="flex-1 overflow-hidden min-h-0">
                   <div className={bottomPanelTab === 'terminal' ? 'h-full min-h-0' : 'hidden'}>
                     <Suspense fallback={<PanelFallback label="Loading Terminal" />}>
-                      <Terminal />
+                      <MemoTerminal />
                     </Suspense>
                   </div>
                   <div className={bottomPanelTab === 'problems' ? 'h-full min-h-0' : 'hidden'}>
                     <Suspense fallback={<PanelFallback label="Loading Problems" />}>
-                      <ProblemList />
+                      <MemoProblemList />
                     </Suspense>
                   </div>
                 </div>
@@ -742,7 +750,7 @@ function App() {
           {/* Right Sidebar Group */}
           <Panel defaultSize={40} minSize={20} className="flex flex-col bg-[#010101] z-20 shadow-[-10px_0_30px_-15px_rgba(0,0,0,0.8)] min-h-0">
             <Suspense fallback={<PanelFallback label="Loading Chat" />}>
-              <AgentSessionWorkspace />
+              <MemoAgentSessionWorkspace />
             </Suspense>
           </Panel>
 
@@ -750,199 +758,21 @@ function App() {
       </div>
 
       <div className="h-[24px] shrink-0 z-30 bg-[#080808] border-t border-white/20 flex items-center">
-        <StatusBar />
+        <MemoStatusBar />
       </div>
 
       {/* 工作区切换弹窗（替代被 Electron 禁用的 window.prompt） */}
-      {workspaceSwitchModal !== 'hidden' && (
-        <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/70 backdrop-blur-sm">
-          <div className="bg-[#1a1a1a] border border-white/20 rounded-lg shadow-2xl w-[480px] max-w-[90vw] overflow-hidden">
-            {/* 标题栏 */}
-            <div className="h-8 px-4 flex items-center border-b border-white/10 bg-[#111]">
-              <FolderSync size={14} className={`${workspaceSwitchModal === 'switching' ? 'animate-spin' : ''} text-white/70 mr-2`} />
-              <span className="text-xs font-semibold text-white/80">
-                {workspaceSwitchModal === 'switching' ? '正在切换工作区…' : '切换工作区'}
-              </span>
-            </div>
-
-            {workspaceSwitchModal === 'confirm' ? (
-              <>
-                <div className="p-5 text-sm text-white/80 leading-relaxed">
-                  确定要切换工作区吗？<br />
-                  <span className="text-white/50 text-xs">当前所有编辑器上下文将被重置。</span>
-                </div>
-                <div className="flex justify-end gap-2 px-5 pb-4">
-                  <button
-                    onClick={() => { setWorkspaceSwitchModal('hidden'); setWorkspaceSwitchError(null); }}
-                    className="px-4 py-1.5 text-xs rounded bg-white/10 hover:bg-white/20 text-white/70 transition-colors"
-                  >
-                    取消
-                  </button>
-                  <button
-                    onClick={() => { setWorkspaceSwitchModal('input'); setWorkspaceSwitchInput(''); setWorkspaceSwitchError(null); }}
-                    className="px-4 py-1.5 text-xs rounded bg-white/20 hover:bg-white/30 text-white transition-colors"
-                  >
-                    确定
-                  </button>
-                </div>
-              </>
-            ) : workspaceSwitchModal === 'switching' ? (
-              <div className="p-8 flex flex-col items-center gap-4">
-                <Loader2 size={32} className="animate-spin text-white/60" />
-                <p className="text-sm text-white/60">正在初始化新工作区，请稍候…</p>
-              </div>
-            ) : (
-              <>
-                <div className="p-5">
-                  <label className="block text-xs text-white/60 mb-2">
-                    请输入新的工作区物理路径（留空将重置并返回引导页）:
-                  </label>
-                  <input
-                    ref={workspaceSwitchInputRef}
-                    type="text"
-                    value={workspaceSwitchInput}
-                    onChange={(e) => { setWorkspaceSwitchInput(e.target.value); setWorkspaceSwitchError(null); }}
-                    onKeyDown={(e) => { if (e.key === 'Enter') document.getElementById('ws-switch-ok-btn')?.click(); }}
-                    disabled={isSwitchingWorkspace}
-                    className="w-full px-3 py-2 text-sm bg-black border border-white/20 rounded text-white placeholder-white/30 focus:outline-none focus:border-white/50 transition-colors disabled:opacity-40"
-                    placeholder="例如: D:\my-project"
-                  />
-                  {workspaceSwitchError && (
-                    <p className="mt-2 text-xs text-red-400">{workspaceSwitchError}</p>
-                  )}
-
-                  {/* 最近打开的工作区 */}
-                  {recentWorkspaces.length > 0 && (
-                    <div className="mt-4">
-                      <div className="flex items-center gap-1.5 mb-2">
-                        <Clock size={11} className="text-white/35" />
-                        <span className="text-[10px] text-white/35 uppercase tracking-wider">最近打开的工作区</span>
-                      </div>
-                      <div className="max-h-[160px] overflow-y-auto space-y-0.5 custom-scrollbar-thin">
-                        {recentWorkspaces.map((entry) => (
-                          <div
-                            key={entry.path}
-                            className="flex items-center gap-2 px-2 py-1.5 rounded group hover:bg-white/5 cursor-pointer transition-colors"
-                            onClick={() => {
-                              setWorkspaceSwitchInput(entry.path);
-                              setWorkspaceSwitchError(null);
-                            }}
-                            title={entry.path}
-                          >
-                            <FolderOpen size={12} className="text-white/25 shrink-0 group-hover:text-white/50 transition-colors" />
-                            <span className="text-[11px] text-white/60 truncate flex-1 group-hover:text-white/80 transition-colors">
-                              {entry.path}
-                            </span>
-                            <button
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                removeRecentWorkspace(entry.path);
-                                setRecentWorkspaces(getRecentWorkspaces());
-                              }}
-                              className="opacity-0 group-hover:opacity-60 hover:!opacity-100 p-0.5 rounded hover:bg-white/10 transition-all shrink-0"
-                              title="从列表中移除"
-                            >
-                              <X size={10} className="text-white/50" />
-                            </button>
-                          </div>
-                        ))}
-                      </div>
-                      <div className="mt-1.5 text-right">
-                        <button
-                          onClick={() => {
-                            if (electronBridge.isElectron) {
-                              electronBridge.selectWorkspace().then((selectedPath) => {
-                                if (selectedPath) {
-                                  setWorkspaceSwitchInput(selectedPath);
-                                  setWorkspaceSwitchError(null);
-                                }
-                              }).catch(() => {});
-                            }
-                          }}
-                          className="text-[9px] text-white/30 hover:text-white/60 transition-colors uppercase tracking-wider"
-                        >
-                          浏览文件夹...
-                        </button>
-                      </div>
-                    </div>
-                  )}
-                  {recentWorkspaces.length === 0 && (
-                    <div className="mt-4">
-                      <div className="flex items-center gap-1.5 mb-1">
-                        <Clock size={11} className="text-white/20" />
-                        <span className="text-[10px] text-white/20 uppercase tracking-wider">暂无最近工作区记录</span>
-                      </div>
-                      {electronBridge.isElectron && (
-                        <button
-                          onClick={() => {
-                            electronBridge.selectWorkspace().then((selectedPath) => {
-                              if (selectedPath) {
-                                setWorkspaceSwitchInput(selectedPath);
-                                setWorkspaceSwitchError(null);
-                              }
-                            }).catch(() => {});
-                          }}
-                          className="text-[9px] text-white/30 hover:text-white/60 transition-colors uppercase tracking-wider"
-                        >
-                          浏览文件夹...
-                        </button>
-                      )}
-                    </div>
-                  )}
-                </div>
-                <div className="flex justify-end gap-2 px-5 pb-4">
-                  <button
-                    onClick={() => { setWorkspaceSwitchModal('hidden'); setWorkspaceSwitchError(null); }}
-                    disabled={isSwitchingWorkspace}
-                    className="px-4 py-1.5 text-xs rounded bg-white/10 hover:bg-white/20 text-white/70 transition-colors disabled:opacity-30"
-                  >
-                    取消
-                  </button>
-                  <button
-                    id="ws-switch-ok-btn"
-                    disabled={isSwitchingWorkspace}
-                    onClick={() => {
-                      const newPath = workspaceSwitchInput.trim();
-                      setWorkspaceSwitchError(null);
-                      setWorkspaceSwitchModal('switching');
-                      setIsSwitchingWorkspace(true);
-
-                      void (async () => {
-                        try {
-                          const result = await switchWorkspace(newPath, workspaceRootRef.current);
-                          // 防御：确保返回了有效的 workspaceRoot
-                          if (!result || result.status !== 'success') {
-                            throw new Error('工作区切换未返回有效结果');
-                          }
-                          setWorkspaceSwitchModal('hidden');
-                          const { clearEditorWorkspaceCaches } = await import('@/components/FileEditor');
-                          clearEditorWorkspaceCaches();
-                          setWorkspaceRoot(result.workspaceRoot);
-                          // 切换工作空间时清空所有打开的文件 Tab
-                          setOpenFiles([]);
-                          setActiveFileIndex(-1);
-                          setTabStates({});
-                          setCommitReview(null);
-                        } catch (e: any) {
-                          const errMsg = e?.message || String(e || '未知错误');
-                          console.error('[WorkspaceSwitch] 切换失败:', errMsg);
-                          // 回到输入步骤，显示错误，不把 workspaceRoot 置 null
-                          setWorkspaceSwitchModal('input');
-                          setWorkspaceSwitchError(isWorkspaceAgentRunningError(e) ? errMsg : `切换失败: ${errMsg}`);
-                        } finally {
-                          setIsSwitchingWorkspace(false);
-                        }
-                      })();
-                    }}
-                    className="px-4 py-1.5 text-xs rounded bg-white/20 hover:bg-white/30 text-white transition-colors disabled:opacity-30"
-                  >
-                    确定
-                  </button>
-                </div>
-              </>
-            )}
-          </div>
-        </div>
+      {workspaceSwitchRequest && (
+        <WorkspaceSwitchDialog
+          key={`${workspaceSwitchRequest.mode}:${workspaceSwitchRequest.path ?? ''}`}
+          initialMode={workspaceSwitchRequest.mode}
+          initialPath={workspaceSwitchRequest.path}
+          workspaceRoot={workspaceRoot}
+          recentWorkspaces={recentWorkspaces}
+          onRecentWorkspacesChange={handleRecentWorkspacesChange}
+          onClose={handleCloseWorkspaceSwitch}
+          onSwitched={handleWorkspaceSwitched}
+        />
       )}
     </div>
   );

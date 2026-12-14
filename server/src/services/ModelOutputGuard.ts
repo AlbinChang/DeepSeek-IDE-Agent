@@ -35,6 +35,17 @@ const CONTROL_TOKEN_PATTERNS: Array<{ family: ControlTokenFamily; pattern: RegEx
 
 /** 各家族控制标记的合并正则源：热路径（工具参数增量）只需扫描一次。 */
 const CONTROL_TOKEN_ANY_SOURCE = CONTROL_TOKEN_PATTERNS.map(({ pattern }) => pattern.source).join('|');
+// 历史消息校验/流式前缀探针每轮都会调用这些函数：预编译并锚定开头，
+// 避免每次调用重新编译 RegExp，也避免在长正文上做全串扫描。
+const CONTROL_TOKEN_START_PATTERNS = CONTROL_TOKEN_PATTERNS.map(({ family, pattern }) => ({
+    family,
+    regex: new RegExp(`^(?:${pattern.source})`, 'i'),
+}));
+const CONTROL_TOKEN_GLOBAL_PATTERNS = CONTROL_TOKEN_PATTERNS.map(({ family, pattern }) => ({
+    family,
+    regex: new RegExp(pattern.source, 'gi'),
+}));
+const CONTROL_TOKEN_ANY = new RegExp(CONTROL_TOKEN_ANY_SOURCE, 'gi');
 
 /** 用于判断“当前文本还只是一个控制标记的前缀”。 */
 const TOKEN_LITERALS = [
@@ -62,6 +73,9 @@ const TOKEN_LITERALS = [
     '<<SYS>>',
     '<</SYS>>',
 ];
+
+const LOWER_TOKEN_LITERALS = TOKEN_LITERALS.map((token) => token.toLowerCase());
+const MAX_TOKEN_LITERAL_LENGTH = LOWER_TOKEN_LITERALS.reduce((max, token) => Math.max(max, token.length), 0);
 
 export interface ModelOutputDiagnostics {
     /** 配置里请求的模型 ID */
@@ -123,10 +137,9 @@ function stripLeadingDecorations(text: string): string {
 }
 
 function matchAtStart(text: string): ControlTokenHit | undefined {
-    for (const { family, pattern } of CONTROL_TOKEN_PATTERNS) {
-        const regex = new RegExp(pattern.source, 'i');
+    for (const { family, regex } of CONTROL_TOKEN_START_PATTERNS) {
         const match = regex.exec(text);
-        if (match && match.index === 0) {
+        if (match) {
             return { token: match[0], family, count: 1 };
         }
     }
@@ -135,8 +148,9 @@ function matchAtStart(text: string): ControlTokenHit | undefined {
 
 function isControlTokenPrefix(text: string): boolean {
     if (!text) return true;
+    if (text.length > MAX_TOKEN_LITERAL_LENGTH) return false;
     const lower = text.toLowerCase();
-    return TOKEN_LITERALS.some((token) => token.toLowerCase().startsWith(lower));
+    return LOWER_TOKEN_LITERALS.some((token) => token.startsWith(lower));
 }
 
 export type LeadingProbe =
@@ -166,11 +180,18 @@ export function probeLeadingContent(text: string): LeadingProbe {
  */
 export function detectRepeatedControlToken(text: string, maxLength = 600): ControlTokenHit | undefined {
     if (text.length > maxLength) return undefined;
-    for (const { family, pattern } of CONTROL_TOKEN_PATTERNS) {
-        const regex = new RegExp(pattern.source, 'gi');
-        const matches = text.match(regex);
-        if (matches && matches.length >= 2) {
-            return { token: matches[0], family, count: matches.length };
+    for (const { family, regex } of CONTROL_TOKEN_GLOBAL_PATTERNS) {
+        regex.lastIndex = 0;
+        let count = 0;
+        let token = '';
+        let match: RegExpExecArray | null;
+        while ((match = regex.exec(text)) !== null) {
+            if (match[0].length === 0) regex.lastIndex += 1;
+            if (count === 0) token = match[0];
+            count += 1;
+        }
+        if (count >= 2) {
+            return { token, family, count };
         }
     }
     return undefined;
@@ -183,13 +204,23 @@ export function detectRepeatedControlToken(text: string, maxLength = 600): Contr
  */
 export function findControlToken(text: string | undefined | null): ControlTokenHit | undefined {
     if (!text) return undefined;
-    // 工具参数增量检测是热路径：合并成一个正则扫描一次，避免逐个家族编译/匹配
-    const matches = Array.from(text.matchAll(new RegExp(CONTROL_TOKEN_ANY_SOURCE, 'gi')));
-    if (matches.length === 0) return undefined;
-    const token = matches[0][0];
-    const family = CONTROL_TOKEN_PATTERNS
-        .find(({ pattern }) => new RegExp(pattern.source, 'i').test(token))?.family ?? 'generic';
-    return { token, family, count: matches.length };
+    // 工具参数增量检测是热路径：复用预编译合并正则并直接计数，避免为每个匹配分配对象数组。
+    CONTROL_TOKEN_ANY.lastIndex = 0;
+    let count = 0;
+    let token = '';
+    let match: RegExpExecArray | null;
+    while ((match = CONTROL_TOKEN_ANY.exec(text)) !== null) {
+        if (match[0].length === 0) CONTROL_TOKEN_ANY.lastIndex += 1;
+        if (count === 0) token = match[0];
+        count += 1;
+    }
+    if (count === 0) return undefined;
+    const family = CONTROL_TOKEN_START_PATTERNS
+        .find(({ regex }) => {
+            regex.lastIndex = 0;
+            return regex.test(token);
+        })?.family ?? 'generic';
+    return { token, family, count };
 }
 
 export function describeControlToken(hit: ControlTokenHit): string {

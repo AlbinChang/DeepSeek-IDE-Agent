@@ -47,7 +47,27 @@ type Token =
     | { kind: 'op'; value: string }
     | { kind: 'eof' };
 
+/**
+ * 词法结果缓存：workflow 循环/批量步骤会以相同表达式反复求值，
+ * token 数组只读，按源码缓存可把每次求值的 O(len) 词法扫描摊还掉。
+ */
+const MAX_TOKEN_CACHE_ENTRIES = 512;
+const tokenCache = new Map<string, Token[]>();
+
+export function clearExpressionTokenCache(): void {
+    tokenCache.clear();
+}
+
 function tokenize(source: string): Token[] {
+    const cached = tokenCache.get(source);
+    if (cached) return cached;
+    const tokens = tokenizeUncached(source);
+    if (tokenCache.size >= MAX_TOKEN_CACHE_ENTRIES) tokenCache.clear();
+    tokenCache.set(source, tokens);
+    return tokens;
+}
+
+function tokenizeUncached(source: string): Token[] {
     const tokens: Token[] = [];
     let index = 0;
 

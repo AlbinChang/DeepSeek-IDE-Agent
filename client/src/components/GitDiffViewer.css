@@ -133,6 +133,8 @@
   border-radius: 4px;
   background: #111417;
   scroll-margin-top: 8px;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 260px;
 }
 
 .git-commit-file.active {

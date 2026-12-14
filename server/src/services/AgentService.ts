@@ -1285,8 +1285,10 @@ private clearMcpTools(): void {
                 `[AgentService] 已丢弃 ${dropped} 条包含模型控制标记的历史消息（疑似模型输出异常），`
                 + '避免继续污染上下文',
             );
+            return kept;
         }
-        return kept;
+        // 无损坏时返回原数组：避免每次 getSessionHistory 都复制历史数组并触发上层无谓 diff。
+        return history;
     }
 
     private hasCorruptedAssistantPayload(message: any): boolean {

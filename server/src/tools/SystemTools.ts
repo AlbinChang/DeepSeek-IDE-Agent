@@ -1,7 +1,8 @@
 import * as os from 'os';
 import * as fs from 'fs/promises';
 import * as path from 'path';
-import { spawn, type ChildProcess } from 'child_process';
+import { execFile, spawn, type ChildProcess } from 'child_process';
+import { promisify } from 'node:util';
 import { ProcessSafetyGuard } from '@/services/ProcessSafetyGuard.js';
 import {
     PowerShellSessionManager,
@@ -623,23 +624,60 @@ export class SystemTools {
      * 对齐 3.2 节：获取当前环境变量、OS 类型及Agent助手工具链快照 (单例初始化时调用)
      */
     private static envInfoCache: { at: number; info: Record<string, any> } | null = null;
+    private static envInfoPromise: Promise<Record<string, any>> | null = null;
+    private static readonly execFileAsync = promisify(execFile);
+
+    private static async probeExecutable(file: string, args: string[]): Promise<{ ok: boolean; output: string }> {
+        try {
+            const { stdout, stderr } = await SystemTools.execFileAsync(file, args, {
+                timeout: 5000,
+                windowsHide: true,
+                encoding: 'utf8',
+                maxBuffer: 256 * 1024,
+            });
+            return { ok: true, output: `${stdout || ''}${stderr || ''}`.trim() };
+        } catch (error: any) {
+            const output = `${error?.stdout || ''}${error?.stderr || ''}`.trim();
+            return { ok: false, output };
+        }
+    }
 
     /**
      * 环境快照：进程级缓存 10 分钟。
-     * 内部会用 execSync 串行探测 PowerShell / cmd / java，每次新请求都重跑会阻塞事件循环
-     * （Workflow 步骤还会传 requestId=undefined 绕过其它缓存），而环境在会话内基本不变。
+     * 探测 PowerShell / cmd / java / git 全部改为异步 execFile 并行执行（旧实现用 execSync 串行，
+     * 首次调用会阻塞 Electron 主进程事件循环 1~2 秒）；并发调用共享同一个在飞 Promise。
      */
     static async getEnvInfo() {
         const cached = SystemTools.envInfoCache;
         if (cached && Date.now() - cached.at < 10 * 60_000) return { ...cached.info };
-        const info = await SystemTools.probeEnvInfo();
-        SystemTools.envInfoCache = { at: Date.now(), info };
+        if (!SystemTools.envInfoPromise) {
+            SystemTools.envInfoPromise = SystemTools.probeEnvInfo()
+                .then((info) => {
+                    SystemTools.envInfoCache = { at: Date.now(), info };
+                    return info;
+                })
+                .finally(() => {
+                    SystemTools.envInfoPromise = null;
+                });
+        }
+        const info = await SystemTools.envInfoPromise;
         return { ...info };
     }
 
     private static async probeEnvInfo() {
-        // [New Fix]: 异步探测并收集环境快照 (Section 33.6)
-        const gitVersionRaw = await GitService.getVersion();
+        // [New Fix]: 异步并行探测并收集环境快照 (Section 33.6)
+        const isWin = process.platform === 'win32';
+        const shellPath = isWin ? 'powershell' : (process.env.SHELL || '/bin/bash');
+        const shellArgs = isWin
+            ? ['-NoProfile', '-NonInteractive', '-Command', '$PSVersionTable.PSVersion.ToString()']
+            : ['--version'];
+        const [gitVersionRaw, shellProbe, cmdProbe, javaProbe] = await Promise.all([
+            GitService.getVersion().catch(() => null),
+            SystemTools.probeExecutable(shellPath, shellArgs),
+            isWin ? SystemTools.probeExecutable('cmd', ['/d', '/s', '/c', 'ver']) : Promise.resolve(null),
+            SystemTools.probeExecutable('java', ['-version']),
+        ]);
+
         const gitAvailable = !!gitVersionRaw;
         const gitVersion = gitAvailable ? `git ${gitVersionRaw}` : 'Not Found';
 
@@ -649,42 +687,30 @@ export class SystemTools {
         let powershellVersion = 'Not Found';
         let cmdAvailable = false;
         let cmdVersion = 'Not Found';
-        let javaVersion = 'Not Found';
-        try {
-            const { execSync } = await import('child_process');
-            if (process.platform === 'win32') {
-                // 获取 PowerShell 版本（兼容 PS 5.1 和 PS 7+）
-                const raw = execSync('powershell -NoProfile -NonInteractive -Command "$PSVersionTable.PSVersion.ToString()"', { timeout: 5000 }).toString().trim();
+        if (shellProbe.ok && shellProbe.output) {
+            if (isWin) {
+                const raw = shellProbe.output.trim();
                 shellVersion = `PowerShell ${raw}`;
                 powershellAvailable = true;
                 powershellVersion = raw;
-
-                // 探测 cmd.exe 可用性
-                const cmdRaw = execSync('cmd /d /s /c ver', { timeout: 5000 }).toString().trim();
-                cmdAvailable = true;
-                cmdVersion = cmdRaw.split('\n')[0]?.trim() || 'cmd';
             } else {
-                const shellPath = process.env.SHELL || '/bin/bash';
-                const raw = execSync(`${shellPath} --version 2>&1 | head -1`, { timeout: 5000 }).toString().trim();
-                shellVersion = raw.split('\n')[0].trim();
+                shellVersion = shellProbe.output.split('\n')[0].trim();
             }
-        } catch {}
+        }
+        if (cmdProbe?.ok) {
+            cmdAvailable = true;
+            cmdVersion = cmdProbe.output.split('\n')[0]?.trim() || 'cmd';
+        }
 
-        // 探测 JDK 版本（java -version 输出到 stderr，需重定向）
-        try {
-            const { execSync } = await import('child_process');
-            // java -version 输出到 stderr，stdio: 'pipe' 可同时捕获
-            const raw = execSync('java -version 2>&1', { timeout: 5000 }).toString().trim();
-            // 取第一行，格式如：openjdk version "17.0.x" / java version "1.8.0_xxx"
-            const firstLine = raw.split('\n')[0].trim();
-            // 提取版本号字符串（引号内）
+        // 探测 JDK 版本（java -version 输出到 stderr，probeExecutable 已合并捕获）
+        let javaVersion = 'Not Found';
+        if (javaProbe.ok && javaProbe.output) {
+            const firstLine = javaProbe.output.split('\n')[0].trim();
             const match = firstLine.match(/"([^"]+)"/);
             const versionStr = match ? match[1] : firstLine;
-            // 检测 JAVA_HOME 辅助信息
             const javaHome = process.env.JAVA_HOME || '';
             javaVersion = javaHome ? `${versionStr} (JAVA_HOME: ${javaHome})` : versionStr;
-        } catch {
-            // java 未安装或不在 PATH 中
+        } else {
             javaVersion = process.env.JAVA_HOME ? `Not in PATH (JAVA_HOME: ${process.env.JAVA_HOME})` : 'Not Found';
         }
 

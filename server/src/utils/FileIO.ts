@@ -461,6 +461,97 @@ export class FileIO {
     }
 
     /**
+     * 统计 CRLF 与独立 LF 的数量（单次线性扫描，不创建正则匹配数组）。
+     * 大文件编辑热路径用它替代 `(content.match(/\r\n/g) || []).length`，避免数百万元素的中间数组。
+     */
+    public static countLineEndings(content: string): { crlf: number; lfOnly: number } {
+        let crlf = 0;
+        let lfOnly = 0;
+        for (let index = 0; index < content.length; index += 1) {
+            const code = content.charCodeAt(index);
+            if (code === 13 && content.charCodeAt(index + 1) === 10) {
+                crlf += 1;
+                index += 1;
+            } else if (code === 10) {
+                lfOnly += 1;
+            }
+        }
+        return { crlf, lfOnly };
+    }
+
+    /**
+     * 紧凑的 CRLF 归一化索引：
+     * - 无 CRLF 时 normContent 直接复用原文，映射为恒等（mapping 为 null），零拷贝；
+     * - 有 CRLF 时只记录每个 CRLF 归一化后 '\n' 的偏移（O(CRLF 数) 内存），
+     *   用二分查表代替逐字符 number[] 映射表，避免 5MB 文件分配数十 MB 映射数组。
+     */
+    public static createNormalizedIndex(rawContent: string): { normContent: string; crlfNormOffsets: Int32Array | null } {
+        if (rawContent.indexOf('\r\n') === -1) {
+            return { normContent: rawContent, crlfNormOffsets: null };
+        }
+        const segments: string[] = [];
+        const offsets: number[] = [];
+        let normLength = 0;
+        let rawIndex = 0;
+        while (rawIndex < rawContent.length) {
+            const crlf = rawContent.indexOf('\r\n', rawIndex);
+            if (crlf === -1) {
+                const tail = rawContent.slice(rawIndex);
+                segments.push(tail);
+                normLength += tail.length;
+                break;
+            }
+            if (crlf > rawIndex) {
+                const chunk = rawContent.slice(rawIndex, crlf);
+                segments.push(chunk);
+                normLength += chunk.length;
+            }
+            offsets.push(normLength);
+            segments.push('\n');
+            normLength += 1;
+            rawIndex = crlf + 2;
+        }
+        return { normContent: segments.join(''), crlfNormOffsets: Int32Array.from(offsets) };
+    }
+
+    /** 将 createNormalizedIndex 产出的规范化区间映射回原文区间。 */
+    public static mapNormalizedRange(
+        rawContent: string,
+        index: { crlfNormOffsets: Int32Array | null },
+        normStart: number,
+        normEnd: number,
+    ): { rawStart: number; rawEnd: number } {
+        const offsets = index.crlfNormOffsets;
+        if (!offsets) return { rawStart: normStart, rawEnd: normEnd };
+        const countBefore = (normIndex: number): number => {
+            let low = 0;
+            let high = offsets.length;
+            while (low < high) {
+                const mid = (low + high) >>> 1;
+                if (offsets[mid] < normIndex) low = mid + 1;
+                else high = mid;
+            }
+            return low;
+        };
+        if (normStart === normEnd) {
+            const rawStart = Math.min(rawContent.length, normStart + countBefore(normStart));
+            return { rawStart, rawEnd: rawStart };
+        }
+        const rawStart = normStart + countBefore(normStart);
+        const lastNormIndex = normEnd - 1;
+        const rawLastCharIdx = lastNormIndex + countBefore(lastNormIndex);
+        let charLen = 1;
+        if (
+            rawContent[rawLastCharIdx] === '\r' &&
+            rawLastCharIdx + 1 < rawContent.length &&
+            rawContent[rawLastCharIdx + 1] === '\n'
+        ) {
+            charLen = 2;
+        }
+        return { rawStart, rawEnd: rawLastCharIdx + charLen };
+    }
+
+    /**
      * 规范化文本内容（将 CRLF \r\n 归一化为 LF \n），并建立规范化索引到原始文本索引的映射数组 normToRawMap。
      * 保证在屏蔽换行符差异（如 \r\n vs \n）的前提下，能够将归一化后的匹配区间 [normStart, normEnd] 还原回原始文本区间 [rawStart, rawEnd]。
      */

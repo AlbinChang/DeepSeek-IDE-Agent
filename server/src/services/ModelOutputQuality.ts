@@ -28,15 +28,29 @@ const MIN_REPEATED_CHARS = 48;
 const MIN_COVERAGE = 0.65;
 const MAX_SCAN_CHARS = 16_384;
 
+const LETTER_OR_NUMBER = /[\p{L}\p{N}]/u;
+
 function normalizeWithSourceLengths(text: string): { normalized: string; sourceLengths: number[] } {
     const normalized: string[] = [];
     const sourceLengths: number[] = [];
-    // Unicode property escapes make the same rule work for Chinese and Latin prose.
-    for (const char of text.toLowerCase()) {
-        if (/[\p{L}\p{N}]/u.test(char)) {
-            normalized.push(char);
-            sourceLengths.push(char.length);
+    const lower = text.toLowerCase();
+    // 快速路径：ASCII 字母/数字直接按 code unit 判断，非 ASCII 才走 Unicode 属性正则。
+    for (let index = 0; index < lower.length;) {
+        const code = lower.codePointAt(index)!;
+        const charLength = code > 0xFFFF ? 2 : 1;
+        if (code < 0x80) {
+            if ((code >= 0x61 && code <= 0x7A) || (code >= 0x30 && code <= 0x39)) {
+                normalized.push(lower[index]);
+                sourceLengths.push(1);
+            }
+        } else {
+            const char = charLength === 2 ? lower.slice(index, index + 2) : lower[index];
+            if (LETTER_OR_NUMBER.test(char)) {
+                normalized.push(char);
+                sourceLengths.push(charLength);
+            }
         }
+        index += charLength;
     }
     return { normalized: normalized.join(''), sourceLengths };
 }

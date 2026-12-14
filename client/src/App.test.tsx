@@ -18,20 +18,28 @@ const mocks = vi.hoisted(() => ({
       <button onClick={props.onClose}>关闭提交差异</button>
     </div>
   )),
+  fileTree: vi.fn(() => null),
+  setWorkspaceRoot: vi.fn(),
+  switchWorkspace: vi.fn(),
+  clearEditorWorkspaceCaches: vi.fn(),
 }));
 
-vi.mock('@/components/FileEditor', () => ({ FileEditor: mocks.fileEditor }));
+vi.mock('@/components/FileEditor', () => ({
+  FileEditor: mocks.fileEditor,
+  clearEditorWorkspaceCaches: mocks.clearEditorWorkspaceCaches,
+}));
 vi.mock('@/components/GitDiffViewer', () => ({ GitDiffViewer: mocks.commitViewer }));
 vi.mock('@/providers/AgentContext', () => ({
-  useAgentContext: () => ({ workspaceRoot: '/workspace', setWorkspaceRoot: vi.fn() }),
+  useAgentContext: () => ({ workspaceRoot: '/workspace', setWorkspaceRoot: mocks.setWorkspaceRoot }),
   useProblemContext: () => ({ problems: [] }),
 }));
+vi.mock('@/services/WorkspaceSwitchService', () => ({ switchWorkspace: mocks.switchWorkspace }));
 vi.mock('@/services/electron-bridge', () => ({
   electronBridge: { onSystemEvent: vi.fn(() => vi.fn()), isElectron: false },
 }));
 vi.mock('@/components/Header', () => ({ Header: () => null }));
 vi.mock('@/components/StatusBar', () => ({ StatusBar: () => null }));
-vi.mock('@/components/FileTree', () => ({ FileTree: () => null }));
+vi.mock('@/components/FileTree', () => ({ FileTree: mocks.fileTree }));
 vi.mock('@/components/AgentSessionWorkspace', () => ({ AgentSessionWorkspace: () => null }));
 vi.mock('@/components/SourceControl', () => ({ SourceControl: () => null }));
 vi.mock('@/components/Terminal', () => ({ Terminal: () => null }));
@@ -62,6 +70,7 @@ describe('App central Git review', () => {
   afterEach(() => cleanup());
   beforeEach(() => {
     vi.clearAllMocks();
+    localStorage.clear();
   });
 
   it('每个 Tab 恢复自己的 editor/diff 模式、scope 和 hash', async () => {
@@ -106,5 +115,56 @@ describe('App central Git review', () => {
     fireEvent.click(screen.getByRole('button', { name: '关闭提交差异' }));
     expect(await screen.findByTestId('file-editor')).toHaveAttribute('data-path', 'current.ts');
     expect(screen.getByTestId('file-editor')).toHaveAttribute('data-scope', 'staged');
+  });
+});
+
+describe('App workspace switch dialog', () => {
+  afterEach(() => cleanup());
+  beforeEach(() => {
+    vi.clearAllMocks();
+    localStorage.clear();
+  });
+
+  async function openWorkspaceInput() {
+    fireEvent.click(screen.getByTestId('switch-workspace-btn'));
+    fireEvent.click(screen.getByRole('button', { name: '确定' }));
+    return await screen.findByPlaceholderText('例如: D:\\my-project');
+  }
+
+  it('isolates dialog typing from heavy panels', async () => {
+    render(<App />);
+    const initialFileTreeCalls = mocks.fileTree.mock.calls.length;
+    expect(initialFileTreeCalls).toBeGreaterThan(0);
+
+    const input = await openWorkspaceInput();
+    const callsAfterOpen = mocks.fileTree.mock.calls.length;
+    fireEvent.change(input, { target: { value: 'D:\\new-workspace' } });
+    fireEvent.change(input, { target: { value: 'D:\\new-workspace\\sub' } });
+
+    expect(input).toHaveValue('D:\\new-workspace\\sub');
+    expect(mocks.fileTree.mock.calls.length).toBe(callsAfterOpen);
+  });
+
+  it('resets caches on success and keeps the input with error text on failure', async () => {
+    mocks.switchWorkspace.mockResolvedValueOnce({ status: 'success', workspaceRoot: 'D:\\next' });
+    render(<App />);
+
+    const firstInput = await openWorkspaceInput();
+    fireEvent.change(firstInput, { target: { value: 'D:\\next' } });
+    fireEvent.keyDown(firstInput, { key: 'Enter' });
+
+    await waitFor(() => expect(mocks.switchWorkspace).toHaveBeenCalledWith('D:\\next', '/workspace'));
+    await waitFor(() => expect(screen.queryByPlaceholderText('例如: D:\\my-project')).not.toBeInTheDocument());
+    expect(mocks.clearEditorWorkspaceCaches).toHaveBeenCalledTimes(1);
+    expect(mocks.setWorkspaceRoot).toHaveBeenCalledWith('D:\\next');
+
+    mocks.switchWorkspace.mockRejectedValueOnce(new Error('boom'));
+    const secondInput = await openWorkspaceInput();
+    fireEvent.change(secondInput, { target: { value: 'D:\\bad' } });
+    fireEvent.keyDown(secondInput, { key: 'Enter' });
+
+    expect(await screen.findByText('切换失败: boom')).toBeInTheDocument();
+    expect(screen.getByPlaceholderText('例如: D:\\my-project')).toHaveValue('D:\\bad');
+    expect(mocks.setWorkspaceRoot).toHaveBeenCalledTimes(1);
   });
 });

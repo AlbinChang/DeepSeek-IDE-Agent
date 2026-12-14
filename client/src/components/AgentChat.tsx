@@ -1196,6 +1196,8 @@ const AgentChatInner: React.FC<AgentChatProps> = ({ sessionId, controller, onTit
         </div>
     ), [messages.length, isLoading, isThinkingExpanded, toggleThinkingExpanded, markdownComponentsWithCode, markdownComponentsTextOnly]);
 
+    const computeMessageKey = useCallback((_: number, item: Message) => item.id, []);
+
     // ── Virtuoso 自定义 Scroller：原生 scroll + 用户手势监听 ──
     // 接管 Virtuoso 的滚动容器，附加原生 scroll 事件监听器与手势监听器。
     // 仅「最近发生过用户真实手势（wheel/touch/滚动条拖动）」时的 scroll 事件
@@ -1366,7 +1368,7 @@ const AgentChatInner: React.FC<AgentChatProps> = ({ sessionId, controller, onTit
                     ref={virtuosoRef}
                     data={messages}
                     // 用消息 id 作为稳定 key：历史裁剪从头部删条时避免整列表重挂载与滚动跳变。
-                    computeItemKey={(_, item) => item.id}
+                    computeItemKey={computeMessageKey}
                     itemContent={itemContent}
                     components={virtuosoComponents}
                     className='flex-1 scrollbar-thin scrollbar-thumb-white/10 scrollbar-track-transparent'

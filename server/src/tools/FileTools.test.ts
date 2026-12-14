@@ -295,6 +295,42 @@ describe('FileTools.editFileByReplace & EOL Normalization', () => {
         const fileAfter = await fs.readFile(filePath, 'utf8');
         expect(fileAfter).toBe('item 1:\r\n  status: disabled\r\n\r\nitem 2:\r\n  status: disabled');
     });
+
+    it('replaceAllInFile replaces multiple hits per line, adapts inserted newlines to CRLF and keeps $ literals', async () => {
+        const workspaceRoot = await createWorkspace();
+        const filePath = path.join(workspaceRoot, 'multi_hit.txt');
+        await fs.writeFile(filePath, 'a=TOKEN; b=TOKEN\r\nnext TOKEN\r\nlast=TOKEN', 'utf8');
+
+        const result: any = await FileTools.replaceAllInFile(
+            workspaceRoot,
+            'multi_hit.txt',
+            'TOKEN',
+            '$&X\nY'
+        );
+
+        expect(result.status).toBe('success');
+        expect(result.occurrences).toBe(4);
+        expect(result.replacedLines).toEqual([1, 1, 2, 3]);
+        expect(result.newTotalLines).toBe(7);
+
+        const fileAfter = await fs.readFile(filePath, 'utf8');
+        expect(fileAfter).toBe(
+            'a=$&X\r\nY; b=$&X\r\nY\r\nnext $&X\r\nY\r\nlast=$&X\r\nY'
+        );
+    });
+
+    it('replaceAllInFile handles adjacent matches without trailing newline', async () => {
+        const workspaceRoot = await createWorkspace();
+        const filePath = path.join(workspaceRoot, 'adjacent.txt');
+        await fs.writeFile(filePath, 'XX\nXX\r\nXX', 'utf8');
+
+        const result: any = await FileTools.replaceAllInFile(workspaceRoot, 'adjacent.txt', 'X', 'YY');
+
+        expect(result.status).toBe('success');
+        expect(result.occurrences).toBe(6);
+        expect(result.replacedLines).toEqual([1, 1, 2, 2, 3, 3]);
+        expect(await fs.readFile(filePath, 'utf8')).toBe('YYYY\nYYYY\r\nYYYY');
+    });
 });
 
 describe('FileTools 孤立代理码元修复', () => {

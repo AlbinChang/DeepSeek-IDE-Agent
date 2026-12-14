@@ -78,80 +78,80 @@ const AgentContext = createContext<AgentContextType | undefined>(undefined);
 const TodoContext = createContext<TodoContextType | undefined>(undefined);
 const ProblemContext = createContext<ProblemContextType | undefined>(undefined);
 
-export const AgentProvider: React.FC<{ children: ReactNode }> = ({ children }) => {
-    const DEFAULT_PROVIDER: ModelProviderConfig = {
-        id: 'deepseek',
-        name: 'DeepSeek',
+const DEFAULT_PROVIDER: ModelProviderConfig = {
+    id: 'deepseek',
+    name: 'DeepSeek',
+    type: 'openai-compatible',
+    modelId: 'deepseek-reasoner',
+    apiKey: '',
+    baseURL: 'https://api.deepseek.com',
+    enableThinking: true,
+    defaultReasoningEffort: 'high',
+};
+
+function normalizeProvider(raw: Partial<ModelProviderConfig> | undefined, index: number): ModelProviderConfig {
+    const fallbackId = index === 0 ? DEFAULT_PROVIDER.id : `provider-${index + 1}`;
+    const normalizedId = (raw?.id || raw?.name || fallbackId)
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9_-]+/g, '-')
+        .replace(/^-+|-+$/g, '') || fallbackId;
+
+    return {
+        id: normalizedId,
+        name: (raw?.name || normalizedId).trim() || normalizedId,
         type: 'openai-compatible',
-        modelId: 'deepseek-reasoner',
-        apiKey: '',
-        baseURL: 'https://api.deepseek.com',
-        enableThinking: true,
-        defaultReasoningEffort: 'high',
+        modelId: (raw?.modelId || DEFAULT_PROVIDER.modelId).trim() || DEFAULT_PROVIDER.modelId,
+        apiKey: (raw?.apiKey || '').trim(),
+        baseURL: (raw?.baseURL || DEFAULT_PROVIDER.baseURL || '').trim() || DEFAULT_PROVIDER.baseURL,
+        enableThinking: raw?.enableThinking !== false,
+        defaultReasoningEffort: raw?.defaultReasoningEffort === 'max' ? 'max'
+            : raw?.defaultReasoningEffort === 'low' ? 'low'
+            : raw?.defaultReasoningEffort === 'default' ? 'default'
+            : 'high',
     };
+}
 
-    const normalizeProvider = (raw: Partial<ModelProviderConfig> | undefined, index: number): ModelProviderConfig => {
-        const fallbackId = index === 0 ? DEFAULT_PROVIDER.id : `provider-${index + 1}`;
-        const normalizedId = (raw?.id || raw?.name || fallbackId)
-            .trim()
-            .toLowerCase()
-            .replace(/[^a-z0-9_-]+/g, '-')
-            .replace(/^-+|-+$/g, '') || fallbackId;
+function normalizeSettings(raw: UserSettings | null | undefined): UserSettings {
+    const sourceProviders = Array.isArray(raw?.providers) && raw!.providers.length > 0
+        ? raw!.providers
+        : [DEFAULT_PROVIDER];
 
-        return {
-            id: normalizedId,
-            name: (raw?.name || normalizedId).trim() || normalizedId,
-            type: 'openai-compatible',
-            modelId: (raw?.modelId || DEFAULT_PROVIDER.modelId).trim() || DEFAULT_PROVIDER.modelId,
-            apiKey: (raw?.apiKey || '').trim(),
-            baseURL: (raw?.baseURL || DEFAULT_PROVIDER.baseURL || '').trim() || DEFAULT_PROVIDER.baseURL,
-            enableThinking: raw?.enableThinking !== false,
-            defaultReasoningEffort: raw?.defaultReasoningEffort === 'max' ? 'max'
-                : raw?.defaultReasoningEffort === 'low' ? 'low'
-                : raw?.defaultReasoningEffort === 'default' ? 'default'
-                : 'high',
-        };
-    };
-
-    const normalizeSettings = (raw: UserSettings | null | undefined): UserSettings => {
-        const sourceProviders = Array.isArray(raw?.providers) && raw!.providers.length > 0
-            ? raw!.providers
-            : [DEFAULT_PROVIDER];
-
-        const usedIds = new Set<string>();
-        const providers = sourceProviders.map((p, index) => {
-            const normalized = normalizeProvider(p, index);
-            let finalId = normalized.id;
-            let suffix = 2;
-            while (usedIds.has(finalId)) {
-                finalId = `${normalized.id}-${suffix++}`;
-            }
-            usedIds.add(finalId);
-            return { ...normalized, id: finalId };
-        });
-
-        const requestedProvider = (raw?.activeProvider || '').trim().toLowerCase();
-        const activeProvider = providers.find(p => p.id === requestedProvider)?.id || providers[0].id;
-        const activeConfig = providers.find(p => p.id === activeProvider) || providers[0];
-        const activeModel = (raw?.activeModel || activeConfig.modelId).trim() || activeConfig.modelId;
-
-        return {
-            providers,
-            activeProvider,
-            activeModel,
-            locale: raw?.locale === 'en-US' ? 'en-US' : 'zh-CN',
-        };
-    };
-
-    const readInitialSettings = (): UserSettings => {
-        try {
-            const saved = safeStorage.getItem('agent-settings');
-            return normalizeSettings(saved ? JSON.parse(saved) : null);
-        } catch {
-            return normalizeSettings(null);
+    const usedIds = new Set<string>();
+    const providers = sourceProviders.map((p, index) => {
+        const normalized = normalizeProvider(p, index);
+        let finalId = normalized.id;
+        let suffix = 2;
+        while (usedIds.has(finalId)) {
+            finalId = `${normalized.id}-${suffix++}`;
         }
-    };
+        usedIds.add(finalId);
+        return { ...normalized, id: finalId };
+    });
 
+    const requestedProvider = (raw?.activeProvider || '').trim().toLowerCase();
+    const activeProvider = providers.find(p => p.id === requestedProvider)?.id || providers[0].id;
+    const activeConfig = providers.find(p => p.id === activeProvider) || providers[0];
+    const activeModel = (raw?.activeModel || activeConfig.modelId).trim() || activeConfig.modelId;
+
+    return {
+        providers,
+        activeProvider,
+        activeModel,
+        locale: raw?.locale === 'en-US' ? 'en-US' : 'zh-CN',
+    };
+}
+
+function readInitialSettings(): UserSettings {
+    try {
+        const saved = safeStorage.getItem('agent-settings');
+        return normalizeSettings(saved ? JSON.parse(saved) : null);
+    } catch {
+        return normalizeSettings(null);
+    }
+}
+
+export const AgentProvider: React.FC<{ children: ReactNode }> = ({ children }) => {
     const [settings, setSettings] = useState<UserSettings>(readInitialSettings);
 
     // 状态管理：首屏从 LocalStorage 恢复 (对齐 9.0 节)
@@ -311,7 +311,7 @@ export const AgentProvider: React.FC<{ children: ReactNode }> = ({ children }) =
     }, [syncWorkspaceRootToUrl]);
 
     // 统一的设置状态应用函数（Electron IPC 和 Web fetch 共用）
-    const applySettingsState = (normalized: UserSettings) => {
+    const applySettingsState = useCallback((normalized: UserSettings) => {
         setSettings(normalized);
         setProviderState(normalized.activeProvider || normalized.providers[0]?.id || '');
         setModelState(normalized.activeModel || normalized.providers[0]?.modelId || '');
@@ -319,7 +319,7 @@ export const AgentProvider: React.FC<{ children: ReactNode }> = ({ children }) =
         safeStorage.setItem('agent-settings', JSON.stringify(normalized));
         safeStorage.setItem('agent-provider', normalized.activeProvider || normalized.providers[0]?.id || '');
         safeStorage.setItem('agent-model', normalized.activeModel || normalized.providers[0]?.modelId || '');
-    };
+    }, []);
 
     // 初始同步：从后端恢复配置 (对齐 6.1 节：后端持久化)
     useEffect(() => {
@@ -365,7 +365,7 @@ export const AgentProvider: React.FC<{ children: ReactNode }> = ({ children }) =
         }
     }, [settings, syncSettingsWithServer]);
 
-    const refreshSettings = async () => {
+    const refreshSettings = useCallback(async () => {
         try {
             const result = await electronBridge.getSettings(USER_ID);
             if (result?.success && result?.settings?.providers?.length > 0) {
@@ -376,9 +376,9 @@ export const AgentProvider: React.FC<{ children: ReactNode }> = ({ children }) =
         } catch (e) {
             console.error('Failed to fetching settings:', e);
         }
-    };
+    }, [applySettingsState]);
 
-    const updateSettings = async (newSettings: UserSettings) => {
+    const updateSettings = useCallback(async (newSettings: UserSettings) => {
         try {
             const normalized = normalizeSettings(newSettings);
             // 1. 持久化到浏览器缓存 (User Cache)
@@ -391,9 +391,9 @@ export const AgentProvider: React.FC<{ children: ReactNode }> = ({ children }) =
         } catch (e) {
             console.error('Failed to update settings:', e);
         }
-    };
+    }, []);
 
-    const setProvider = (p: string) => {
+    const setProvider = useCallback((p: string) => {
         setProviderState(p);
         safeStorage.setItem('agent-provider', p);
 
@@ -407,9 +407,9 @@ export const AgentProvider: React.FC<{ children: ReactNode }> = ({ children }) =
             setModelState(next.activeModel || activeModel);
             return next;
         });
-    };
+    }, []);
 
-    const setModel = (m: string) => {
+    const setModel = useCallback((m: string) => {
         setModelState(m);
         safeStorage.setItem('agent-model', m);
 
@@ -421,16 +421,32 @@ export const AgentProvider: React.FC<{ children: ReactNode }> = ({ children }) =
             safeStorage.setItem('agent-settings', JSON.stringify(next));
             return next;
         });
-    };
+    }, []);
 
-    const setLocale = (l: string) => {
+    const setLocale = useCallback((l: string) => {
         setLocaleState(l);
         safeStorage.setItem('agent-locale', l);
         setSettings(prev => normalizeSettings({ ...normalizeSettings(prev), locale: l === 'en-US' ? 'en-US' : 'zh-CN' }));
-    };
+    }, []);
 
-    // Provider value 每次渲染都是新对象，会让 28 个消费方跟着任意状态变化重渲染；
-    // 这里只 memo 低频的 todos/problems（AgentContext 的字段含不稳定回调，留待单独收拾）。
+    // Provider value 每次渲染新建对象会让所有 useAgentContext 消费方跟着 todos/problems 等
+    // 无关高频状态重渲染；全部字段与回调稳定后整体 memo。
+    const agentValue = useMemo<AgentContextType>(() => ({
+        provider, setProvider,
+        model, setModel,
+        locale, setLocale,
+        settings, updateSettings, refreshSettings,
+        workspaceRoot, setWorkspaceRoot,
+        workspaceReady, workspaceInitError, retryWorkspaceInitialization,
+    }), [
+        provider, setProvider,
+        model, setModel,
+        locale, setLocale,
+        settings, updateSettings, refreshSettings,
+        workspaceRoot, setWorkspaceRoot,
+        workspaceReady, workspaceInitError, retryWorkspaceInitialization,
+    ]);
+
     const todoValue = useMemo(() => ({ todos, setTodos }), [todos]);
     const problemValue = useMemo(
         () => ({ problems, setProblems, addProblems, replaceFileProblems, removeFileProblems, clearProblems }),
@@ -438,14 +454,7 @@ export const AgentProvider: React.FC<{ children: ReactNode }> = ({ children }) =
     );
 
     return (
-        <AgentContext.Provider value={{
-            provider, setProvider,
-            model, setModel,
-            locale, setLocale,
-            settings, updateSettings, refreshSettings,
-            workspaceRoot, setWorkspaceRoot,
-            workspaceReady, workspaceInitError, retryWorkspaceInitialization,
-        }}>
+        <AgentContext.Provider value={agentValue}>
             <TodoContext.Provider value={todoValue}>
                 <ProblemContext.Provider value={problemValue}>
                     {children}

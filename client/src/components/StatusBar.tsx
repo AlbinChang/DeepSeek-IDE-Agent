@@ -32,6 +32,38 @@ interface StatusBarData {
     };
 }
 
+const inferLanguageFromFile = (filePath: string): string => {
+    const ext = filePath.split('.').pop()?.toLowerCase();
+    switch (ext) {
+        case 'java': return 'JAVA';
+        case 'ts': return 'TYPESCRIPT';
+        case 'tsx': return 'TSX';
+        case 'js': return 'JAVASCRIPT';
+        case 'jsx': return 'JSX';
+        case 'py': return 'PYTHON';
+        case 'go': return 'GO';
+        case 'rs': return 'RUST';
+        case 'json': return 'JSON';
+        case 'yml':
+        case 'yaml': return 'YAML';
+        case 'md': return 'MARKDOWN';
+        case 'html': return 'HTML';
+        case 'css': return 'CSS';
+        case 'xml': return 'XML';
+        case 'pdf': return 'PDF';
+        default: return 'TEXT';
+    }
+};
+
+const sameGitStatus = (a?: StatusBarData['git'], b?: StatusBarData['git']) => (
+    !!a && !!b
+    && a.initialized === b.initialized
+    && a.branch === b.branch
+    && a.isDirty === b.isDirty
+);
+
+const EMPTY_CURSOR = { line: 0, column: 0, totalLines: 0, selection: 0 };
+
 /**
  * 状态栏组件 (对齐技术规范 第 36 节)
  */
@@ -46,30 +78,7 @@ export const StatusBar: React.FC = () => {
     const [todayDate, setTodayDate] = useState(() => getBeijingDateKey(Date.now()));
     const [activeLang, setActiveLang] = useState('');
     const [activeFile, setActiveFile] = useState('');
-    const [cursor, setCursor] = useState({ line: 0, column: 0, totalLines: 0, selection: 0 });
-
-    const inferLanguageFromFile = (filePath: string): string => {
-        const ext = filePath.split('.').pop()?.toLowerCase();
-        switch (ext) {
-            case 'java': return 'JAVA';
-            case 'ts': return 'TYPESCRIPT';
-            case 'tsx': return 'TSX';
-            case 'js': return 'JAVASCRIPT';
-            case 'jsx': return 'JSX';
-            case 'py': return 'PYTHON';
-            case 'go': return 'GO';
-            case 'rs': return 'RUST';
-            case 'json': return 'JSON';
-            case 'yml':
-            case 'yaml': return 'YAML';
-            case 'md': return 'MARKDOWN';
-            case 'html': return 'HTML';
-            case 'css': return 'CSS';
-            case 'xml': return 'XML';
-            case 'pdf': return 'PDF';
-            default: return 'TEXT';
-        }
-    };
+    const [cursor, setCursor] = useState(EMPTY_CURSOR);
 
     useEffect(() => {
         let isMounted = true;
@@ -122,15 +131,30 @@ export const StatusBar: React.FC = () => {
 
                 if (!isMounted) return;
 
-                setStatus(prev => ({
-                    ...prev,
-                    user: { id: cachedUsername || 'Electron', name: cachedUsername || 'Electron' },
-                    model: {
+                setStatus(prev => {
+                    const username = cachedUsername || 'Electron';
+                    const nextModel = {
                         provider: provider || prev?.model?.provider || 'local',
                         id: model || prev?.model?.id || 'electron',
-                    },
-                    git: gitInfo,
-                }));
+                    };
+                    // 5s 轮询结果不变时复用旧对象，避免整条状态栏及其子组件无意义重渲染。
+                    if (
+                        prev
+                        && prev.user?.id === username
+                        && prev.user?.name === username
+                        && prev.model?.provider === nextModel.provider
+                        && prev.model?.id === nextModel.id
+                        && sameGitStatus(prev.git, gitInfo)
+                    ) {
+                        return prev;
+                    }
+                    return {
+                        ...prev,
+                        user: { id: username, name: username },
+                        model: nextModel,
+                        git: gitInfo,
+                    };
+                });
             } catch {
                 // 忽略错误
             } finally {
@@ -182,7 +206,18 @@ export const StatusBar: React.FC = () => {
         document.addEventListener('visibilitychange', handleVisibilityChange);
 
         // 3. 订阅光标位置变更 (Section 36.1)
-        const handleCursor = (e: any) => setCursor(e.detail);
+        const handleCursor = (e: any) => {
+            const next = e.detail;
+            if (!next) return;
+            setCursor(prev => (
+                prev.line === next.line
+                && prev.column === next.column
+                && prev.totalLines === next.totalLines
+                && prev.selection === next.selection
+                    ? prev
+                    : next
+            ));
+        };
         window.addEventListener('ui:cursor:update', handleCursor);
 
         // 4. 监听全局语言切换
@@ -197,7 +232,11 @@ export const StatusBar: React.FC = () => {
             // 文件取消选中时，重置语言与光标态，避免残留上一次文件信息。
             if (!nextFile) {
                 setActiveLang('');
-                setCursor({ line: 0, column: 0, totalLines: 0, selection: 0 });
+                setCursor(prev => (
+                    prev.line === 0 && prev.column === 0 && prev.totalLines === 0 && prev.selection === 0
+                        ? prev
+                        : EMPTY_CURSOR
+                ));
             }
         };
         window.addEventListener('ui:file:active', handleActiveFile);

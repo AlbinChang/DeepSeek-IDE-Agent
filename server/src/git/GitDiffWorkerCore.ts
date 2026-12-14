@@ -96,6 +96,13 @@ function cleanPatchPath(value: string): string {
 function parsePatch(patch: string, fallbackPath: string): GitDiffFileReview[] {
     const lines = splitLines(patch);
     const files: GitDiffFileReview[] = [];
+    const patchLines = new Map<GitDiffFileReview, string[]>();
+    const createFile = (filePath: string): GitDiffFileReview => {
+        const next: GitDiffFileReview = { path: filePath, patch: '', hunks: [], additions: 0, deletions: 0 };
+        patchLines.set(next, []);
+        files.push(next);
+        return next;
+    };
     let file: GitDiffFileReview | undefined;
     let hunk: GitDiffHunk | undefined;
     let oldCursor = 0, newCursor = 0;
@@ -104,16 +111,16 @@ function parsePatch(patch: string, fallbackPath: string): GitDiffFileReview[] {
         if (line.startsWith('diff --git ') || line.startsWith('diff --cc ') || line.startsWith('diff --combined ')) {
             finishHunk();
             const match = line.match(/^diff --git (.*?) (.*)$/);
-            file = { path: match ? cleanPatchPath(match[2]) : fallbackPath, patch: '', hunks: [], additions: 0, deletions: 0 };
-            files.push(file);
+            file = createFile(match ? cleanPatchPath(match[2]) : fallbackPath);
             continue;
         }
         if (!file) {
             if (!line.startsWith('@@')) continue;
-            file = { path: fallbackPath, patch: '', hunks: [], additions: 0, deletions: 0 };
-            files.push(file);
+            file = createFile(fallbackPath);
         }
-        file.patch += (file.patch ? '\n' : '') + line;
+        // 用数组收集再 join：避免大 patch 逐行 += 生成深层 rope 字符串并在 IPC 序列化时反复展平。
+        const linesForFile = patchLines.get(file)!;
+        linesForFile.push(line);
         if (line.startsWith('rename from ')) { file.oldPath = cleanPatchPath(line.slice(12)); continue; }
         if (line.startsWith('rename to ')) { file.path = cleanPatchPath(line.slice(10)); continue; }
         if (line.startsWith('--- ')) { if (file.hunks.length === 0 && !line.startsWith('--- /dev/null')) file.oldPath = cleanPatchPath(line.slice(4).split('\t')[0]); continue; }
@@ -138,6 +145,9 @@ function parsePatch(patch: string, fallbackPath: string): GitDiffFileReview[] {
         else if (line.startsWith('-')) { hunk.originalLines.push(line.slice(1)); file.deletions++; oldCursor++; }
         else if (line.startsWith('+')) { hunk.modifiedLines.push(line.slice(1)); file.additions++; newCursor++; }
         else finishHunk();
+    }
+    for (const fileReview of files) {
+        fileReview.patch = (patchLines.get(fileReview) || []).join('\n');
     }
     return files;
 }

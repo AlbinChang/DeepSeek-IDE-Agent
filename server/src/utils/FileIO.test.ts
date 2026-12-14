@@ -98,6 +98,39 @@ describe('FileIO.normalizeWithMapping', () => {
         const range = FileIO.getRawRange(raw, normToRawMap, start, start + 'TARGET'.length);
         expect(raw.slice(range.rawStart, range.rawEnd)).toBe('TARGET');
     });
+
+    it('compacts CRLF mapping and maps every normalized range like the reference map', () => {
+        const samples = [
+            '',
+            'a',
+            'a\r\nb',
+            'a\nb\r\n',
+            '\r\n\r\n',
+            'line1\r\nline2\nline3\r\n\r\nline5',
+            '\r\ntarget\r\n',
+        ];
+        for (const raw of samples) {
+            const expectedCounts = {
+                crlf: (raw.match(/\r\n/g) || []).length,
+                lfOnly: (raw.replace(/\r\n/g, '').match(/\n/g) || []).length,
+            };
+            expect(FileIO.countLineEndings(raw), JSON.stringify(raw)).toEqual(expectedCounts);
+
+            const compact = FileIO.createNormalizedIndex(raw);
+            const expected = reference(raw);
+            expect(compact.normContent).toBe(expected.normContent);
+            expect(compact.crlfNormOffsets === null).toBe(!raw.includes('\r\n'));
+
+            for (let start = 0; start <= compact.normContent.length; start += 1) {
+                for (let end = start; end <= compact.normContent.length; end += 1) {
+                    expect(
+                        FileIO.mapNormalizedRange(raw, compact, start, end),
+                        `${JSON.stringify(raw)} [${start},${end})`,
+                    ).toEqual(FileIO.getRawRange(raw, expected.normToRawMap, start, end));
+                }
+            }
+        }
+    });
 });
 
 describe('FileIO.createPath', () => {

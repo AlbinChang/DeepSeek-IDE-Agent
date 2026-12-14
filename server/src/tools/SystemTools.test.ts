@@ -26,6 +26,41 @@ afterAll(() => {
     PowerShellSessionManager.getInstance().disposeAll();
 });
 
+describe('SystemTools.getEnvInfo single-flight cache', () => {
+    it('shares concurrent probes and returns isolated cached snapshots', async () => {
+        const internals = SystemTools as any;
+        const previousCache = internals.envInfoCache;
+        const previousPromise = internals.envInfoPromise;
+        internals.envInfoCache = null;
+        internals.envInfoPromise = null;
+        let calls = 0;
+        const spy = vi.spyOn(internals, 'probeEnvInfo').mockImplementation(async () => {
+            calls += 1;
+            await new Promise(resolve => setTimeout(resolve, 20));
+            return { OS: 'test-os', timestamp: 1 };
+        });
+        try {
+            const [first, second] = await Promise.all([
+                SystemTools.getEnvInfo(),
+                SystemTools.getEnvInfo(),
+            ]);
+            expect(calls).toBe(1);
+            expect(first).toEqual({ OS: 'test-os', timestamp: 1 });
+            expect(second).toEqual(first);
+            expect(first).not.toBe(second);
+
+            const cached = await SystemTools.getEnvInfo();
+            expect(calls).toBe(1);
+            cached.OS = 'mutated';
+            expect((await SystemTools.getEnvInfo()).OS).toBe('test-os');
+        } finally {
+            spy.mockRestore();
+            internals.envInfoCache = previousCache;
+            internals.envInfoPromise = previousPromise;
+        }
+    });
+});
+
 describe('SystemTools failure hints', () => {
     it('suggests writing a file for broken inline python', () => {
         const hint = buildFailureHints(
