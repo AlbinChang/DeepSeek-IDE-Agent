@@ -119,6 +119,18 @@ describe('LikeC4Tools', () => {
         const png = await fs.readFile(path.join(root, 'likec4-exports', 'png', 'index.png'));
         expect(png.subarray(1, 4).toString()).toBe('PNG');
         expect(png.length).toBeGreaterThan(1000);
+
+        const pngAgain = await byName('export_likec4_png').execute({ viewId: 'index' }, { workspaceRoot: root } as any) as any;
+        expect(pngAgain.files[0].skipped).toBe(true);
+
+        await byName('update_likec4_model').execute({
+            path: 'system',
+            content: SOURCE.replace('system api "API"', 'system api "API Updated"').replace('include *', 'title "Updated View" include *'),
+        }, { workspaceRoot: root } as any);
+        const updatedSvg = await byName('export_likec4_svg').execute({ viewId: 'index' }, { workspaceRoot: root } as any) as any;
+        expect(updatedSvg.files[0].skipped).toBeUndefined();
+        const updatedContent = await fs.readFile(path.join(root, 'likec4-exports', 'svg', 'index.svg'), 'utf8');
+        expect(updatedContent).toContain('API Updated');
     });
 
     it('拒绝未知视图与非法模型', async () => {

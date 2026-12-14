@@ -32,6 +32,7 @@ import {
     classifyScene3dKind,
     ensureScene3dScaffold,
     formatScene3dManifestEntry,
+    hashBuffer,
     hashFile,
     isInsideScene3dDir,
     isScene3dTempPath,
@@ -40,6 +41,7 @@ import {
     normalizeAssetPath,
     toAssetSlug,
     upsertScene3dAsset,
+    upsertScene3dAssets,
     type Scene3dAssetKind,
 } from '@/scene3d/manifest.js';
 import { renderScene3dAnimation, renderScene3dPreview, type Scene3dRenderResult } from '@/scene3d/previewRenderer.js';
@@ -154,9 +156,10 @@ async function writeBinaryFile(workspaceRoot: string, relPath: string, content: 
     await fs.writeFile(absolute, content);
 }
 
-async function loadSceneSpec(workspaceRoot: string, relPath: string): Promise<{ validation: Scene3dValidation; raw: string }> {
+async function loadSceneSpec(workspaceRoot: string, relPath: string): Promise<{ validation: Scene3dValidation; raw: string; bytes: number }> {
     const absolute = PathUtils.resolveReadPath(relPath, workspaceRoot);
-    const raw = await fs.readFile(absolute, 'utf8');
+    const buffer = await fs.readFile(absolute);
+    const raw = buffer.toString('utf8');
     let parsed: unknown;
     try {
         parsed = JSON.parse(raw.replace(/^\uFEFF/, ''));
@@ -171,23 +174,56 @@ async function loadSceneSpec(workspaceRoot: string, relPath: string): Promise<{ 
             throw new Error(`场景着色器检查失败（${relPath}）：\n${formatSceneShaderIssues(shaderErrors)}`);
         }
     }
-    return { validation, raw };
+    return { validation, raw, bytes: buffer.length };
 }
 
-async function missingRefs(workspaceRoot: string, relPath: string, spec: Record<string, any>): Promise<string[]> {
+/** 复用已解析的 validation 构造与 inspect_3d_asset 一致的 scene meta，避免渲染后重新读盘/校验。 */
+async function sceneMetaFromValidation(
+    workspaceRoot: string,
+    relPath: string,
+    validation: Scene3dValidation,
+): Promise<Record<string, any>> {
     const baseDir = path.posix.dirname(normalizeAssetPath(relPath));
-    const missing: string[] = [];
-    for (const src of collectScene3dRefs(spec)) {
-        if (/^(?:[a-zA-Z]:[\\/]|\/|data:|https?:)/.test(src)) continue;
+    const sources = collectScene3dRefs(validation.spec!);
+    const refs = await Promise.all(sources.map(async (src) => {
+        if (/^(?:[a-zA-Z]:[\\/]|\/|data:|https?:)/.test(src)) {
+            return { src, exists: true };
+        }
         const target = path.posix.normalize(path.posix.join(baseDir, src));
         try {
             const absolute = PathUtils.resolveReadPath(target, workspaceRoot);
             const stat = await fs.stat(absolute);
-            if (!stat.isFile()) missing.push(src);
+            return { src, exists: stat.isFile(), bytes: stat.size };
         } catch {
-            missing.push(src);
+            return { src, exists: false };
         }
-    }
+    }));
+    return {
+        objects: validation.summary,
+        estimatedTriangles: validation.estimatedTriangles,
+        refs,
+        name: validation.spec?.name ?? '',
+        schema: validation.spec?.schema,
+    };
+}
+
+async function missingRefs(workspaceRoot: string, relPath: string, spec: Record<string, any>): Promise<string[]> {
+    const baseDir = path.posix.dirname(normalizeAssetPath(relPath));
+    const refs = collectScene3dRefs(spec).filter((src) => !/^(?:[a-zA-Z]:[\\/]|\/|data:|https?:)/.test(src));
+    const missingFlags = await Promise.all(refs.map(async (src) => {
+        const target = path.posix.normalize(path.posix.join(baseDir, src));
+        try {
+            const absolute = PathUtils.resolveReadPath(target, workspaceRoot);
+            const stat = await fs.stat(absolute);
+            return !stat.isFile();
+        } catch {
+            return true;
+        }
+    }));
+    const missing: string[] = [];
+    refs.forEach((src, index) => {
+        if (missingFlags[index]) missing.push(src);
+    });
     return missing;
 }
 
@@ -460,18 +496,20 @@ export class Scene3dTools {
         if (!spec.name) spec.name = name;
 
         const targetPath = resolveScenePath(this.workspaceRoot, name);
-        const shaderCheck = await checkScene3dShaders(this.workspaceRoot, targetPath, spec);
+        const [shaderCheck, missing] = await Promise.all([
+            checkScene3dShaders(this.workspaceRoot, targetPath, spec),
+            missingRefs(this.workspaceRoot, targetPath, spec),
+        ]);
         const shaderErrors = shaderCheck.issues.filter((issue) => issue.severity === 'error');
         if (shaderErrors.length > 0) {
             throw new Error(`场景着色器检查失败，修正后重试：\n${formatSceneShaderIssues(shaderErrors)}`);
         }
         const created = await ensureScene3dScaffold(this.workspaceRoot);
-        await writeUtf8File(this.workspaceRoot, targetPath, `${JSON.stringify(spec, null, 2)}\n`);
-
-        const absolute = PathUtils.resolveWritePath(targetPath, this.workspaceRoot);
-        const stat = await fs.stat(absolute);
-        const hash = await hashFile(absolute);
-        const missing = await missingRefs(this.workspaceRoot, targetPath, spec);
+        const content = `${JSON.stringify(spec, null, 2)}\n`;
+        const contentBuffer = Buffer.from(content, 'utf8');
+        await writeUtf8File(this.workspaceRoot, targetPath, content);
+        const bytes = contentBuffer.length;
+        const hash = hashBuffer(contentBuffer);
         const warnings = Array.from(new Set([
             ...validation.warnings.map((issue) => `${issue.path}: ${issue.message}`),
             ...shaderCheck.issues
@@ -502,7 +540,7 @@ export class Scene3dTools {
             description: typeof params.description === 'string' ? params.description : undefined,
             tags: Array.isArray(params.tags) ? params.tags.map(String).slice(0, 10) : undefined,
             preview: previewPath,
-            bytes: stat.size,
+            bytes,
             hash,
             meta: {
                 summary: validation.summary,
@@ -512,7 +550,7 @@ export class Scene3dTools {
         });
 
         const lines = [
-            `[3d] scene created: ${targetPath} (${formatBytes(stat.size)})`,
+            `[3d] scene created: ${targetPath} (${formatBytes(bytes)})`,
             `id=${asset.id} ${validation.summary}`,
         ];
         if (isNonAsciiName(name)) {
@@ -662,37 +700,45 @@ export class Scene3dTools {
         const created = await ensureScene3dScaffold(this.workspaceRoot);
         const targetPaths = new Map<GlslStage, string>();
         const ids: string[] = [];
-        for (const item of stages) {
+        const description = typeof params?.description === 'string' ? params.description : undefined;
+        const tags = Array.isArray(params?.tags) ? params.tags.map(String).slice(0, 10) : undefined;
+        const writes = stages.map((item) => {
             const content = contents.get(item.stage)!;
             const normalizedContent = content.endsWith('\n') ? content : `${content}\n`;
-            await writeUtf8File(this.workspaceRoot, item.targetPath, normalizedContent);
+            const buffer = Buffer.from(normalizedContent, 'utf8');
             targetPaths.set(item.stage, item.targetPath);
-            const absolute = PathUtils.resolveWritePath(item.targetPath, this.workspaceRoot);
-            const stat = await fs.stat(absolute);
-            const analysis = analyses.get(item.stage)!;
             const id = assetIdFromPath(item.targetPath);
             ids.push(id);
-            await upsertScene3dAsset(this.workspaceRoot, {
+            const analysis = analyses.get(item.stage)!;
+            return {
+                item,
+                normalizedContent,
+                buffer,
                 id,
-                name: `${name} ${item.stage}`,
-                kind: 'shader',
-                path: item.targetPath,
-                description: typeof params?.description === 'string' ? params.description : undefined,
-                tags: Array.isArray(params?.tags) ? params.tags.map(String).slice(0, 10) : undefined,
-                bytes: stat.size,
-                hash: await hashFile(absolute),
-                meta: {
-                    stage: item.stage,
-                    pair: slug,
-                    lines: analysis.stats.lines,
-                    uniforms: analysis.stats.uniforms,
-                    varyings: analysis.stats.varyings,
-                    samplers: analysis.stats.samplers,
-                    usesTime: analysis.stats.usesTime,
-                    ...(Object.keys(uniforms).length > 0 ? { defaultUniforms: uniforms } : {}),
-                },
-            });
-        }
+                analysis,
+            };
+        });
+        await Promise.all(writes.map((entry) => writeUtf8File(this.workspaceRoot, entry.item.targetPath, entry.normalizedContent)));
+        await upsertScene3dAssets(this.workspaceRoot, writes.map((entry) => ({
+            id: entry.id,
+            name: `${name} ${entry.item.stage}`,
+            kind: 'shader' as const,
+            path: entry.item.targetPath,
+            description,
+            tags,
+            bytes: entry.buffer.length,
+            hash: hashBuffer(entry.buffer),
+            meta: {
+                stage: entry.item.stage,
+                pair: slug,
+                lines: entry.analysis.stats.lines,
+                uniforms: entry.analysis.stats.uniforms,
+                varyings: entry.analysis.stats.varyings,
+                samplers: entry.analysis.stats.samplers,
+                usesTime: entry.analysis.stats.usesTime,
+                ...(Object.keys(uniforms).length > 0 ? { defaultUniforms: uniforms } : {}),
+            },
+        })));
 
         const describe = (label: string, analysis: GlslAnalysis) =>
             `${label}: ${analysis.stats.lines} lines uniforms=${analysis.stats.uniforms.length} varyings=${analysis.stats.varyings.length}` +
@@ -745,11 +791,16 @@ export class Scene3dTools {
 
         let spec: Record<string, any>;
         let baseDir: string;
+        let sceneValidation: Scene3dValidation | null = null;
+        let sceneBytes: number | undefined;
         if (format === 'scene3d') {
-            const { validation } = await loadSceneSpec(this.workspaceRoot, relPath);
+            const loaded = await loadSceneSpec(this.workspaceRoot, relPath);
+            const { validation } = loaded;
             if (!validation.ok) throw new Error(`场景规范校验失败：\n${formatScene3dIssues(validation)}`);
             spec = validation.spec!;
             baseDir = path.posix.dirname(normalizeAssetPath(relPath));
+            sceneValidation = validation;
+            sceneBytes = loaded.bytes;
         } else {
             spec = modelSpec(relPath);
             baseDir = '';
@@ -768,16 +819,26 @@ export class Scene3dTools {
         // 但 .3d/.temp 下的试渲染场景不建档：否则 manifest 里会堆满临时条目，check_3d_asset 报 missing。
         const archivable = isInsideScene3dDir(relPath) && !isScene3dTempPath(relPath);
         if (archivable) {
-            const inspected = await inspectScene3dAsset(this.workspaceRoot, relPath).catch(() => null);
+            let meta: Record<string, any> = {};
+            let bytes: number | undefined;
+            const assetName = path.posix.basename(normalizeAssetPath(relPath));
+            if (sceneValidation) {
+                meta = await sceneMetaFromValidation(this.workspaceRoot, relPath, sceneValidation);
+                bytes = sceneBytes;
+            } else {
+                const inspected = await inspectScene3dAsset(this.workspaceRoot, relPath).catch(() => null);
+                meta = inspected?.meta ?? {};
+                bytes = inspected?.bytes;
+            }
             await upsertScene3dAsset(this.workspaceRoot, {
                 id: assetIdFromPath(relPath),
-                name: inspected?.path ? path.posix.basename(inspected.path) : path.posix.basename(relPath),
+                name: assetName,
                 kind: classifyScene3dKind(relPath),
                 path: relPath,
                 preview: output,
-                bytes: inspected?.bytes,
+                bytes,
                 meta: {
-                    ...(inspected?.meta ?? {}),
+                    ...meta,
                     lastRender: {
                         width: rendered.width,
                         height: rendered.height,
@@ -805,7 +866,8 @@ export class Scene3dTools {
         if (fileFormat !== 'scene3d') {
             throw new Error('render_3d_animation 只支持 .scene3d.json：动画定义在场景的 animation 时间轴里');
         }
-        const { validation } = await loadSceneSpec(this.workspaceRoot, relPath);
+        const loaded = await loadSceneSpec(this.workspaceRoot, relPath);
+        const { validation } = loaded;
         if (!validation.ok) throw new Error(`场景规范校验失败：\n${formatScene3dIssues(validation)}`);
         const spec = validation.spec!;
         if (spec.shots !== undefined) {
@@ -953,16 +1015,16 @@ export class Scene3dTools {
         }
 
         if (isInsideScene3dDir(relPath) && !isScene3dTempPath(relPath)) {
-            const inspected = await inspectScene3dAsset(this.workspaceRoot, relPath).catch(() => null);
+            const meta = await sceneMetaFromValidation(this.workspaceRoot, relPath, validation);
             await upsertScene3dAsset(this.workspaceRoot, {
                 id: assetIdFromPath(relPath),
-                name: inspected?.path ? path.posix.basename(inspected.path) : path.posix.basename(relPath),
+                name: path.posix.basename(normalizeAssetPath(relPath)),
                 kind: 'scene',
                 path: relPath,
                 preview: result.frameCount > 0 ? `${outputDir}/frame-0000.png` : undefined,
-                bytes: inspected?.bytes,
+                bytes: loaded.bytes,
                 meta: {
-                    ...(inspected?.meta ?? {}),
+                    ...meta,
                     lastAnimation: {
                         fps: result.fps,
                         from: result.from,
@@ -1008,7 +1070,8 @@ export class Scene3dTools {
         if (detectScene3dFormat(relPath) !== 'scene3d') {
             throw new Error('render_3d_audio 只支持 .scene3d.json：音效定义在场景的 audio 配置里');
         }
-        const { validation } = await loadSceneSpec(this.workspaceRoot, relPath);
+        const loaded = await loadSceneSpec(this.workspaceRoot, relPath);
+        const { validation } = loaded;
         if (!validation.ok) throw new Error(`场景规范校验失败：\n${formatScene3dIssues(validation)}`);
         const spec = validation.spec!;
         const audioSpec = spec.audio && typeof spec.audio === 'object' && !Array.isArray(spec.audio)
@@ -1068,15 +1131,15 @@ export class Scene3dTools {
         }
 
         if (isInsideScene3dDir(relPath) && !isScene3dTempPath(relPath)) {
-            const inspected = await inspectScene3dAsset(this.workspaceRoot, relPath).catch(() => null);
+            const meta = await sceneMetaFromValidation(this.workspaceRoot, relPath, validation);
             await upsertScene3dAsset(this.workspaceRoot, {
                 id: assetIdFromPath(relPath),
-                name: inspected?.path ? path.posix.basename(inspected.path) : path.posix.basename(relPath),
+                name: path.posix.basename(normalizeAssetPath(relPath)),
                 kind: 'scene',
                 path: relPath,
-                bytes: inspected?.bytes,
+                bytes: loaded.bytes,
                 meta: {
-                    ...(inspected?.meta ?? {}),
+                    ...meta,
                     lastAudio: {
                         path: outputPath,
                         from: Number(from.toFixed(3)),
@@ -1140,9 +1203,11 @@ export class Scene3dTools {
         const sourcePath = normalizeAssetPath(String(params?.path ?? '').trim());
         if (!sourcePath) throw new Error('register_3d_asset 需要 path 参数');
 
-        await ensureScene3dScaffold(this.workspaceRoot);
         const sourceAbsolute = PathUtils.resolveReadPath(sourcePath, this.workspaceRoot);
-        const stat = await fs.stat(sourceAbsolute).catch(() => null);
+        const [stat] = await Promise.all([
+            fs.stat(sourceAbsolute).catch(() => null),
+            ensureScene3dScaffold(this.workspaceRoot),
+        ]);
         if (!stat || !stat.isFile()) throw new Error(`文件不存在：${sourcePath}`);
 
         const extension = path.extname(sourcePath).toLowerCase();
@@ -1179,6 +1244,7 @@ export class Scene3dTools {
         let targetPath = sourcePath;
 
         const copy = params?.copy !== false && !sourcePath.startsWith(`${targetDir}/`);
+        let sourceHash: string | null = null;
         if (copy) {
             targetPath = `${targetDir}/${slug}${suffix}`;
             let absolute = PathUtils.resolveWritePath(targetPath, this.workspaceRoot);
@@ -1186,7 +1252,10 @@ export class Scene3dTools {
             while (true) {
                 const existing = await fs.stat(absolute).catch(() => null);
                 if (!existing) break;
-                if (existing.size === stat.size && (await hashFile(absolute)) === (await hashFile(sourceAbsolute))) break;
+                if (existing.size === stat.size) {
+                    if (sourceHash === null) sourceHash = await hashFile(sourceAbsolute);
+                    if ((await hashFile(absolute)) === sourceHash) break;
+                }
                 targetPath = `${targetDir}/${slug}-v${String(version).padStart(2, '0')}${suffix}`;
                 absolute = PathUtils.resolveWritePath(targetPath, this.workspaceRoot);
                 version += 1;
@@ -1199,11 +1268,12 @@ export class Scene3dTools {
             }
         }
 
-        const inspected = MODEL_EXTENSIONS.has(extension) || isSceneSpec || isShader
-            ? await inspectScene3dAsset(this.workspaceRoot, targetPath).catch(() => null)
-            : null;
         const absolute = PathUtils.resolveWritePath(targetPath, this.workspaceRoot);
-        const copiedStat = await fs.stat(absolute);
+        // 登记后只需读目标文件一次：hash 与结构解析共用 buffer，避免大模型被读两遍。
+        const targetBuffer = await fs.readFile(absolute);
+        const inspected = MODEL_EXTENSIONS.has(extension) || isSceneSpec || isShader
+            ? await inspectScene3dAsset(this.workspaceRoot, targetPath, { buffer: targetBuffer }).catch(() => null)
+            : null;
         const record = await upsertScene3dAsset(this.workspaceRoot, {
             id: kind === 'shader' ? assetIdFromPath(targetPath) : toAssetSlug(requestedName, kind),
             name: requestedName,
@@ -1211,13 +1281,13 @@ export class Scene3dTools {
             path: targetPath,
             description: typeof params?.description === 'string' ? params.description : undefined,
             tags: Array.isArray(params?.tags) ? params.tags.map(String).slice(0, 10) : undefined,
-            bytes: copiedStat.size,
-            hash: await hashFile(absolute),
+            bytes: targetBuffer.length,
+            hash: hashBuffer(targetBuffer),
             meta: inspected?.meta,
         });
 
         const lines = [
-            `[3d] asset registered: ${record.path} (${formatBytes(copiedStat.size)})`,
+            `[3d] asset registered: ${record.path} (${formatBytes(targetBuffer.length)})`,
             `id=${record.id} kind=${record.kind}${copy ? `（已复制到 ${targetDir}/）` : ''}`,
         ];
         if (inspected) {

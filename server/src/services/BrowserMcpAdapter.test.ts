@@ -8,6 +8,7 @@ import {
     BrowserMcpAdapter,
     buildPlaywrightToolName,
     parsePlaywrightToolName,
+    resolvePlaywrightSettleMs,
     resolvePlaywrightToolTimeout,
 } from '@/services/BrowserMcpAdapter.js';
 import type {
@@ -46,6 +47,15 @@ describe('Playwright 工具超时预算', () => {
         expect(resolvePlaywrightToolTimeout('browser_file_upload', {}, {})).toBe(150_000);
         expect(resolvePlaywrightToolTimeout('browser_tabs', {}, { action: 'new', url: 'http://legacy' })).toBe(150_000);
         expect(resolvePlaywrightToolTimeout('browser_tabs', {}, { action: 'list' })).toBe(30_000);
+    });
+
+    it('动作后 settle 等待默认压缩到 100ms，并支持环境变量关闭/覆盖/非法回退', () => {
+        expect(resolvePlaywrightSettleMs({})).toBe(100);
+        expect(resolvePlaywrightSettleMs({ BROWSER_MCP_SETTLE_MS: '0' })).toBe(0);
+        expect(resolvePlaywrightSettleMs({ BROWSER_MCP_SETTLE_MS: '250' })).toBe(250);
+        expect(resolvePlaywrightSettleMs({ BROWSER_MCP_SETTLE_MS: 'abc' })).toBe(100);
+        expect(resolvePlaywrightSettleMs({ BROWSER_MCP_SETTLE_MS: '-5' })).toBe(100);
+        expect(resolvePlaywrightSettleMs({ BROWSER_MCP_SETTLE_MS: '999999' })).toBe(30_000);
     });
 });
 
@@ -256,6 +266,16 @@ describe('BrowserMcpAdapter 会话级 worker 隔离', () => {
         expect(argValue(configB, '--output-dir')).toBe(path.join(fallbackRoot, 'output'));
         expect(argValue(configB, '--user-data-dir')).toBeUndefined();
         expect(argValue(configB, '--output-dir')).not.toBe(argValue(configA, '--output-dir'));
+    });
+
+    it('启动参数下发 --timeout-settle（默认 100，可用 BROWSER_MCP_SETTLE_MS 覆盖）', async () => {
+        vi.stubEnv('BROWSER_MCP_SETTLE_MS', '');
+        await adapter.connect(USER, workspaceRoot, { sessionId: 'settle-default' });
+        expect(argValue(spawner.handles[0].launchConfig(), '--timeout-settle')).toBe('100');
+
+        vi.stubEnv('BROWSER_MCP_SETTLE_MS', '0');
+        await adapter.connect(USER, workspaceRoot, { sessionId: 'settle-off' });
+        expect(argValue(spawner.handles[1].launchConfig(), '--timeout-settle')).toBe('0');
     });
 
     it('SVG wrapper 写入各 sessionDir，且每次 native call 保留 Agent session', async () => {

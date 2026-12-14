@@ -1,6 +1,8 @@
 import { promises as fs } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import * as path from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 import { PathUtils } from '@/utils/PathUtils.js';
 
@@ -49,6 +51,11 @@ export interface LikeC4LoadOptions {
     timeoutMs?: number;
     /** 跳过缓存（导出前等需要绝对新鲜的场景） */
     fresh?: boolean;
+    /**
+     * 是否计算 Graphviz 布局（默认 true）。
+     * 只做校验 / 规则检查 / 视图清单 / 标题读取时不需要布局，设为 false 可省掉整轮视图布局。
+     */
+    layout?: boolean;
 }
 
 // ─── 路径收敛 ─────────────────────────────────────────────
@@ -153,19 +160,44 @@ function resolveTimeout(explicit: number | undefined, fallback: number): number 
 
 // ─── 快照签名与缓存 ───────────────────────────────────────
 
-/** `.c4` 顶层文件签名：文件增删改都会改变它，用于缓存命中判定。 */
-export async function likeC4FilesSignature(root: string): Promise<string> {
+interface ScannedLikeC4Files {
+    signature: string;
+    modelFingerprint: string;
+    jsonFingerprint: string;
+    c4Files: string[];
+}
+
+async function scanLikeC4TopLevel(root: string): Promise<ScannedLikeC4Files> {
     const directory = likeC4Directory(root);
     const names = await fs.readdir(directory).catch(() => [] as string[]);
     const relevant = names.filter((name) => /\.(c4|json)$/i.test(name)).sort();
-    if (relevant.length === 0) return 'empty';
-    const parts: string[] = [];
-    for (const name of relevant) {
-        const stat = await fs.stat(path.join(directory, name)).catch(() => null);
-        if (!stat) continue;
-        parts.push(`${name}:${Math.round(stat.mtimeMs)}:${stat.size}`);
+    if (relevant.length === 0) {
+        return { signature: 'empty', modelFingerprint: '', jsonFingerprint: '', c4Files: [] };
     }
-    return parts.join('|') || 'empty';
+    const entries = await Promise.all(relevant.map(async (name) => {
+        const absolute = path.join(directory, name);
+        const stat = await fs.stat(absolute).catch(() => null);
+        return stat?.isFile() ? { name, absolute, mtimeMs: Math.round(stat.mtimeMs), size: stat.size } : null;
+    }));
+    const files = entries.filter((entry): entry is NonNullable<typeof entry> => entry !== null);
+    if (files.length === 0) {
+        return { signature: 'empty', modelFingerprint: '', jsonFingerprint: '', c4Files: [] };
+    }
+    const token = (entry: { name: string; mtimeMs: number; size: number }) => `${entry.name}:${entry.mtimeMs}:${entry.size}`;
+    const c4Files = files.filter((entry) => /\.c4$/i.test(entry.name));
+    const configFiles = files.filter((entry) => /\.json$/i.test(entry.name)
+        && entry.name.toLowerCase() !== 'likec4.rules.json');
+    return {
+        signature: files.map(token).join('|') || 'empty',
+        modelFingerprint: c4Files.map(token).join('|'),
+        jsonFingerprint: configFiles.map(token).join('|'),
+        c4Files: c4Files.map((entry) => entry.absolute),
+    };
+}
+
+/** `.c4` 顶层文件签名：文件增删改都会改变它，用于缓存命中判定。 */
+export async function likeC4FilesSignature(root: string): Promise<string> {
+    return (await scanLikeC4TopLevel(root)).signature;
 }
 
 interface SnapshotCacheEntry {
@@ -176,13 +208,228 @@ interface SnapshotCacheEntry {
 
 const snapshotCache = new Map<string, SnapshotCacheEntry>();
 
+function snapshotCacheKey(root: string, layouted: boolean): string {
+    return `${workspaceQueueKey(root)}|${layouted ? 'layouted' : 'computed'}`;
+}
+
 /** 写入模型后调用：让下一次读取必然重新解析（跨进程的改动靠签名变化兜底）。 */
 export function invalidateLikeC4Snapshot(root: string): void {
-    snapshotCache.delete(workspaceQueueKey(root));
+    snapshotCache.delete(snapshotCacheKey(root, true));
+    snapshotCache.delete(snapshotCacheKey(root, false));
 }
 
 export function clearLikeC4SnapshotCache(): void {
     snapshotCache.clear();
+}
+
+// ─── 持久 LikeC4 实例池 ───────────────────────────────────
+//
+// 每次工具调用都 LikeC4.fromWorkspace + dispose 会重新初始化整套 LanguageServices（~150-250ms），
+// 而一次模型改写只需要 DocumentBuilder.update（~20-30ms）。这里在**当前进程内**复用实例
+// （不是新建 Worker 进程，也不与预览窗口的 likeC4Worker 冲突），并用顶层文件签名驱动增量刷新。
+// 所有访问仍由 runLikeC4Exclusive 串行化，避免 LikeC4 dispose/update 竞态。
+
+interface PooledLikeC4Instance {
+    instance: any;
+    signature: string;
+    modelFingerprint: string;
+    jsonFingerprint: string;
+    busy: boolean;
+    lastUsedAt: number;
+}
+
+const pooledLikeC4Instances = new Map<string, PooledLikeC4Instance>();
+const MAX_POOLED_LIKE_C4_INSTANCES = 4;
+
+function normalizeFsPathKey(value: string): string {
+    const resolved = path.resolve(value);
+    return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+async function disposePooledInstance(entry: PooledLikeC4Instance): Promise<void> {
+    try {
+        await entry.instance?.dispose?.();
+    } catch {
+        // 实例已损坏时 dispose 可能抛错，清理阶段忽略
+    }
+}
+
+async function trimPooledLikeC4Instances(limit: number): Promise<void> {
+    while (pooledLikeC4Instances.size > limit) {
+        let victimKey: string | null = null;
+        let victim: PooledLikeC4Instance | null = null;
+        for (const [key, entry] of pooledLikeC4Instances) {
+            if (entry.busy) continue;
+            if (!victim || entry.lastUsedAt < victim.lastUsedAt) {
+                victimKey = key;
+                victim = entry;
+            }
+        }
+        if (!victimKey || !victim) break;
+        pooledLikeC4Instances.delete(victimKey);
+        await disposePooledInstance(victim);
+    }
+}
+
+let likeC4ModulePromise: Promise<{ LikeC4: any }> | null = null;
+
+function loadLikeC4Module(): Promise<{ LikeC4: any }> {
+    if (!likeC4ModulePromise) {
+        likeC4ModulePromise = import('likec4').catch((error) => {
+            likeC4ModulePromise = null;
+            throw error;
+        });
+    }
+    return likeC4ModulePromise;
+}
+
+/** 预热 LikeC4 模块加载（~470ms 动态 import 开销）；agent worker 启动时调用，避免首个工具调用再等模块加载。 */
+export function preloadLikeC4(): void {
+    void loadLikeC4Module().catch(() => undefined);
+}
+
+async function createPooledLikeC4Instance(root: string, timeoutMs: number): Promise<any> {
+    const directory = likeC4Directory(root);
+    const { LikeC4 } = await loadLikeC4Module();
+    const instancePromise = LikeC4.fromWorkspace(directory, { logger: false, watch: false });
+    try {
+        return await withLikeC4Timeout(instancePromise, timeoutMs, 'LikeC4 解析');
+    } catch (error) {
+        await withLikeC4Timeout(instancePromise, timeoutMs, 'LikeC4 清理')
+            .then((late: any) => late?.dispose?.())
+            .catch(() => undefined);
+        throw error;
+    }
+}
+
+async function syncPooledLikeC4Instance(
+    root: string,
+    entry: PooledLikeC4Instance,
+    scan: ScannedLikeC4Files,
+    timeoutMs: number,
+    force = false,
+): Promise<void> {
+    if (!force && entry.signature === scan.signature) return;
+    if (entry.jsonFingerprint !== scan.jsonFingerprint) {
+        // 配置文件变化需要重建项目/服务，交给上层回退到全新实例
+        throw new Error('LikeC4 配置变更需要重建实例');
+    }
+    if (!force && entry.modelFingerprint === scan.modelFingerprint) {
+        // 仅 likec4.rules.json 等非模型文件变化：无需重解析
+        entry.signature = scan.signature;
+        return;
+    }
+    const langium = entry.instance?.langium;
+    const documents = langium?.shared?.workspace?.LangiumDocuments;
+    const builder = langium?.shared?.workspace?.DocumentBuilder;
+    if (!documents || !builder || typeof builder.update !== 'function') {
+        throw new Error('LikeC4 实例不支持增量刷新');
+    }
+    const allDocs = typeof documents.allExcludingBuiltin?.toArray === 'function'
+        ? documents.allExcludingBuiltin.toArray()
+        : [];
+    const fileDocs = allDocs.filter((doc: any) => doc?.uri && String(doc.uri).startsWith('file:'));
+    const changedUris: any[] = [];
+    const deletedUris: any[] = [];
+    const knownPaths = new Set<string>();
+    for (const doc of fileDocs) {
+        const fsPath = String(doc.uri?.fsPath ?? '');
+        if (!fsPath) continue;
+        knownPaths.add(normalizeFsPathKey(fsPath));
+        if (existsSync(fsPath)) changedUris.push(doc.uri);
+        else deletedUris.push(doc.uri);
+    }
+    let baseUri: any = allDocs.find((doc: any) => doc?.uri)?.uri ?? fileDocs[0]?.uri;
+    for (const absolute of scan.c4Files) {
+        if (knownPaths.has(normalizeFsPathKey(absolute))) continue;
+        if (!baseUri) throw new Error('LikeC4 实例缺少文档 URI，无法增量刷新');
+        const UriCtor = baseUri.constructor as any;
+        let uri: any = null;
+        if (typeof UriCtor?.file === 'function') uri = UriCtor.file(absolute);
+        else if (typeof UriCtor?.parse === 'function') uri = UriCtor.parse(pathToFileURL(absolute).toString());
+        if (!uri) throw new Error('LikeC4 实例无法构造新文件 URI');
+        changedUris.push(uri);
+    }
+    if (changedUris.length > 0 || deletedUris.length > 0) {
+        await withLikeC4Timeout(
+            Promise.resolve().then(() => builder.update(changedUris, deletedUris)),
+            timeoutMs,
+            'LikeC4 模型刷新',
+        );
+    }
+    entry.signature = scan.signature;
+    entry.modelFingerprint = scan.modelFingerprint;
+    entry.jsonFingerprint = scan.jsonFingerprint;
+}
+
+async function withPooledLikeC4Instance<T>(
+    root: string,
+    scan: ScannedLikeC4Files,
+    timeoutMs: number,
+    task: (instance: any) => Promise<T> | T,
+    forceSync = false,
+): Promise<T> {
+    const key = workspaceQueueKey(root);
+    let entry = pooledLikeC4Instances.get(key);
+    if (entry) {
+        entry.busy = true;
+        entry.lastUsedAt = Date.now();
+        try {
+            await syncPooledLikeC4Instance(root, entry, scan, timeoutMs, forceSync);
+        } catch (error: any) {
+            entry.busy = false;
+            pooledLikeC4Instances.delete(key);
+            await disposePooledInstance(entry);
+            if (String(error?.message || '').includes('超时')) throw error;
+            entry = undefined;
+        }
+    }
+    if (!entry) {
+        if (pooledLikeC4Instances.size >= MAX_POOLED_LIKE_C4_INSTANCES) {
+            await trimPooledLikeC4Instances(MAX_POOLED_LIKE_C4_INSTANCES - 1);
+        }
+        const instance = await createPooledLikeC4Instance(root, timeoutMs);
+        entry = {
+            instance,
+            signature: scan.signature,
+            modelFingerprint: scan.modelFingerprint,
+            jsonFingerprint: scan.jsonFingerprint,
+            busy: true,
+            lastUsedAt: Date.now(),
+        };
+        pooledLikeC4Instances.set(key, entry);
+    }
+    try {
+        return await task(entry.instance);
+    } finally {
+        entry.busy = false;
+        entry.lastUsedAt = Date.now();
+        if (pooledLikeC4Instances.get(key) === entry && pooledLikeC4Instances.size > MAX_POOLED_LIKE_C4_INSTANCES) {
+            await trimPooledLikeC4Instances(MAX_POOLED_LIKE_C4_INSTANCES);
+        }
+    }
+}
+
+/**
+ * 在持久 LikeC4 实例池上执行一段操作（调用方必须已持有同一工作区的 runLikeC4Exclusive 队列）。
+ * 适用于导出等需要直接访问 LikeC4 内部服务、又不希望每次 fromWorkspace 的场景。
+ */
+export async function withLikeC4Instance<T>(
+    root: string,
+    timeoutMs: number,
+    task: (instance: any) => Promise<T> | T,
+): Promise<T> {
+    const scan = await scanLikeC4TopLevel(root);
+    return await withPooledLikeC4Instance(root, scan, timeoutMs, task);
+}
+
+/** 超时/异常后丢弃当前工作区的持久实例，下一次调用会重新 fromWorkspace。 */
+export async function invalidateLikeC4Instance(root: string): Promise<void> {
+    const key = workspaceQueueKey(root);
+    const entry = pooledLikeC4Instances.get(key);
+    if (!entry) return;
+    pooledLikeC4Instances.delete(key);
+    await disposePooledInstance(entry);
 }
 
 // ─── 写入 ─────────────────────────────────────────────────
@@ -269,63 +516,67 @@ export async function loadLikeC4Snapshot(root: string, options: LikeC4LoadOption
     if (!dirStat || !dirStat.isDirectory()) {
         return { root, updatedAt: Date.now(), views: [], errors: [], missing: true, elapsedMs: 0 };
     }
-    const signature = await likeC4FilesSignature(root);
-    const cacheKey = workspaceQueueKey(root);
     const startedAt = Date.now();
+    const wantLayout = options.layout !== false;
+    const cacheKey = snapshotCacheKey(root, wantLayout);
+    const initialScan = await scanLikeC4TopLevel(root);
 
     if (!options.fresh) {
         const cached = snapshotCache.get(cacheKey);
-        if (cached && cached.signature === signature && Date.now() - cached.at < SNAPSHOT_CACHE_TTL_MS) {
+        if (cached && cached.signature === initialScan.signature
+            && Date.now() - cached.at < SNAPSHOT_CACHE_TTL_MS) {
             return { ...cached.snapshot, cached: true, elapsedMs: Date.now() - startedAt };
         }
     }
 
     const timeoutMs = resolveTimeout(options.timeoutMs, DEFAULT_LOAD_TIMEOUT_MS);
     return await runLikeC4Exclusive(root, async () => {
-        const { LikeC4 } = await import('likec4');
-        const instancePromise = LikeC4.fromWorkspace(directory, { logger: false });
-        let instance: Awaited<typeof instancePromise>;
-        try {
-            instance = await withLikeC4Timeout(instancePromise, timeoutMs, 'LikeC4 解析');
-        } catch (error) {
-            // 超时后底层解析仍会继续；等它落定并 dispose，避免下一次解析撞上未释放的 LanguageServices。
-            await withLikeC4Timeout(instancePromise, timeoutMs, 'LikeC4 清理')
-                .then((late) => late?.dispose?.())
-                .catch(() => undefined);
-            throw error;
+        const scan = await scanLikeC4TopLevel(root);
+        if (!options.fresh) {
+            const cached = snapshotCache.get(cacheKey);
+            if (cached && cached.signature === scan.signature
+                && Date.now() - cached.at < SNAPSHOT_CACHE_TTL_MS) {
+                return { ...cached.snapshot, cached: true, elapsedMs: Date.now() - startedAt };
+            }
         }
-        try {
+        return await withPooledLikeC4Instance(root, scan, timeoutMs, async (instance) => {
             const errors: LikeC4ErrorInfo[] = [];
             let views: any[] = [];
             let modelData: any;
+            let timedOut = false;
             try {
-                const model = await withLikeC4Timeout(instance.layoutedModel(), timeoutMs, 'LikeC4 视图布局');
-                modelData = model.$data;
+                if (wantLayout) {
+                    const model = await withLikeC4Timeout(instance.layoutedModel(), timeoutMs, 'LikeC4 视图布局') as any;
+                    modelData = model?.$data;
+                } else {
+                    const computed = await withLikeC4Timeout(
+                        Promise.resolve().then(() => instance.computedModel()),
+                        timeoutMs,
+                        'LikeC4 模型计算',
+                    ) as any;
+                    modelData = computed?.$data;
+                }
                 const rawViews = modelData?.views;
                 views = Array.isArray(rawViews) ? rawViews : Object.values(rawViews || {});
             } catch (error: any) {
                 errors.push({ message: error?.message || String(error) });
+                if (String(error?.message || '').includes('超时')) timedOut = true;
             }
             errors.push(...mapErrors(instance));
+            if (timedOut) await invalidateLikeC4Instance(root);
             const snapshot: LikeC4Snapshot = {
                 root,
                 updatedAt: Date.now(),
                 views,
                 modelData,
                 errors,
-                missing: signature === 'empty',
+                missing: scan.signature === 'empty',
                 elapsedMs: Date.now() - startedAt,
             };
-            if (errors.length === 0) {
-                snapshotCache.set(cacheKey, { signature, snapshot, at: Date.now() });
-            } else {
-                // 有错也缓存：同一份坏模型反复解析只会白烧 CPU；内容一变签名就失效
-                snapshotCache.set(cacheKey, { signature, snapshot, at: Date.now() });
-            }
+            // 有错也缓存：同一份坏模型反复解析只会白烧 CPU；内容一变签名就失效
+            snapshotCache.set(cacheKey, { signature: scan.signature, snapshot, at: Date.now() });
             return snapshot;
-        } finally {
-            await instance.dispose().catch(() => undefined);
-        }
+        }, options.fresh === true);
     });
 }
 
@@ -343,27 +594,28 @@ export interface LikeC4TemplateInfo {
 export async function listLikeC4Templates(root: string): Promise<LikeC4TemplateInfo[]> {
     const directory = likeC4TemplatesDirectory(root);
     const names = await fs.readdir(directory).catch(() => [] as string[]);
-    const templates: LikeC4TemplateInfo[] = [];
-    for (const name of names.filter((item) => item.toLowerCase().endsWith('.c4')).sort()) {
-        const absolute = path.join(directory, name);
-        const stat = await fs.stat(absolute).catch(() => null);
-        if (!stat?.isFile()) continue;
-        let hint: string | undefined;
-        try {
-            const head = (await fs.readFile(absolute, 'utf8')).split(/\r?\n/).slice(0, 3).join('\n');
-            const match = head.match(/^\s*\/\/\s*(用途|hint)\s*[:：]\s*(.+)$/im);
-            hint = match?.[2]?.trim();
-        } catch {
-            hint = undefined;
-        }
-        templates.push({
-            name: name.replace(/\.c4$/i, ''),
-            relativePath: `${LIKEC4_TEMPLATES_DIRECTORY}/${name}`,
-            bytes: stat.size,
-            hint,
-        });
-    }
-    return templates;
+    const entries = await Promise.all(
+        names.filter((item) => item.toLowerCase().endsWith('.c4')).sort().map(async (name): Promise<LikeC4TemplateInfo | null> => {
+            const absolute = path.join(directory, name);
+            const stat = await fs.stat(absolute).catch(() => null);
+            if (!stat?.isFile()) return null;
+            let hint: string | undefined;
+            try {
+                const head = (await fs.readFile(absolute, 'utf8')).split(/\r?\n/).slice(0, 3).join('\n');
+                const match = head.match(/^\s*\/\/\s*(用途|hint)\s*[:：]\s*(.+)$/im);
+                hint = match?.[2]?.trim();
+            } catch {
+                hint = undefined;
+            }
+            return {
+                name: name.replace(/\.c4$/i, ''),
+                relativePath: `${LIKEC4_TEMPLATES_DIRECTORY}/${name}`,
+                bytes: stat.size,
+                hint,
+            };
+        }),
+    );
+    return entries.filter((item): item is LikeC4TemplateInfo => item !== null);
 }
 
 /** 读取模板原文（大小受限，防止把巨型样例灌进上下文）。 */
@@ -417,3 +669,6 @@ export function likeC4StatusOf(snapshot: LikeC4Snapshot): 'ok' | 'error' | 'miss
     if (snapshot.missing) return 'missing';
     return snapshot.errors.length > 0 ? 'error' : 'ok';
 }
+
+// 模块被 agent worker 加载时即开始预热；这里只用动态 import 并吞掉失败（主进程 ESM bundle 无 require，导出路径仍保持懒加载）。
+preloadLikeC4();

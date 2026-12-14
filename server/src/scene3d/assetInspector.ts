@@ -22,6 +22,11 @@ import {
     isGlslPath,
     type GlslStage,
 } from '@/scene3d/glsl.js';
+import {
+    countObjTokensInRange,
+    isObjWhitespace,
+    readObjTripleInRange,
+} from '@/scene3d/objScanner.js';
 
 export type Scene3dAssetFormat = 'glb' | 'gltf' | 'obj' | 'stl' | 'scene3d' | 'glsl';
 
@@ -171,7 +176,8 @@ export function parseGlb(buffer: Buffer): {
             json = JSON.parse(text);
         } else if (chunkType === GLB_CHUNK_BIN) {
             binBytes = chunkLength;
-            bin = Buffer.from(buffer.subarray(dataStart, dataStart + chunkLength));
+            // 零拷贝视图：大 GLB 的 BIN chunk 只读校验/解析，无需再复制一份几十 MB 的内存。
+            bin = buffer.subarray(dataStart, dataStart + chunkLength);
         }
         offset = dataStart + chunkLength;
         offset += (4 - (offset % 4)) % 4;
@@ -300,23 +306,31 @@ async function inspectGltfLike(
     if (format === 'glb' && binBytes > 0) meta.binBytes = binBytes;
 
     const refs: Scene3dAssetRef[] = [];
-    const baseDir = path.dirname(relPath);
-    for (const entry of Array.isArray(json.buffers) ? json.buffers : []) {
-        if (typeof entry?.uri === 'string' && !entry.uri.startsWith('data:')) {
-            const target = path.posix.normalize(path.posix.join(baseDir.replace(/\\/g, '/'), entry.uri));
-            const exists = await fileExistsInWorkspace(target, workspaceRoot);
-            refs.push({ src: entry.uri, exists: exists.exists, bytes: exists.bytes });
-            if (!exists.exists) warnings.push(`外部 buffer 缺失：${entry.uri}（.gltf 需连同 .bin 一起拷贝，或改用 .glb 单文件）`);
-        }
-    }
-    for (const entry of Array.isArray(json.images) ? json.images : []) {
-        if (typeof entry?.uri === 'string' && !entry.uri.startsWith('data:')) {
-            const target = path.posix.normalize(path.posix.join(baseDir.replace(/\\/g, '/'), entry.uri));
-            const exists = await fileExistsInWorkspace(target, workspaceRoot);
-            refs.push({ src: entry.uri, exists: exists.exists, bytes: exists.bytes });
-            if (!exists.exists) warnings.push(`贴图缺失：${entry.uri}`);
-        }
-    }
+    const baseDir = path.dirname(relPath).replace(/\\/g, '/');
+    const bufferRefs = (Array.isArray(json.buffers) ? json.buffers : [])
+        .filter((entry: any) => typeof entry?.uri === 'string' && !entry.uri.startsWith('data:'));
+    const imageRefs = (Array.isArray(json.images) ? json.images : [])
+        .filter((entry: any) => typeof entry?.uri === 'string' && !entry.uri.startsWith('data:'));
+    const [bufferChecks, imageChecks] = await Promise.all([
+        Promise.all(bufferRefs.map((entry: any) => fileExistsInWorkspace(
+            path.posix.normalize(path.posix.join(baseDir, entry.uri)),
+            workspaceRoot,
+        ))),
+        Promise.all(imageRefs.map((entry: any) => fileExistsInWorkspace(
+            path.posix.normalize(path.posix.join(baseDir, entry.uri)),
+            workspaceRoot,
+        ))),
+    ]);
+    bufferRefs.forEach((entry: any, index: number) => {
+        const exists = bufferChecks[index];
+        refs.push({ src: entry.uri, exists: exists.exists, bytes: exists.bytes });
+        if (!exists.exists) warnings.push(`外部 buffer 缺失：${entry.uri}（.gltf 需连同 .bin 一起拷贝，或改用 .glb 单文件）`);
+    });
+    imageRefs.forEach((entry: any, index: number) => {
+        const exists = imageChecks[index];
+        refs.push({ src: entry.uri, exists: exists.exists, bytes: exists.bytes });
+        if (!exists.exists) warnings.push(`贴图缺失：${entry.uri}`);
+    });
 
     const header = `[3d] ${format.toUpperCase()} ${formatBytes(buffer.length)}` +
         (meta.generator ? ` | generator="${meta.generator}"` : '') +
@@ -357,35 +371,63 @@ async function inspectObj(buffer: Buffer, relPath: string): Promise<Scene3dAsset
     const materials = new Set<string>();
     const mtlLibs = new Set<string>();
     const bounds = emptyBounds();
-    for (const rawLine of text.split(/\r?\n/)) {
-        const line = rawLine.trim();
-        if (!line || line.startsWith('#')) continue;
-        const space = line.indexOf(' ');
-        if (space < 0) continue;
-        const keyword = line.slice(0, space);
-        const rest = line.slice(space + 1).trim();
-        if (keyword === 'v') {
-            const parts = rest.split(/\s+/).slice(0, 3).map(Number);
-            if (parts.length === 3 && parts.every(Number.isFinite)) {
-                vertices += 1;
-                expandBounds(bounds, [parts[0], parts[1], parts[2]]);
+    const triple: [number, number, number] = [0, 0, 0];
+    let lineStart = 0;
+    const textLength = text.length;
+    while (lineStart <= textLength) {
+        let lineEnd = text.indexOf('\n', lineStart);
+        if (lineEnd < 0) lineEnd = textLength;
+        let start = lineStart;
+        while (start < lineEnd && isObjWhitespace(text.charCodeAt(start))) start += 1;
+        let end = lineEnd;
+        while (end > start && isObjWhitespace(text.charCodeAt(end - 1))) end -= 1;
+        lineStart = lineEnd + 1;
+        if (start >= end || text.charCodeAt(start) === 35) continue;
+        let space = start;
+        while (space < end && text.charCodeAt(space) !== 32) space += 1;
+        if (space >= end) continue;
+        let restStart = space + 1;
+        while (restStart < end && isObjWhitespace(text.charCodeAt(restStart))) restStart += 1;
+        const keywordLength = space - start;
+        const firstChar = text.charCodeAt(start);
+        if (keywordLength === 1) {
+            if (firstChar === 118) { // v
+                if (readObjTripleInRange(text, restStart, end, triple) === 0) {
+                    vertices += 1;
+                    if (triple[0] < bounds.min[0]) bounds.min[0] = triple[0];
+                    if (triple[1] < bounds.min[1]) bounds.min[1] = triple[1];
+                    if (triple[2] < bounds.min[2]) bounds.min[2] = triple[2];
+                    if (triple[0] > bounds.max[0]) bounds.max[0] = triple[0];
+                    if (triple[1] > bounds.max[1]) bounds.max[1] = triple[1];
+                    if (triple[2] > bounds.max[2]) bounds.max[2] = triple[2];
+                    bounds.valid = true;
+                }
+                continue;
             }
-        } else if (keyword === 'vn') {
-            normals += 1;
-        } else if (keyword === 'vt') {
-            uvs += 1;
-        } else if (keyword === 'f') {
-            const count = rest.split(/\s+/).filter(Boolean).length;
-            if (count >= 3) {
-                faces += 1;
-                triangles += count - 2;
+            if (firstChar === 102) { // f
+                const count = countObjTokensInRange(text, restStart, end);
+                if (count >= 3) {
+                    faces += 1;
+                    triangles += count - 2;
+                }
+                continue;
             }
-        } else if (keyword === 'o' || keyword === 'g') {
-            groups += 1;
-        } else if (keyword === 'usemtl') {
-            materials.add(rest);
-        } else if (keyword === 'mtllib') {
-            mtlLibs.add(rest);
+            if (firstChar === 103 || firstChar === 111) { // g / o
+                groups += 1;
+                continue;
+            }
+        } else if (keywordLength === 2 && firstChar === 118) {
+            const second = text.charCodeAt(start + 1);
+            if (second === 110) { normals += 1; continue; } // vn
+            if (second === 116) { uvs += 1; continue; } // vt
+        } else if (keywordLength === 6) {
+            if (firstChar === 109 && text.startsWith('mtllib', start)) {
+                mtlLibs.add(text.slice(restStart, end));
+                continue;
+            }
+            if (firstChar === 117 && text.startsWith('usemtl', start)) {
+                materials.add(text.slice(restStart, end));
+            }
         }
     }
     const warnings: string[] = [];
@@ -418,34 +460,78 @@ async function inspectStl(buffer: Buffer, relPath: string): Promise<Scene3dAsset
     const isBinary = declared > 0 && 84 + declared * 50 === buffer.length;
     if (isBinary) {
         triangles = declared;
+        const minX = bounds.min[0], minY = bounds.min[1], minZ = bounds.min[2];
+        const maxX = bounds.max[0], maxY = bounds.max[1], maxZ = bounds.max[2];
+        let vMinX = Infinity, vMinY = Infinity, vMinZ = Infinity;
+        let vMaxX = -Infinity, vMaxY = -Infinity, vMaxZ = -Infinity;
+        const view = new DataView(buffer.buffer, buffer.byteOffset, buffer.byteLength);
         for (let index = 0; index < triangles; index += 1) {
             const base = 84 + index * 50 + 12;
             for (let vertex = 0; vertex < 3; vertex += 1) {
                 const offset = base + vertex * 12;
-                expandBounds(bounds, [
-                    buffer.readFloatLE(offset),
-                    buffer.readFloatLE(offset + 4),
-                    buffer.readFloatLE(offset + 8),
-                ]);
+                const x = view.getFloat32(offset, true);
+                const y = view.getFloat32(offset + 4, true);
+                const z = view.getFloat32(offset + 8, true);
+                if (x < vMinX) vMinX = x;
+                if (y < vMinY) vMinY = y;
+                if (z < vMinZ) vMinZ = z;
+                if (x > vMaxX) vMaxX = x;
+                if (y > vMaxY) vMaxY = y;
+                if (z > vMaxZ) vMaxZ = z;
             }
         }
+        bounds.min[0] = Math.min(minX, vMinX);
+        bounds.min[1] = Math.min(minY, vMinY);
+        bounds.min[2] = Math.min(minZ, vMinZ);
+        bounds.max[0] = Math.max(maxX, vMaxX);
+        bounds.max[1] = Math.max(maxY, vMaxY);
+        bounds.max[2] = Math.max(maxZ, vMaxZ);
+        bounds.valid = triangles > 0;
     } else {
         ascii = true;
         const text = buffer.toString('utf8');
         if (!/solid/i.test(text.slice(0, 512))) throw new Error('STL 既不是合法二进制（长度不匹配）也不含 solid 头，文件可能损坏');
-        let vertexBuffer: Scene3dVec3[] = [];
-        for (const line of text.split(/\r?\n/)) {
-            const trimmed = line.trim();
-            if (trimmed.startsWith('facet')) {
+        const triple: [number, number, number] = [0, 0, 0];
+        const points = new Float64Array(9);
+        let pointCount = 0;
+        let lineStart = 0;
+        const textLength = text.length;
+        while (lineStart <= textLength) {
+            let lineEnd = text.indexOf('\n', lineStart);
+            if (lineEnd < 0) lineEnd = textLength;
+            let start = lineStart;
+            while (start < lineEnd && isObjWhitespace(text.charCodeAt(start))) start += 1;
+            let end = lineEnd;
+            while (end > start && isObjWhitespace(text.charCodeAt(end - 1))) end -= 1;
+            lineStart = lineEnd + 1;
+            const lineLength = end - start;
+            if (lineLength <= 0) continue;
+            if (lineLength >= 5 && text.startsWith('facet', start)) {
                 triangles += 1;
-                vertexBuffer = [];
-            } else if (trimmed.startsWith('vertex')) {
-                const parts = trimmed.split(/\s+/).slice(1, 4).map(Number);
-                if (parts.length === 3 && parts.every(Number.isFinite)) {
-                    vertexBuffer.push([parts[0], parts[1], parts[2]]);
-                    if (vertexBuffer.length === 3) {
-                        for (const point of vertexBuffer) expandBounds(bounds, point);
+                pointCount = 0;
+                continue;
+            }
+            if (lineLength >= 6 && text.startsWith('vertex', start)) {
+                let tokenEnd = start;
+                while (tokenEnd < end && !isObjWhitespace(text.charCodeAt(tokenEnd))) tokenEnd += 1;
+                if (readObjTripleInRange(text, tokenEnd, end, triple) !== 0) continue;
+                if (pointCount < 3) {
+                    points[pointCount * 3] = triple[0];
+                    points[pointCount * 3 + 1] = triple[1];
+                    points[pointCount * 3 + 2] = triple[2];
+                }
+                pointCount += 1;
+                if (pointCount === 3) {
+                    for (let point = 0; point < 9; point += 3) {
+                        const x = points[point], y = points[point + 1], z = points[point + 2];
+                        if (x < bounds.min[0]) bounds.min[0] = x;
+                        if (y < bounds.min[1]) bounds.min[1] = y;
+                        if (z < bounds.min[2]) bounds.min[2] = z;
+                        if (x > bounds.max[0]) bounds.max[0] = x;
+                        if (y > bounds.max[1]) bounds.max[1] = y;
+                        if (z > bounds.max[2]) bounds.max[2] = z;
                     }
+                    bounds.valid = true;
                 }
             }
         }
@@ -473,21 +559,26 @@ async function inspectScene3dFile(buffer: Buffer, relPath: string, workspaceRoot
     const refs: Scene3dAssetRef[] = [];
     const warnings = validation.warnings.map((issue) => `${issue.path}: ${issue.message}`);
     const baseDir = path.dirname(relPath).replace(/\\/g, '/');
-    for (const src of collectScene3dRefs(validation.spec!)) {
+    const refSources = collectScene3dRefs(validation.spec!);
+    const refChecks = await Promise.all(refSources.map(async (src) => {
         if (/^(?:[a-zA-Z]:[\\/]|\/|data:|https?:)/.test(src)) {
-            refs.push({ src, exists: true });
-            continue;
+            return { ref: { src, exists: true } as Scene3dAssetRef, warning: null as string | null };
         }
         const target = path.posix.normalize(path.posix.join(baseDir, src));
         try {
             const absolute = PathUtils.resolveWritePath(target, workspaceRoot);
             const stat = await fs.stat(absolute);
-            refs.push({ src, exists: stat.isFile(), bytes: stat.size });
-            if (!stat.isFile()) warnings.push(`引用不是文件：${src}`);
+            return {
+                ref: { src, exists: stat.isFile(), bytes: stat.size } as Scene3dAssetRef,
+                warning: stat.isFile() ? null : `引用不是文件：${src}`,
+            };
         } catch {
-            refs.push({ src, exists: false });
-            warnings.push(`引用缺失：${src}`);
+            return { ref: { src, exists: false } as Scene3dAssetRef, warning: `引用缺失：${src}` };
         }
+    }));
+    for (const check of refChecks) {
+        refs.push(check.ref);
+        if (check.warning) warnings.push(check.warning);
     }
 
     const meta = {
@@ -553,13 +644,25 @@ export function detectScene3dFormat(relPath: string): Scene3dAssetFormat | null 
     return null;
 }
 
-export async function inspectScene3dAsset(workspaceRoot: string, unsafePath: string): Promise<Scene3dAssetInfo> {
+export interface Scene3dInspectOptions {
+    /** 调用方已读入的内容：跳过重复 stat/readFile（例如登记资产时 hash 与结构解析共用一份 buffer） */
+    buffer?: Buffer;
+}
+
+export async function inspectScene3dAsset(
+    workspaceRoot: string,
+    unsafePath: string,
+    options: Scene3dInspectOptions = {},
+): Promise<Scene3dAssetInfo> {
     const format = detectScene3dFormat(unsafePath);
     if (!format) throw new Error(`不支持的 3D 资产类型：${unsafePath}（支持 .glb/.gltf/.obj/.stl/.glsl/.scene3d.json）`);
     const absolute = PathUtils.resolveReadPath(unsafePath, workspaceRoot);
-    const stat = await fs.stat(absolute);
-    if (!stat.isFile()) throw new Error(`不是文件：${unsafePath}`);
-    const buffer = await fs.readFile(absolute);
+    let buffer = options.buffer;
+    if (!buffer) {
+        const stat = await fs.stat(absolute);
+        if (!stat.isFile()) throw new Error(`不是文件：${unsafePath}`);
+        buffer = await fs.readFile(absolute);
+    }
     const relPath = PathUtils.getRelativePath(absolute, workspaceRoot).replace(/\\/g, '/');
 
     if (format === 'scene3d') return inspectScene3dFile(buffer, relPath, workspaceRoot);

@@ -154,6 +154,44 @@ describe('3D 资产解析', () => {
         expect(detectScene3dFormat('a/b.vert')).toBe('glsl');
     });
 
+    it('解析 OBJ 快路径与 ASCII STL，GLB BIN 为零拷贝视图', async () => {
+        await writeFile(
+            path.join(workspaceRoot, '.3d', 'models', 'tricky.obj'),
+            ['v .5 -1e-2 0x10', 'v +2 3.5 4.', 'f 1/1 2/2 -1/1'].join('\r\n'),
+        );
+        const obj = await inspectScene3dAsset(workspaceRoot, '.3d/models/tricky.obj');
+        expect(obj.meta.vertices).toBe(2);
+        expect(obj.meta.faces).toBe(1);
+        expect(obj.meta.triangles).toBe(1);
+        expect(obj.meta.bounds.min).toEqual([0.5, -0.01, 4]);
+        expect(obj.meta.bounds.max).toEqual([2, 3.5, 16]);
+        expect(obj.meta.bounds.size).toEqual([1.5, 3.51, 12]);
+
+        await writeFile(
+            path.join(workspaceRoot, '.3d', 'models', 'ascii.stl'),
+            [
+                'solid ascii',
+                'facet normal 0 0 1',
+                'outer loop',
+                'vertex 0 0 0',
+                'vertex 1 0 0',
+                'vertex 0 1 0',
+                'endloop',
+                'endfacet',
+                'endsolid ascii',
+            ].join('\n'),
+        );
+        const stl = await inspectScene3dAsset(workspaceRoot, '.3d/models/ascii.stl');
+        expect(stl.meta.ascii).toBe(true);
+        expect(stl.meta.triangles).toBe(1);
+        expect(stl.meta.bounds.size).toEqual([1, 1, 0]);
+
+        const glbBuffer = buildGlb(CUBE_GLTF, Buffer.alloc(1024, 7));
+        const parsed = parseGlb(glbBuffer);
+        expect(parsed.bin?.buffer).toBe(glbBuffer.buffer);
+        expect(parsed.binBytes).toBe(1024);
+    });
+
     it('解析 GLSL 着色器的阶段、uniform 与静态问题', async () => {
         await mkdir(path.join(workspaceRoot, '.3d', 'shaders'), { recursive: true });
         await writeFile(

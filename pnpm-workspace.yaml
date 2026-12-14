@@ -7,3 +7,7 @@ allowBuilds:
   electron: true
   esbuild: true
   node-pty: true
+
+overrides:
+  '@playwright/mcp>playwright': 1.62.1
+  '@playwright/mcp>playwright-core': 1.62.1

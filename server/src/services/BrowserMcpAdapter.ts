@@ -13,7 +13,7 @@
  */
 
 import * as fs from 'node:fs/promises';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import * as path from 'node:path';
 import { createRequire } from 'node:module';
 import type { ToolDefinition } from '@/services/ToolManager.js';
@@ -631,19 +631,43 @@ function buildStaleRefMessage(nativeToolName: string, refs: string[]): string {
     ].join(' ');
 }
 
+/** 从 MCP 原始结果里取正文与图片块数（一次遍历，供格式化/健康度/URL 守卫共用） */
+function extractMcpContent(raw: unknown): { text: string; imageBlocks: number; hasText: boolean } {
+    const content = (raw as Record<string, unknown> | null)?.content;
+    if (!Array.isArray(content)) return { text: '', imageBlocks: 0, hasText: false };
+    let text = '';
+    let hasText = false;
+    let imageBlocks = 0;
+    for (const item of content as Array<Record<string, unknown>>) {
+        if (item?.type === 'text' && typeof item.text === 'string') {
+            if (hasText) text += '\n';
+            text += String(item.text);
+            hasText = true;
+        } else if (item?.type === 'image') {
+            imageBlocks += 1;
+        }
+    }
+    return { text, imageBlocks, hasText };
+}
+
 /** 从 MCP 原始结果里取正文（与新守卫局部复用，不改动既有调用链路） */
 function extractMcpResultText(raw: unknown): string {
-    const content = (raw as Record<string, unknown> | null)?.content;
-    if (!Array.isArray(content)) return '';
-    return (content as Array<Record<string, unknown>>)
-        .filter((item) => item?.type === 'text' && typeof item.text === 'string')
-        .map((item) => String(item.text))
-        .join('\n');
+    return extractMcpContent(raw).text;
 }
 
 /** 从结果正文里取当前文档 URL（用于识别「工具自己触发了跳转」） */
 export function extractMcpPageUrl(text: string): string | null {
-    const hit = /^-\s*Page URL:\s*(.+)$/m.exec(String(text || ''));
+    const source = String(text || '');
+    // 常见快照形态 `- Page URL:` 出现在正文前几行，用 indexOf 提前命中，
+    // 避免对 60KB+ 快照整篇跑正则；格式变体再退回正则兜底。
+    const marker = '- Page URL:';
+    const index = source.indexOf(marker);
+    if (index === 0 || (index > 0 && source.charCodeAt(index - 1) === 10)) {
+        const lineEnd = source.indexOf('\n', index);
+        const value = source.slice(index + marker.length, lineEnd < 0 ? source.length : lineEnd).trim();
+        return value || null;
+    }
+    const hit = /^-\s*Page URL:\s*(.+)$/m.exec(source);
     const value = hit?.[1]?.trim();
     return value ? value : null;
 }
@@ -974,6 +998,22 @@ export function resolvePlaywrightMaxTextChars(env: NodeJS.ProcessEnv = process.e
 
 const DEFAULT_MODEL_TEXT_BUDGET = 16_000;
 
+/**
+ * 动作后的页面安静等待（ms）。@playwright/mcp 的 waitForCompletion 默认会为每个
+ * 动作/脚本调用额外等 500ms（1.61 alpha 甚至因 bug 固定等 1000ms）；多数同步 DOM 更新
+ * 在动作完成时已落定，网络请求本身仍会被 waitForCompletion 追踪等待。降到 100ms 并
+ * 允许用 BROWSER_MCP_SETTLE_MS 调整（0 关闭，非法/负数回退默认）。
+ */
+export const DEFAULT_PLAYWRIGHT_SETTLE_MS = 100;
+
+export function resolvePlaywrightSettleMs(env: NodeJS.ProcessEnv = process.env): number {
+    const raw = env.BROWSER_MCP_SETTLE_MS;
+    if (raw === undefined || raw === null || String(raw).trim() === '') return DEFAULT_PLAYWRIGHT_SETTLE_MS;
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed) || parsed < 0) return DEFAULT_PLAYWRIGHT_SETTLE_MS;
+    return Math.min(30_000, Math.floor(parsed));
+}
+
 /** 截断后返回给模型的预览结构（头部为主，尾部保留分页/按钮等收尾信息） */
 const MODEL_TEXT_HEAD_RATIO = 0.7;
 const MODEL_TEXT_TAIL_RATIO = 0.3;
@@ -1073,7 +1113,8 @@ export async function boundPlaywrightModelText(
     } else {
         return formatted;
     }
-    const plan = planPlaywrightTextTruncate(payload, resolvePlaywrightMaxTextChars(process.env));
+    const budget = resolvePlaywrightMaxTextChars(process.env);
+    const plan = planPlaywrightTextTruncate(payload, budget);
     if (!plan.truncated) return formatted;
 
     const dir = path.join(playwrightFilesRoot(workspaceRoot), TRUNCATED_DUMP_DIR);
@@ -1096,7 +1137,7 @@ export async function boundPlaywrightModelText(
     const rel = path.relative(workspaceRoot, target);
     console.warn(
         `${getTS()} [BrowserMcpAdapter] ✂ ${nativeToolName} 输出 ${plan.totalChars} 字符超过模型预算 `
-        + `${resolvePlaywrightMaxTextChars(process.env)}，已落盘 ${rel}`,
+        + `${budget}，已落盘 ${rel}`,
     );
     return [
         `[输出过长已截断：原文 ${plan.totalChars} 字符，此处仅保留头 ${plan.head.length} + 尾 ${plan.tail.length} 字符]`,
@@ -1538,6 +1579,11 @@ const cliArgs: string[] = [
             String(process.env.BROWSER_MCP_TIMEOUT_NAVIGATION || '120000'),
             '--timeout-action',
             String(process.env.BROWSER_MCP_TIMEOUT_ACTION || '10000'),
+            // 覆盖上游默认 500ms settle（1.61 alpha 还会因 bug 固定睡 1000ms）；
+            // 仅当 MCP 实际解析到的 playwright-core 支持该参数时下发，避免旧依赖安装启动失败
+            ...(BrowserMcpAdapter.mcpCliSupportsSettle(cliPath)
+                ? ['--timeout-settle', String(resolvePlaywrightSettleMs(process.env))]
+                : []),
             // 截图/视觉内容块默认不回传（详见 resolvePlaywrightImageResponses）：
             // 适配层无法把 image 放进 role:'tool' 字符串消息，MCP 侧的解码缩放与
             // base64 IPC 全是白耗。图片统一走「落盘 + view_image」通道。
@@ -1703,6 +1749,7 @@ const cliArgs: string[] = [
         nativeToolName: string,
         callParams: Record<string, unknown>,
         rawResult: unknown,
+        resultText?: string,
     ): void {
         if (!rawResult || typeof rawResult !== 'object') return;
         if ((rawResult as Record<string, unknown>).isError) return;
@@ -1713,7 +1760,7 @@ const cliArgs: string[] = [
             return;
         }
 
-        const url = extractMcpPageUrl(extractMcpResultText(rawResult));
+        const url = extractMcpPageUrl(resultText ?? extractMcpResultText(rawResult));
         if (nativeToolName === 'browser_snapshot') {
             state.refsStale = false;
             if (url) state.lastSnapshotUrl = url;
@@ -1726,7 +1773,12 @@ const cliArgs: string[] = [
         }
     }
 
-    private noteSessionHealth(state: AdapterState, rawResult: unknown, nativeToolName: string): void {
+    private noteSessionHealth(
+        state: AdapterState,
+        rawResult: unknown,
+        nativeToolName: string,
+        resultText?: string,
+    ): void {
         if (!rawResult || typeof rawResult !== 'object') return;
         const result = rawResult as Record<string, unknown>;
         if (!result.isError) {
@@ -1735,12 +1787,7 @@ const cliArgs: string[] = [
             return;
         }
 
-        const text = Array.isArray(result.content)
-            ? (result.content as Array<Record<string, unknown>>)
-                .filter((item) => item?.type === 'text' && typeof item.text === 'string')
-                .map((item) => String(item.text))
-                .join('\n')
-            : '';
+        const text = resultText ?? extractMcpResultText(rawResult);
         if (!isBrowserSessionUnhealthy(text)) return;
         // 一次僵死只触发一次重建（重建期间 connected 已经是 false）
         if (!state.connected) return;
@@ -2039,9 +2086,11 @@ const stateTools = STATE_TOOL_SPECS.map((spec) => ({
             const duration = Date.now() - startedAt;
             console.log(`${getTS()} [BrowserMcpAdapter] ✅ ${agentToolName} (${duration}ms)`);
 
-const formatted = this.formatResult(result);
-            this.noteSessionHealth(state, result, nativeToolName);
-            this.trackSnapshotRefs(state, nativeToolName, callParams, result);
+            // 一次提取正文并复用给格式化/健康度/URL 守卫，避免对 60KB+ 快照重复遍历拼接
+            const extracted = extractMcpContent(result);
+            const formatted = this.formatResult(result, extracted);
+            this.noteSessionHealth(state, result, nativeToolName, extracted.text);
+            this.trackSnapshotRefs(state, nativeToolName, callParams, result, extracted.text);
             // 模型侧输出预算兜底（第 49 轮）：整页快照实测 58270 字符 ≈3 万 token，
             // 旧实现只在提示词里提醒"注意别撑爆"而无硬约束，分页采集几十页会把上下文挤掉。
             // 只作用于本方法（模型侧）；callNativeTool 不经 formatResult，服务端编排仍拿完整原文。
@@ -3073,6 +3122,9 @@ await page.evaluate('脚本原文');
         }
 
         try {
+            // 计划在循环内不变：脚本生成一次复用，避免每页重复拼接/转义大段字符串
+            const firstPageScript = buildCollectPageScript(plan);
+            const advancePageScript = buildAdvancePageScript(plan);
             for (let page = 1; page <= plan.maxPages; page += 1) {
                 if (abortSignal?.aborted) {
                     stopReason = 'cancelled';
@@ -3084,7 +3136,7 @@ await page.evaluate('脚本原文');
                     break;
                 }
 
-                const script = page === 1 ? buildCollectPageScript(plan) : buildAdvancePageScript(plan);
+                const script = page === 1 ? firstPageScript : advancePageScript;
                 const text = await this.callNativeText(state, 'browser_evaluate', { function: script }, evaluateTimeout);
                 const payload = this.parseEvaluateJson<{
                     ok?: boolean;
@@ -3363,7 +3415,7 @@ await page.evaluate('脚本原文');
      * 消除 MCP 协议包装（{type: "text", text: ...}）和 \n → \\n 双重转义（实测节省 ~15% token）。
      * 对标 read_file / list_files 的纯文本化优化。
      */
-    private formatResult(raw: unknown): unknown {
+    private formatResult(raw: unknown, extracted?: { text: string; imageBlocks: number; hasText: boolean }): unknown {
         if (!raw || typeof raw !== 'object') {
             return String(raw);
         }
@@ -3373,19 +3425,13 @@ await page.evaluate('脚本原文');
 
         // MCP 标准响应格式: { content: [{ type: "text", text: "..." }, ...] }
         if (result.content && Array.isArray(result.content)) {
-            const textParts: string[] = [];
-            let imageBlocks = 0;
-            for (const item of result.content as Array<Record<string, unknown>>) {
-                if (item?.type === 'text' && typeof item.text === 'string') {
-                    textParts.push(item.text);
-                } else if (item?.type === 'image') {
-                    imageBlocks += 1;
-                }
-            }
+            const parts = extracted ?? extractMcpContent(result);
+            const imageBlocks = parts.imageBlocks;
             // 客户端配成 allow 时 image 块仍会到适配层，但 role:'tool' 只能装字符串，
             // 只能丢弃；不提示的话模型会以为截图没成功而反复重拍。
-            if (imageBlocks > 0) textParts.push(IMAGE_BLOCK_OMITTED_HINT);
-            const text = textParts.join('\n');
+            const text = imageBlocks > 0
+                ? (parts.hasText ? `${parts.text}\n${IMAGE_BLOCK_OMITTED_HINT}` : IMAGE_BLOCK_OMITTED_HINT)
+                : parts.text;
             if (isError) {
                 return {
                     status: 'error',
@@ -3556,6 +3602,26 @@ await page.evaluate('脚本原文');
      * 解析 Playwright MCP CLI 路径
      */
 private static mcpCliPathCache: string | null = null;
+    private static mcpSettleSupportCache: boolean | null = null;
+
+    /** playwright-core >= 1.62 才支持 --timeout-settle（0.0.75 锁的 1.61 alpha 还会把 500ms 写成固定 1s） */
+    private static mcpCliSupportsSettle(cliPath: string): boolean {
+        if (BrowserMcpAdapter.mcpSettleSupportCache !== null) {
+            return BrowserMcpAdapter.mcpSettleSupportCache;
+        }
+        try {
+            const requireFromCli = createRequire(cliPath);
+            const corePkgPath = requireFromCli.resolve('playwright-core/package.json');
+            const version = String((JSON.parse(readFileSync(corePkgPath, 'utf8')) as { version?: string }).version || '');
+            const match = /^(\d+)\.(\d+)\./.exec(version);
+            const major = Number(match?.[1] || 0);
+            const minor = Number(match?.[2] || 0);
+            BrowserMcpAdapter.mcpSettleSupportCache = major > 1 || (major === 1 && minor >= 62);
+        } catch {
+            BrowserMcpAdapter.mcpSettleSupportCache = false;
+        }
+        return BrowserMcpAdapter.mcpSettleSupportCache;
+    }
 
     private static resolveMcpCliPath(): string {
         // CLI 位置在进程生命周期内不变，缓存掉 require.resolve + 多次 existsSync

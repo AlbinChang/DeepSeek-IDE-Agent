@@ -1,12 +1,14 @@
 import { promises as fs } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import * as path from 'node:path';
-import { LikeC4 } from 'likec4';
 
 import {
+    invalidateLikeC4Instance,
     likeC4Directory,
     likeC4ExportRelativeDirectory,
+    likeC4FilesSignature,
     runLikeC4Exclusive,
+    withLikeC4Instance,
     withLikeC4Timeout,
 } from '@/likec4/LikeC4Assets.js';
 import { PathUtils } from '@/utils/PathUtils.js';
@@ -61,14 +63,46 @@ async function writeExportAtomic(absolutePath: string, content: string | Buffer)
     }
 }
 
-function sha256(content: string | Buffer): string {
-    return createHash('sha256').update(content).digest('hex');
-}
-
 async function isUnchanged(absolutePath: string, content: string | Buffer): Promise<boolean> {
     const existing = await fs.readFile(absolutePath).catch(() => null);
     if (!existing) return false;
-    return sha256(existing) === sha256(content);
+    const next = Buffer.isBuffer(content) ? content : Buffer.from(content, 'utf8');
+    return existing.equals(next);
+}
+
+interface CachedExportViews {
+    signature: string;
+    views: Array<{ id: string; svg: string }>;
+}
+
+const exportViewsCache = new Map<string, CachedExportViews>();
+const MAX_EXPORT_CACHE_ENTRIES = 16;
+// PNG 栅格化（Sharp/libvips）远比 SVG 输出贵，按 工作区+签名+视图 缓存压缩结果，
+// 重复导出/导出 SVG 后再导出 PNG 都无需重新栅格化。
+const exportPngCache = new Map<string, Buffer>();
+const MAX_EXPORT_PNG_CACHE_ENTRIES = 8;
+
+function exportCacheKey(root: string): string {
+    const resolved = path.resolve(root);
+    return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function cacheExportViews(key: string, entry: CachedExportViews): void {
+    if (exportViewsCache.has(key)) exportViewsCache.delete(key);
+    exportViewsCache.set(key, entry);
+    if (exportViewsCache.size > MAX_EXPORT_CACHE_ENTRIES) {
+        const oldest = exportViewsCache.keys().next().value;
+        if (oldest !== undefined) exportViewsCache.delete(oldest);
+    }
+}
+
+function cacheExportPng(key: string, png: Buffer): void {
+    if (exportPngCache.has(key)) exportPngCache.delete(key);
+    exportPngCache.set(key, png);
+    if (exportPngCache.size > MAX_EXPORT_PNG_CACHE_ENTRIES) {
+        const oldest = exportPngCache.keys().next().value;
+        if (oldest !== undefined) exportPngCache.delete(oldest);
+    }
 }
 
 /**
@@ -98,73 +132,120 @@ export async function exportLikeC4Views(
         : (Number(process.env.LIKEC4_TIMEOUT_MS) > 0 ? Number(process.env.LIKEC4_TIMEOUT_MS) * 2 : DEFAULT_EXPORT_TIMEOUT_MS);
 
     return await runLikeC4Exclusive(root, async () => {
-        const instance = await withLikeC4Timeout(
-            LikeC4.fromWorkspace(directory, { logger: false, watch: false }),
-            timeoutMs,
-            'LikeC4 导出解析',
-        );
-        try {
-            const errors = instance.getErrors();
-            if (errors.length > 0) {
-                const details = errors.slice(0, 5).map((error: any) => {
-                    const start = error?.range?.start;
-                    const line = typeof error?.line === 'number' ? error.line : (typeof start?.line === 'number' ? start.line + 1 : 0);
-                    const column = typeof start?.character === 'number' ? `:${start.character + 1}` : '';
-                    return `${error.sourceFsPath || '.c4'}:${line}${column} ${error.message}`;
-                }).join('\n');
-                throw new Error(`LikeC4 模型存在 ${errors.length} 个错误，已停止导出：\n${details}`);
-            }
-
-            const outputs = await withLikeC4Timeout(
-                instance.viewsService.viewsAsGraphvizOut(),
-                timeoutMs,
-                'LikeC4 视图渲染',
-            );
-            if (outputs.length === 0) throw new Error('LikeC4 工作区没有可导出的视图');
-            const selectedId = String(viewId || '').trim();
-            const selected = selectedId ? outputs.filter((view: any) => view.id === selectedId) : outputs;
-            if (selected.length === 0) {
-                throw new Error(`LikeC4 视图不存在: ${selectedId}；可用视图: ${outputs.map((view: any) => view.id).join(', ')}`);
-            }
-
-            const usedNames = new Map<string, string>();
-            for (const view of selected as any[]) {
-                const fileName = safeExportFileName(view.id);
-                const previous = usedNames.get(fileName);
-                if (previous) throw new Error(`视图 ${previous} 与 ${view.id} 的导出文件名冲突: ${fileName}`);
-                usedNames.set(fileName, view.id);
-            }
-
-            const exportDir = likeC4ExportRelativeDirectory(format);
-            const files: LikeC4ExportedFile[] = [];
-            for (const view of selected as any[]) {
-                const relativePath = `${exportDir}/${safeExportFileName(view.id)}.${format}`;
-                const absolutePath = PathUtils.resolveWritePath(relativePath, root);
-                const content = format === 'svg'
-                    ? String(view.svg)
-                    : await convertSvgToPng(String(view.svg), String(view.id));
-                if (await isUnchanged(absolutePath, content)) {
-                    files.push({ viewId: view.id, path: relativePath, bytes: Buffer.byteLength(content), skipped: true });
-                    continue;
-                }
-                await writeExportAtomic(absolutePath, content);
-                files.push({ viewId: view.id, path: relativePath, bytes: Buffer.byteLength(content) });
-            }
-            return { format, files, durationMs: Date.now() - startedAt, exportDir };
-        } finally {
-            await instance.dispose().catch(() => undefined);
+        const signature = await likeC4FilesSignature(root);
+        const cacheKey = exportCacheKey(root);
+        const cached = exportViewsCache.get(cacheKey);
+        let outputViews: Array<{ id: string; svg: string }> | undefined;
+        if (cached && cached.signature === signature) {
+            outputViews = cached.views;
+            exportViewsCache.delete(cacheKey);
+            exportViewsCache.set(cacheKey, cached);
         }
+        if (!outputViews) {
+            try {
+                const loadedViews = await withLikeC4Instance(root, timeoutMs, async (instance) => {
+                    const errors = instance.getErrors();
+                    if (errors.length > 0) {
+                        const details = errors.slice(0, 5).map((error: any) => {
+                            const start = error?.range?.start;
+                            const line = typeof error?.line === 'number' ? error.line : (typeof start?.line === 'number' ? start.line + 1 : 0);
+                            const column = typeof start?.character === 'number' ? `:${start.character + 1}` : '';
+                            return `${error.sourceFsPath || '.c4'}:${line}${column} ${error.message}`;
+                        }).join('\n');
+                        throw new Error(`LikeC4 模型存在 ${errors.length} 个错误，已停止导出：\n${details}`);
+                    }
+
+                    const outputs = await withLikeC4Timeout(
+                        Promise.resolve().then(() => instance.viewsService.viewsAsGraphvizOut()),
+                        timeoutMs,
+                        'LikeC4 视图渲染',
+                    );
+                    if (outputs.length === 0) throw new Error('LikeC4 工作区没有可导出的视图');
+                    return outputs.map((view: any) => ({
+                        id: String(view.id),
+                        svg: String(view.svg),
+                    }));
+                });
+                outputViews = loadedViews;
+                cacheExportViews(cacheKey, { signature, views: loadedViews });
+            } catch (error: any) {
+                if (String(error?.message || '').includes('超时')) {
+                    await invalidateLikeC4Instance(root);
+                }
+                throw error;
+            }
+        }
+        const viewsForExport = outputViews;
+        if (!viewsForExport) throw new Error('LikeC4 工作区没有可导出的视图');
+
+        const selectedId = String(viewId || '').trim();
+        const selected = selectedId ? viewsForExport.filter((view) => view.id === selectedId) : viewsForExport;
+        if (selected.length === 0) {
+            throw new Error(`LikeC4 视图不存在: ${selectedId}；可用视图: ${viewsForExport.map((view) => view.id).join(', ')}`);
+        }
+
+        const usedNames = new Map<string, string>();
+        for (const view of selected) {
+            const fileName = safeExportFileName(view.id);
+            const previous = usedNames.get(fileName);
+            if (previous) throw new Error(`视图 ${previous} 与 ${view.id} 的导出文件名冲突: ${fileName}`);
+            usedNames.set(fileName, view.id);
+        }
+
+        const exportDir = likeC4ExportRelativeDirectory(format);
+        const files = await Promise.all(selected.map(async (view): Promise<LikeC4ExportedFile> => {
+            const relativePath = `${exportDir}/${safeExportFileName(view.id)}.${format}`;
+            const absolutePath = PathUtils.resolveWritePath(relativePath, root);
+            let content: string | Buffer;
+            if (format === 'svg') {
+                content = view.svg;
+            } else {
+                const pngKey = `${cacheKey}\0${signature}\0${view.id}`;
+                const cachedPng = exportPngCache.get(pngKey);
+                if (cachedPng) {
+                    exportPngCache.delete(pngKey);
+                    exportPngCache.set(pngKey, cachedPng);
+                    content = cachedPng;
+                } else {
+                    const png = await convertSvgToPng(view.svg, view.id);
+                    cacheExportPng(pngKey, png);
+                    content = png;
+                }
+            }
+            if (await isUnchanged(absolutePath, content)) {
+                return { viewId: view.id, path: relativePath, bytes: Buffer.byteLength(content), skipped: true };
+            }
+            await writeExportAtomic(absolutePath, content);
+            return { viewId: view.id, path: relativePath, bytes: Buffer.byteLength(content) };
+        }));
+        return { format, files, durationMs: Date.now() - startedAt, exportDir };
     });
 }
 
+let sharpModulePromise: Promise<any> | null = null;
+
+function loadSharpModule(): Promise<any> {
+    if (!sharpModulePromise) {
+        // 生产包里 sharp 位于 app.asar；worker 在 asar 之外，动态 import() 解析不到，改用打包感知的 require。
+        sharpModulePromise = (async () => {
+            try {
+                return interopDefault(createPackagedRequire(import.meta.url)('sharp') as typeof import('sharp'));
+            } catch (error) {
+                sharpModulePromise = null;
+                throw error;
+            }
+        })();
+    }
+    return sharpModulePromise;
+}
+
 async function convertSvgToPng(svg: string, viewId: string): Promise<Buffer> {
-    // 生产包里 sharp 位于 app.asar；worker 在 asar 之外，动态 import() 解析不到，改用打包感知的 require。
-    const sharp = interopDefault(createPackagedRequire(import.meta.url)('sharp') as typeof import('sharp'));
+    const sharp = await loadSharpModule();
     // Graphviz 默认按 72 DPI 输出；144 DPI 提供 2 倍清晰度，且无需 Chromium。
     const { data, info } = await sharp(Buffer.from(svg, 'utf8'), {
         density: 144,
         limitInputPixels: PNG_MAX_PIXELS,
-    }).png().toBuffer({ resolveWithObject: true });
+    }).png({ compressionLevel: 4 }).toBuffer({ resolveWithObject: true });
     if (info.width > PNG_MAX_EDGE || info.height > PNG_MAX_EDGE || info.width * info.height > PNG_MAX_PIXELS) {
         throw new Error(
             `视图 ${viewId} 渲染尺寸 ${info.width}×${info.height} 超过上限（单边 ${PNG_MAX_EDGE}px / ${PNG_MAX_PIXELS / 1_000_000}MP）：`

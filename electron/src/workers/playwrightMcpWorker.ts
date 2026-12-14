@@ -92,7 +92,8 @@ let connectionGeneration = 0;
 const cancelledRequests = new Set<string>();
 const activeCalls = new Map<string, AbortController>();
 let connecting: Promise<{ tools: any[]; resources: any[]; prompts: any[]; pid: number | null }> | null = null;
-/** 上一次成功 list 到的资源/提示，供连接复用时返回 */
+/** 上一次成功 list 到的工具/资源/提示，供连接复用时返回 */
+let cachedTools: any[] = [];
 let cachedResources: any[] = [];
 let cachedPrompts: any[] = [];
 
@@ -217,11 +218,10 @@ async function hardReset(reason: string, mode: 'force' | 'graceful' = 'force'): 
 async function ensureConnected(config: PlaywrightMcpLaunchConfig): Promise<{ tools: any[]; resources: any[]; prompts: any[]; pid: number | null }> {
     lastConfig = config;
     if (client && connected) {
-        // 复用已有连接：返回缓存的工具/资源/提示清单，
-        // 否则宿主侧的 resources/prompts 会被这次「重连」清空。
-        const tools = (await client.listTools()).tools || [];
+        // 复用已有连接：直接返回缓存的工具/资源/提示清单，
+        // 否则宿主侧的 resources/prompts 会被这次「重连」清空；也省掉一次 MCP listTools 往返。
         return {
-            tools,
+            tools: cachedTools,
             resources: cachedResources,
             prompts: cachedPrompts,
             pid: transport?.pid ?? null,
@@ -297,6 +297,7 @@ async function connectFresh(config: PlaywrightMcpLaunchConfig): Promise<{ tools:
         .then((result) => result.prompts || [])
         .catch(() => []);
 
+    cachedTools = tools;
     cachedResources = resources;
     cachedPrompts = prompts;
 

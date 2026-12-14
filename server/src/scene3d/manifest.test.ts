@@ -10,6 +10,7 @@ import {
     removeScene3dAsset,
     toAssetSlug,
     upsertScene3dAsset,
+    upsertScene3dAssets,
     writeScene3dManifest,
 } from './manifest.js';
 
@@ -149,5 +150,49 @@ it('manifest 文件为 2 空格格式化 JSON', async () => {
         await expect(writeScene3dManifest(workspaceRoot, manifest)).rejects.toThrow();
         const entries = await readdir(path.join(workspaceRoot, '.3d'));
         expect(entries.some((name) => name.endsWith('.tmp'))).toBe(false);
+    });
+
+    it('批量 upsert 一次写入并保留既有字段', async () => {
+        await upsertScene3dAsset(workspaceRoot, {
+            id: 'existing',
+            name: 'Existing',
+            kind: 'model',
+            path: '.3d/models/existing.glb',
+            description: 'keep me',
+            tags: ['old'],
+        });
+
+        const results = await upsertScene3dAssets(workspaceRoot, [
+            {
+                id: 'existing',
+                name: 'Existing',
+                kind: 'model',
+                path: '.3d/models/existing.glb',
+                bytes: 42,
+                hash: 'abc',
+            },
+            {
+                id: 'plasma-vert',
+                name: 'plasma vertex',
+                kind: 'shader',
+                path: '.3d/shaders/plasma.vert.glsl',
+                bytes: 10,
+            },
+        ]);
+
+        expect(results).toHaveLength(2);
+        const manifest = await readScene3dManifest(workspaceRoot);
+        expect(manifest.assets).toHaveLength(2);
+        const existing = manifest.assets.find((entry) => entry.id === 'existing')!;
+        expect(existing.description).toBe('keep me');
+        expect(existing.tags).toEqual(['old']);
+        expect(existing.bytes).toBe(42);
+        expect(existing.hash).toBe('abc');
+        expect(manifest.assets.find((entry) => entry.id === 'plasma-vert')?.kind).toBe('shader');
+        expect(manifest.assets.map((entry) => entry.path)).toEqual([
+            '.3d/models/existing.glb',
+            '.3d/shaders/plasma.vert.glsl',
+        ]);
+        expect(await upsertScene3dAssets(workspaceRoot, [])).toEqual([]);
     });
 });

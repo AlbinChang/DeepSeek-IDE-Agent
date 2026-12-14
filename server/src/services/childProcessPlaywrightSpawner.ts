@@ -188,9 +188,18 @@ function drainToRingBuffer(
     let buffer = '';
     stream.on('data', (chunk: string | Buffer) => {
         buffer += typeof chunk === 'string' ? chunk : chunk.toString('utf8');
-        const lines = buffer.split(/\r?\n/);
-        buffer = lines.pop() || '';
-        for (const line of lines) {
+        // 只在出现完整换行时切分；Chrome 日志 chunk 可能很多且无换行，逐块 split 会持续制造短命数组
+        const newline = buffer.lastIndexOf('\n');
+        if (newline < 0) {
+            if (buffer.length > 64 * 1024) buffer = buffer.slice(-16 * 1024);
+            return;
+        }
+        const complete = buffer.slice(0, newline);
+        buffer = buffer.slice(newline + 1);
+        const lines = complete.split('\n');
+        for (let index = 0; index < lines.length; index += 1) {
+            let line = lines[index];
+            if (line.endsWith('\r')) line = line.slice(0, -1);
             if (!line.trim()) continue;
             tail.push(line);
             if (tail.length > maxLines) tail.shift();

@@ -354,19 +354,30 @@ export function rowFingerprint(row: readonly string[]): string {
 /**
  * 行主键：优先取主键列，取不到（越界/空值）退回整行指纹。
  */
-export function rowKey(row: readonly string[], keyColumn: string | number, headers: readonly string[]): string {
-    if (typeof keyColumn === 'string') {
-        const lower = keyColumn.toLowerCase();
-        const index = headers.findIndex((header) => header.toLowerCase() === lower || header.includes(keyColumn));
-        if (index >= 0) {
-            const value = (row[index] ?? '').trim();
-            if (value) return `k:${keyColumn}=${value}`;
-        }
-    } else {
-        const value = (row[keyColumn] ?? '').trim();
-        if (value) return `k:${keyColumn}=${value}`;
+function findKeyColumnIndex(keyColumn: string, headers: readonly string[]): number {
+    const lower = keyColumn.toLowerCase();
+    for (let index = 0; index < headers.length; index += 1) {
+        const header = headers[index] ?? '';
+        if (header.toLowerCase() === lower || header.includes(keyColumn)) return index;
     }
-    return rowFingerprint(row);
+    return -1;
+}
+
+function rowKeyAt(
+    row: readonly string[],
+    keyColumn: string | number,
+    keyIndex: number,
+): string | null {
+    if (keyIndex < 0) return null;
+    const value = (row[keyIndex] ?? '').trim();
+    return value ? `k:${keyColumn}=${value}` : null;
+}
+
+export function rowKey(row: readonly string[], keyColumn: string | number, headers: readonly string[]): string {
+    const keyIndex = typeof keyColumn === 'string'
+        ? findKeyColumnIndex(keyColumn, headers)
+        : keyColumn;
+    return rowKeyAt(row, keyColumn, keyIndex) ?? rowFingerprint(row);
 }
 
 export interface DedupeResult {
@@ -401,19 +412,26 @@ export function dedupeRows(
     const fresh: string[][] = [];
     let duplicates = 0;
     let keyConflicts = 0;
-    for (const row of rows) {
-        const cells = [...row];
-        if (dedupe === 'key') {
-            const key = rowKey(cells, keyColumn, headers);
+    // 表头解析一次即可；旧实现每行都 findIndex 扫表头（宽表 × 大行数时是 O(rows × cols) 的无谓开销）
+    const keyIndex = typeof keyColumn === 'string'
+        ? findKeyColumnIndex(keyColumn, headers)
+        : keyColumn;
+
+    if (dedupe === 'key') {
+        for (const row of rows) {
+            const key = rowKeyAt(row, keyColumn, keyIndex) ?? rowFingerprint(row);
             if (seen.has(key)) {
                 duplicates += 1;
                 continue;
             }
             seen.add(key);
-            fresh.push(cells);
-            continue;
+            fresh.push([...row]);
         }
-        const fingerprint = rowFingerprint(cells);
+        return { fresh, duplicates, keyConflicts };
+    }
+
+    for (const row of rows) {
+        const fingerprint = rowFingerprint(row);
         if (seen.has(fingerprint)) {
             duplicates += 1;
             continue;
@@ -421,13 +439,13 @@ export function dedupeRows(
         seen.add(fingerprint);
         // 主键标记另用前缀存放，与整行指纹互不占用（指纹恒以 `r:` 开头）。
         // 主键回退成整行指纹时无需再登记，省一半集合条目。
-        const key = rowKey(cells, keyColumn, headers);
-        if (key !== fingerprint) {
+        const key = rowKeyAt(row, keyColumn, keyIndex);
+        if (key) {
             const marker = `\u0002key\u0002${key}`;
             if (seen.has(marker)) keyConflicts += 1;
             else seen.add(marker);
         }
-        fresh.push(cells);
+        fresh.push([...row]);
     }
     return { fresh, duplicates, keyConflicts };
 }
@@ -446,7 +464,8 @@ export const MAX_PREVIEW_CELL_CHARS = 120;
 
 /** 预览单元格裁剪：空白压成单空格（否则一行预览被换行撑成多行，破坏表格形态） */
 export function clipPreviewCell(value: string, limit = MAX_PREVIEW_CELL_CHARS): string {
-    const text = String(value ?? '').replace(/\s+/g, ' ').trim();
+    const raw = String(value ?? '');
+    const text = /\s/.test(raw) ? raw.replace(/\s+/g, ' ').trim() : raw;
     if (text.length <= limit) return text;
     return `${text.slice(0, limit)}…(+${text.length - limit}字)`;
 }
@@ -488,20 +507,33 @@ export function escapeCsvCell(value: string): string {
  */
 export function guardCsvFormulaCell(value: string): string {
     const raw = value ?? '';
-    if (/^[=@\t\r]/.test(raw)) return `'${raw}`;
-    if (!/^[+\-]/.test(raw)) return raw;
+    if (!raw) return raw;
+    const first = raw.charCodeAt(0);
+    // 绝大多数普通单元格首字符不是公式前缀，避免每个格子跑两条正则
+    if (first !== 61 /* = */ && first !== 64 /* @ */ && first !== 9 /* \t */ && first !== 13 /* \r */
+        && first !== 43 /* + */ && first !== 45 /* - */) {
+        return raw;
+    }
+    if (first === 61 || first === 64 || first === 9 || first === 13) return `'${raw}`;
     const rest = raw.slice(1);
     const looksLikeFormula = /[A-Za-z('"`]|[-+*/^&=]/.test(rest);
     return looksLikeFormula ? `'${raw}` : raw;
 }
 
 export function toCsv(rows: readonly (readonly string[])[], options: { guardFormula?: boolean } = {}): string {
-    return rows.map((row) => row
-        .map((cell) => {
-            const value = options.guardFormula === false ? cell : guardCsvFormulaCell(cell);
-            return escapeCsvCell(value);
-        })
-        .join(',')).join('\r\n');
+    const guardFormula = options.guardFormula !== false;
+    let out = '';
+    for (let rowIndex = 0; rowIndex < rows.length; rowIndex += 1) {
+        if (rowIndex > 0) out += '\r\n';
+        const row = rows[rowIndex];
+        for (let cellIndex = 0; cellIndex < row.length; cellIndex += 1) {
+            if (cellIndex > 0) out += ',';
+            const cell = row[cellIndex];
+            const value = guardFormula ? guardCsvFormulaCell(cell) : cell;
+            out += escapeCsvCell(value);
+        }
+    }
+    return out;
 }
 
 /** 追加写盘时只在文件为空/新建时补表头与 UTF-8 BOM（BOM 保证 Excel 正确识别中文） */
@@ -511,12 +543,15 @@ export function buildCsvChunk(
     isFirstChunk: boolean,
     options: { guardFormula?: boolean } = {},
 ): string {
-    const parts: string[] = [];
-    if (isFirstChunk) parts.push('\ufeff');
-    if (isFirstChunk && headers.length) parts.push(toCsv([headers], options));
-    if (rows.length) parts.push(toCsv(rows, options));
-    if (!parts.length) return '';
-    return `${parts.join('\r\n')}\r\n`;
+    let out = '';
+    if (isFirstChunk) {
+        out = '\ufeff';
+        if (headers.length) out += `\r\n${toCsv([headers], options)}`;
+        if (rows.length) out += `\r\n${toCsv(rows, options)}`;
+        return `${out}\r\n`;
+    }
+    if (rows.length) return `${toCsv(rows, options)}\r\n`;
+    return '';
 }
 
 /** 表头变化提示（翻页后列数/列名不一致，说明选择器命中了多个表或页面结构变了） */

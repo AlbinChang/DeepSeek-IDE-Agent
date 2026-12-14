@@ -118,6 +118,23 @@ function toWireValue(value: unknown, budget = { truncated: 0 }): unknown {
     return String(value);
 }
 
+function toWireRows(rows: unknown[][], budget: { truncated: number }): unknown[][] {
+    const result = new Array<unknown[]>(rows.length);
+    for (let rowIndex = 0; rowIndex < rows.length; rowIndex += 1) {
+        const row = rows[rowIndex];
+        if (!Array.isArray(row)) {
+            result[rowIndex] = [];
+            continue;
+        }
+        const cells = new Array<unknown>(row.length);
+        for (let cellIndex = 0; cellIndex < row.length; cellIndex += 1) {
+            cells[cellIndex] = toWireValue(row[cellIndex], budget);
+        }
+        result[rowIndex] = cells;
+    }
+    return result;
+}
+
 const CELL_CHAR_LIMIT = 4_000;
 
 function capString(value: string, budget: { truncated: number }): string {
@@ -244,7 +261,7 @@ case 'inspect':
 
             return {
                 columns: fields.map((field) => field.name),
-                rows: kept.map((row) => row.map((cell) => toWireValue(cell, cellBudget))),
+                rows: toWireRows(kept, cellBudget),
                 rowCount: kept.length,
                 truncated,
                 cellsTruncated: cellBudget.truncated,
@@ -479,7 +496,10 @@ case 'inspect':
         const startedAt = Date.now();
 
         try {
-            const tableRows = await this.selectObjects(timeoutMs, `
+            // 整个报表在单个只读事务中完成：旧实现 4 段查询各起一个事务
+            // （16 次 BEGIN/SHOW/QUERY/ROLLBACK），合并后同语义降至 7 次往返。
+            return await this.runInReadOnlyTransaction(timeoutMs, async (client) => {
+                const tableRows = await this.queryObjectsInTransaction(client, `
                 SELECT n.nspname AS schema,
                        c.relname AS name,
                        CASE c.relkind
@@ -515,7 +535,7 @@ case 'inspect':
             let indexRows: Record<string, unknown>[] = [];
 
             if (tableNames.length) {
-                indexRows = await this.selectObjects(timeoutMs, `
+                indexRows = await this.queryObjectsInTransaction(client, `
                     SELECT c.relname AS table_name,
                            ic.relname AS index_name,
                            am.amname AS method,
@@ -556,7 +576,7 @@ case 'inspect':
 
                 if (includeStats) {
                     try {
-                        const usageRows = await this.selectObjects(timeoutMs, `
+                        const usageRows = await this.queryObjectsInTransaction(client, `
                             SELECT s.relname AS table_name,
                                    s.indexrelname AS index_name,
                                    s.idx_scan AS scans,
@@ -577,7 +597,7 @@ case 'inspect':
                             });
                         }
 
-                        const tableUsageRows = await this.selectObjects(timeoutMs, `
+                        const tableUsageRows = await this.queryObjectsInTransaction(client, `
                             SELECT s.relname AS table_name,
                                    s.seq_scan AS seq_scan,
                                    s.seq_tup_read AS seq_tup_read,
@@ -678,6 +698,7 @@ case 'inspect':
                 hints,
                 elapsedMs: Date.now() - startedAt,
             };
+            });
         } catch (error) {
             this.errorCount += 1;
             throw this.toPgError(error);
@@ -746,100 +767,108 @@ case 'inspect':
         startedAt: number,
         cellBudget: { truncated: number },
     ): Promise<unknown> {
-        const exists = await this.select(timeoutMs, `
-            SELECT to_regclass(format('%I.%I', $1::text, $2::text))::text AS ref
-        `, [schema, table]);
-        const ref = firstCell(exists);
-        if (!ref) {
-            throw new PgToolError(
-                PG_ERROR_CODES.invalidRequest,
-                `未找到表 ${schema}.${table}。先用 pg_inspect { action: "tables" } 确认表名与 schema。`,
-            );
-        }
-
-        const columns = await this.select(timeoutMs, `
-            SELECT c.ordinal_position::int AS position,
-                   c.column_name AS name,
-                   c.data_type AS type,
-                   c.is_nullable AS nullable,
-                   c.column_default AS default_value,
-                   col_description(a.attrelid, a.attnum) AS comment
-            FROM information_schema.columns c
-            LEFT JOIN pg_attribute a
-                   ON a.attrelid = to_regclass(format('%I.%I', c.table_schema, c.table_name))
-                  AND a.attname = c.column_name
-                  AND a.attnum > 0
-            WHERE c.table_schema = $1 AND c.table_name = $2
-            ORDER BY c.ordinal_position
-        `, [schema, table]);
-
-        const constraints = await this.select(timeoutMs, `
-            SELECT con.conname AS name,
-                   CASE con.contype
-                        WHEN 'p' THEN 'primary key'
-                        WHEN 'u' THEN 'unique'
-                        WHEN 'f' THEN 'foreign key'
-                        WHEN 'c' THEN 'check'
-                        WHEN 'x' THEN 'exclusion'
-                        ELSE con.contype::text
-                   END AS kind,
-                   pg_get_constraintdef(con.oid) AS definition
-            FROM pg_constraint con
-            WHERE con.conrelid = to_regclass(format('%I.%I', $1::text, $2::text))
-            ORDER BY con.contype, con.conname
-        `, [schema, table]);
-
-        const indexes = await this.select(timeoutMs, `
-            SELECT indexname AS name, indexdef AS definition
-            FROM pg_indexes
-            WHERE schemaname = $1 AND tablename = $2
-            ORDER BY 1
-        `, [schema, table]);
-
-        const comment = await this.select(timeoutMs, `
-            SELECT obj_description(cl.oid, 'pg_class') AS comment
-            FROM pg_class cl
-            WHERE cl.oid = to_regclass(format('%I.%I', $1::text, $2::text))
-        `, [schema, table]);
-
-        const sections: PgTableSection[] = [
-            this.toSection('columns', columns, cellBudget),
-            this.toSection('constraints', constraints, cellBudget),
-            this.toSection('indexes', indexes, cellBudget),
-        ];
-
-        return {
-            action: 'table',
-            schema,
-            table,
-            comment: firstCell(comment) ?? null,
-            sections,
-            elapsedMs: Date.now() - startedAt,
-        };
-    }
-
-    private async select(timeoutMs: number, text: string, values: unknown[] = []): Promise<PgResultLike> {
+        // 一次只读事务完成全部 5 条元数据查询：旧实现每条 select 各自
+        // BEGIN/SHOW/QUERY/ROLLBACK（20 次往返），这里降到 8 次且语义不变。
         return await this.runInReadOnlyTransaction(timeoutMs, async (client) => {
-            const result = await client.query({ text: text.trim(), values, rowMode: 'array' });
+            const exists = await this.queryRowsInTransaction(client, `
+                SELECT to_regclass(format('%I.%I', $1::text, $2::text))::text AS ref
+            `, [schema, table]);
+            const ref = firstCell(exists);
+            if (!ref) {
+                throw new PgToolError(
+                    PG_ERROR_CODES.invalidRequest,
+                    `未找到表 ${schema}.${table}。先用 pg_inspect { action: "tables" } 确认表名与 schema。`,
+                );
+            }
+
+            const columns = await this.queryRowsInTransaction(client, `
+                SELECT c.ordinal_position::int AS position,
+                       c.column_name AS name,
+                       c.data_type AS type,
+                       c.is_nullable AS nullable,
+                       c.column_default AS default_value,
+                       col_description(a.attrelid, a.attnum) AS comment
+                FROM information_schema.columns c
+                LEFT JOIN pg_attribute a
+                       ON a.attrelid = to_regclass(format('%I.%I', c.table_schema, c.table_name))
+                      AND a.attname = c.column_name
+                      AND a.attnum > 0
+                WHERE c.table_schema = $1 AND c.table_name = $2
+                ORDER BY c.ordinal_position
+            `, [schema, table]);
+
+            const constraints = await this.queryRowsInTransaction(client, `
+                SELECT con.conname AS name,
+                       CASE con.contype
+                            WHEN 'p' THEN 'primary key'
+                            WHEN 'u' THEN 'unique'
+                            WHEN 'f' THEN 'foreign key'
+                            WHEN 'c' THEN 'check'
+                            WHEN 'x' THEN 'exclusion'
+                            ELSE con.contype::text
+                       END AS kind,
+                       pg_get_constraintdef(con.oid) AS definition
+                FROM pg_constraint con
+                WHERE con.conrelid = to_regclass(format('%I.%I', $1::text, $2::text))
+                ORDER BY con.contype, con.conname
+            `, [schema, table]);
+
+            const indexes = await this.queryRowsInTransaction(client, `
+                SELECT indexname AS name, indexdef AS definition
+                FROM pg_indexes
+                WHERE schemaname = $1 AND tablename = $2
+                ORDER BY 1
+            `, [schema, table]);
+
+            const comment = await this.queryRowsInTransaction(client, `
+                SELECT obj_description(cl.oid, 'pg_class') AS comment
+                FROM pg_class cl
+                WHERE cl.oid = to_regclass(format('%I.%I', $1::text, $2::text))
+            `, [schema, table]);
+
+            const sections: PgTableSection[] = [
+                this.toSection('columns', columns, cellBudget),
+                this.toSection('constraints', constraints, cellBudget),
+                this.toSection('indexes', indexes, cellBudget),
+            ];
+
             return {
-                rows: Array.isArray(result?.rows) ? result.rows : [],
-                fields: Array.isArray(result?.fields) ? result.fields : [],
-                rowCount: typeof result?.rowCount === 'number' ? result.rowCount : null,
-            } as PgResultLike;
+                action: 'table',
+                schema,
+                table,
+                comment: firstCell(comment) ?? null,
+                sections,
+                elapsedMs: Date.now() - startedAt,
+            };
         });
     }
 
-    /** 以对象行返回（pg_indexes 这类多列报表按列名取值，比数组下标更稳）。 */
-    private async selectObjects(
-        timeoutMs: number,
+    private async queryRowsInTransaction(
+        client: PgClientLike,
+        text: string,
+        values: unknown[] = [],
+    ): Promise<PgResultLike> {
+        const result = await client.query({ text: text.trim(), values, rowMode: 'array' });
+        return {
+            rows: Array.isArray(result?.rows) ? result.rows : [],
+            fields: Array.isArray(result?.fields) ? result.fields : [],
+            rowCount: typeof result?.rowCount === 'number' ? result.rowCount : null,
+        } as PgResultLike;
+    }
+
+    private async queryObjectsInTransaction(
+        client: PgClientLike,
         text: string,
         values: unknown[] = [],
     ): Promise<Record<string, unknown>[]> {
-        return await this.runInReadOnlyTransaction(timeoutMs, async (client) => {
-            const result = await client.query({ text: text.trim(), values });
-            const rows = Array.isArray(result?.rows) ? result.rows : [];
-            return rows.filter((row: unknown): row is Record<string, unknown> => Boolean(row) && typeof row === 'object');
-        });
+        const result = await client.query({ text: text.trim(), values });
+        const rows = Array.isArray(result?.rows) ? result.rows : [];
+        return rows.filter((row: unknown): row is Record<string, unknown> => Boolean(row) && typeof row === 'object');
+    }
+
+    private async select(timeoutMs: number, text: string, values: unknown[] = []): Promise<PgResultLike> {
+        return await this.runInReadOnlyTransaction(timeoutMs, async (client) =>
+            await this.queryRowsInTransaction(client, text, values));
     }
 
     private formatSelect(
@@ -854,7 +883,7 @@ case 'inspect':
         return {
             action,
             columns: (result.fields ?? []).map((field) => field.name),
-            rows: kept.map((row) => row.map((cell) => toWireValue(cell, cellBudget))),
+            rows: toWireRows(kept, cellBudget),
             rowCount: kept.length,
             truncated,
             cellsTruncated: cellBudget.truncated,
@@ -866,7 +895,7 @@ case 'inspect':
         return {
             title,
             columns: (result.fields ?? []).map((field) => field.name),
-            rows: (result.rows as unknown[][]).map((row) => row.map((cell) => toWireValue(cell, cellBudget))),
+            rows: toWireRows(result.rows as unknown[][], cellBudget),
             truncated: false,
         };
     }

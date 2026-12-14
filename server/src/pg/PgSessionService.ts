@@ -18,6 +18,7 @@ import {
     loadPgConfig,
     maskPgConnection,
     redactSecrets,
+    resolvePgConfigCandidates,
     type PgConfigDocument,
     type PgConnectionConfig,
 } from './pgConfig.js';
@@ -166,9 +167,36 @@ function requireAgentScope(context?: PgToolContext): PgAgentSessionScope {
     return { sessionId, sessionDir: path.resolve(sessionDir) };
 }
 
-export class PgSessionService {
-    private configCache?: { path: string; mtimeMs: number; doc: PgConfigDocument };
+interface PgConfigCacheEntry {
+    path: string;
+    mtimeMs: number;
+    size: number;
+    doc: PgConfigDocument;
+}
 
+/**
+ * 配置解析（读取 + JSON.parse + 逐连接 normalize + 密码文件读取）按工作区跨
+ * PgSessionService 实例共享：AgentService 每次工具调用都会 new PgTools/PgSessionService，
+ * 实例字段缓存在真实调用链上命中率为 0。命中时只做一次 stat 校验文件变更。
+ */
+const PG_CONFIG_CACHE_LIMIT = 32;
+const pgConfigCache = new Map<string, PgConfigCacheEntry>();
+
+function pgConfigCacheKey(workspaceRoot: string): string {
+    const explicitPath = process.env.PG_CONFIG_PATH?.trim() ?? '';
+    return `${workspaceRoot}\u0000${explicitPath}`;
+}
+
+async function statConfigFile(filePath: string): Promise<{ mtimeMs: number; size: number } | undefined> {
+    try {
+        const stat = await fs.stat(filePath);
+        return { mtimeMs: stat.mtimeMs, size: stat.size };
+    } catch {
+        return undefined;
+    }
+}
+
+export class PgSessionService {
     constructor(private readonly workspaceRoot: string, private readonly defaultAgentScope?: PgAgentSessionScope) {}
 
     private agentScope(context?: PgToolContext): PgAgentSessionScope {
@@ -191,7 +219,7 @@ export class PgSessionService {
 
     public async listConnections(context?: PgToolContext): Promise<string> {
         const scope = this.agentScope(context);
-        const doc = await this.loadConfig();
+        const doc = await this.currentConfig();
         const sessions = new Map(
             this.client.listSessions(scope, this.root).map((session) => [session.connectionId, session]),
         );
@@ -253,23 +281,28 @@ export class PgSessionService {
             ].join('\n');
         }
 
-        const rows: (string | number | null)[][] = [];
-        for (const handle of handles) {
-            let status: PgSessionStatusLike = {};
-            if (!handle.busy) {
-                try {
-                    status = await this.client.runExisting(
-                        scope,
-                        this.root,
-                        handle.connectionId,
-                        'status',
-                        {},
-                        { timeoutMs: 10_000 },
-                    ) as PgSessionStatusLike;
-                } catch {
-                    // 状态查询失败时保留静态信息
-                }
+        // 每个会话是独立 worker 进程：并行查状态，避免 N 个会话串行 N × RTT。
+        const statuses = await Promise.all(handles.map(async (handle) => {
+            if (handle.busy) return {} as PgSessionStatusLike;
+            try {
+                return await this.client.runExisting(
+                    scope,
+                    this.root,
+                    handle.connectionId,
+                    'status',
+                    {},
+                    { timeoutMs: 10_000 },
+                ) as PgSessionStatusLike;
+            } catch {
+                // 状态查询失败时保留静态信息
+                return {} as PgSessionStatusLike;
             }
+        }));
+        const now = Date.now();
+        const rows: (string | number | null)[][] = [];
+        for (let index = 0; index < handles.length; index += 1) {
+            const handle = handles[index];
+            const status = statuses[index];
             rows.push([
                 handle.connectionId,
                 handle.busy ? 'busy' : status.connected === false ? 'disconnected' : 'connected',
@@ -279,8 +312,8 @@ export class PgSessionService {
                 status.schema ?? null,
                 status.queryCount ?? 0,
                 status.errorCount ?? 0,
-                formatDuration(Date.now() - (status.connectedAt ?? handle.startedAt ?? Date.now())),
-                formatDuration(Date.now() - handle.lastUsedAt),
+                formatDuration(now - (status.connectedAt ?? handle.startedAt ?? now)),
+                formatDuration(now - handle.lastUsedAt),
             ]);
         }
 
@@ -591,26 +624,37 @@ return await this.finalize('pg_inspect', lines.join('\n'), result, context);
 
     // ─── 内部 ──────────────────────────────────────────────
 
-    private async loadConfig(): Promise<PgConfigDocument> {
-        const doc = await loadPgConfig(this.root);
-        this.configCache = { path: doc.path, mtimeMs: await this.mtime(doc.path), doc };
-        return doc;
-    }
-
-    private async mtime(filePath: string): Promise<number> {
-        try {
-            return (await fs.stat(filePath)).mtimeMs;
-        } catch {
-            return 0;
-        }
-    }
-
-    /** 配置在调用间可能被编辑：按 mtime 判断是否需要重新加载。 */
+    /** 配置在调用间可能被编辑：按 mtime/size 判断是否需要重新加载。 */
     private async currentConfig(): Promise<PgConfigDocument> {
-        if (!this.configCache) return await this.loadConfig();
-        const mtime = await this.mtime(this.configCache.path);
-        if (mtime !== this.configCache.mtimeMs) return await this.loadConfig();
-        return this.configCache.doc;
+        const root = this.root;
+        const cacheKey = pgConfigCacheKey(root);
+        const cached = pgConfigCache.get(cacheKey);
+        if (cached) {
+            const stat = await statConfigFile(cached.path);
+            if (stat && stat.mtimeMs === cached.mtimeMs && stat.size === cached.size) {
+                // 还要挡住「更高优先级配置文件后来才出现」：只检查排在缓存路径之前的候选
+                const candidates = resolvePgConfigCandidates(root, process.env);
+                const cachedIndex = candidates.indexOf(cached.path);
+                let shadowed = false;
+                if (cachedIndex > 0) {
+                    const higher = await Promise.all(candidates.slice(0, cachedIndex).map(statConfigFile));
+                    shadowed = higher.some((item) => item !== undefined);
+                }
+                if (!shadowed) return cached.doc;
+            }
+            pgConfigCache.delete(cacheKey);
+        }
+
+        const doc = await loadPgConfig(root);
+        const stat = await statConfigFile(doc.path);
+        if (stat) {
+            if (pgConfigCache.size >= PG_CONFIG_CACHE_LIMIT) {
+                const oldest = pgConfigCache.keys().next().value;
+                if (oldest !== undefined) pgConfigCache.delete(oldest);
+            }
+            pgConfigCache.set(cacheKey, { path: doc.path, mtimeMs: stat.mtimeMs, size: stat.size, doc });
+        }
+        return doc;
     }
 
     private async resolveConnection(reference: unknown): Promise<PgConnectionConfig> {
@@ -646,21 +690,28 @@ return await this.finalize('pg_inspect', lines.join('\n'), result, context);
     private formatTable(columns: string[], rows: unknown[][]): string {
         if (!columns.length) return '(无列)';
         if (!rows.length) return '(0 行)';
-        const header = columns.join(' | ');
-        const lines = rows.map((row) => columns
-            .map((_column, index) => formatCell(row?.[index]))
-            .join(' | '));
-        return [header, ...lines].join('\n');
+        const columnCount = columns.length;
+        let out = columns.join(' | ');
+        for (let rowIndex = 0; rowIndex < rows.length; rowIndex += 1) {
+            const row = rows[rowIndex];
+            let line = '';
+            for (let columnIndex = 0; columnIndex < columnCount; columnIndex += 1) {
+                if (columnIndex > 0) line += ' | ';
+                line += formatCell(row?.[columnIndex]);
+            }
+            out += `\n${line}`;
+        }
+        return out;
     }
 
     /** 超限结果落盘，返回预览 + 文件指针，保证不撑爆模型上下文。 */
     private async finalize(toolName: string, text: string, payload: unknown, context?: PgToolContext): Promise<string> {
-        if (Buffer.byteLength(text, 'utf8') <= DEFAULT_MAX_BYTES) return text;
-const dir = path.join(this.agentScope(context).sessionDir, EXPORT_DIR);
+        const byteLength = Buffer.byteLength(text, 'utf8');
+        if (byteLength <= DEFAULT_MAX_BYTES) return text;
+        const dir = path.join(this.agentScope(context).sessionDir, EXPORT_DIR);
         const stamp = new Date().toISOString().replace(/[:.]/g, '-');
         const filePath = path.join(dir, `${toolName}-${stamp}.json`);
         const preview = text.slice(0, 6_000);
-        const byteLength = Buffer.byteLength(text, 'utf8');
         try {
             await fs.mkdir(dir, { recursive: true });
             await fs.writeFile(filePath, JSON.stringify(payload, null, 2), 'utf8');
@@ -741,7 +792,9 @@ function formatCell(value: unknown): string {
             text = String(value);
         }
     }
-    text = text.replace(/\r?\n/g, '⏎');
+    if (text.indexOf('\n') !== -1 || text.indexOf('\r') !== -1) {
+        text = text.replace(/\r?\n/g, '⏎');
+    }
     if (text.length > PG_LIMITS.cellChars) {
         return `${text.slice(0, PG_LIMITS.cellChars)}…`;
     }

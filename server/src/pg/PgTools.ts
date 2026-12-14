@@ -9,10 +9,14 @@ import { PgSessionService } from './PgSessionService.js';
  * - 只读由「SQL 策略 + 会话默认只读 + 每条查询只读事务」三层保证。
  */
 export class PgTools {
-    constructor(private readonly workspaceRoot: string) {}
+    private readonly sessionService: PgSessionService;
+
+    constructor(private readonly workspaceRoot: string) {
+        this.sessionService = new PgSessionService(workspaceRoot);
+    }
 
     private service(): PgSessionService {
-        return new PgSessionService(this.workspaceRoot);
+        return this.sessionService;
     }
 
     async listConnections(params: any, context?: any) {

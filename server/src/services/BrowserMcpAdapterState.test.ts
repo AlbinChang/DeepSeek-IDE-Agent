@@ -2065,6 +2065,10 @@ describe('Playwright 陈旧快照 ref 守卫（第 50 轮）', () => {
     it('extractMcpPageUrl 取正文里的 Page URL', () => {
         expect(extractMcpPageUrl('### Page\n- Page URL: file:///D:/a.html\n- Page Title: A'))
             .toBe('file:///D:/a.html');
+        expect(extractMcpPageUrl('### Page\n-   Page URL: https://example.com/x\n- Page Title: A'))
+            .toBe('https://example.com/x');
+        expect(extractMcpPageUrl('- Page URL:'))
+            .toBeNull();
         expect(extractMcpPageUrl('### Page\n- Page Title: A')).toBeNull();
         expect(extractMcpPageUrl('')).toBeNull();
     });

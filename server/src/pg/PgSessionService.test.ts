@@ -158,4 +158,64 @@ describe('PgSessionService structured query and CSV export', () => {
         await expect(service.indexes({ tables: [1] }, context)).rejects.toThrow(/字符串数组/);
         expect(run).not.toHaveBeenCalled();
     });
+
+    it('shared config cache is visible across new services and invalidates when config changes', async () => {
+        const listSessions = vi.fn(() => []);
+        vi.mocked(PgProcessClient.getInstance).mockReturnValue({ listSessions } as any);
+        const first = await new PgSessionService(root).listConnections(context);
+        expect(first).toContain('crm-prod');
+
+        const configFile = path.join(root, '.pg', 'pg-connections.json');
+        await fs.writeFile(configFile, JSON.stringify({
+            connections: [{ ...connection, id: 'crm-next', name: 'CRM Next' }],
+        }), 'utf8');
+        const future = new Date(Date.now() + 5_000);
+        await fs.utimes(configFile, future, future);
+
+        const second = await new PgSessionService(root).listConnections(context);
+        expect(second).toContain('crm-next');
+        expect(second).not.toContain('crm-prod');
+    });
+
+    it('queries all session statuses concurrently and preserves reported order', async () => {
+        const resolvers: Array<(value: unknown) => void> = [];
+        const runExisting = vi.fn(() => new Promise((resolve) => { resolvers.push(resolve); }));
+        const now = Date.now();
+        vi.mocked(PgProcessClient.getInstance).mockReturnValue({
+            listSessions: () => [
+                { connectionId: 'first', running: true, busy: false, pid: 11, startedAt: now, lastUsedAt: now },
+                { connectionId: 'second', running: true, busy: false, pid: 22, startedAt: now, lastUsedAt: now },
+            ],
+            runExisting,
+            describeIdlePolicy: () => ({ idleTimeoutMs: 60_000, keepAlive: 0, sessions: 2 }),
+        } as any);
+
+        const pending = service.listSessions(context);
+        // 两个状态请求必须同时发出；串行实现此时只会有 1 个未决请求
+        await vi.waitFor(() => expect(runExisting).toHaveBeenCalledTimes(2));
+        resolvers[1]({ connected: true, queryCount: 202, backendPid: 222, serverVersion: '16.3', schema: 'app' });
+        resolvers[0]({ connected: true, queryCount: 101, backendPid: 111, serverVersion: '16.3', schema: 'app' });
+        const text = await pending;
+        expect(text).toContain('2 个会话');
+        const firstLine = text.split('\n').find((line) => line.startsWith('first |'));
+        const secondLine = text.split('\n').find((line) => line.startsWith('second |'));
+        expect(firstLine).toContain('101');
+        expect(secondLine).toContain('202');
+        expect(text.indexOf('first |')).toBeLessThan(text.indexOf('second |'));
+    });
+
+    it('formats newline cells safely without changing structured values', async () => {
+        const result = {
+            columns: ['text', 'meta'],
+            rows: [['line1\nline2', { ok: true }], [null, 'plain']],
+            rowCount: 2,
+            truncated: false,
+            elapsedMs: 1,
+        };
+        run.mockResolvedValue(result);
+        const text = await service.query({ sql: 'SELECT text, meta FROM app.items' }, context);
+        expect(text).toContain('line1⏎line2');
+        expect(text).toContain('{"ok":true}');
+        expect(text).toContain('NULL');
+    });
 });

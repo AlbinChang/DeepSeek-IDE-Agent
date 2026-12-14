@@ -170,34 +170,44 @@ export async function ensureScene3dScaffold(workspaceRoot: string): Promise<stri
         SCENE3D_RENDERS_DIR,
         SCENE3D_TEMP_DIR,
     ];
-    for (const dir of dirs) {
-        const absolute = PathUtils.resolveWritePath(dir, workspaceRoot);
-        try {
-            await fs.access(absolute);
-        } catch {
-            await fs.mkdir(absolute, { recursive: true });
-            created.push(dir);
-        }
-    }
-
     const files: Array<[string, string]> = [
         [`${SCENE3D_DIR}/README.md`, SCENE3D_README],
         [`${SCENE3D_DIR}/.gitignore`, SCENE3D_GITIGNORE],
     ];
-    for (const [relPath, content] of files) {
-        const absolute = PathUtils.resolveWritePath(relPath, workspaceRoot);
+    const dirAbs = dirs.map((dir) => PathUtils.resolveWritePath(dir, workspaceRoot));
+    const fileAbs = files.map(([relPath]) => PathUtils.resolveWritePath(relPath, workspaceRoot));
+    const manifestPath = PathUtils.resolveWritePath(SCENE3D_MANIFEST_PATH, workspaceRoot);
+    const exists = async (absolute: string) => {
         try {
             await fs.access(absolute);
+            return true;
         } catch {
-            await fs.writeFile(absolute, content, 'utf8');
-            created.push(relPath);
+            return false;
         }
+    };
+    const [dirFlags, fileFlags, manifestExists] = await Promise.all([
+        Promise.all(dirAbs.map(exists)),
+        Promise.all(fileAbs.map(exists)),
+        exists(manifestPath),
+    ]);
+    const missingDirs: string[] = [];
+    dirs.forEach((dir, index) => {
+        if (!dirFlags[index]) missingDirs.push(dir);
+    });
+    // 首次建骨架时按层级顺序创建（.3d 在子目录之前）；已存在时只花一轮并行 stat。
+    for (const dir of missingDirs) {
+        await fs.mkdir(PathUtils.resolveWritePath(dir, workspaceRoot), { recursive: true });
+        created.push(dir);
     }
-
-    const manifestPath = PathUtils.resolveWritePath(SCENE3D_MANIFEST_PATH, workspaceRoot);
-    try {
-        await fs.access(manifestPath);
-    } catch {
+    const missingFiles: number[] = [];
+    files.forEach((_entry, index) => {
+        if (!fileFlags[index]) missingFiles.push(index);
+    });
+    if (missingFiles.length > 0) {
+        await Promise.all(missingFiles.map((index) => fs.writeFile(fileAbs[index], files[index][1], 'utf8')));
+        for (const index of missingFiles) created.push(files[index][0]);
+    }
+    if (!manifestExists) {
         await writeScene3dManifest(workspaceRoot, {
             schema: SCENE3D_ASSETS_SCHEMA,
             updatedAt: new Date().toISOString(),
@@ -250,17 +260,18 @@ const tempPath = `${manifestPath}.${process.pid}.${Date.now()}.tmp`;
     }
 }
 
-export async function upsertScene3dAsset(
-    workspaceRoot: string,
-    record: Omit<Scene3dAssetRecord, 'createdAt' | 'updatedAt'> & Partial<Pick<Scene3dAssetRecord, 'createdAt'>>,
-): Promise<Scene3dAssetRecord> {
-    await ensureScene3dScaffold(workspaceRoot);
-    const manifest = await readScene3dManifest(workspaceRoot);
+export type Scene3dAssetUpsertRecord =
+    Omit<Scene3dAssetRecord, 'createdAt' | 'updatedAt'> & Partial<Pick<Scene3dAssetRecord, 'createdAt'>>;
+
+function applyScene3dAssetUpsert(
+    manifest: Scene3dManifest,
+    record: Scene3dAssetUpsertRecord,
+    now: string,
+): Scene3dAssetRecord {
     const targetPath = normalizeAssetPath(record.path);
     const existingIndex = manifest.assets.findIndex(
         (entry) => normalizeAssetPath(entry.path) === targetPath || entry.id === record.id,
     );
-    const now = new Date().toISOString();
     const existing = existingIndex >= 0 ? manifest.assets[existingIndex] : null;
     // 字段级合并：刷新预览/元数据时不丢描述、标签与创建时间
     const next: Scene3dAssetRecord = {
@@ -279,8 +290,28 @@ export async function upsertScene3dAsset(
     };
     if (existingIndex >= 0) manifest.assets[existingIndex] = next;
     else manifest.assets.push(next);
-    await writeScene3dManifest(workspaceRoot, manifest);
     return next;
+}
+
+export async function upsertScene3dAssets(
+    workspaceRoot: string,
+    records: Scene3dAssetUpsertRecord[],
+): Promise<Scene3dAssetRecord[]> {
+    if (records.length === 0) return [];
+    await ensureScene3dScaffold(workspaceRoot);
+    const manifest = await readScene3dManifest(workspaceRoot);
+    const now = new Date().toISOString();
+    const results = records.map((record) => applyScene3dAssetUpsert(manifest, record, now));
+    await writeScene3dManifest(workspaceRoot, manifest);
+    return results;
+}
+
+export async function upsertScene3dAsset(
+    workspaceRoot: string,
+    record: Scene3dAssetUpsertRecord,
+): Promise<Scene3dAssetRecord> {
+    const results = await upsertScene3dAssets(workspaceRoot, [record]);
+    return results[0];
 }
 
 export async function removeScene3dAsset(workspaceRoot: string, idOrPath: string): Promise<boolean> {
@@ -312,24 +343,27 @@ export async function listScene3dAssets(
         return true;
     });
 
-    const assets = [] as Array<Scene3dAssetRecord & { missing: boolean }>;
-    for (const entry of matched.slice(0, limit)) {
-        let missing = false;
+    const selected = matched.slice(0, limit);
+    const missingFlags = await Promise.all(selected.map(async (entry) => {
         try {
             const absolute = PathUtils.resolveWritePath(entry.path, workspaceRoot);
             const stat = await fs.stat(absolute);
-            missing = !stat.isFile();
+            return !stat.isFile();
         } catch {
-            missing = true;
+            return true;
         }
-        assets.push({ ...entry, missing });
-    }
+    }));
+    const assets = selected.map((entry, index) => ({ ...entry, missing: missingFlags[index] }));
     return { assets, total: matched.length };
+}
+
+export function hashBuffer(buffer: Buffer): string {
+    return crypto.createHash('sha256').update(buffer).digest('hex');
 }
 
 export async function hashFile(absolutePath: string): Promise<string> {
     const buffer = await fs.readFile(absolutePath);
-    return crypto.createHash('sha256').update(buffer).digest('hex');
+    return hashBuffer(buffer);
 }
 
 export function formatScene3dManifestEntry(entry: Scene3dAssetRecord & { missing?: boolean }): string {

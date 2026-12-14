@@ -4,6 +4,10 @@ settings:
   autoInstallPeers: true
   excludeLinksFromLockfile: false
 
+overrides:
+  '@playwright/mcp>playwright': 1.62.1
+  '@playwright/mcp>playwright-core': 1.62.1
+
 importers:
 
   .:
@@ -8090,8 +8094,8 @@ snapshots:
 
   '@playwright/mcp@0.0.75':
     dependencies:
-      playwright: 1.61.0-alpha-1778188671000
-      playwright-core: 1.61.0-alpha-1778188671000
+      playwright: 1.62.1
+      playwright-core: 1.62.1
 
   '@playwright/test@1.62.1':
     dependencies:

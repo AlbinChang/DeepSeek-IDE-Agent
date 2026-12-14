@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
     collectScene3dRefs,
     formatScene3dIssues,
+    SCENE3D_MAX_SPEC_BYTES,
     SCENE3D_SCHEMA,
     validateScene3dSpec,
 } from './spec.js';
@@ -438,6 +439,57 @@ describe('scene3d 科幻增强校验（后期/雾/HDRI/运镜/粒子/光束/镜�
 
         expect(result.ok).toBe(true);
         expect(result.warnings.some((issue) => ['shots', 'subtitles', 'render.post', 'render.fog', 'render.hdr', 'camera.motion'].includes(issue.path))).toBe(false);
+    });
+
+    it('深拷贝校验结果不影响调用方输入', () => {
+        const input: any = {
+            objects: [{ type: 'box', size: [1, 1, 1], position: [0, 0, 0] }],
+        };
+        const result = validateScene3dSpec(input);
+
+        expect(input.schema).toBeUndefined();
+        expect(result.spec?.schema).toBe(SCENE3D_SCHEMA);
+        result.spec!.objects[0].position[0] = 99;
+        expect(input.objects[0].position[0]).toBe(0);
+    });
+
+    it('序列化字节数精确计入转义/Unicode/emoji，并保持 256KB 边界语义', () => {
+        const special = '中文"\\\n\u0001😀';
+        const makeSpec = (description: string) => ({
+            schema: SCENE3D_SCHEMA,
+            description,
+            objects: [{ type: 'box' as const }],
+        });
+        const base = makeSpec(special);
+        const baseBytes = Buffer.byteLength(JSON.stringify(base), 'utf8');
+        const exact = makeSpec(special + 'x'.repeat(SCENE3D_MAX_SPEC_BYTES - baseBytes));
+        expect(Buffer.byteLength(JSON.stringify(exact), 'utf8')).toBe(SCENE3D_MAX_SPEC_BYTES);
+        const exactResult = validateScene3dSpec(exact);
+        expect(exactResult.ok).toBe(true);
+        expect(exactResult.errors.some((issue) => issue.path === '(root)')).toBe(false);
+
+        const over = makeSpec(special + 'x'.repeat(SCENE3D_MAX_SPEC_BYTES - baseBytes + 1));
+        expect(Buffer.byteLength(JSON.stringify(over), 'utf8')).toBe(SCENE3D_MAX_SPEC_BYTES + 1);
+        const overResult = validateScene3dSpec(over);
+        expect(overResult.ok).toBe(false);
+        expect(overResult.errors.some((issue) => issue.path === '(root)' && issue.message.includes('上限'))).toBe(true);
+
+        // 缺少 schema 时按补全后的序列化字节数计算
+        const noSchemaBase = {
+            description: special,
+            objects: [{ type: 'box' as const }],
+            schema: undefined as any,
+        };
+        delete noSchemaBase.schema;
+        const expectedBase = Buffer.byteLength(JSON.stringify({ ...noSchemaBase, schema: SCENE3D_SCHEMA }), 'utf8');
+        const missingSchemaExact = {
+            description: special + 'y'.repeat(SCENE3D_MAX_SPEC_BYTES - expectedBase),
+            objects: [{ type: 'box' as const }],
+        };
+        expect(Buffer.byteLength(JSON.stringify({ ...missingSchemaExact, schema: SCENE3D_SCHEMA }), 'utf8')).toBe(SCENE3D_MAX_SPEC_BYTES);
+        const missingOk = validateScene3dSpec(missingSchemaExact);
+        expect(missingOk.ok).toBe(true);
+        expect(missingOk.warnings.some((issue) => issue.path === 'schema')).toBe(true);
     });
 });
 

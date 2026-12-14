@@ -828,12 +828,16 @@ export function collectScene3dRefs(spec: Record<string, any>): string[] {
 /** 把 `position.x` 这类写法解析成属性 + 分量；非法写法返回 null */
 export function parseTrackProperty(property: unknown): Scene3dTrackProperty | null {
     const raw = String(property ?? '').trim();
-    const [base, axis, ...rest] = raw.split('.');
-    if (rest.length > 0) return null;
-    if (!(SCENE3D_TRACK_PROPERTIES as readonly string[]).includes(base)) return null;
-    if (axis === undefined) return { property: base };
-    if (!(SCENE3D_TRACK_AXES as readonly string[]).includes(axis)) return null;
+    const dot = raw.indexOf('.');
+    if (dot < 0) {
+        if (!(SCENE3D_TRACK_PROPERTIES as readonly string[]).includes(raw)) return null;
+        return { property: raw };
+    }
+    if (raw.indexOf('.', dot + 1) >= 0) return null;
+    const base = raw.slice(0, dot);
     if (!['position', 'rotation', 'scale'].includes(base)) return null;
+    const axis = raw.slice(dot + 1);
+    if (!(SCENE3D_TRACK_AXES as readonly string[]).includes(axis)) return null;
     return { property: base, axis: SCENE3D_TRACK_AXES.indexOf(axis as 'x' | 'y' | 'z') as 0 | 1 | 2 };
 }
 
@@ -868,12 +872,17 @@ export function collectScene3dObjectNames(objects: unknown): Set<string> {
 /** camera 轨道属性解析：`position` / `position.x` / `target` / `fov` */
 export function parseCameraTrackProperty(property: unknown): Scene3dTrackProperty | null {
     const raw = String(property ?? '').trim();
-    const [base, axis, ...rest] = raw.split('.');
-    if (rest.length > 0) return null;
+    const dot = raw.indexOf('.');
+    if (dot < 0) {
+        if (!(SCENE3D_CAMERA_TRACK_PROPERTIES as readonly string[]).includes(raw)) return null;
+        return { property: raw };
+    }
+    if (raw.indexOf('.', dot + 1) >= 0) return null;
+    const base = raw.slice(0, dot);
     if (!(SCENE3D_CAMERA_TRACK_PROPERTIES as readonly string[]).includes(base)) return null;
-    if (axis === undefined) return { property: base };
-    if (!(SCENE3D_TRACK_AXES as readonly string[]).includes(axis)) return null;
     if (base === 'fov') return null;
+    const axis = raw.slice(dot + 1);
+    if (!(SCENE3D_TRACK_AXES as readonly string[]).includes(axis)) return null;
     return { property: base, axis: SCENE3D_TRACK_AXES.indexOf(axis as 'x' | 'y' | 'z') as 0 | 1 | 2 };
 }
 
@@ -951,11 +960,13 @@ function validateAnimation(
         if (tracks.length > SCENE3D_MAX_TRACKS) {
             pushIssue(errors, 'error', 'animation.tracks', `最多 ${SCENE3D_MAX_TRACKS} 条轨道`);
         }
-        tracks.slice(0, SCENE3D_MAX_TRACKS).forEach((track: unknown, index: number) => {
+        const trackLimit = Math.min(tracks.length, SCENE3D_MAX_TRACKS);
+        for (let index = 0; index < trackLimit; index += 1) {
+            const track: any = tracks[index];
             const trackPath = `animation.tracks[${index}]`;
             if (!isRecord(track)) {
                 pushIssue(errors, 'error', trackPath, '应为对象');
-                return;
+                continue;
             }
             const target = typeof track.target === 'string' ? track.target.trim() : '';
             // 场景里存在名为 camera 的对象时保持 v1 语义（轨道作用于该对象），避免破坏既有资产
@@ -982,35 +993,50 @@ function validateAnimation(
             const keys = track.keys;
             if (!Array.isArray(keys) || keys.length === 0) {
                 pushIssue(errors, 'error', `${trackPath}.keys`, '需要非空 [time, value] 数组');
-                return;
+                continue;
             }
             if (keys.length > 2000) {
                 pushIssue(errors, 'error', `${trackPath}.keys`, '单条轨道最多 2000 个关键帧');
-                return;
+                continue;
             }
             let previous = -Infinity;
             let last = 0;
-            keys.forEach((key: unknown, keyIndex: number) => {
-                const keyPath = `${trackPath}.keys[${keyIndex}]`;
+            for (let keyIndex = 0; keyIndex < keys.length; keyIndex += 1) {
+                const key: any = keys[keyIndex];
                 if (!Array.isArray(key) || key.length !== 2) {
-                    pushIssue(errors, 'error', keyPath, '应为 [time, value]');
-                    return;
+                    pushIssue(errors, 'error', `${trackPath}.keys[${keyIndex}]`, '应为 [time, value]');
+                    continue;
                 }
-                const [time, value] = key;
+                const time = key[0];
+                const value = key[1];
                 if (!isFiniteNumber(time) || time < 0) {
-                    pushIssue(errors, 'error', `${keyPath}[0]`, '时间应为 >= 0 的秒数');
+                    pushIssue(errors, 'error', `${trackPath}.keys[${keyIndex}][0]`, '时间应为 >= 0 的秒数');
                 } else {
-                    if (time < previous - 1e-9) pushIssue(errors, 'error', `${keyPath}[0]`, '时间必须递增');
+                    if (time < previous - 1e-9) {
+                        pushIssue(errors, 'error', `${trackPath}.keys[${keyIndex}][0]`, '时间必须递增');
+                    }
                     previous = time;
                     last = time;
                 }
-                if (property) validateTrackValue(errors, `${keyPath}[1]`, property, value);
-            });
+                if (!property) continue;
+                // 常见轴分量数值关键帧：合法时零字符串/零闭包分配；仅在错误时构造完整路径
+                if (property.axis !== undefined) {
+                    if (!isFiniteNumber(value)) {
+                        pushIssue(errors, 'error', `${trackPath}.keys[${keyIndex}][1]`, `应为有限数值，实际为 ${JSON.stringify(value)}`);
+                    } else if (value < -100_000) {
+                        pushIssue(errors, 'error', `${trackPath}.keys[${keyIndex}][1]`, '不能小于 -100000');
+                    } else if (value > 100_000) {
+                        pushIssue(errors, 'error', `${trackPath}.keys[${keyIndex}][1]`, '不能大于 100000');
+                    }
+                } else {
+                    validateTrackValue(errors, `${trackPath}.keys[${keyIndex}][1]`, property, value);
+                }
+            }
             if (duration > 0 && last > duration + 1e-6) {
                 pushIssue(warnings, 'warning', trackPath, `最后关键帧 ${last}s 超出 duration ${duration}s，超出部分不会播放`, '增大 duration 或压缩时间轴');
             }
             trackCount += 1;
-        });
+        }
     }
 
     const presets = countMotionPresets(objects);
@@ -1175,7 +1201,110 @@ function validateSubtitles(errors: Scene3dIssue[], input: unknown) {
     return subtitleErrors.length > 0 ? null : subtitles;
 }
 
-export function validateScene3dSpec(input: unknown): Scene3dValidation {
+function jsonStringByteLength(value: string): number {
+    let bytes = 2; // 两侧引号
+    const length = value.length;
+    for (let index = 0; index < length; index += 1) {
+        const code = value.charCodeAt(index);
+        if (code === 34 || code === 92) {
+            bytes += 2;
+        } else if (code === 8 || code === 9 || code === 10 || code === 12 || code === 13) {
+            bytes += 2;
+        } else if (code < 0x20) {
+            bytes += 6;
+        } else if (code < 0x80) {
+            bytes += 1;
+        } else if (code < 0x800) {
+            bytes += 2;
+        } else if (code >= 0xD800 && code <= 0xDBFF) {
+            const next = index + 1 < length ? value.charCodeAt(index + 1) : 0;
+            if (next >= 0xDC00 && next <= 0xDFFF) {
+                bytes += 4;
+                index += 1;
+            } else {
+                bytes += 6;
+            }
+        } else if (code >= 0xDC00 && code <= 0xDFFF) {
+            bytes += 6;
+        } else {
+            bytes += 3;
+        }
+    }
+    return bytes;
+}
+
+/**
+ * 等价于 JSON.parse(JSON.stringify(value)) 的深拷贝，同时精确累计序列化后的 UTF-8 字节数。
+ * 比 JSON 往返快约 2 倍，也省掉为 256KB 上限再跑一遍 JSON.stringify。
+ */
+function cloneJsonValue(value: any, counter: { bytes: number }): any {
+    if (value === null) {
+        counter.bytes += 4;
+        return null;
+    }
+    const type = typeof value;
+    if (type === 'string') {
+        counter.bytes += jsonStringByteLength(value);
+        return value;
+    }
+    if (type === 'number') {
+        if (!Number.isFinite(value)) {
+            counter.bytes += 4;
+            return null;
+        }
+        counter.bytes += String(value).length;
+        return Object.is(value, -0) ? 0 : value;
+    }
+    if (type === 'boolean') {
+        counter.bytes += value ? 4 : 5;
+        return value;
+    }
+    if (type === 'bigint') {
+        throw new TypeError('Do not know how to serialize a BigInt');
+    }
+    if (type !== 'object') {
+        // undefined / function / symbol：对象属性由调用方跳过，数组槽位由调用方填 null
+        return undefined;
+    }
+    if (Array.isArray(value)) {
+        counter.bytes += 2;
+        const length = value.length;
+        const cloned = new Array(length);
+        for (let index = 0; index < length; index += 1) {
+            if (index > 0) counter.bytes += 1;
+            const item = value[index];
+            const itemType = typeof item;
+            if (item === null) {
+                counter.bytes += 4;
+                cloned[index] = null;
+            } else if (itemType === 'undefined' || itemType === 'function' || itemType === 'symbol') {
+                counter.bytes += 4;
+                cloned[index] = null;
+            } else {
+                cloned[index] = cloneJsonValue(item, counter);
+            }
+        }
+        return cloned;
+    }
+    counter.bytes += 2;
+    const cloned: Record<string, any> = {};
+    let first = true;
+    for (const key of Object.keys(value)) {
+        const item = value[key];
+        const itemType = typeof item;
+        if (itemType === 'undefined' || itemType === 'function' || itemType === 'symbol') continue;
+        if (!first) counter.bytes += 1;
+        first = false;
+        counter.bytes += jsonStringByteLength(key) + 1;
+        cloned[key] = cloneJsonValue(item, counter);
+    }
+    return cloned;
+}
+
+export function validateScene3dSpec(
+    input: unknown,
+    options: { clone?: boolean; serializedBytes?: number } = {},
+): Scene3dValidation {
     const errors: Scene3dIssue[] = [];
     const warnings: Scene3dIssue[] = [];
 
@@ -1190,13 +1319,24 @@ export function validateScene3dSpec(input: unknown): Scene3dValidation {
         };
     }
 
-    const spec = JSON.parse(JSON.stringify(input)) as Record<string, any>;
+    let spec: Record<string, any>;
+    let originalBytes: number;
+    if (options.clone === false) {
+        spec = input as Record<string, any>;
+        originalBytes = options.serializedBytes ?? Buffer.byteLength(JSON.stringify(input), 'utf8');
+    } else {
+        const cloneCounter = { bytes: 0 };
+        spec = cloneJsonValue(input, cloneCounter) as Record<string, any>;
+        originalBytes = cloneCounter.bytes;
+    }
+    let schemaAdded = false;
     for (const key of Object.keys(spec)) {
         if (!TOP_LEVEL_KEYS.has(key)) pushIssue(warnings, 'warning', key, '未知顶层字段（渲染时会被忽略）');
     }
 
     if (spec.schema === undefined) {
         spec.schema = SCENE3D_SCHEMA;
+        schemaAdded = true;
         pushIssue(warnings, 'warning', 'schema', `缺少 schema，已补为 "${SCENE3D_SCHEMA}"`);
     } else if (spec.schema !== SCENE3D_SCHEMA) {
         pushIssue(errors, 'error', 'schema', `应为 "${SCENE3D_SCHEMA}"`, `当前值 ${JSON.stringify(spec.schema)}`);
@@ -1284,7 +1424,9 @@ if (estimatedTriangles > 500_000) {
         pushIssue(issue.severity === 'error' ? errors : warnings, issue.severity, issue.path, issue.message, issue.fix);
     }
 
-    const serializedBytes = Buffer.byteLength(JSON.stringify(spec), 'utf8');
+    const schemaEntryBytes = Buffer.byteLength(`"schema":${JSON.stringify(SCENE3D_SCHEMA)}`, 'utf8');
+    const serializedBytes = originalBytes
+        + (schemaAdded ? schemaEntryBytes + (originalBytes > 2 ? 1 : 0) : 0);
     if (serializedBytes > SCENE3D_MAX_SPEC_BYTES) {
         pushIssue(errors, 'error', '(root)', `场景 JSON 超过 ${Math.round(SCENE3D_MAX_SPEC_BYTES / 1024)}KB 上限`);
     }

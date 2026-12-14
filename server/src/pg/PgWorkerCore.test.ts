@@ -250,6 +250,51 @@ describe('PgWorkerCore', () => {
         expect(result.sections[0].rows[0][1]).toBe('id');
     });
 
+    it('loads all table metadata in one read-only transaction (single BEGIN/ROLLBACK)', async () => {
+        const handler = (text: string, values?: unknown[]) => {
+            if (text.includes("to_regclass(format('%I.%I', $1::text, $2::text))::text AS ref")) {
+                return { rows: [['app.users']], fields: [{ name: 'ref' }] };
+            }
+            if (text.includes('FROM information_schema.columns')) {
+                return { rows: [[1, 'id', 'integer', 'NO', null, null]], fields: ['position', 'name', 'type', 'nullable', 'default_value', 'comment'].map((name) => ({ name })) };
+            }
+            if (text.includes('FROM pg_constraint')) return { rows: [], fields: [{ name: 'name' }] };
+            if (text.includes('FROM pg_indexes')) return { rows: [], fields: [{ name: 'name' }] };
+            if (text.includes('obj_description')) return { rows: [[null]], fields: [{ name: 'comment' }] };
+            return defaultHandler()(text, values);
+        };
+        const { core, created } = createCore(handler);
+        await core.handle('connect', { connection });
+        created[0].queries.length = 0;
+
+        const result = await core.handle('inspect', { action: 'table', table: 'users' }) as any;
+        expect(result.sections).toHaveLength(3);
+        const texts = created[0].queries.map((query) => query.text);
+        expect(texts.filter((text) => text.startsWith('BEGIN TRANSACTION READ ONLY'))).toHaveLength(1);
+        expect(texts.filter((text) => text === 'SHOW transaction_read_only')).toHaveLength(1);
+        expect(texts.filter((text) => text === 'ROLLBACK')).toHaveLength(1);
+        // BEGIN + SHOW + exists + columns + constraints + indexes + comment + ROLLBACK
+        expect(texts).toHaveLength(8);
+    });
+
+    it('rolls back and reports missing table on inspect table', async () => {
+        const handler = (text: string, values?: unknown[]) => {
+            if (text.includes("to_regclass(format('%I.%I', $1::text, $2::text))::text AS ref")) {
+                return { rows: [[null]], fields: [{ name: 'ref' }] };
+            }
+            return defaultHandler()(text, values);
+        };
+        const { core, created } = createCore(handler);
+        await core.handle('connect', { connection });
+        created[0].queries.length = 0;
+
+        await expect(core.handle('inspect', { action: 'table', table: 'ghost' }))
+            .rejects.toMatchObject({ code: PG_ERROR_CODES.invalidRequest });
+        const texts = created[0].queries.map((query) => query.text);
+        expect(texts.filter((text) => text.startsWith('BEGIN TRANSACTION READ ONLY'))).toHaveLength(1);
+        expect(texts.filter((text) => text === 'ROLLBACK')).toHaveLength(1);
+    });
+
     it('reports status without leaking credentials', async () => {
         const { core } = createCore();
         await core.handle('connect', { connection });
@@ -543,6 +588,36 @@ describe('PgWorkerCore pg_list_indexes', () => {
 
         const indexQuery = created[0].queries.find((query) => query.text.includes('FROM pg_index i'));
         expect(indexQuery?.values).toEqual(['app', ['orders', 'users']]);
+    });
+
+    it('collects all index metadata queries inside one read-only transaction', async () => {
+        const { core, created } = createCore(indexHandler());
+        await core.handle('connect', { connection });
+        created[0].queries.length = 0;
+
+        const result = await core.handle('indexes', { tables: ['users', 'orders'] }) as any;
+        expect(result.statsAvailable).toBe(true);
+        const texts = created[0].queries.map((query) => query.text);
+        expect(texts.filter((text) => text.startsWith('BEGIN TRANSACTION READ ONLY'))).toHaveLength(1);
+        expect(texts.filter((text) => text === 'SHOW transaction_read_only')).toHaveLength(1);
+        expect(texts.filter((text) => text === 'ROLLBACK')).toHaveLength(1);
+        // BEGIN + SHOW + tableRows + indexRows + usageRows + tableUsageRows + ROLLBACK
+        expect(texts).toHaveLength(7);
+    });
+
+    it('still rolls back the single transaction when stats queries fail', async () => {
+        const { core, created } = createCore(indexHandler({ failStats: true }));
+        await core.handle('connect', { connection });
+        created[0].queries.length = 0;
+
+        const result = await core.handle('indexes', { tables: ['users'] }) as any;
+        expect(result.statsAvailable).toBe(false);
+        expect(result.tables[0].indexes).toHaveLength(5);
+        const texts = created[0].queries.map((query) => query.text);
+        expect(texts.filter((text) => text.startsWith('BEGIN TRANSACTION READ ONLY'))).toHaveLength(1);
+        expect(texts.filter((text) => text === 'ROLLBACK')).toHaveLength(1);
+        // BEGIN + SHOW + tableRows + indexRows + failed usage query + ROLLBACK
+        expect(texts).toHaveLength(6);
     });
 
     it('supports wildcards, missing tables and maxTables truncation', async () => {

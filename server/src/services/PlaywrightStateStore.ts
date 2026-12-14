@@ -336,23 +336,28 @@ export function normalizeStorageState(
 
 /** 统计摘要（可用于展示与日志，绝不含 cookie 值） */
 export function summarizeStorageState(snapshot: PlaywrightStorageSnapshot): PlaywrightStorageSummary {
-    const domains = Array.from(new Set(snapshot.cookies.map((cookie) => cookie.domain))).sort();
-    const sessionCookieCount = snapshot.cookies.filter((cookie) => !cookie.expires || cookie.expires <= 0).length;
+    const domainSet = new Set<string>();
+    let sessionCookieCount = 0;
     let earliestExpiry: number | null = null;
     for (const cookie of snapshot.cookies) {
-        if (!cookie.expires || cookie.expires <= 0) continue;
+        domainSet.add(cookie.domain);
+        if (!cookie.expires || cookie.expires <= 0) {
+            sessionCookieCount += 1;
+            continue;
+        }
         const at = cookie.expires * 1000;
         if (earliestExpiry === null || at < earliestExpiry) earliestExpiry = at;
+    }
+    let localStorageEntryCount = 0;
+    for (const origin of snapshot.origins) {
+        localStorageEntryCount += origin.localStorage?.length || 0;
     }
     return {
         cookieCount: snapshot.cookies.length,
         sessionCookieCount,
-        domains,
+        domains: Array.from(domainSet).sort(),
         originCount: snapshot.origins.length,
-        localStorageEntryCount: snapshot.origins.reduce(
-            (sum, origin) => sum + (origin.localStorage?.length || 0),
-            0,
-        ),
+        localStorageEntryCount,
         earliestExpiry,
     };
 }
@@ -398,19 +403,19 @@ export function evaluateStorageStateFreshness(
 ): { usable: boolean; nearExpiry: boolean; expiresInMs: number | null } {
     const now = options.now ?? Date.now();
     const warnBeforeMs = options.warnBeforeMs ?? 24 * 60 * 60 * 1000;
-    const liveCookies = snapshot
-        ? snapshot.cookies.filter((cookie) => String(cookie.value || '').trim() !== '').length
-        : 0;
-    const liveStorage = snapshot
-        ? snapshot.origins.reduce((sum, origin) => sum + (origin.localStorage || [])
-            .filter((entry) => String(entry.value || '').trim() !== '').length, 0)
-        : 0;
-
+    let liveCookies = 0;
     let earliest: number | null = null;
     for (const cookie of snapshot?.cookies || []) {
+        if (String(cookie.value || '').trim() !== '') liveCookies += 1;
         if (!cookie.expires || cookie.expires <= 0) continue;
         const at = cookie.expires * 1000;
         if (earliest === null || at < earliest) earliest = at;
+    }
+    let liveStorage = 0;
+    for (const origin of snapshot?.origins || []) {
+        for (const entry of origin.localStorage || []) {
+            if (String(entry.value || '').trim() !== '') liveStorage += 1;
+        }
     }
     const expiresInMs = earliest === null ? null : earliest - now;
     return {

@@ -131,7 +131,7 @@ export class LikeC4Tools {
                 execute: async (args: { name: string; content: string }, context?: ToolExecutionContext) => {
                     const root = workspaceRoot(context);
                     const modelPath = await writeLikeC4Model(root, args.name, args.content, { overwrite: false });
-                    const snapshot = await loadLikeC4Snapshot(root);
+                    const snapshot = await loadLikeC4Snapshot(root, { layout: false });
                     const previewOpened = notifyPreview(context, root, modelPath);
                     return snapshotToolResult(snapshot, { root, modelPath, previewOpened });
                 },
@@ -154,7 +154,7 @@ export class LikeC4Tools {
                         overwrite: true,
                         expectedMtimeMs: Number.isFinite(Number(args.expectedMtimeMs)) ? Number(args.expectedMtimeMs) : undefined,
                     });
-                    const snapshot = await loadLikeC4Snapshot(root);
+                    const snapshot = await loadLikeC4Snapshot(root, { layout: false });
                     const previewOpened = notifyPreview(context, root, modelPath);
                     return snapshotToolResult(snapshot, { root, modelPath, previewOpened });
                 },
@@ -165,7 +165,7 @@ export class LikeC4Tools {
                 parameters: { type: 'object', properties: {}, required: [] },
                 execute: async (_args: Record<string, never>, context?: ToolExecutionContext) => {
                     const root = workspaceRoot(context);
-                    return snapshotToolResult(await loadLikeC4Snapshot(root), { root });
+                    return snapshotToolResult(await loadLikeC4Snapshot(root, { layout: false }), { root });
                 },
             },
             {
@@ -191,7 +191,7 @@ export class LikeC4Tools {
                         if (args.write) {
                             rulesFileWritten = await writeLikeC4Rules(root, normalized);
                         }
-                        const snapshot = await loadLikeC4Snapshot(root);
+                        const snapshot = await loadLikeC4Snapshot(root, { layout: false });
                         if (snapshot.missing) {
                             return {
                                 ok: false,
@@ -215,7 +215,7 @@ export class LikeC4Tools {
                     }
 
                     const loaded = await loadLikeC4Rules(root);
-                    const snapshot = await loadLikeC4Snapshot(root);
+                    const snapshot = await loadLikeC4Snapshot(root, { layout: false });
                     if (!loaded.rules) {
                         const report = {
                             status: 'no-rules' as const,
@@ -263,7 +263,7 @@ export class LikeC4Tools {
                 parameters: { type: 'object', properties: {}, required: [] },
                 execute: async (_args: Record<string, never>, context?: ToolExecutionContext) => {
                     const root = workspaceRoot(context);
-                    const snapshot = await loadLikeC4Snapshot(root);
+                    const snapshot = await loadLikeC4Snapshot(root, { layout: false });
                     const status = likeC4StatusOf(snapshot);
                     if (snapshot.missing) {
                         return { ok: false, status, views: [], text: '[likec4] 尚无模型：.c4 目录为空或不存在。' };

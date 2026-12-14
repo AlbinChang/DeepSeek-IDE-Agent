@@ -40,6 +40,12 @@ import {
 } from '@/scene3d/manifest.js';
 import { analyzeScene3dTextVisibility } from '@/scene3d/textVisibility.js';
 import {
+    countObjTokensInRange,
+    isObjWhitespace,
+    parseObjIndexInRange,
+    readObjTripleInRange,
+} from '@/scene3d/objScanner.js';
+import {
     analyzeGlsl,
     checkScene3dShaders,
     glslStageFromPath,
@@ -324,7 +330,7 @@ interface GltfContext {
     stats: Record<string, string | number>;
     buffers: Array<Buffer | null>;
     bufferDeclared: number[];
-    accessorCache: Map<number, { values: number[]; count: number; components: number; componentType: number } | null>;
+    accessorCache: Map<number, AccessorData | null>;
     hugeAccessors: Set<number>;
 }
 
@@ -412,10 +418,16 @@ async function loadGltfBuffers(ctx: GltfContext, glbBin: Buffer | null): Promise
     }
 }
 
-function readAccessor(
-    ctx: GltfContext,
-    index: number,
-): { values: number[]; count: number; components: number; componentType: number } | null {
+interface AccessorData {
+    values: ArrayLike<number>;
+    count: number;
+    components: number;
+    componentType: number;
+}
+
+const LITTLE_ENDIAN_HOST = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
+
+function readAccessor(ctx: GltfContext, index: number): AccessorData | null {
     if (ctx.accessorCache.has(index)) return ctx.accessorCache.get(index) ?? null;
     ctx.accessorCache.set(index, null);
     const accessor = ctx.json.accessors?.[index];
@@ -428,10 +440,11 @@ function readAccessor(
     if (type.startsWith('MAT')) return null;
     const count = accessor.count;
     if (!isPositiveInteger(count)) return null;
-    if (count * components > MAX_DEEP_VALUES) {
+    const totalValues = count * components;
+    if (totalValues > MAX_DEEP_VALUES) {
         if (!ctx.hugeAccessors.has(index)) {
             ctx.hugeAccessors.add(index);
-            ctx.collector.warn('GLTF_ACCESSOR_TOO_LARGE', `accessors[${index}]`, `count×components=${count * components} 超出深度检查上限，已跳过数据级校验`);
+            ctx.collector.warn('GLTF_ACCESSOR_TOO_LARGE', `accessors[${index}]`, `count×components=${totalValues} 超出深度检查上限，已跳过数据级校验`);
         }
         return null;
     }
@@ -446,10 +459,37 @@ function readAccessor(
     const required = offset + (count - 1) * stride + elementSize;
     if (!elementSize || required > buffer.length || offset < 0) return null;
 
-    const values: number[] = new Array(count * components);
     const normalized = accessor.normalized === true;
+    // 常见 GLB/glTF：无归一化 + 紧凑 stride + 对齐 → 直接使用底层 buffer 的 typed-array 视图，
+    // 零拷贝、无需逐分量 readFloatLE/switch。非紧凑或需要归一化时才回退到逐元素解码。
+    if (!normalized && stride === elementSize && LITTLE_ENDIAN_HOST
+        && (buffer.byteOffset + offset) % componentSize === 0) {
+        const start = buffer.byteOffset + offset;
+        let values: ArrayLike<number> | null = null;
+        try {
+            switch (componentType) {
+                case 5126: values = new Float32Array(buffer.buffer, start, totalValues); break;
+                case 5125: values = new Uint32Array(buffer.buffer, start, totalValues); break;
+                case 5123: values = new Uint16Array(buffer.buffer, start, totalValues); break;
+                case 5122: values = new Int16Array(buffer.buffer, start, totalValues); break;
+                case 5121: values = new Uint8Array(buffer.buffer, start, totalValues); break;
+                case 5120: values = new Int8Array(buffer.buffer, start, totalValues); break;
+                default: break;
+            }
+        } catch {
+            values = null;
+        }
+        if (values) {
+            const result: AccessorData = { values, count, components, componentType };
+            ctx.accessorCache.set(index, result);
+            return result;
+        }
+    }
+
+    const values = new Float32Array(totalValues);
     let cursor = offset;
     for (let element = 0; element < count; element += 1) {
+        const base = element * components;
         for (let component = 0; component < components; component += 1) {
             const at = cursor + component * componentSize;
             let value: number;
@@ -468,11 +508,11 @@ function readAccessor(
                 else if (componentType === 5120) value = Math.max(value / 127, -1);
                 else if (componentType === 5122) value = Math.max(value / 32767, -1);
             }
-            values[element * components + component] = value;
+            values[base + component] = value;
         }
         cursor += stride;
     }
-    const result = { values, count, components, componentType };
+    const result: AccessorData = { values, count, components, componentType };
     ctx.accessorCache.set(index, result);
     return result;
 }
@@ -750,35 +790,35 @@ function checkGltfIndexData(ctx: GltfContext, entries: Map<number, { position: n
     for (const [index, info] of entries) {
         const data = readAccessor(ctx, index);
         if (!data) continue;
+        const values = data.values;
         const positionCount = accessors[info.position]?.count ?? 0;
+        const triangleMode = info.mode === 4;
         let outOfRange = 0;
         let firstBad = -1;
         let degenerate = 0;
-        for (let i = 0; i < data.values.length; i += 1) {
-            const value = data.values[i];
+        const length = values.length;
+        for (let i = 0; i < length; i += 1) {
+            const value = values[i];
             if (!Number.isInteger(value) || value < 0 || value >= positionCount) {
                 outOfRange += 1;
                 if (firstBad < 0) firstBad = i;
+            }
+            if (triangleMode && i % 3 === 0 && i + 2 < length) {
+                const b = values[i + 1];
+                const c = values[i + 2];
+                if (value === b || b === c || value === c) degenerate += 1;
             }
         }
         if (outOfRange > 0) {
             ctx.collector.error(
                 'GLTF_INDEX_OUT_OF_RANGE',
                 `accessors[${index}]`,
-                `${outOfRange} 个索引超出顶点数 ${positionCount}（首个位置 ${firstBad}，值 ${data.values[firstBad]}）`,
+                `${outOfRange} 个索引超出顶点数 ${positionCount}（首个位置 ${firstBad}，值 ${values[firstBad]}）`,
                 '检查导出时的索引类型/偏移或是否拼接了错误的几何体',
             );
         }
-        if (info.mode === 4) {
-            for (let i = 0; i + 2 < data.values.length; i += 3) {
-                const a = data.values[i];
-                const b = data.values[i + 1];
-                const c = data.values[i + 2];
-                if (a === b || b === c || a === c) degenerate += 1;
-            }
-            if (degenerate > 0) {
-                ctx.collector.warn('GLTF_DEGENERATE_TRIANGLES', `accessors[${index}]`, `${degenerate} 个退化三角形（重复索引）`, '清理零面积三角形');
-            }
+        if (degenerate > 0) {
+            ctx.collector.warn('GLTF_DEGENERATE_TRIANGLES', `accessors[${index}]`, `${degenerate} 个退化三角形（重复索引）`, '清理零面积三角形');
         }
     }
 }
@@ -787,16 +827,20 @@ function checkGltfNormalData(ctx: GltfContext, accessors: Set<number>): void {
     for (const index of accessors) {
         const data = readAccessor(ctx, index);
         if (!data) continue;
+        const values = data.values;
         let offUnit = 0;
         let invalid = 0;
         let checked = 0;
-        for (let i = 0; i < data.values.length; i += 3) {
-            const x = data.values[i];
-            const y = data.values[i + 1];
-            const z = data.values[i + 2];
-            if (![x, y, z].every(Number.isFinite)) { invalid += 1; continue; }
+        for (let i = 0; i + 2 < values.length; i += 3) {
+            const x = values[i];
+            const y = values[i + 1];
+            const z = values[i + 2];
+            if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) {
+                invalid += 1;
+                continue;
+            }
             checked += 1;
-            const length = Math.hypot(x, y, z);
+            const length = Math.sqrt(x * x + y * y + z * z);
             if (length > 0 && Math.abs(length - 1) > 0.2) offUnit += 1;
         }
         if (invalid > 0) ctx.collector.error('GLTF_NORMAL_INVALID', `accessors[${index}]`, `NORMAL 含 ${invalid} 个 NaN/Inf 分量`);
@@ -869,7 +913,8 @@ function checkGltfNodesAndScenes(ctx: GltfContext): void {
     }
 
     const state = new Array<number>(nodes.length).fill(0);
-    const visit = (index: number, stack: number[]) => {
+    const stack: number[] = [];
+    const visit = (index: number) => {
         if (state[index] === 2) return;
         if (state[index] === 1) {
             const cycle = [...stack.slice(stack.indexOf(index)), index].join(' → ');
@@ -877,13 +922,15 @@ function checkGltfNodesAndScenes(ctx: GltfContext): void {
             return;
         }
         state[index] = 1;
+        stack.push(index);
         const children = Array.isArray(nodes[index]?.children) ? nodes[index].children : [];
         for (const child of children) {
-            if (isIndex(child, nodes.length)) visit(child, [...stack, index]);
+            if (isIndex(child, nodes.length)) visit(child);
         }
+        stack.pop();
         state[index] = 2;
     };
-    nodes.forEach((_node: unknown, index: number) => visit(index, []));
+    nodes.forEach((_node: unknown, index: number) => visit(index));
 
     const scenes = Array.isArray(ctx.json.scenes) ? ctx.json.scenes : [];
     ctx.stats.scenes = scenes.length;
@@ -1293,87 +1340,123 @@ async function checkObjAsset(
     let degenerate = 0;
     let offUnitNormals = 0;
     const mtlLibs = new Set<string>();
+    const faceIndices: number[] = [];
+    const triple: [number, number, number] = [0, 0, 0];
     let hasUsemtl = false;
-    const lines = content.split(/\r?\n/);
-    for (let index = 0; index < lines.length; index += 1) {
-        const line = lines[index].trim();
-        if (!line || line.startsWith('#')) continue;
-        if (line.length > 1_000_000) {
-            collector.warn('OBJ_LINE_TOO_LONG', `L${index + 1}`, '单行超过 1MB，可能是二进制或异常数据');
+    const contentLength = content.length;
+    let lineStart = 0;
+    let lineNumber = 0;
+    while (lineStart <= contentLength) {
+        let lineEnd = content.indexOf('\n', lineStart);
+        if (lineEnd < 0) lineEnd = contentLength;
+        lineNumber += 1;
+        let start = lineStart;
+        while (start < lineEnd && isObjWhitespace(content.charCodeAt(start))) start += 1;
+        let end = lineEnd;
+        while (end > start && isObjWhitespace(content.charCodeAt(end - 1))) end -= 1;
+        lineStart = lineEnd + 1;
+        if (start >= end || content.charCodeAt(start) === 35) continue;
+        if (end - start > 1_000_000) {
+            collector.warn('OBJ_LINE_TOO_LONG', `L${lineNumber}`, '单行超过 1MB，可能是二进制或异常数据');
             continue;
         }
-        const space = line.indexOf(' ');
-        if (space < 0) continue;
-        const keyword = line.slice(0, space);
-        const rest = line.slice(space + 1).trim();
-        if (keyword === 'v') {
-            const parts = rest.split(/\s+/);
-            if (parts.length < 3) {
-                collector.error('OBJ_VERTEX_FIELDS', `L${index + 1}`, '顶点至少需要 3 个坐标');
-                continue;
-            }
-            const values = parts.slice(0, 3).map(Number);
-            if (!values.every(Number.isFinite)) {
-                collector.error('OBJ_VERTEX_INVALID', `L${index + 1}`, `顶点坐标含 NaN/Inf：${rest.slice(0, 60)}`);
-                continue;
-            }
-            vertices += 1;
-            continue;
-        }
-        if (keyword === 'vn') {
-            const values = rest.split(/\s+/).slice(0, 3).map(Number);
-            if (values.length < 3 || !values.every(Number.isFinite)) {
-                collector.error('OBJ_NORMAL_INVALID', `L${index + 1}`, '法线坐标无效');
-                continue;
-            }
-            normals += 1;
-            if (Math.abs(Math.hypot(values[0], values[1], values[2]) - 1) > 0.1) offUnitNormals += 1;
-            continue;
-        }
-        if (keyword === 'vt') {
-            uvs += 1;
-            continue;
-        }
-        if (keyword === 'f') {
-            const tokens = rest.split(/\s+/).filter(Boolean);
-            if (tokens.length < 3) {
-                collector.error('OBJ_FACE_TOO_FEW', `L${index + 1}`, `面至少需要 3 个顶点，实际 ${tokens.length}`);
-                continue;
-            }
-            faces += 1;
-            const indices: number[] = [];
-            for (const token of tokens) {
-                const raw = token.split('/')[0];
-                const value = Number(raw);
-                if (!Number.isInteger(value)) {
-                    collector.error('OBJ_FACE_TOKEN', `L${index + 1}`, `无法解析顶点索引：${token}`);
-                    indices.length = 0;
-                    break;
+        let space = start;
+        while (space < end && content.charCodeAt(space) !== 32) space += 1;
+        if (space >= end) continue;
+        let restStart = space + 1;
+        while (restStart < end && isObjWhitespace(content.charCodeAt(restStart))) restStart += 1;
+        const keywordLength = space - start;
+        const firstChar = content.charCodeAt(start);
+        if (keywordLength === 1) {
+            if (firstChar === 118) { // v
+                if (countObjTokensInRange(content, restStart, end) < 3) {
+                    collector.error('OBJ_VERTEX_FIELDS', `L${lineNumber}`, '顶点至少需要 3 个坐标');
+                    continue;
                 }
-                if (value === 0) {
-                    collector.error('OBJ_FACE_ZERO', `L${index + 1}`, 'OBJ 索引从 1 开始，0 非法');
-                    indices.length = 0;
-                    break;
+                if (readObjTripleInRange(content, restStart, end, triple) !== 0) {
+                    const restPreview = content.slice(restStart, Math.min(end, restStart + 60));
+                    collector.error('OBJ_VERTEX_INVALID', `L${lineNumber}`, `顶点坐标含 NaN/Inf：${restPreview}`);
+                    continue;
                 }
-                const resolved = value > 0 ? value : vertices + value + 1;
-                if (resolved < 1 || resolved > vertices) {
-                    collector.error('OBJ_FACE_OOB', `L${index + 1}`, `顶点索引 ${value} 超出范围（当前 ${vertices} 个顶点）`);
-                    indices.length = 0;
-                    break;
+                vertices += 1;
+                continue;
+            }
+            if (firstChar === 102) { // f
+                const tokenCount = countObjTokensInRange(content, restStart, end);
+                if (tokenCount < 3) {
+                    collector.error('OBJ_FACE_TOO_FEW', `L${lineNumber}`, `面至少需要 3 个顶点，实际 ${tokenCount}`);
+                    continue;
                 }
-                indices.push(resolved);
+                faces += 1;
+                faceIndices.length = 0;
+                let tokenError = false;
+                let scan = restStart;
+                while (scan < end) {
+                    while (scan < end && isObjWhitespace(content.charCodeAt(scan))) scan += 1;
+                    if (scan >= end) break;
+                    const tokenStart = scan;
+                    while (scan < end && !isObjWhitespace(content.charCodeAt(scan))) scan += 1;
+                    const tokenEnd = scan;
+                    let slash = tokenStart;
+                    while (slash < tokenEnd && content.charCodeAt(slash) !== 47) slash += 1;
+                    const rawEnd = slash < tokenEnd ? slash : tokenEnd;
+                    const value = parseObjIndexInRange(content, tokenStart, rawEnd);
+                    if (!Number.isInteger(value)) {
+                        collector.error('OBJ_FACE_TOKEN', `L${lineNumber}`, `无法解析顶点索引：${content.slice(tokenStart, tokenEnd)}`);
+                        tokenError = true;
+                        break;
+                    }
+                    if (value === 0) {
+                        collector.error('OBJ_FACE_ZERO', `L${lineNumber}`, 'OBJ 索引从 1 开始，0 非法');
+                        tokenError = true;
+                        break;
+                    }
+                    const resolved = value > 0 ? value : vertices + value + 1;
+                    if (resolved < 1 || resolved > vertices) {
+                        collector.error('OBJ_FACE_OOB', `L${lineNumber}`, `顶点索引 ${value} 超出范围（当前 ${vertices} 个顶点）`);
+                        tokenError = true;
+                        break;
+                    }
+                    faceIndices.push(resolved);
+                }
+                if (!tokenError && faceIndices.length >= 3) {
+                    let hasDuplicate = false;
+                    if (faceIndices.length <= 32) {
+                        for (let i = 0; i < faceIndices.length && !hasDuplicate; i += 1) {
+                            for (let j = i + 1; j < faceIndices.length; j += 1) {
+                                if (faceIndices[i] === faceIndices[j]) { hasDuplicate = true; break; }
+                            }
+                        }
+                    } else {
+                        hasDuplicate = new Set(faceIndices).size !== faceIndices.length;
+                    }
+                    if (hasDuplicate) degenerate += 1;
+                }
+                continue;
             }
-            if (indices.length >= 3 && new Set(indices).size !== indices.length) {
-                degenerate += 1;
+        } else if (keywordLength === 2 && firstChar === 118) {
+            const secondChar = content.charCodeAt(start + 1);
+            if (secondChar === 110) { // vn
+                if (readObjTripleInRange(content, restStart, end, triple) !== 0) {
+                    collector.error('OBJ_NORMAL_INVALID', `L${lineNumber}`, '法线坐标无效');
+                    continue;
+                }
+                normals += 1;
+                if (Math.abs(Math.hypot(triple[0], triple[1], triple[2]) - 1) > 0.1) offUnitNormals += 1;
+                continue;
             }
-            continue;
-        }
-        if (keyword === 'mtllib') {
-            mtlLibs.add(rest);
-            continue;
-        }
-        if (keyword === 'usemtl') {
-            hasUsemtl = true;
+            if (secondChar === 116) { // vt
+                uvs += 1;
+                continue;
+            }
+        } else if (keywordLength === 6) {
+            if (firstChar === 109 && content.startsWith('mtllib', start)) {
+                mtlLibs.add(content.slice(restStart, end));
+                continue;
+            }
+            if (firstChar === 117 && content.startsWith('usemtl', start)) {
+                hasUsemtl = true;
+            }
         }
     }
 
@@ -1388,13 +1471,20 @@ async function checkObjAsset(
     if (degenerate > 0) collector.warn('OBJ_DEGENERATE_FACE', 'file', `${degenerate} 个面存在重复顶点索引`);
 
     const baseDir = path.dirname(PathUtils.resolveReadPath(relPath, workspaceRoot));
-    for (const lib of mtlLibs) {
+    const mtlLibList = Array.from(mtlLibs);
+    const mtlChecks = await Promise.all(mtlLibList.map(async (lib) => {
         try {
             await fs.access(path.resolve(baseDir, lib));
+            return true;
         } catch {
+            return false;
+        }
+    }));
+    mtlLibList.forEach((lib, index) => {
+        if (!mtlChecks[index]) {
             collector.warn('OBJ_MTL_MISSING', 'mtllib', `材质库不存在：${lib}`, '拷贝 .mtl 或改用 .glb');
         }
-    }
+    });
 
     stats.vertices = vertices;
     stats.normals = normals;
@@ -1407,13 +1497,12 @@ async function checkObjAsset(
 // STL
 // ═══════════════════════════════════════════════════════════════
 
-function triangleArea(a: [number, number, number], b: [number, number, number], c: [number, number, number]): number {
-    const abx = b[0] - a[0], aby = b[1] - a[1], abz = b[2] - a[2];
-    const acx = c[0] - a[0], acy = c[1] - a[1], acz = c[2] - a[2];
-    const cx = aby * acz - abz * acy;
-    const cy = abz * acx - abx * acz;
-    const cz = abx * acy - aby * acx;
-    return 0.5 * Math.hypot(cx, cy, cz);
+function parseStlVertexLine(line: string, out: [number, number, number]): boolean {
+    const length = line.length;
+    let index = 0;
+    // 跳过行首 "vertex" token，其后取 3 个数值（与 split(/\s+/) 语义一致）
+    while (index < length && !isObjWhitespace(line.charCodeAt(index))) index += 1;
+    return readObjTripleInRange(line, index, length, out) === 0;
 }
 
 async function checkStlAsset(
@@ -1434,34 +1523,37 @@ async function checkStlAsset(
 
     if (isBinary) {
         triangles = declared;
+        // 每次 Buffer.readFloatLE 都会走 JS 边界检查；缓存 DataView 直接读底层字节，快 5-8 倍。
+        const view = new DataView(buffer.buffer, buffer.byteOffset, buffer.byteLength);
         for (let index = 0; index < triangles; index += 1) {
             const base = 84 + index * 50;
-            const normal: [number, number, number] = [
-                buffer.readFloatLE(base),
-                buffer.readFloatLE(base + 4),
-                buffer.readFloatLE(base + 8),
-            ];
-            const points: Array<[number, number, number]> = [];
-            for (let vertex = 0; vertex < 3; vertex += 1) {
-                const offset = base + 12 + vertex * 12;
-                points.push([buffer.readFloatLE(offset), buffer.readFloatLE(offset + 4), buffer.readFloatLE(offset + 8)]);
-            }
-            if (points.some((point) => point.some((value) => !Number.isFinite(value)))) {
+            const nx = view.getFloat32(base, true);
+            const ny = view.getFloat32(base + 4, true);
+            const nz = view.getFloat32(base + 8, true);
+            const p0 = base + 12;
+            const p1 = p0 + 12;
+            const p2 = p1 + 12;
+            const x0 = view.getFloat32(p0, true), y0 = view.getFloat32(p0 + 4, true), z0 = view.getFloat32(p0 + 8, true);
+            const x1 = view.getFloat32(p1, true), y1 = view.getFloat32(p1 + 4, true), z1 = view.getFloat32(p1 + 8, true);
+            const x2 = view.getFloat32(p2, true), y2 = view.getFloat32(p2 + 4, true), z2 = view.getFloat32(p2 + 8, true);
+            if (!Number.isFinite(x0) || !Number.isFinite(y0) || !Number.isFinite(z0)
+                || !Number.isFinite(x1) || !Number.isFinite(y1) || !Number.isFinite(z1)
+                || !Number.isFinite(x2) || !Number.isFinite(y2) || !Number.isFinite(z2)) {
                 invalid += 1;
                 continue;
             }
-            if (triangleArea(points[0], points[1], points[2]) < 1e-12) {
-                degenerate += 1;
-                continue;
-            }
-            const abx = points[1][0] - points[0][0], aby = points[1][1] - points[0][1], abz = points[1][2] - points[0][2];
-            const acx = points[2][0] - points[0][0], acy = points[2][1] - points[0][1], acz = points[2][2] - points[0][2];
+            const abx = x1 - x0, aby = y1 - y0, abz = z1 - z0;
+            const acx = x2 - x0, acy = y2 - y0, acz = z2 - z0;
             const cx = aby * acz - abz * acy;
             const cy = abz * acx - abx * acz;
             const cz = abx * acy - aby * acx;
-            const length = Math.hypot(cx, cy, cz);
+            const length = Math.sqrt(cx * cx + cy * cy + cz * cz);
+            if (length * 0.5 < 1e-12) {
+                degenerate += 1;
+                continue;
+            }
             if (length > 0) {
-                const dot = (cx * normal[0] + cy * normal[1] + cz * normal[2]) / length;
+                const dot = (cx * nx + cy * ny + cz * nz) / length;
                 if (dot < 0.5) normalMismatch += 1;
             }
         }
@@ -1482,30 +1574,47 @@ async function checkStlAsset(
         }
         ascii = true;
         let facetVertices = 0;
-        let points: Array<[number, number, number]> = [];
-        const lines = text.split(/\r?\n/);
-        for (let index = 0; index < lines.length; index += 1) {
-            const line = lines[index].trim();
+        const vertex = [0, 0, 0] as [number, number, number];
+        const facetPoints = new Float64Array(9);
+        let textLength = text.length;
+        let lineStart = 0;
+        let lineNumber = 0;
+        while (lineStart <= textLength) {
+            let lineEnd = text.indexOf('\n', lineStart);
+            if (lineEnd < 0) lineEnd = textLength;
+            const line = text.slice(lineStart, lineEnd).trim();
+            lineStart = lineEnd + 1;
+            lineNumber += 1;
             if (line.startsWith('facet')) {
                 if (facetVertices > 0 && facetVertices !== 3) {
-                    collector.error('STL_FACET_VERTICES', `L${index + 1}`, `上一个 facet 顶点数为 ${facetVertices}，应为 3`);
+                    collector.error('STL_FACET_VERTICES', `L${lineNumber}`, `上一个 facet 顶点数为 ${facetVertices}，应为 3`);
                 }
                 facetVertices = 0;
-                points = [];
             } else if (line.startsWith('vertex')) {
-                const values = line.split(/\s+/).slice(1, 4).map(Number);
-                if (values.length < 3 || !values.every(Number.isFinite)) {
-                    collector.error('STL_VERTEX_INVALID', `L${index + 1}`, '顶点坐标无效');
+                if (!parseStlVertexLine(line, vertex)) {
+                    collector.error('STL_VERTEX_INVALID', `L${lineNumber}`, '顶点坐标无效');
                     continue;
                 }
+                if (facetVertices < 3) {
+                    facetPoints[facetVertices * 3] = vertex[0];
+                    facetPoints[facetVertices * 3 + 1] = vertex[1];
+                    facetPoints[facetVertices * 3 + 2] = vertex[2];
+                }
                 facetVertices += 1;
-                points.push([values[0], values[1], values[2]]);
             } else if (line.startsWith('endfacet')) {
                 triangles += 1;
                 if (facetVertices !== 3) {
-                    collector.error('STL_FACET_VERTICES', `L${index + 1}`, `facet 顶点数为 ${facetVertices}，应为 3`);
-                } else if (triangleArea(points[0], points[1], points[2]) < 1e-12) {
-                    degenerate += 1;
+                    collector.error('STL_FACET_VERTICES', `L${lineNumber}`, `facet 顶点数为 ${facetVertices}，应为 3`);
+                } else {
+                    const x0 = facetPoints[0], y0 = facetPoints[1], z0 = facetPoints[2];
+                    const x1 = facetPoints[3], y1 = facetPoints[4], z1 = facetPoints[5];
+                    const x2 = facetPoints[6], y2 = facetPoints[7], z2 = facetPoints[8];
+                    const abx = x1 - x0, aby = y1 - y0, abz = z1 - z0;
+                    const acx = x2 - x0, acy = y2 - y0, acz = z2 - z0;
+                    const cx = aby * acz - abz * acy;
+                    const cy = abz * acx - abx * acz;
+                    const cz = abx * acy - aby * acx;
+                    if (0.5 * Math.sqrt(cx * cx + cy * cy + cz * cz) < 1e-12) degenerate += 1;
                 }
             }
         }
@@ -1672,7 +1781,8 @@ async function checkScene3dSpecContent(
     startedAt: number,
 ): Promise<Scene3dCheckReport> {
     const collector = new IssueCollector();
-    const stats: Record<string, string | number> = { bytes: Buffer.byteLength(content, 'utf8') };
+    const contentBytes = Buffer.byteLength(content, 'utf8');
+    const stats: Record<string, string | number> = { bytes: contentBytes };
     let parsed: unknown;
     try {
         parsed = JSON.parse(content.replace(/^\uFEFF/, ''));
@@ -1680,10 +1790,12 @@ async function checkScene3dSpecContent(
         collector.error('SCENE3D_JSON_PARSE', 'root', `JSON 解析失败：${error?.message || error}`);
         return finalizeReport(relPath, 'scene3d', collector, stats, options.maxIssues ?? 30, startedAt);
     }
-    if (Buffer.byteLength(content, 'utf8') > SCENE3D_MAX_SPEC_BYTES) {
+    if (contentBytes > SCENE3D_MAX_SPEC_BYTES) {
         collector.warn('SCENE3D_TOO_LARGE', 'root', `场景 JSON 超过 ${Math.round(SCENE3D_MAX_SPEC_BYTES / 1024)}KB 预算`);
     }
-    const validation = validateScene3dSpec(parsed);
+    // parsed 是本函数刚生成的一次性对象，无需再深拷贝一份（校验只会补 schema）；
+    // 内容字节数已在上方算过，复用给上限校验。
+    const validation = validateScene3dSpec(parsed, { clone: false, serializedBytes: contentBytes });
     for (const issue of validation.errors) {
         collector.error('SCENE3D_SPEC', issue.path, issue.message, issue.fix);
     }

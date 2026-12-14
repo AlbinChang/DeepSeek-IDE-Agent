@@ -123,6 +123,26 @@ describe('PlaywrightPagination 跨页去重（第 55 轮）', () => {
         expect(headersChanged(['a'], ['a', 'b'])).toBe(true);
         expect(headersChanged(['a', 'b'], ['a', 'c'])).toBe(true);
     });
+
+    it('dedupeRows 按表头名解析主键索引时与 rowKey 口径一致（大小写/包含匹配/空值回退）', () => {
+        const headers = ['序号', '申请编号', '状态'];
+        const seen = new Set<string>();
+        const first = dedupeRows([['1', 'A-1', '待审批']], headers, '申请编号', seen);
+        expect(first.fresh).toEqual([['1', 'A-1', '待审批']]);
+        expect(seen.has('r:1\u0001A-1\u0001待审批')).toBe(true);
+        expect(seen.has('\u0002key\u0002k:申请编号=A-1')).toBe(true);
+
+        const second = dedupeRows([['2', 'A-1', '已归档']], headers, '申请编号', new Set(seen));
+        expect(second.fresh).toEqual([['2', 'A-1', '已归档']]);
+        expect(second.keyConflicts).toBe(1);
+
+        // 表头大小写不敏感命中、空主键回退整行指纹（与 rowKey 返回值一一对应）
+        const lowerHeaders = ['ID', 'NAME'];
+        const lowerSeen = new Set<string>();
+        dedupeRows([['', 'n1'], ['A-1', 'n2']], lowerHeaders, 'id', lowerSeen);
+        expect(lowerSeen.has(`r:${['', 'n1'].join('\u0001')}`)).toBe(true);
+        expect(lowerSeen.has('\u0002key\u0002k:id=A-1')).toBe(true);
+    });
 });
 
 describe('PlaywrightPagination CSV 保真与安全（第 55 轮）', () => {
@@ -149,9 +169,11 @@ describe('PlaywrightPagination CSV 保真与安全（第 55 轮）', () => {
         expect(first.startsWith('﻿')).toBe(true);
         expect(first).toContain('编号,金额');
         expect(first.endsWith('\r\n')).toBe(true);
+        expect(first).toBe('\ufeff\r\n编号,金额\r\nA-1,10\r\n');
         const later = buildCsvChunk([['A-2', '20']], ['编号', '金额'], false);
         expect(later.startsWith('﻿')).toBe(false);
         expect(later).not.toContain('编号,金额');
+        expect(later).toBe('A-2,20\r\n');
         expect(buildCsvChunk([], ['编号'], true)).toContain('编号');
         expect(buildCsvChunk([], ['编号'], false)).toBe('');
     });

@@ -642,6 +642,74 @@ expect(overlap!.message).toContain('lbl2');
         expect(codes(degenerate)).toContain('STL_DEGENERATE');
     });
 
+    it('OBJ 扫描器兼容 CRLF、科学计数/十六进制、负索引与多种错误定位', async () => {
+        const goodText = [
+            '# tricky but valid',
+            'o mesh',
+            'v .5 -1e-2 0x10',
+            'v +2 3.5 4.',
+            'v 0 0 0',
+            'vn 0 0 1',
+            'vt 0.5 0.5',
+            'f 1/1/1 2/2/1 -1/1/1',
+        ].join('\r\n');
+        const good = await checkScene3dContent(workspaceRoot, goodText, { format: 'obj', deep: false });
+        expect(good.status).toBe('OK');
+        expect(good.stats.vertices).toBe(3);
+        expect(good.stats.faces).toBe(1);
+
+        const badText = [
+            'v 1 2',
+            'v 1 x 3',
+            'v 0 0 0',
+            'v 1 0 0',
+            'v 0 1 0',
+            'f 1 2',
+            'f 1 2 0',
+            'f 1 2 nope',
+        ].join('\n');
+        const bad = await checkScene3dContent(workspaceRoot, badText, { format: 'obj', deep: false });
+        expect(codes(bad)).toEqual(expect.arrayContaining([
+            'OBJ_VERTEX_FIELDS',
+            'OBJ_VERTEX_INVALID',
+            'OBJ_FACE_TOO_FEW',
+            'OBJ_FACE_ZERO',
+            'OBJ_FACE_TOKEN',
+        ]));
+        const tokenIssue = bad.issues.find((issue) => issue.code === 'OBJ_FACE_TOKEN')!;
+        expect(tokenIssue.location).toBe('L8');
+        expect(tokenIssue.message).toContain('nope');
+    });
+
+    it('ASCII STL 与二进制 STL 法线检查', async () => {
+        await writeFile(
+            path.join(workspaceRoot, 'ascii.stl'),
+            [
+                'solid ascii',
+                'facet normal 0 0 1',
+                'outer loop',
+                'vertex 0 0 0',
+                'vertex 1 0 0',
+                'vertex 0 1 0',
+                'endloop',
+                'endfacet',
+                'endsolid ascii',
+            ].join('\n'),
+        );
+        const ascii = await checkScene3dFile(workspaceRoot, 'ascii.stl');
+        expect(ascii.status).toBe('OK');
+        expect(ascii.stats.triangles).toBe(1);
+        expect(ascii.stats.ascii).toBe('true');
+
+        const wrongNormal = buildStl([[0, 0, 0], [1, 0, 0], [0, 1, 0]]);
+        wrongNormal.writeFloatLE(0, 84);
+        wrongNormal.writeFloatLE(0, 88);
+        wrongNormal.writeFloatLE(-1, 92);
+        await writeFile(path.join(workspaceRoot, 'wrong-normal.stl'), wrongNormal);
+        const mismatch = await checkScene3dFile(workspaceRoot, 'wrong-normal.stl');
+        expect(codes(mismatch)).toContain('STL_NORMAL_MISMATCH');
+    });
+
     it('贴图头解析 / 非法格式 / 超大尺寸', async () => {
         const header = readImageHeader(pngHeader(4096, 2048));
         expect(header).toMatchObject({ format: 'png', width: 4096, height: 2048 });

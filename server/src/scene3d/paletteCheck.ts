@@ -65,6 +65,15 @@ export function analyzeScene3dPalette(spec: Record<string, any>): Scene3dIssue[]
     const objects = Array.isArray(spec?.objects) ? spec.objects : [];
 
     const solids: SolidColor[] = [];
+    // 场景里大量物体复用同一颜色（如 #4f9cff）：缓存解析/HSL/hex 结果，避免重复计算。
+    const colorCache = new Map<string, { rgb: RgbColor; hsl: HslColor; hex: string } | null>();
+    const resolveColor = (raw: string) => {
+        if (colorCache.has(raw)) return colorCache.get(raw) ?? null;
+        const rgb = parseCssColor(raw);
+        const resolved = rgb ? { rgb, hsl: rgbToHsl(rgb), hex: toHex(rgb) } : null;
+        colorCache.set(raw, resolved);
+        return resolved;
+    };
     objects.forEach((object: unknown, index: number) => {
         if (!object || typeof object !== 'object') return;
         const record = object as Record<string, any>;
@@ -74,14 +83,14 @@ export function analyzeScene3dPalette(spec: Record<string, any>): Scene3dIssue[]
         if (!material || typeof material !== 'object') return;
         const raw = typeof material.color === 'string' ? material.color : undefined;
         if (!raw) return;
-        const rgb = parseCssColor(raw);
-        if (!rgb) return;
+        const resolved = resolveColor(raw);
+        if (!resolved) return;
         solids.push({
             path: `objects[${index}].material.color`,
             label: labelOf(record, index),
-            rgb,
-            hsl: rgbToHsl(rgb),
-            hex: toHex(rgb),
+            rgb: resolved.rgb,
+            hsl: resolved.hsl,
+            hex: resolved.hex,
             isSmall: isSmallObject(record),
         });
     });

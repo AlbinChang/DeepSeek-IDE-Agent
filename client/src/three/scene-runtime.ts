@@ -2502,6 +2502,7 @@ stats: collectStats,
             axes?.geometry.dispose();
             scene.clear();
             renderer.dispose();
+            try { renderer.forceContextLoss(); } catch { /* context may already be lost */ }
         },
     };
 }
