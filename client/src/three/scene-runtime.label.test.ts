@@ -109,6 +109,24 @@ describe('3D 文字标签纹理更新', () => {
         label.dispose();
     });
 
+    it('画布尺寸不变时复用平面几何，不逐帧释放/重建顶点缓冲（第 67 轮）', () => {
+        const label = createLabel({ text: 'AB', size: 0.6, color: '#ffffff' });
+        const geometry = label.mesh.geometry;
+        const disposed = vi.fn();
+        geometry.addEventListener('dispose', disposed);
+
+        // 同宽同高的换字：宽高比没变，几何必须原地复用
+        label.setText('CD');
+        expect(label.mesh.geometry).toBe(geometry);
+        expect(disposed).not.toHaveBeenCalled();
+
+        // 文字变长 → 画布变宽、宽高比变化 → 必须换几何
+        label.setText('ABCDEFGH');
+        expect(label.mesh.geometry).not.toBe(geometry);
+        expect(disposed).toHaveBeenCalledTimes(1);
+        label.dispose();
+    });
+
     it('行数变化导致高度变化时同样重建纹理', () => {
         const label = createLabel({ text: '一行', size: 0.5, color: '#ffffff' });
         const first = materialOf(label).map as THREE.CanvasTexture;

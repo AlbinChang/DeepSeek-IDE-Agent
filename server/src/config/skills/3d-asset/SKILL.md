@@ -131,7 +131,7 @@ triggers:
 
 - `bars` 的柱高按 `maxHeight / max(|values|)` 归一化，负值向下生长；`labels:true` 会在柱顶生成数值标签（标签是独立文字对象，参与计数但不参与动画寻址）。
 - `graph` 的节点默认带标签；`edgeWidth: 0` 用细线，`>0` 用管道。
-- `text` 默认 billboard（始终面向相机），适合标题、步数、数值注解；文字越长越宽，不要把 `size` 写得比主体还大。动态 `text` 轨道逐句变宽/变窄时运行时会重建文字贴图；布局上仍应避免两条文字投影重叠、文字被前景几何遮住或动画中途出屏（`check_3d_asset` 会做全时间轴静态推演）。
+- `text` 默认 billboard（始终面向相机），适合标题、步数、数值注解；文字越长越宽，不要把 `size` 写得比主体还大。动态 `text` 轨道逐句变宽/变窄时运行时会重建文字贴图；布局上仍应避免两条文字投影重叠、文字被前景几何遮住或动画中途出屏（`check_3d_asset` 会做全时间轴静态推演）。更不要把标签直接压在球体/柱体/锥体/盒体等实体几何表面——文字会和物体轮廓糊成一片，属于不可接受的版式（`SCENE3D_TEXT_OVERLAPS_GEOMETRY` 会按 ERROR 拦截）；正确做法是把标签放到物体上方并与顶面留出 ≥0.2 的间隙，或移到侧面/画面边缘用引线指向物体。
 
 ### 3.2 时间轴动画
 
@@ -396,7 +396,7 @@ triggers:
 `check_3d_asset` 不渲染，纯静态检查，秒级返回：
 
 - **scene3d**：规范字段、引用存在性/越界、贴图头信息、零灯光、相机重合/在物体内部、模型三角面与尺寸、总三角面预算、audio 音效名/范围/tone 必填项/cue 上限/超时长告警。
-- **scene3d 文字可见性（按 960×540 投影采样整条时间轴）**：`SCENE3D_TEXT_OVERLAP`（文字屏幕重叠）、`SCENE3D_TEXT_OCCLUDED`（前景几何遮挡告警）、`SCENE3D_TEXT_OFFSCREEN`（出屏）、`SCENE3D_TEXT_CANVAS_CLAMP`（超 2048 裁字）、`SCENE3D_TEXT_TOO_SMALL`（投影过小告警）；支持 `scale`/`rotation`/`opacity` 轨道。
+- **scene3d 文字可见性（按 960×540 投影采样整条时间轴）**：`SCENE3D_TEXT_OVERLAP`（文字屏幕重叠）、`SCENE3D_TEXT_OCCLUDED`（前景几何遮挡告警）、`SCENE3D_TEXT_OVERLAPS_GEOMETRY`（文字压在球体/柱体等实体几何上，ERROR 拦截）、`SCENE3D_TEXT_OFFSCREEN`（出屏）、`SCENE3D_TEXT_CANVAS_CLAMP`（超 2048 裁字）、`SCENE3D_TEXT_TOO_SMALL`（投影过小告警）；支持 `scale`/`rotation`/`opacity` 轨道。
 - **glTF / GLB**：容器长度/chunk 对齐、buffer 声明与实际、bufferView/accessor 越界、索引越界与退化三角形、POSITION min/max 与实际顶点一致、法线单位化、节点环与多父节点、材质/纹理/采样器引用、动画关键帧数量与时间递增、蒙皮 IBM 数量、压缩扩展告警。
 - **OBJ**：面索引越界/0 索引、NaN 顶点、重复索引退化面、法线单位化、`mtllib` 存在性。
 - **STL**：二进制长度、NaN/零面积面、法线绕序一致性。

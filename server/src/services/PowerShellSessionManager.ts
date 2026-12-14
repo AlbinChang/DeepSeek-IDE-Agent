@@ -262,7 +262,7 @@ interface InFlightCommand {
     onAbort: (() => void) | null;
 }
 
-class PowerShellSession {
+export class PowerShellSession {
     private child: ChildProcess | null = null;
     private ready = false;
     private starting = false;
@@ -306,6 +306,13 @@ class PowerShellSession {
 
     public enqueue(options: PowerShellSessionRunOptions): Promise<PowerShellSessionRunResult> {
         this.lastUsedAt = Date.now();
+        // 新命令常落在 idle 计时器到点前几毫秒；启动宿主最长可到 STARTUP_TIMEOUT_MS，
+        // 旧实现要到 pump 结束才 touch()，期间 idle 计时器仍会触发 dispose('idle')，
+        // 把正在启动/排队的命令一并拒绝。入队即撤销 idle 计时器。
+        if (this.idleTimer) {
+            clearTimeout(this.idleTimer);
+            this.idleTimer = null;
+        }
         return new Promise((resolve, reject) => {
             if (options.abortSignal?.aborted) {
                 resolve(this.emptyResult({ aborted: true }));
@@ -321,7 +328,15 @@ class PowerShellSession {
         if (this.disposed) return;
         if (this.idleTimer) clearTimeout(this.idleTimer);
         if (this.current || this.queue.length > 0 || this.starting) return;
-        this.idleTimer = setTimeout(() => this.dispose('idle'), this.idleMs);
+        this.idleTimer = setTimeout(() => {
+            // 兜底：即使有路径漏了撤销计时器，忙时也绝不能释放会话（在跑的命令会被误杀）
+            if (this.isBusy()) {
+                this.idleTimer = null;
+                this.touch();
+                return;
+            }
+            this.dispose('idle');
+        }, this.idleMs);
         this.idleTimer.unref?.();
     }
 

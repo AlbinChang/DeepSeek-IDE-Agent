@@ -2,7 +2,7 @@ import * as fs from 'fs/promises';
 import * as path from 'path';
 import { UserService } from '@/services/UserService.js';
 import { PathUtils } from '@/utils/PathUtils.js';
-import { getAgentSessionStateDir, readJsonState, writeJsonStateAtomic } from '@/utils/AgentSessionState.js';
+import { getAgentSessionStateDir, readJsonState, serializeStateMutation, writeJsonStateAtomic } from '@/utils/AgentSessionState.js';
 
 export interface TodoItem {
     id: string;
@@ -125,12 +125,23 @@ export class TodoService {
         return path.join(userDir, 'todo.json');
     }
 
-    /**
-     * 获取 Todo 列表
+/**
+     * 同一 todo 文件的「读 → 改 → 写」必须串行。
      *
-     * 读取时顺带归一历史脏数据：早期版本不校验 status，文件里可能残留 pending/done 等
-     * 非规范值；统一映射到规范词表，避免脏状态回流到模型上下文。
+     * 第 75 轮：Agent 并行发起多个 append_todo / update_todo / delete_todo 时，
+     * 两次读拿到同一份旧状态，后写覆盖前写 —— 8 次并发 append 实测只剩 1 条。
+     * 队列按文件路径分桶，跑完即删键，不会按会话无限增长。
      */
+    private static async serializeMutation<T>(filePath: string, task: () => Promise<T>): Promise<T> {
+        // 队列实现收口到 AgentSessionState.serializeStateMutation，记忆文件与 todo 共用一套语义。
+        return await serializeStateMutation(filePath, task);
+    }
+
+    /** 队列内部使用的裸写：不再进队列，避免自等待死锁。 */
+    private static async writeTodos(filePath: string, todos: TodoItem[]): Promise<void> {
+        await writeJsonStateAtomic(filePath, todos);
+    }
+
     static async getTodos(workspaceRoot: string, userId: string): Promise<TodoItem[]> {
 const filePath = this.getTodoFile(workspaceRoot, userId);
         const parsed = await readJsonState(filePath);
@@ -151,22 +162,24 @@ const filePath = this.getTodoFile(workspaceRoot, userId);
      * 清空工作区的全部待办事项 (New Instruction Reset)
      * 用于用户发起全新指令时，清除上一轮留存的过时状态。
      */
-    static async clearAllTodos(workspaceRoot: string, userId: string) {
+static async clearAllTodos(workspaceRoot: string, userId: string) {
         const filePath = this.getTodoFile(workspaceRoot, userId);
-        try {
-            await fs.unlink(filePath);
-        } catch (error: any) {
-            if (error?.code !== 'ENOENT') throw error;
-        }
+        await this.serializeMutation(filePath, async () => {
+            try {
+                await fs.unlink(filePath);
+            } catch (error: any) {
+                if (error?.code !== 'ENOENT') throw error;
+            }
+        });
     }
 
     /**
      * 更新或追加 Todo 列表 (SSOT 存储)
      */
-    static async saveTodos(workspaceRoot: string, userId: string, todos: TodoItem[]) {
+static async saveTodos(workspaceRoot: string, userId: string, todos: TodoItem[]) {
         const filePath = this.getTodoFile(workspaceRoot, userId);
         // 允许 Agent 通过插入顺序或索引来管理任务间的因果依赖。
-        await writeJsonStateAtomic(filePath, todos);
+        await this.serializeMutation(filePath, () => this.writeTodos(filePath, todos));
     }
 
     /**
@@ -191,35 +204,45 @@ const filePath = this.getTodoFile(workspaceRoot, userId);
             };
         });
 
-        const current = await this.getTodos(workspaceRoot, userId);
-        const mapped = normalized.map((todo) => ({
-            ...todo,
-            id: Math.random().toString(36).substring(7),
-        }));
+const filePath = this.getTodoFile(workspaceRoot, userId);
+        return await this.serializeMutation(filePath, async () => {
+            const current = await this.getTodos(workspaceRoot, userId);
+            const mapped = normalized.map((todo) => ({
+                ...todo,
+                id: Math.random().toString(36).substring(7),
+            }));
 
-        const updated = [...current, ...mapped];
+            const updated = [...current, ...mapped];
 
-        await this.saveTodos(workspaceRoot, userId, updated);
-        return mapped;
+            await this.writeTodos(filePath, updated);
+            return mapped;
+        });
     }
 
     /**
      * 删除指定的 Todo (支持单 ID 或 ID 数组批量删除)
      * 对齐 Section 35.4：仅允许删除未开始 (not-started) 的任务，防止破坏执行记录
      */
-    static async deleteTodo(workspaceRoot: string, userId: string, todoIdOrIds: string | string[]) {
-        const ids = Array.isArray(todoIdOrIds) ? todoIdOrIds : [todoIdOrIds];
-        const current = await this.getTodos(workspaceRoot, userId);
-        
-        for (const id of ids) {
-            const target = current.find(t => t.id === id);
-            if (!target) throw new Error(`任务 ${id} 不存在`);
-        }
+static async deleteTodo(workspaceRoot: string, userId: string, todoIdOrIds: string | string[]) {
+        // 与 updateTodos 对齐：首尾空白先剥掉（模型常把 ID 连同空格传进来）；
+        // 重复 ID 只算一次，deletedCount 必须是真实删除条数而不是入参长度。
+        const rawIds = Array.isArray(todoIdOrIds) ? todoIdOrIds : [todoIdOrIds];
+        const ids = Array.from(new Set(rawIds.map(id => String(id ?? '').trim()).filter(Boolean)));
+        if (ids.length === 0) throw new Error('删除操作需要提供 todoId 或 todoIds');
+        const filePath = this.getTodoFile(workspaceRoot, userId);
+        return await this.serializeMutation(filePath, async () => {
+            const current = await this.getTodos(workspaceRoot, userId);
 
-        const idSet = new Set(ids);
-        const updated = current.filter(t => !idSet.has(t.id));
-        await this.saveTodos(workspaceRoot, userId, updated);
-        return { status: 'success', deletedCount: ids.length };
+            const existing = new Set(current.map(t => t.id));
+            for (const id of ids) {
+                if (!existing.has(id)) throw new Error(`任务 ${id} 不存在`);
+            }
+
+            const idSet = new Set(ids);
+            const updated = current.filter(t => !idSet.has(t.id));
+            await this.writeTodos(filePath, updated);
+            return { status: 'success', deletedCount: ids.length };
+        });
     }
 
     /**
@@ -243,22 +266,25 @@ const filePath = this.getTodoFile(workspaceRoot, userId);
             patch.description = optionalDescription(updates.description, 'update_todo');
         }
 
-        const current = await this.getTodos(workspaceRoot, userId);
-        for (const id of normalizedIds) {
-            const target = current.find(t => t.id === id);
-            if (!target) throw new Error(`Todo ${id} not found`);
-        }
+const filePath = this.getTodoFile(workspaceRoot, userId);
+        return await this.serializeMutation(filePath, async () => {
+            const current = await this.getTodos(workspaceRoot, userId);
+            for (const id of normalizedIds) {
+                const target = current.find(t => t.id === id);
+                if (!target) throw new Error(`Todo ${id} not found`);
+            }
 
-        const idSet = new Set(normalizedIds);
-        const updatedItems: TodoItem[] = [];
-        for (let index = 0; index < current.length; index++) {
-            if (!idSet.has(current[index].id)) continue;
-            current[index] = { ...current[index], ...patch, id: current[index].id };
-            updatedItems.push(current[index]);
-        }
+            const idSet = new Set(normalizedIds);
+            const updatedItems: TodoItem[] = [];
+            for (let index = 0; index < current.length; index++) {
+                if (!idSet.has(current[index].id)) continue;
+                current[index] = { ...current[index], ...patch, id: current[index].id };
+                updatedItems.push(current[index]);
+            }
 
-        await this.saveTodos(workspaceRoot, userId, current);
-        return Array.isArray(todoIdOrIds) ? updatedItems : updatedItems[0];
+            await this.writeTodos(filePath, current);
+            return Array.isArray(todoIdOrIds) ? updatedItems : updatedItems[0];
+        });
     }
 
     /**

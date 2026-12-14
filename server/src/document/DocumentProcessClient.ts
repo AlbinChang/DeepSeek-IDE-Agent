@@ -238,20 +238,7 @@ export class DocumentProcessClient {
                 reject(new DocumentToolError(DOCUMENT_ERROR_CODES.workerExited, '文档 Worker 在就绪前退出。', this.stderrTail.slice(-2000)));
             });
         });
-        child.once('exit', (code) => {
-            if (!this.stopping) this.restarts.push(Date.now());
-            // stop() 的 800ms 宽限可能先于 exit 到期：此时新进程可能已启动，
-            // 迟到的旧 exit 不能清掉新进程的 child/startPromise，也不能拒绝新进程的请求。
-            if (this.child === child) {
-                this.child = undefined;
-                this.startPromise = undefined;
-            }
-            this.rejectFor(child, new DocumentToolError(
-                DOCUMENT_ERROR_CODES.workerExited,
-                `文档 Worker 退出（code=${code ?? 'null'}）。下次调用会自动重启。`,
-                this.stderrTail.slice(-2000),
-            ));
-        });
+        child.once('exit', (code) => this.handleExit(child, code));
         try { await ready; } catch (error) {
             this.terminate(child);
             throw error;
@@ -277,6 +264,13 @@ export class DocumentProcessClient {
         const child = this.child;
         if (!child) return;
         this.stopping = true;
+        // 只拒绝绑定该子进程的请求：宽限期后可能没有 exit，而迟到 exit 会被身份守卫丢弃，
+        // 不在这里拒绝的话调用方只能等自己的请求超时。
+        this.rejectFor(child, new DocumentToolError(
+            DOCUMENT_ERROR_CODES.workerExited,
+            '文档 Worker 已停止（下次调用会自动重启）。',
+            this.stderrTail.slice(-2000),
+        ));
         this.stopPromise = (async () => {
             this.terminate(child);
             await new Promise<void>((resolve) => {
@@ -392,6 +386,26 @@ export class DocumentProcessClient {
         const entries = Array.from(this.pending.values());
         this.pending.clear();
         for (const entry of entries) entry.finish(error);
+    }
+
+    /**
+ * 子进程退出处理。
+ *
+ * stop() 的 800ms 宽限可能先于 exit 到期（新进程已启动）。旧实现把崩溃计数写在身份判断
+ * 之前，旧进程迟到 exit 会白白多记一次，5 次/60s 熔断可能被旧进程的迟到事件提前触发。
+ * 这里只在「退出的是当前进程」时计数并清状态；rejectFor 按 child 过滤，仍可拒绝旧进程自己的 pending。
+ */
+private handleExit(child: ChildProcessWithoutNullStreams, code: number | null): void {
+        if (this.child === child) {
+            if (!this.stopping) this.restarts.push(Date.now());
+            this.child = undefined;
+            this.startPromise = undefined;
+        }
+        this.rejectFor(child, new DocumentToolError(
+            DOCUMENT_ERROR_CODES.workerExited,
+            `文档 Worker 退出（code=${code ?? 'null'}）。下次调用会自动重启。`,
+            this.stderrTail.slice(-2000),
+        ));
     }
 
     /** 只拒绝绑定到指定子进程的请求：重启后新进程的 pending 不能被旧进程的 exit 清掉。 */

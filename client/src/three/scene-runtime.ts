@@ -558,6 +558,15 @@ export function createLabel(options: Scene3dLabelOptions): Scene3dLabelHandle {
      */
     let textureWidth = 0;
     let textureHeight = 0;
+    /**
+     * 上一次重建平面几何时的宽高。
+     *
+     * 平面尺寸只取决于 `size × 画布宽高比`，与文字内容无关；而动画里的数值标签几乎每帧
+     * 都在换字。旧实现每次换字都 `dispose()` 旧的 PlaneGeometry 再 new 一个，等于逐帧
+     * 释放/重传 GPU 顶点缓冲。只有宽高比真的变了才需要换几何。
+     */
+    let geometryWidth = 0;
+    let geometryHeight = 0;
 
     const draw = (text: string) => {
         const lines = String(text ?? '').split('\n').slice(0, 8);
@@ -610,8 +619,14 @@ export function createLabel(options: Scene3dLabelOptions): Scene3dLabelHandle {
         } else {
             texture.needsUpdate = true;
         }
-        mesh.geometry.dispose();
-        mesh.geometry = new THREE.PlaneGeometry(size * (canvas.width / Math.max(1, canvas.height)), size);
+const planeWidth = size * (canvas.width / Math.max(1, canvas.height));
+        const planeHeight = size;
+        if (planeWidth !== geometryWidth || planeHeight !== geometryHeight) {
+            mesh.geometry.dispose();
+            mesh.geometry = new THREE.PlaneGeometry(planeWidth, planeHeight);
+            geometryWidth = planeWidth;
+            geometryHeight = planeHeight;
+        }
         current = text;
     };
 

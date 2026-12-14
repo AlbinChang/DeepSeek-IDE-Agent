@@ -8,6 +8,9 @@ class FakeWindow {
     webContents = {
         send: vi.fn(),
         setWindowOpenHandler: vi.fn(),
+        // 第 81 轮：生产代码新增 webContents.isDestroyed() 守卫（窗口活着但渲染进程已销毁），
+        // 测试替身必须补上这个真实 Electron API。
+        isDestroyed: () => false,
     };
     loadURL = vi.fn(async () => undefined);
     loadFile = vi.fn(async () => undefined);

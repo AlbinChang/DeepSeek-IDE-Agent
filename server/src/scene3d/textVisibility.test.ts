@@ -281,3 +281,191 @@ describe('性能与上限', () => {
         expect(elapsed).toBeLessThan(5000);
     });
 });
+
+describe('与运行时的语义对齐（第 63 轮）', () => {
+    it('非 billboard 文字按自身旋转投影：绕 X 转 90° 后高度塌陷 → TOO_SMALL', () => {
+        const result = analyzeScene3dTextVisibility(scene({
+            camera: CAM6,
+            objects: [
+                // 立着的面板：高度正常
+                { type: 'text', name: 'upright', text: 'Hello', position: [-1.2, 0, 0], size: 0.35, billboard: false },
+                // 平躺的面板（绕 X 90°）：从正前方只能看到一条线
+                { type: 'text', name: 'flat', text: 'Hello', position: [1.2, 0, 0], size: 0.35, billboard: false, rotation: [90, 0, 0] },
+            ],
+        }));
+        const tiny = result.issues.filter((i) => i.code === 'SCENE3D_TEXT_TOO_SMALL');
+        expect(tiny.map((i) => i.message).join('\n')).toContain('flat');
+        expect(tiny.map((i) => i.message).join('\n')).not.toContain('upright');
+    });
+
+    it('数字型 text 与运行时 String() 一致：参与重叠判定', () => {
+        const result = analyzeScene3dTextVisibility(scene({
+            camera: CAM6,
+            objects: [
+                { type: 'text', name: 'num', text: 123, position: [0, 0, 0], size: 0.35 },
+                { type: 'text', name: 'str', text: '456', position: [0.02, 0, 0], size: 0.35 },
+            ],
+        }));
+        expect(result.stats.textObjects).toBe(2);
+        expect(result.issues.find((i) => i.code === 'SCENE3D_TEXT_OVERLAP')).toBeTruthy();
+    });
+
+    it('标量 scale 关键帧 0 被运行时丢弃 → 静态分析同样不缩短文字', () => {
+        const result = analyzeScene3dTextVisibility(scene({
+            camera: CAM6,
+            objects: [{ type: 'text', name: 'a', text: 'Hello', position: [0, 0, 0], size: 0.35 }],
+            animation: {
+                duration: 2,
+                fps: 30,
+                tracks: [{ target: 'a', property: 'scale', keys: [[0, 1], [1, 0], [2, 1]] }],
+            },
+        }));
+        // 运行时 parseTrackValue 对标量 scale 只接受 >0，0 键被丢弃后轨道退化为 [[0,1]]
+        expect(result.issues.find((i) => i.code === 'SCENE3D_TEXT_TOO_SMALL')).toBeFalsy();
+    });
+
+    it('超出分析上限必须告警，不能静默只查前 256 个', () => {
+        const objects: any[] = [];
+        for (let i = 0; i < 260; i += 1) {
+            objects.push({ type: 'text', name: `t${i}`, text: `x${i}`, position: [0, 0, 0], size: 0.02 });
+        }
+        const result = analyzeScene3dTextVisibility(scene({ camera: CAM6, objects }));
+        expect(result.stats.textObjects).toBe(256);
+        const truncated = result.issues.find((i) => i.code === 'SCENE3D_TEXT_VISIBILITY_TRUNCATED');
+        expect(truncated).toBeTruthy();
+        expect(truncated!.severity).toBe('warning');
+        expect(truncated!.message).toContain('4');
+    });
+
+    it('128 文字 + 128 几何 × 10s：排序 + 位图去重后远低于旧 O(n²) 实现（实测 725ms → 68ms）', () => {
+        const objects: any[] = [];
+        for (let i = 0; i < 128; i += 1) {
+            objects.push({
+                type: 'text',
+                name: `t${i}`,
+                text: `标签${i}`,
+                position: [((i % 16) - 8), ((i / 16) | 0) * 0.4, 0],
+                size: 0.3,
+                padding: 8,
+            });
+        }
+        for (let i = 0; i < 128; i += 1) {
+            objects.push({
+                type: 'box',
+                name: `g${i}`,
+                size: [0.5, 0.5, 0.5],
+                position: [((i % 16) - 8), ((i / 16) | 0) * 0.4, -2],
+            });
+        }
+        const tracks = objects.filter((o) => o.type === 'text').map((o) => ({
+            target: o.name,
+            property: 'position.y',
+            keys: [[0, 0], [10, -3]],
+            ease: 'inOut' as const,
+        }));
+        const start = Date.now();
+        const result = analyzeScene3dTextVisibility(scene({
+            camera: { position: [0, 0.5, 12], target: [0, 0.5, 0], fov: 40 },
+            objects,
+            animation: { duration: 10, fps: 30, tracks },
+        }));
+        const elapsed = Date.now() - start;
+        expect(result.stats.sampledTimes).toBeGreaterThan(0);
+        expect(elapsed).toBeLessThan(2000);
+    });
+});
+
+describe('文字压在实体几何上（版式拦截）', () => {
+    it('标签直接压在球体上 → error SCENE3D_TEXT_OVERLAPS_GEOMETRY', () => {
+        const result = analyzeScene3dTextVisibility(scene({
+            camera: CAM6,
+            objects: [
+                { type: 'text', name: 'label', text: 'No.1 炼化及贸易', position: [0, 0, 0], size: 0.35 },
+                { type: 'sphere', name: 'ball', radius: 0.5, position: [0, 0, -0.3] },
+            ],
+        }));
+        const issue = result.issues.find((i) => i.code === 'SCENE3D_TEXT_OVERLAPS_GEOMETRY');
+        expect(issue).toBeTruthy();
+        expect(issue!.severity).toBe('error');
+        expect(issue!.message).toContain('label');
+        expect(issue!.message).toContain('ball');
+        expect(issue!.message).toContain('不应该这样绘制 3D 图');
+        expect(issue!.fix).toContain('上方');
+        expect(issue!.fix).toContain('间隙');
+    });
+
+    it('标签抬到球体上方并留出间隙 → 不误报', () => {
+        const result = analyzeScene3dTextVisibility(scene({
+            camera: CAM6,
+            objects: [
+                { type: 'text', name: 'label', text: 'No.1 炼化及贸易', position: [0, 0.75, 0], size: 0.35 },
+                { type: 'sphere', name: 'ball', radius: 0.3, position: [0, 0, -0.3] },
+            ],
+        }));
+        expect(result.issues.find((i) => i.code === 'SCENE3D_TEXT_OVERLAPS_GEOMETRY')).toBeFalsy();
+    });
+
+    it('球体在文字后方远处（近表面比文字远超过 0.4m）→ 不误报', () => {
+        const result = analyzeScene3dTextVisibility(scene({
+            camera: CAM6,
+            objects: [
+                { type: 'text', name: 'label', text: 'Hello', position: [0, 0, 0], size: 0.35 },
+                { type: 'sphere', name: 'far-ball', radius: 0.5, position: [0, 0, -1.5] },
+            ],
+        }));
+        expect(result.issues.find((i) => i.code === 'SCENE3D_TEXT_OVERLAPS_GEOMETRY')).toBeFalsy();
+        expect(result.issues.find((i) => i.code === 'SCENE3D_TEXT_OCCLUDED')).toBeFalsy();
+    });
+
+    it('半透明球体 → 不误报（贴图/玻璃类装饰不按不透明压盖处理）', () => {
+        const result = analyzeScene3dTextVisibility(scene({
+            camera: CAM6,
+            objects: [
+                { type: 'text', name: 'label', text: 'Hello', position: [0, 0, 0], size: 0.35 },
+                { type: 'sphere', name: 'glass-ball', radius: 0.5, position: [0, 0, -0.3], material: { opacity: 0.3 } },
+            ],
+        }));
+        expect(result.issues.find((i) => i.code === 'SCENE3D_TEXT_OVERLAPS_GEOMETRY')).toBeFalsy();
+    });
+
+    it('背景 plane 上的文字 → 不误报（背景板/地面是正常用法）', () => {
+        const result = analyzeScene3dTextVisibility(scene({
+            camera: CAM6,
+            objects: [
+                { type: 'text', name: 'title', text: 'Hello', position: [0, 0, 0], size: 0.35 },
+                { type: 'plane', name: 'backdrop', width: 4, height: 4, position: [0, 0, 0] },
+            ],
+        }));
+        expect(result.issues.find((i) => i.code === 'SCENE3D_TEXT_OVERLAPS_GEOMETRY')).toBeFalsy();
+    });
+
+    it('几何在文字前方仍是 OCCLUDED（warning），不会同时报压盖（error）', () => {
+        const result = analyzeScene3dTextVisibility(scene({
+            camera: CAM6,
+            objects: [
+                { type: 'text', name: 'sub', text: 'Subtitle', position: [0, 0, 0], size: 0.35 },
+                { type: 'box', name: 'wall', size: 1, position: [0, 0, 3] },
+            ],
+        }));
+        expect(result.issues.filter((i) => i.code === 'SCENE3D_TEXT_OCCLUDED').length).toBe(1);
+        expect(result.issues.find((i) => i.code === 'SCENE3D_TEXT_OVERLAPS_GEOMETRY')).toBeFalsy();
+    });
+
+    it('动画中途标签滑到球体上 → 整条时间轴采样后仍能检出', () => {
+        const result = analyzeScene3dTextVisibility(scene({
+            camera: CAM6,
+            objects: [
+                { type: 'text', name: 'label', text: 'Hello', position: [0, 1.2, 0], size: 0.35 },
+                { type: 'sphere', name: 'ball', radius: 0.4, position: [0, 0, -0.3] },
+            ],
+            animation: {
+                duration: 2,
+                fps: 30,
+                tracks: [{ target: 'label', property: 'position.y', keys: [[0, 1.2], [1, 0], [2, 1.2]], ease: 'linear' }],
+            },
+        }));
+        const issues = result.issues.filter((i) => i.code === 'SCENE3D_TEXT_OVERLAPS_GEOMETRY');
+        expect(issues.length).toBe(1);
+        expect(issues[0].severity).toBe('error');
+    });
+});

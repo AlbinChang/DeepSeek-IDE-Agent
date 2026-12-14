@@ -307,17 +307,7 @@ export class ImageProcessClient {
             });
         });
 
-        child.once('exit', (code) => {
-            if (!this.stopping) this.restarts.push(Date.now());
-            const detail = this.stderrTail.slice(-2000);
-            this.child = undefined;
-            this.startPromise = undefined;
-            this.rejectAll(new ImageToolError(
-                IMAGE_ERROR_CODES.workerExited,
-                `图像转换 Worker 退出（code=${code ?? 'null'}）。下次调用会自动重启。`,
-                detail,
-            ));
-        });
+        child.once('exit', (code) => this.handleExit(child, code));
 
         try {
             await ready;
@@ -336,6 +326,12 @@ export class ImageProcessClient {
         const child = this.child;
         if (!child) return;
         this.stopping = true;
+        // 主动停止时立刻拒绝本进程的 pending：宽限期结束时可能收不到 exit（SIGKILL 失败/句柄残留），
+        // 迟到的 exit 又会因身份守卫被丢弃，调用方只能等到自己的请求超时（最长 120s）。
+        this.rejectAll(new ImageToolError(
+            IMAGE_ERROR_CODES.workerExited,
+            '图像转换 Worker 已停止（下次调用会自动重启）。',
+        ));
         this.stopPromise = (async () => {
             try {
                 child.kill();
@@ -357,6 +353,13 @@ export class ImageProcessClient {
                     resolve();
                 });
             });
+            // 宽限到期先返回时旧进程可能仍在退出：立即脱钩，保证下一次 ensureStarted
+            // 启动新进程，而不是把请求写到垂死的旧进程（第 77 轮对齐 Document/Blender 口径）。
+            // 旧 exit 迟到时由身份守卫跳过清场；stop() 已按会话拒绝过 pending。
+            if (this.child === child) {
+                this.child = undefined;
+                this.startPromise = undefined;
+            }
         })().finally(() => {
             this.stopPromise = undefined;
         });
@@ -472,6 +475,26 @@ export class ImageProcessClient {
             message.error?.code || IMAGE_ERROR_CODES.conversionFailed,
             message.error?.message || '图像转换失败。',
             message.error?.detail ? String(message.error.detail) : undefined,
+        ));
+    }
+
+    /**
+ * 子进程退出处理。
+ *
+ * stop() 最多等 STOP_GRACE_MS 就放行：旧进程的 exit 可能在新进程已 spawn、已就绪之后才到。
+ * 旧实现无条件清空 child/startPromise 并 rejectAll，会把新进程刚建立的状态一起打掉。
+ * 迟到的旧 exit 直接丢弃；pending 在 stop() 时已按会话 reject 过，不存在悬挂请求。
+ */
+private handleExit(child: ChildProcessWithoutNullStreams, code: number | null): void {
+        if (this.child !== child) return;
+        if (!this.stopping) this.restarts.push(Date.now());
+        const detail = this.stderrTail.slice(-2000);
+        this.child = undefined;
+        this.startPromise = undefined;
+        this.rejectAll(new ImageToolError(
+            IMAGE_ERROR_CODES.workerExited,
+            `图像转换 Worker 退出（code=${code ?? 'null'}）。下次调用会自动重启。`,
+            detail,
         ));
     }
 

@@ -1803,6 +1803,27 @@ describe('Playwright 模型侧输出预算（第 49 轮）', () => {
         expect(existsSync(dumpDir())).toBe(false);
     });
 
+    it('boundPlaywrightModelText：结构化结果（structuredContent）同样受预算约束，超限落盘 .json', async () => {
+        vi.stubEnv('BROWSER_MCP_MAX_TEXT_CHARS', '1200');
+        // 宽表 structuredContent：200 列 × 30 行，序列化后数十万字符
+        const wide = {
+            headers: Array.from({ length: 200 }, (_, i) => `C${i}`),
+            rows: Array.from({ length: 30 }, () => Array.from({ length: 200 }, () => '值'.repeat(8))),
+        };
+        const out = await boundPlaywrightModelText(wide, workspaceRoot, 'browser_evaluate') as string;
+
+        expect(typeof out).toBe('string');
+        expect(out.length).toBeLessThan(JSON.stringify(wide).length);
+        expect(out).toContain('输出过长已截断');
+        expect(out).toContain('.json');
+
+        const files = await readdir(dumpDir());
+        expect(files).toHaveLength(1);
+        expect(files[0].endsWith('-browser_evaluate.json')).toBe(true);
+        const written = JSON.parse(await readFile(path.join(dumpDir(), files[0]), 'utf-8'));
+        expect(written).toEqual(wide);
+    });
+
     it('boundPlaywrightModelText：完整原文落盘，返回头尾预览 + 相对路径 + 续读指引', async () => {
         vi.stubEnv('BROWSER_MCP_MAX_TEXT_CHARS', '1200');
         const original = Array.from({ length: 500 }, (_, i) => `row-${i}-${'数据'.repeat(4)}`).join('\n');

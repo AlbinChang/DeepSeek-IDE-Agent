@@ -569,6 +569,11 @@ export interface CollectSummaryInput {
     error?: string;
 }
 
+/** 预览每行最多列出的列数：200 列的贴现矩阵只回前 8 列，其余让模型读 CSV */
+export const MAX_PREVIEW_COLUMNS = 8;
+/** 预览单行字符硬顶：120 字/格 × 8 列仍可到 1000 字，再压一道整行上限 */
+export const MAX_PREVIEW_ROW_CHARS = 600;
+
 /**
  * 返回给模型的摘要。
  * 刻意**不包含数据本身**（第 49 轮输出预算口径）：只给计数、去重结果、落盘路径与前几行预览，
@@ -605,7 +610,23 @@ export function formatCollectSummary(
         // 所以这里不截断就真的整份回灌。CSV/JSON 落盘文件保留原值，只压回灌形态。
         // 注意必须写显式箭头：`row.map(clipPreviewCell)` 会把 (value, index, array) 三参传入，
         // index 顶掉 limit，第 0 个单元格直接被裁成空串（写用例时当场暴露）。
-        for (const row of previewRows.slice(0, previewLimit)) lines.push(row.map((cell) => clipPreviewCell(cell)).join(' | '));
+        // 第 63 轮：单元格封顶之外还要封**列数与整行长度**——200 列 × 120 字/格 × 5 行
+        // 实测仍有 132695 字符，等于绕过模型预算整份回灌；这里只列前 MAX_PREVIEW_COLUMNS 列，
+        // 超过 MAX_PREVIEW_ROW_CHARS 立即停并如实标注还有多少列没列出。
+        for (const row of previewRows.slice(0, previewLimit)) {
+            const cells: string[] = [];
+            let used = 0;
+            for (let column = 0; column < row.length && column < MAX_PREVIEW_COLUMNS; column += 1) {
+                const cell = clipPreviewCell(row[column] ?? '');
+                const extra = (cells.length ? ' | ' : '') + cell;
+                if (used + extra.length > MAX_PREVIEW_ROW_CHARS) break;
+                cells.push(cell);
+                used += extra.length;
+            }
+            const omittedColumns = row.length - cells.length;
+            lines.push(cells.join(' | ')
+                + (omittedColumns > 0 ? ` …（另有 ${omittedColumns} 列，见 CSV）` : ''));
+        }
     }
     lines.push('需要更多行请读上面的文件，不要要求重新采集整表。');
     return lines.join('\n');

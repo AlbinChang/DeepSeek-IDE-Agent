@@ -118,8 +118,39 @@ export function compareFileSystemEntries(
     return compareFileNames(leftName, rightName);
 }
 
+interface KeyedEntry<T> {
+    entry: T;
+    /** 章节号只与文件名有关：排序前算一次，避免 O(N log N) 次 NFKC + 正则 + 中文数字解析 */
+    chapter: ChapterFileName | null;
+}
+
+/**
+ * 与 `compareFileSystemEntries` 完全同序的比较器，但章节号来自预计算。
+ *
+ * 大目录（数千文件）上一次排序要做十几万次比较，旧实现每次比较都对两个文件名
+ * `normalize('NFKC')` + 跑正则 + 解析中文数字，实际是 O(N log N) 次解析；
+ * 这里降到 O(N) 次，比较本身只剩 collator 与章节号大小。
+ */
+function compareKeyedEntries<T extends FileEntryForSorting>(left: KeyedEntry<T>, right: KeyedEntry<T>): number {
+    if (left.entry.isDirectory !== right.entry.isDirectory) return left.entry.isDirectory ? -1 : 1;
+    if (
+        left.chapter &&
+        right.chapter &&
+        left.chapter.series === right.chapter.series &&
+        left.chapter.number !== right.chapter.number
+    ) {
+        return left.chapter.number - right.chapter.number;
+    }
+    const localizedOrder = FILE_NAME_COLLATOR.compare(left.entry.name, right.entry.name);
+    if (localizedOrder !== 0) return localizedOrder;
+    return left.entry.name < right.entry.name ? -1 : left.entry.name > right.entry.name ? 1 : 0;
+}
+
 export function sortFileEntries<T extends FileEntryForSorting>(entries: readonly T[]): T[] {
-    return [...entries].sort((left, right) =>
-        compareFileSystemEntries(left.name, left.isDirectory, right.name, right.isDirectory),
-    );
+    const keyed: KeyedEntry<T>[] = entries.map((entry) => ({
+        entry,
+        chapter: getChapterFileName(entry.name),
+    }));
+    keyed.sort(compareKeyedEntries);
+    return keyed.map((item) => item.entry);
 }

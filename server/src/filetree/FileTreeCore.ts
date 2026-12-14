@@ -91,15 +91,22 @@ function refreshDirectory(nodes: FileTreeNode[], parentPath: string, children: F
     return { nodes: result.nodes, changed: result.changed };
 }
 
-function canRefreshManyInOnePass(updates: FileTreeRefreshUpdate[]): boolean {
+/**
+ * 判断多个目录能否在同一遍遍历中合并。
+ *
+ * 第 74 轮：原实现是两两 `startsWith` 比较（O(n²)，2000 个目录约 200 万次前缀比较）。
+ * 改为「路径集合 + 祖先链查找」：每个目录只检查自己的祖先前缀是否也在集合里，
+ * 复杂度 O(n·depth)，判定语义完全不变（任一对存在父子关系即退回逐条刷新）。
+ */
+export function canRefreshManyInOnePass(updates: FileTreeRefreshUpdate[]): boolean {
     const paths = Array.from(new Set(updates.map(update => normalizePathForCompare(update.path))));
     if (paths.includes('.')) return false;
-    for (let left = 0; left < paths.length; left++) {
-        for (let right = left + 1; right < paths.length; right++) {
-            const a = paths[left];
-            const b = paths[right];
-            // 父子目录的合并结果依赖先后顺序，退回逐条刷新。
-            if (a.startsWith(`${b}/`) || b.startsWith(`${a}/`)) return false;
+    const pathSet = new Set(paths);
+    for (const current of paths) {
+        const segments = current.split('/').filter(Boolean);
+        // 父子目录的合并结果依赖先后顺序，退回逐条刷新。
+        for (let index = 1; index < segments.length; index++) {
+            if (pathSet.has(segments.slice(0, index).join('/'))) return false;
         }
     }
     return true;

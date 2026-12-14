@@ -95,6 +95,21 @@ function removeTsCheckWorker(entry: TsCheckWorkerEntry, err: Error): void {
     failAllPendingTsChecks(entry, err);
 }
 
+/**
+ * 关闭某个 session 的 TypeScript 检查 worker（会话结束/清理时调用）。
+ *
+ * 每个 session 一个 worker，各自持有 TS Program 与编译器实例（数十 MB）；旧实现只在
+ * 崩溃/退出时回收，会话关闭后 worker 一直挂在进程里，长生命周期应用会按"写过文件的
+ * 会话数"累积内存。这里主动 terminate，返回是否真的关掉了一个 worker。
+ */
+export function shutdownSyntaxCheckSession(sessionId: string): boolean {
+    const entry = tsCheckWorkers.get(sessionId);
+    if (!entry) return false;
+    removeTsCheckWorker(entry, new Error(`TypeScript 类型检查 worker 已随会话关闭（session=${sessionId}）`));
+    void entry.worker.terminate();
+    return true;
+}
+
 function getTsCheckWorker(sessionId: string): TsCheckWorkerEntry {
     const existing = tsCheckWorkers.get(sessionId);
     if (existing) return existing;

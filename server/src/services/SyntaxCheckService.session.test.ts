@@ -4,7 +4,7 @@ import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { SyntaxCheckService } from './SyntaxCheckService.js';
+import { SyntaxCheckService, shutdownSyntaxCheckSession } from './SyntaxCheckService.js';
 
 const workerPath = fileURLToPath(new URL('../workers/typescriptProgramCheck.worker.mjs', import.meta.url));
 
@@ -80,5 +80,18 @@ describe('SyntaxCheckService session-scoped TypeScript worker', () => {
         } finally {
             await worker.terminate();
         }
+    }, 60_000);
+
+    it('会话关闭时 terminate 该 session 的 worker，后续检查自动重建（第 65 轮 R65-2）', async () => {
+        const [first] = await SyntaxCheckService.checkFiles(workspaceRoot, ['ok.ts'], { sessionId: 'syntax-close' });
+        expect(first).toMatchObject({ status: 'ok', checker: 'ts-program' });
+
+        expect(shutdownSyntaxCheckSession('syntax-close')).toBe(true);
+        // 幂等：worker 已不在时不报错，只返回 false
+        expect(shutdownSyntaxCheckSession('syntax-close')).toBe(false);
+
+        // 关闭只清当前 session 的 worker，后续检查会新建一个并照常工作
+        const [again] = await SyntaxCheckService.checkFiles(workspaceRoot, ['ok.ts'], { sessionId: 'syntax-close' });
+        expect(again).toMatchObject({ status: 'ok', checker: 'ts-program' });
     }, 60_000);
 });

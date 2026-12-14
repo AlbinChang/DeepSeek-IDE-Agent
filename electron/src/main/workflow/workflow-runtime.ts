@@ -104,9 +104,17 @@ export class WorkflowRuntime {
         await this.service.shutdown();
     }
 
-    private publishToRenderer(event: WorkflowEvent): void {
+private publishToRenderer(event: WorkflowEvent): void {
         const window = this.getWindow?.();
         if (!window || window.isDestroyed()) return;
-        window.webContents.send('workflow:event', event);
+        // 第 81 轮：与 sendToRenderer 同口径——窗口活着但 webContents 已销毁时 send 会抛，
+        // 这是 worker 消息回调路径，异常会冒到主进程。
+        const contents = window.webContents;
+        if (!contents || contents.isDestroyed()) return;
+        try {
+            contents.send('workflow:event', event);
+        } catch (error) {
+            console.error('[workflow-runtime] Failed to publish event:', error);
+        }
     }
 }

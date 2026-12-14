@@ -130,6 +130,26 @@ describe('TerminalWorkerCore', () => {
         expect(sent.some((item) => item.type === 'terminal.exit')).toBe(false);
     });
 
+    it('并发 create 同一 sessionId：先起的 PTY 必须被回收，不能留下无引用进程（第 65 轮 R65-1）', async () => {
+        const { host, ptys } = setup();
+        // 两条 create 同时下发（模拟前端超时重试：requestId 不同、sessionId 相同）
+        const first: MainToTerminalWorkerMessage = {
+            type: 'terminal.create',
+            requestId: 'req-retry-1',
+            params: { sessionId: 'same', userId: 'user', workDir: process.cwd() },
+        };
+        const second: MainToTerminalWorkerMessage = {
+            type: 'terminal.create',
+            requestId: 'req-retry-2',
+            params: { sessionId: 'same', userId: 'user', workDir: process.cwd() },
+        };
+        await Promise.all([host.handleMessage(first), host.handleMessage(second)]);
+
+        expect(ptys).toHaveLength(2);
+        expect(ptys[0].killed).toBe(true);
+        expect(host.getSessionCount()).toBe(1);
+    });
+
     it('保留同用户同目录会话，切换目录时销毁旧目录会话', async () => {
         const { host, ptys } = setup();
         await host.handleMessage(createMessage('a', 'u1', process.cwd()));

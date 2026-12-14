@@ -1050,16 +1050,41 @@ export async function boundPlaywrightModelText(
     workspaceRoot: string,
     nativeToolName: string,
 ): Promise<unknown> {
-    if (typeof formatted !== 'string') return formatted;
-    const plan = planPlaywrightTextTruncate(formatted, resolvePlaywrightMaxTextChars(process.env));
+    // 第 64 轮：`formatResult` 对「只有 structuredContent 没有 text」的工具返回对象，
+    // 这类结果原先直接 `return formatted` 绕过预算（宽表 79459 字符实测原样回灌）。
+    // 结构化结果按 JSON 序列化后走同一套预算；未超预算时仍返回**原对象**，不改变调用方形态。
+    const isStructured = formatted !== null && typeof formatted === 'object';
+    // 错误对象刻意不截断：它带的是"参数与后续动作提示"（第 48 轮），截掉尾部反而
+    // 把可执行指引切坏；体积也远小于快照/结构化表格。
+    if (isStructured) {
+        const record = formatted as Record<string, unknown>;
+        if (record.isError === true || record.status === 'error') return formatted;
+    }
+    let payload: string;
+    if (typeof formatted === 'string') {
+        payload = formatted;
+    } else if (isStructured) {
+        try {
+            payload = JSON.stringify(formatted);
+        } catch {
+            // 循环引用等无法序列化的对象：保持原样（无预算可用，但至少不崩）
+            return formatted;
+        }
+    } else {
+        return formatted;
+    }
+    const plan = planPlaywrightTextTruncate(payload, resolvePlaywrightMaxTextChars(process.env));
     if (!plan.truncated) return formatted;
 
     const dir = path.join(playwrightFilesRoot(workspaceRoot), TRUNCATED_DUMP_DIR);
     const stamp = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
-    const target = path.join(dir, `dump-${stamp}-${safeSegment(nativeToolName, 'tool')}.txt`);
+    const target = path.join(
+        dir,
+        `dump-${stamp}-${safeSegment(nativeToolName, 'tool')}.${isStructured ? 'json' : 'txt'}`,
+    );
     try {
         await fs.mkdir(dir, { recursive: true });
-        await fs.writeFile(target, formatted, 'utf-8');
+        await fs.writeFile(target, payload, 'utf-8');
     } catch (err: any) {
         console.warn(
             `${getTS()} [BrowserMcpAdapter] ⚠ 超长输出落盘失败，改回完整返回: ${err?.message || err}`,

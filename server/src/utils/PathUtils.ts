@@ -87,12 +87,20 @@ export class PathUtils {
      * 将 URI 标准化为本地文件 system 路径
      */
     static uriToPath(uri: string): string {
+        const input = typeof uri === 'string' ? uri.trim() : '';
         try {
-            const decodedUri = decodeURIComponent(uri);
-            const fileUrl = new URL(decodedUri);
-            return path.normalize(url.fileURLToPath(fileUrl));
-        } catch (e) {
-            return path.normalize(uri);
+            // 必须先按原文解析：fileURLToPath 自行处理 %XX 解码。若先 decodeURIComponent，
+            // 文件名里的 %23(#)/%3F(?) 会变成片段/查询分隔符而被截断（D:/a#b.txt → D:/a），
+            // 字面 % 还会抛错落到下面的兜底分支。
+            return path.normalize(url.fileURLToPath(new URL(input)));
+        } catch {
+            // 非合法 file:// URI：只剥协议前缀，保留其余原文（此处的 %XX 可能不是编码）。
+            let fallback = input.replace(/^file:\/{2,}/i, '');
+            fallback = fallback.replace(/^file:\//i, '');
+            if (process.platform === 'win32' && /^\/[a-z]:/i.test(fallback)) {
+                fallback = fallback.substring(1);
+            }
+            return path.normalize(fallback);
         }
     }
 

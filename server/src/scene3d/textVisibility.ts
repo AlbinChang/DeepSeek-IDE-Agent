@@ -8,6 +8,9 @@
  * - SCENE3D_TEXT_CANVAS_CLAMP  原始需求宽度超过 2048，运行时会裁字
  * - SCENE3D_TEXT_OVERLAP       两条同时可见文字的字形屏幕盒明显相交（含刻意叠字）
  * - SCENE3D_TEXT_OCCLUDED      前景不透明几何体投影盒覆盖文字且更靠近相机
+ * - SCENE3D_TEXT_OVERLAPS_GEOMETRY 文字整块压在实体几何（球/柱/锥/盒/胶囊）上：
+ *                              几何在文字后方或同深度，屏幕盒明显相交，属于“文字糊在
+ *                              物体表面”的视觉缺陷（ERROR，编译期直接拦截）
  * - SCENE3D_TEXT_TOO_SMALL     字形投影高度过小，看不清
  *
  * 为控制误报：只用「可见字形盒」（去掉 padding 的内容区）而非整张平面；空文本与
@@ -52,6 +55,10 @@ const OVERLAP_MIN_RATIO = 0.15;
 const OVERLAP_MIN_AREA_PX = 4;
 const OCCLUDE_MIN_RATIO = 0.2;
 const OCCLUDE_MIN_DEPTH_M = 0.05;
+/** 文字屏幕盒与实体几何屏幕盒的交叠比例（占文字面积）达到即视为“压在几何上” */
+const GEOM_TEXT_OVERLAP_MIN_RATIO = 0.15;
+/** 文字与几何近表面深度差在此范围内视为“贴在/压进物体”，更远的背景不参与 */
+const GEOM_TEXT_HUG_DEPTH_M = 0.4;
 const TOO_SMALL_HEIGHT_PX = 6;
 
 type Vec3 = [number, number, number];
@@ -73,6 +80,8 @@ interface TextObject {
     name: string;
     basePosition: Vec3;
     baseScale: Vec3;
+    /** 基准旋转（弧度，Euler XYZ）；billboard 模式下面板始终对齐相机，旋转不参与投影 */
+    baseRotation: Vec3;
     baseOpacity: number;
     baseText: string;
     size: number;
@@ -83,6 +92,8 @@ interface TextObject {
 
 interface GeomObject {
     name: string;
+    /** 几何类型（plane 作为背景板不参与“文字压几何”判定） */
+    type: string;
     basePosition: Vec3;
     baseScale: Vec3;
     /** 基准旋转（弧度，Euler XYZ） */
@@ -104,6 +115,8 @@ interface ScreenBox {
     maxX: number;
     maxY: number;
     depth: number;
+    /** 盒内最近点的相机深度（几何体的近表面；文字盒与 depth 相同） */
+    nearDepth: number;
 }
 
 // ── 向量 / 相机 ──────────────────────────────────────────────────
@@ -277,7 +290,8 @@ function parseTrack(raw: any): ParsedTrack | null {
             if (typeof value === 'string') keys.push({ time, value });
         } else if (property === 'opacity' || axis !== undefined) {
             if (typeof value === 'number' && Number.isFinite(value)) keys.push({ time, value });
-        } else if (property === 'scale' && typeof value === 'number' && Number.isFinite(value)) {
+        } else if (property === 'scale' && typeof value === 'number' && value > 0 && Number.isFinite(value)) {
+            // 与运行时 parseTrackValue 对齐：标量 scale 只接受正数关键帧（0/负数被丢弃）
             keys.push({ time, value });
         } else if (Array.isArray(value) && value.length === 3 && value.every((n) => Number.isFinite(n))) {
             keys.push({ time, value: [value[0], value[1], value[2]] });
@@ -351,13 +365,14 @@ function evaluate(
 }
 
 // ── 屏幕盒 ───────────────────────────────────────────────────────
-/** billboard 文字：相机空间轴对齐矩形；非 billboard：世界 XY 平面 */
+/** billboard 文字：相机空间轴对齐矩形；非 billboard：世界 XY 平面（按对象旋转） */
 function textScreenBox(
     projector: Projector,
     center: Vec3,
     glyphW: number,
     glyphH: number,
     billboard: boolean,
+    rotation: Vec3,
     width: number,
     height: number,
 ): ScreenBox | null {
@@ -373,12 +388,21 @@ function textScreenBox(
             [c[0] + halfW, c[1] + halfH, c[2]],
         ];
     } else {
+        // 与 createLabel 的 PlaneGeometry(size*aspect, size) + applyTransform 一致：
+        // 面板位于对象本地 XY 平面，先按对象欧拉角旋转，再平移到 position。
         corners = [
-            [center[0] - halfW, center[1] - halfH, center[2]],
-            [center[0] + halfW, center[1] - halfH, center[2]],
-            [center[0] - halfW, center[1] + halfH, center[2]],
-            [center[0] + halfW, center[1] + halfH, center[2]],
-        ].map((p) => projector.view(p as Vec3));
+            [-halfW, -halfH, 0],
+            [halfW, -halfH, 0],
+            [-halfW, halfH, 0],
+            [halfW, halfH, 0],
+        ].map((local) => {
+            const rotated = rotateEulerXyz(local as Vec3, rotation);
+            return [
+                center[0] + rotated[0],
+                center[1] + rotated[1],
+                center[2] + rotated[2],
+            ] as Vec3;
+        }).map((p) => projector.view(p));
     }
     const centerView = projector.view(center);
     const centerProj = projector.project(centerView, width, height);
@@ -395,7 +419,7 @@ function textScreenBox(
         minY = Math.min(minY, proj.y);
         maxY = Math.max(maxY, proj.y);
     }
-    return { minX, minY, maxX, maxY, depth: centerProj.depth };
+    return { minX, minY, maxX, maxY, depth: centerProj.depth, nearDepth: centerProj.depth };
 }
 
 /** 与 THREE.Euler(order='XYZ') 一致的向量旋转 */
@@ -432,6 +456,7 @@ function geomScreenBox(
     let minY = Infinity;
     let maxX = -Infinity;
     let maxY = -Infinity;
+    let nearDepth = Infinity;
     for (let i = 0; i < 8; i += 1) {
         const local = rotateEulerXyz([
             i & 1 ? hx : -hx,
@@ -449,10 +474,11 @@ function geomScreenBox(
         maxX = Math.max(maxX, proj.x);
         minY = Math.min(minY, proj.y);
         maxY = Math.max(maxY, proj.y);
+        nearDepth = Math.min(nearDepth, proj.depth);
     }
     const centerProj = projector.project(projector.view(state.position), width, height);
     if (!centerProj) return null;
-    return { minX, minY, maxX, maxY, depth: centerProj.depth };
+    return { minX, minY, maxX, maxY, depth: centerProj.depth, nearDepth };
 }
 
 function intersectArea(a: ScreenBox, b: ScreenBox): number {
@@ -466,6 +492,16 @@ function area(b: ScreenBox): number {
 }
 
 // ── 几何尺寸（与 geometryFrom 对齐）────────────────────────────────
+/** 对象基准旋转：spec 用角度，运行时转弧度（Euler XYZ） */
+function baseRotationOf(object: any): Vec3 {
+    if (!Array.isArray(object.rotation) || object.rotation.length !== 3) return [0, 0, 0];
+    return [
+        (Number(object.rotation[0]) || 0) * Math.PI / 180,
+        (Number(object.rotation[1]) || 0) * Math.PI / 180,
+        (Number(object.rotation[2]) || 0) * Math.PI / 180,
+    ];
+}
+
 function geometryHalf(object: any): Vec3 | null {
     const num = (v: any, fallback: number) => (Number.isFinite(v) ? v : fallback);
     switch (object.type) {
@@ -599,6 +635,8 @@ export function analyzeScene3dTextVisibility(
 
     const texts: TextObject[] = [];
     const geoms: GeomObject[] = [];
+    let truncatedTexts = 0;
+    let truncatedGeoms = 0;
     for (const object of objects) {
         if (!object || typeof object !== 'object') continue;
         const name = typeof object.name === 'string' ? object.name : '';
@@ -607,44 +645,46 @@ export function analyzeScene3dTextVisibility(
             : [0, 0, 0];
         const tracks = tracksByTarget.get(name) ?? [];
         if (object.type === 'text') {
-            if (texts.length < MAX_TEXT_OBJECTS) {
-                const baseScale: Vec3 = Number.isFinite(object.scale)
-                    ? [object.scale, object.scale, object.scale]
-                    : Array.isArray(object.scale) && object.scale.length === 3
-                        ? [object.scale[0] ?? 1, object.scale[1] ?? 1, object.scale[2] ?? 1]
-                        : [1, 1, 1];
-                const baseOpacity = Number.isFinite(object.opacity)
-                    ? object.opacity
-                    : (Number.isFinite(object?.material?.opacity) ? object.material.opacity : 1);
-                texts.push({
-                    name,
-                    basePosition,
-                    baseScale,
-                    baseOpacity,
-                    baseText: typeof object.text === 'string' ? object.text : '',
-                    size: Number.isFinite(object.size) ? object.size : 0.35,
-                    padding: Math.round(Math.min(64, Math.max(0, Number.isFinite(object.padding) ? object.padding : DEFAULT_PADDING))),
-                    billboard: object.billboard !== false,
-                    tracks,
-                });
+            if (texts.length >= MAX_TEXT_OBJECTS) {
+                truncatedTexts += 1;
+                continue;
             }
+            const baseScale: Vec3 = Number.isFinite(object.scale)
+                ? [object.scale, object.scale, object.scale]
+                : Array.isArray(object.scale) && object.scale.length === 3
+                    ? [object.scale[0] ?? 1, object.scale[1] ?? 1, object.scale[2] ?? 1]
+                    : [1, 1, 1];
+            const baseOpacity = Number.isFinite(object.opacity)
+                ? object.opacity
+                : (Number.isFinite(object?.material?.opacity) ? object.material.opacity : 1);
+            texts.push({
+                name,
+                basePosition,
+                baseScale,
+                baseRotation: baseRotationOf(object),
+                baseOpacity,
+                // 运行时是 String(object.text ?? '')，数字型 text 也会被渲染，这里必须一致
+                baseText: object.text === undefined || object.text === null ? '' : String(object.text),
+                size: Number.isFinite(object.size) ? object.size : 0.35,
+                padding: Math.round(Math.min(64, Math.max(0, Number.isFinite(object.padding) ? object.padding : DEFAULT_PADDING))),
+                billboard: object.billboard !== false,
+                tracks,
+            });
         } else {
             const half = geometryHalf(object);
-            if (half && geoms.length < MAX_GEOMETRY) {
+            if (half) {
+                if (geoms.length >= MAX_GEOMETRY) {
+                    truncatedGeoms += 1;
+                    continue;
+                }
                 const baseScale: Vec3 = Number.isFinite(object.scale)
                     ? [object.scale, object.scale, object.scale]
                     : Array.isArray(object.scale) && object.scale.length === 3
                         ? [object.scale[0] ?? 1, object.scale[1] ?? 1, object.scale[2] ?? 1]
                         : [1, 1, 1];
-                const baseRotation: Vec3 = Array.isArray(object.rotation) && object.rotation.length === 3
-                    ? [
-                        (Number(object.rotation[0]) || 0) * Math.PI / 180,
-                        (Number(object.rotation[1]) || 0) * Math.PI / 180,
-                        (Number(object.rotation[2]) || 0) * Math.PI / 180,
-                    ]
-                    : [0, 0, 0];
+                const baseRotation = baseRotationOf(object);
                 const opacity = Number.isFinite(object?.material?.opacity) ? object.material.opacity : 1;
-                geoms.push({ name, basePosition, baseScale, baseRotation, half, opacity, tracks });
+                geoms.push({ name, type: String(object.type ?? ''), basePosition, baseScale, baseRotation, half, opacity, tracks });
             }
         }
     }
@@ -658,25 +698,41 @@ export function analyzeScene3dTextVisibility(
     const location = (name: string) => `objects[name="${name}"]`;
     const timeLabel = (t: number) => `${t.toFixed(2)}s`;
 
-    // 每个对象 / 对象对只报首次
+    // 上限截断必须如实告知：只分析了前 N 个对象时不能给出"整体 OK"的结论
+    if (truncatedTexts > 0 || truncatedGeoms > 0) {
+        issues.push({
+            severity: 'warning',
+            code: 'SCENE3D_TEXT_VISIBILITY_TRUNCATED',
+            location: 'objects',
+            message: `超过静态分析上限：${truncatedTexts} 个文字、${truncatedGeoms} 个几何未参与可见性推演（上限 ${MAX_TEXT_OBJECTS} 文字 / ${MAX_GEOMETRY} 几何）`,
+            fix: '减少同屏文字/几何数量，或把场景拆成多个镜头分别检查',
+        });
+    }
+
+    // 每个对象 / 对象对只报首次。用定长位图 + 数值下标代替字符串 key：
+    // 256 文字 × 256 几何 × 192 采样下，旧写法每帧要生成数万个 `name|name` 字符串。
     const offscreenSeen = new Set<string>();
     const clampSeen = new Set<string>();
     const tooSmallSeen = new Set<string>();
-    const overlapSeen = new Set<string>();
-    const occludeSeen = new Set<string>();
+    const overlapSeen = new Uint8Array(texts.length * texts.length);
+    const occludeSeen = new Uint8Array(texts.length * Math.max(1, geoms.length));
+    const geomTextSeen = new Uint8Array(texts.length * Math.max(1, geoms.length));
     const prevText = new Map<string, string>();
 
+    interface LiveText { index: number; obj: TextObject; box: ScreenBox }
+    interface LiveGeom { index: number; obj: GeomObject; box: ScreenBox; maxHalf: number }
+
     for (const time of times) {
-        interface LiveText { obj: TextObject; box: ScreenBox; glyphH: number }
         const live: LiveText[] = [];
-        for (const obj of texts) {
+        for (let index = 0; index < texts.length; index += 1) {
+            const obj = texts[index];
             const state = evaluate(
                 {
                     position: obj.basePosition,
                     opacity: obj.baseOpacity,
                     text: obj.baseText,
                     scale: obj.baseScale,
-                    rotation: [0, 0, 0],
+                    rotation: obj.baseRotation,
                 },
                 obj.tracks,
                 time,
@@ -703,6 +759,7 @@ export function analyzeScene3dTextVisibility(
                 metrics.glyphW * state.scale[0],
                 metrics.glyphH * state.scale[1],
                 obj.billboard,
+                state.rotation,
                 width,
                 height,
             );
@@ -733,34 +790,41 @@ export function analyzeScene3dTextVisibility(
                 });
             }
 
-            live.push({ obj, box, glyphH: metrics.glyphH * state.scale[1] });
+            live.push({ index, obj, box });
         }
 
-        // 文本对重叠
-        for (let i = 0; i < live.length; i += 1) {
-            for (let j = i + 1; j < live.length; j += 1) {
-                const a = live[i];
-                const b = live[j];
-                const key = `${a.obj.name}|${b.obj.name}`;
-                if (overlapSeen.has(key)) continue;
-                const inter = intersectArea(a.box, b.box);
-                if (inter < OVERLAP_MIN_AREA_PX) continue;
-                const minArea = Math.min(area(a.box), area(b.box));
-                if (minArea <= 0 || inter < OVERLAP_MIN_RATIO * minArea) continue;
-                overlapSeen.add(key);
-                issues.push({
-                    severity: 'error',
-                    code: 'SCENE3D_TEXT_OVERLAP',
-                    location: `${location(a.obj.name)} + ${location(b.obj.name)}`,
-                    message: `「${a.obj.name}」与「${b.obj.name}」@${timeLabel(time)} 字形盒相交 ${inter.toFixed(1)}px²（占较小盒 ${(inter / minArea * 100).toFixed(0)}%）`,
-                    fix: '错开两条文字的 position.y / position.x，或调整各自 size，避免同时可见时重叠',
-                });
+        // 文本对重叠：按 minX 排序后扫描，命中即 break。
+        // 旧写法是 O(n²) 全量比较（n=256 时每帧 3.2 万对），排序后通常只剩相邻几对。
+        if (live.length > 1) {
+            const order = live.slice().sort((a, b) => a.box.minX - b.box.minX);
+            for (let i = 0; i < order.length; i += 1) {
+                const a = order[i];
+                for (let j = i + 1; j < order.length; j += 1) {
+                    const b = order[j];
+                    if (b.box.minX > a.box.maxX) break;
+                    const slot = Math.min(a.index, b.index) * texts.length + Math.max(a.index, b.index);
+                    if (overlapSeen[slot]) continue;
+                    const inter = intersectArea(a.box, b.box);
+                    if (inter < OVERLAP_MIN_AREA_PX) continue;
+                    const minArea = Math.min(area(a.box), area(b.box));
+                    if (minArea <= 0 || inter < OVERLAP_MIN_RATIO * minArea) continue;
+                    overlapSeen[slot] = 1;
+                    issues.push({
+                        severity: 'error',
+                        code: 'SCENE3D_TEXT_OVERLAP',
+                        location: `${location(a.obj.name)} + ${location(b.obj.name)}`,
+                        message: `「${a.obj.name}」与「${b.obj.name}」@${timeLabel(time)} 字形盒相交 ${inter.toFixed(1)}px²（占较小盒 ${(inter / minArea * 100).toFixed(0)}%）`,
+                        fix: '错开两条文字的 position.y / position.x，或调整各自 size，避免同时可见时重叠',
+                    });
+                }
             }
         }
 
-        // 几何遮挡
-        const liveGeoms: { obj: GeomObject; box: ScreenBox }[] = [];
-        for (const geom of geoms) {
+        if (live.length === 0) continue;
+        // 几何投影每个时刻只算一次，「前景遮挡」与「文字压在几何上」两个检查共用。
+        const liveGeoms: LiveGeom[] = [];
+        for (let index = 0; index < geoms.length; index += 1) {
+            const geom = geoms[index];
             const state = evaluate(
                 {
                     position: geom.basePosition,
@@ -774,24 +838,69 @@ export function analyzeScene3dTextVisibility(
             );
             if (state.opacity < 0.5) continue;
             const box = geomScreenBox(projector, geom, state, width, height);
-            if (box) liveGeoms.push({ obj: geom, box });
+            if (!box) continue;
+            const maxHalf = Math.max(
+                Math.abs(geom.half[0] * state.scale[0]),
+                Math.abs(geom.half[1] * state.scale[1]),
+                Math.abs(geom.half[2] * state.scale[2]),
+            );
+            liveGeoms.push({ index, obj: geom, box, maxHalf });
         }
+        liveGeoms.sort((a, b) => a.box.depth - b.box.depth);
+
+        // 几何遮挡（warning）：前景几何比文字更近，覆盖文字。
+        // 按深度升序，逐个文字从最近处向后扫，遇到"不够近"立即 break。
         for (const text of live) {
             if (!text.obj.billboard) continue;
+            const textArea = area(text.box);
+            if (textArea <= 0) continue;
             for (const geom of liveGeoms) {
-                const key = `${text.obj.name}|${geom.obj.name}`;
-                if (occludeSeen.has(key)) continue;
-                if (text.box.depth - geom.box.depth < OCCLUDE_MIN_DEPTH_M) continue;
+                // 升序遍历：一旦几何不够近，后面的只会更远
+                if (text.box.depth - geom.box.depth < OCCLUDE_MIN_DEPTH_M) break;
+                const slot = text.index * Math.max(1, geoms.length) + geom.index;
+                if (occludeSeen[slot]) continue;
                 const inter = intersectArea(text.box, geom.box);
-                const textArea = area(text.box);
-                if (textArea <= 0 || inter < OCCLUDE_MIN_RATIO * textArea) continue;
-                occludeSeen.add(key);
+                if (inter < OCCLUDE_MIN_RATIO * textArea) continue;
+                occludeSeen[slot] = 1;
                 issues.push({
                     severity: 'warning',
                     code: 'SCENE3D_TEXT_OCCLUDED',
                     location: `${location(text.obj.name)} ↔ ${location(geom.obj.name)}`,
                     message: `「${text.obj.name}」@${timeLabel(time)} 被前景几何「${geom.obj.name}」覆盖 ${(inter / textArea * 100).toFixed(0)}%（几何更近 ${(text.box.depth - geom.box.depth).toFixed(2)}m）`,
                     fix: '把几何移到文字后方、降低其 material.opacity，或调整文字 position 避开遮挡',
+                });
+            }
+        }
+
+        // 文字压在实体几何上（error）：几何在文字后方或与文字同深度，文字屏幕盒却整块
+        // 盖在球/柱/锥/盒/胶囊的投影上。这是"文字糊在物体表面"的版式缺陷（标签压球），
+        // 与 OCCLUDED（几何在前遮住文字）互补，两者由几何中心深度是否更近来区分。
+        let maxHalfAll = 0;
+        for (const geom of liveGeoms) maxHalfAll = Math.max(maxHalfAll, geom.maxHalf);
+        for (const text of live) {
+            const textArea = area(text.box);
+            if (textArea <= 0) continue;
+            for (const geom of liveGeoms) {
+                // 几何中心明显更近 → 归 OCCLUDED 处理，避免同一点重复报两种问题
+                if (geom.box.depth < text.box.depth - OCCLUDE_MIN_DEPTH_M) continue;
+                // 升序遍历 + 中心深度上界（近表面 ≥ 中心-最大半径）：再往后不可能贴住文字
+                if (geom.box.depth > text.box.depth + maxHalfAll + GEOM_TEXT_HUG_DEPTH_M) break;
+                // plane 作为背景板/地面，文字浮在其前属于正常用法
+                if (geom.obj.type === 'plane') continue;
+                // 近表面比文字还远超过阈值 → 文字在物体前方悬空，不干预
+                if (text.box.depth < geom.box.nearDepth - GEOM_TEXT_HUG_DEPTH_M) continue;
+                const slot = text.index * Math.max(1, geoms.length) + geom.index;
+                if (geomTextSeen[slot]) continue;
+                const inter = intersectArea(text.box, geom.box);
+                if (inter < GEOM_TEXT_OVERLAP_MIN_RATIO * textArea) continue;
+                geomTextSeen[slot] = 1;
+                const pct = inter / textArea * 100;
+                issues.push({
+                    severity: 'error',
+                    code: 'SCENE3D_TEXT_OVERLAPS_GEOMETRY',
+                    location: `${location(text.obj.name)} ↔ ${location(geom.obj.name)}`,
+                    message: `「${text.obj.name}」@${timeLabel(time)} 的标签压在实体几何「${geom.obj.name}」上（交叠 ${pct.toFixed(0)}% 文字面积，深度差 ${(text.box.depth - geom.box.depth).toFixed(2)}m），文字与物体轮廓糊在一起——不应该这样绘制 3D 图`,
+                    fix: '不要把标签直接叠在球体/柱体/锥体表面：把文字 position.y 抬到物体上方并留出 ≥0.2 的间隙，或移到侧面/画面边缘用引线指向物体；确需贴附时改用材质贴图而不是悬浮文字',
                 });
             }
         }

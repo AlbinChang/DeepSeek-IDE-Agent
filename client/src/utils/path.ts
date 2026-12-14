@@ -50,10 +50,14 @@ export function normalizeWorkspaceKey(p: string | null | undefined): string {
  */
 export function normalizeFilePath(p: string, workspaceRoot?: string | null): string {
   if (!p) return '';
+  // 绝对性必须在 cleanPath 之前判定：cleanPath 会剥掉首个 '/'，之后 POSIX 绝对路径
+  // （/home/u/ws/src/a.ts）就再也看不出来，永远不会转成相对路径 —— macOS/Linux 上
+  // Agent 改完文件、编辑器不刷新（isSameFilePath 依赖这里的结果）。
+  const absolute = isAbsolutePath(String(p).replace(/\\/g, '/'));
   let norm = cleanPath(p);
 
   const root = workspaceRoot ? cleanPath(String(workspaceRoot)) : '';
-  if (root && isAbsolutePath(norm)) {
+  if (root && absolute) {
     const rootLower = root.toLowerCase();
     const normLower = norm.toLowerCase();
     if (normLower === rootLower) {

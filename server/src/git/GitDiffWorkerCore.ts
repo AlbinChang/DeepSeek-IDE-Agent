@@ -160,14 +160,46 @@ export function analyzeGitDiff(params: { path: string; original: string; modifie
     };
 }
 
+interface LineSegment { text: string; eol: string }
+
+/** 拆成「行文本 + 该行原行尾」：混合行尾的文件整体按一种 EOL 重排会改写无关行。 */
+function splitLineSegments(content: string): LineSegment[] {
+    const parts = content.split(/(\r\n|\n|\r)/);
+    const segments: LineSegment[] = [];
+    for (let index = 0; index < parts.length; index += 2) {
+        segments.push({ text: parts[index], eol: parts[index + 1] ?? '' });
+    }
+    return segments;
+}
+
 function mutateLines(content: string, startLine: number, expected: string[], replacement: string[]): string {
-    const eol = content.includes('\r\n') ? '\r\n' : content.includes('\r') ? '\r' : '\n';
-    const lines = splitLines(content);
+    const segments = splitLineSegments(content);
     const start = startLine - 1;
-    if (start < 0 || start > lines.length || lines.slice(start, start + expected.length).join('\n') !== expected.join('\n')
-        || (expected.length > 0 && start + expected.length > lines.length)) throw new GitDiffStaleError();
-    lines.splice(start, expected.length, ...replacement);
-    return lines.join(eol);
+    if (start < 0 || start > segments.length) throw new GitDiffStaleError();
+    const replaced = segments.slice(start, start + expected.length);
+    const actual = replaced.map((segment) => segment.text);
+    if (actual.length !== expected.length || actual.join('\n') !== expected.join('\n')) throw new GitDiffStaleError();
+
+    const fallbackEol = content.includes('\r\n') ? '\r\n' : content.includes('\r') ? '\r' : '\n';
+    let anchorEol = replaced[0]?.eol || segments[start - 1]?.eol || fallbackEol;
+    let lastEol = replaced.length ? replaced[replaced.length - 1].eol : anchorEol;
+    if (!replaced.length && start > 0 && segments[start - 1]?.eol === '') {
+        // 在「末尾没有换行」的行之后插入：先给该行补上行尾，新插入的末行保持无行尾（与原 join 语义一致）
+        segments[start - 1] = { ...segments[start - 1], eol: fallbackEol };
+        anchorEol = fallbackEol;
+        lastEol = '';
+    }
+    const next: LineSegment[] = replacement.map((text, index) => ({
+        text,
+        // 每行沿用被替换行的行尾；末行沿用原末行（可能为空串，表示文件末尾没有换行）
+        eol: index < replacement.length - 1 ? (replaced[index]?.eol || anchorEol) : lastEol,
+    }));
+    if (!replacement.length && replaced.length && lastEol === '' && start > 0) {
+        // 删掉文件末行（原本没有行尾）时，前一行也不该凭空多出换行
+        segments[start - 1] = { ...segments[start - 1], eol: '' };
+    }
+    segments.splice(start, replaced.length, ...next);
+    return segments.map((segment) => segment.text + segment.eol).join('');
 }
 
 export function applyGitDiffHunk(params: { original: string; content: string; hunk: GitDiffHunk }): string {

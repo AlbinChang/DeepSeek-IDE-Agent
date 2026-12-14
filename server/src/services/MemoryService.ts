@@ -2,7 +2,7 @@ import * as fs from 'fs/promises';
 import * as path from 'path';
 import { config as globalConfig } from '@/config/index.js';
 import { formatBeijingIso, formatBeijingDateTime } from '@/utils/TimeUtils.js';
-import { resolveAgentStateRoot, readJsonState, writeJsonStateAtomic } from '@/utils/AgentSessionState.js';
+import { resolveAgentStateRoot, readJsonState, serializeStateMutation, writeJsonStateAtomic } from '@/utils/AgentSessionState.js';
 
 export interface UserInstructionRecord {
     timestamp: number;
@@ -233,7 +233,20 @@ export class MemoryService {
      *
      * @returns 本次对话的编号（1 起单调递增）
      */
-    static async recordUserInstruction(
+static async recordUserInstruction(
+        workspaceRoot: string,
+        instruction: string,
+        options: { resume?: boolean } = {},
+    ): Promise<number> {
+        // 第 76 轮：并发对话会读到同一个 dialogIndex 并互相覆盖指令文件，
+        // 破坏「指令 ↔ 回复 dialogIndex 一一对应」这条不变式，因此整段读-改-写串行执行。
+        return await serializeStateMutation(
+            this.getMemoryFile(workspaceRoot),
+            () => this.recordUserInstructionLocked(workspaceRoot, instruction, options),
+        );
+    }
+
+    private static async recordUserInstructionLocked(
         workspaceRoot: string,
         instruction: string,
         options: { resume?: boolean } = {},
@@ -361,7 +374,20 @@ export class MemoryService {
      *
      * @returns 新写入的记录；未写入时返回 null
      */
-    static async recordMainAgentReply(
+static async recordMainAgentReply(
+        workspaceRoot: string,
+        dialogIndex: number,
+        reply: string,
+        options: { instruction?: string; steps?: number } = {},
+    ): Promise<MainAgentReplyRecord | null> {
+        // 并发写同一对话时 replyIndex 会算重、后写覆盖前写（第 76 轮：5 条回复只剩 1 条）。
+        return await serializeStateMutation(
+            this.getReplyFile(workspaceRoot),
+            () => this.recordMainAgentReplyLocked(workspaceRoot, dialogIndex, reply, options),
+        );
+    }
+
+    private static async recordMainAgentReplyLocked(
         workspaceRoot: string,
         dialogIndex: number,
         reply: string,
@@ -408,7 +434,18 @@ export class MemoryService {
     }
 
     /** 按当前指令文件保留的 dialogIndex 集合裁剪回复记忆 */
-    private static async pruneMainAgentReplies(
+private static async pruneMainAgentReplies(
+        workspaceRoot: string,
+        instructions: UserInstructionRecord[],
+    ): Promise<void> {
+        // 与 recordMainAgentReply 共用回复文件队列：淘汰与追加不能交错，否则会互相覆盖。
+        return await serializeStateMutation(
+            this.getReplyFile(workspaceRoot),
+            () => this.pruneMainAgentRepliesLocked(workspaceRoot, instructions),
+        );
+    }
+
+    private static async pruneMainAgentRepliesLocked(
         workspaceRoot: string,
         instructions: UserInstructionRecord[],
     ): Promise<void> {
@@ -534,7 +571,18 @@ export class MemoryService {
     /**
      * 追加防重复犯错规则；若语义重复则提升为最新记录
      */
-    static async appendNeverMistakeRules(
+static async appendNeverMistakeRules(
+        workspaceRoot: string,
+        records: Array<{ shouldNot: string; shouldDo: string }>
+    ): Promise<NeverMistakeRecord[]> {
+        // 并发追加会基于同一份旧快照合并（第 76 轮：6 条规则只剩 1 条）。
+        return await serializeStateMutation(
+            this.getNeverMistakeFile(workspaceRoot),
+            () => this.appendNeverMistakeRulesLocked(workspaceRoot, records),
+        );
+    }
+
+    private static async appendNeverMistakeRulesLocked(
         workspaceRoot: string,
         records: Array<{ shouldNot: string; shouldDo: string }>
     ): Promise<NeverMistakeRecord[]> {
@@ -594,6 +642,13 @@ export class MemoryService {
      * 删除防重复犯错规则
      */
     static async deleteNeverMistakeRules(workspaceRoot: string, ids: string | string[]) {
+        return await serializeStateMutation(
+            this.getNeverMistakeFile(workspaceRoot),
+            () => this.deleteNeverMistakeRulesLocked(workspaceRoot, ids),
+        );
+    }
+
+    private static async deleteNeverMistakeRulesLocked(workspaceRoot: string, ids: string | string[]) {
         await this.ensureMemoryDir(workspaceRoot);
         const filePath = this.getNeverMistakeFile(workspaceRoot);
         const current = await this.getNeverMistakeRules(workspaceRoot);
@@ -665,7 +720,20 @@ export class MemoryService {
      * - 相同 type + 归一化内容相同 → 更新时间戳，视为置信度刷新
      * - conflictIds 中的 ID → 显式删除（表示被新偏好淘汰）
      */
-    static async upsertUserPreference(
+static async upsertUserPreference(
+        workspaceRoot: string,
+        type: string,
+        content: string,
+        source: 'explicit' | 'inferred' = 'explicit',
+        conflictIds?: string[]
+    ): Promise<PreferenceUpsertResult> {
+        return await serializeStateMutation(
+            this.getUserPreferenceFile(workspaceRoot),
+            () => this.upsertUserPreferenceLocked(workspaceRoot, type, content, source, conflictIds),
+        );
+    }
+
+    private static async upsertUserPreferenceLocked(
         workspaceRoot: string,
         type: string,
         content: string,
@@ -742,7 +810,17 @@ export class MemoryService {
     /**
      * 按 ID 删除用户偏好
      */
-    static async deleteUserPreferences(
+static async deleteUserPreferences(
+        workspaceRoot: string,
+        ids: string | string[]
+    ): Promise<{ status: string; deletedCount: number; total: number }> {
+        return await serializeStateMutation(
+            this.getUserPreferenceFile(workspaceRoot),
+            () => this.deleteUserPreferencesLocked(workspaceRoot, ids),
+        );
+    }
+
+    private static async deleteUserPreferencesLocked(
         workspaceRoot: string,
         ids: string | string[]
     ): Promise<{ status: string; deletedCount: number; total: number }> {

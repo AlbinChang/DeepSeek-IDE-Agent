@@ -95,7 +95,41 @@ const result = await readHistory(root, { limit: 10 });
         expect(entries.some((name) => name.endsWith('.tmp'))).toBe(false);
     });
 
-it('历史文件不存在时返回空结果而不是报错', async () => {
+it('外部追加后行数缓存落后时仍按 maxRecords 裁剪（第 69 轮 R69-1）', async () => {
+        const root = await makeWorkspace();
+        const limits = { enabled: true, maxRecords: 5, maxRequestChars: 1024 };
+        await appendHistory(root, limits, [record({ requestText: 'own-1' })]);
+        const file = esbTcpHistoryPath(root);
+
+        // 模拟另一个 Agent 进程/外部工具往同一历史文件追加 20 行（本进程缓存不知道）
+        const external = Array.from({ length: 20 }, (_, index) => JSON.stringify(record({ requestText: `ext-${index}` })))
+            .join('\n') + '\n';
+        await fs.appendFile(file, external, 'utf8');
+
+        await appendHistory(root, limits, [record({ requestText: 'own-2' })]);
+
+        const lines = (await fs.readFile(file, 'utf8')).split(/\r?\n/).filter((line) => line.trim().length > 0);
+        expect(lines).toHaveLength(5);
+        expect(JSON.parse(lines[lines.length - 1]).requestText).toBe('own-2');
+        const result = await readHistory(root, { limit: 10 });
+        expect(result.total).toBe(5);
+    });
+
+    it('历史文件被外部删除后追加不报错，并重新建立计数（第 69 轮 R69-1）', async () => {
+        const root = await makeWorkspace();
+        const limits = { enabled: true, maxRecords: 5, maxRequestChars: 1024 };
+        await appendHistory(root, limits, [record({ requestText: 'first' })]);
+        const file = esbTcpHistoryPath(root);
+        await fs.rm(file, { force: true });
+
+        await appendHistory(root, limits, [record({ requestText: 'after-delete' })]);
+
+        const lines = (await fs.readFile(file, 'utf8')).split(/\r?\n/).filter((line) => line.trim().length > 0);
+        expect(lines).toHaveLength(1);
+        expect(JSON.parse(lines[0]).requestText).toBe('after-delete');
+    });
+
+    it('历史文件不存在时返回空结果而不是报错', async () => {
         const root = await makeWorkspace();
         const result = await readHistory(root, { limit: 5 });
         expect(result.records).toEqual([]);

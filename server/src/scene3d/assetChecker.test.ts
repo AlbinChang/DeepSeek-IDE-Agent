@@ -295,8 +295,32 @@ describe('3D 资产编译检查', () => {
         expect(report.status).toBe('ERROR');
         expect(codes(report)).not.toContain('SCENE3D_SPEC');
         expect(overlap).toBeTruthy();
-        expect(overlap!.message).toContain('lbl2');
+expect(overlap!.message).toContain('lbl2');
         expect(overlap!.message).toContain('binv2');
+    });
+
+    it('柱顶标签压在球体上（截图版式）→ ERROR 拦截并给出“不应这样绘制”的修复指引', async () => {
+        await writeFile(
+            path.join(workspaceRoot, '.3d', 'scenes', 'text-on-ball.scene3d.json'),
+            JSON.stringify({
+                schema: 'scene3d/v1',
+                camera: { position: [0, 3.0, 9.0], target: [-1.8, 1.05, 0], fov: 30 },
+                lights: [{ type: 'ambient', intensity: 1 }],
+                objects: [
+                    { type: 'box', name: 'podium1', size: [1.18, 2.15, 1.18], position: [-2.6, 1.03, 0] },
+                    { type: 'sphere', name: 'ball1', radius: 0.42, position: [-2.6, 2.35, -0.1], material: { color: '#e8b23a' } },
+                    { type: 'text', name: 'lbl1', text: 'No.1 炼化及贸易\n65,963.6亿元', position: [-2.6, 2.35, 0], size: 0.3, padding: 10 },
+                ],
+            }),
+        );
+        const report = await checkScene3dFile(workspaceRoot, '.3d/scenes/text-on-ball.scene3d.json');
+        expect(report.status).toBe('ERROR');
+        expect(codes(report)).toContain('SCENE3D_TEXT_OVERLAPS_GEOMETRY');
+        const issue = report.issues.find((i) => i.code === 'SCENE3D_TEXT_OVERLAPS_GEOMETRY');
+        expect(issue!.severity).toBe('error');
+        expect(issue!.message).toContain('lbl1');
+        expect(issue!.message).toContain('ball1');
+        expect(issue!.fix).toContain('不要把标签直接叠在球体');
     });
 
     it('非法贴图引用判错，合法贴图通过', async () => {

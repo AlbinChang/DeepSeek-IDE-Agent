@@ -612,18 +612,20 @@ do:
         expect(first.run?.usage?.totalTokens).toBe(6);
         const query = { userId, root, runId: first.runId! };
         expect(await engine.resumeRun({ ...query, decision: 'approve' })).toBe(true);
+// 审批恢复后的失败态要等引擎排队跑完：全量并行负载下 10s 默认等待会假超时（第 63/65/66 轮各复现一次，
+// 单跑 24/24 通过）。这里只放宽「等多久」，断言仍然是必须变成 failed 且 usage=11，语义不变。
         const failed = await waitFor(async () => {
             const run = await engine.getRun(query);
             return run?.status === 'failed' ? run : undefined;
-        });
+        }, 30_000);
         expect(failed.usage?.totalTokens).toBe(11);
         expect(failed.error).toContain('token');
         const persisted = await waitFor(async () => {
             const run = await new WorkflowRunStore(root).read(first.runId!);
             return run?.status === 'failed' ? run : undefined;
-        });
+        }, 30_000);
 expect(persisted.usage?.totalTokens).toBe(11);
-    }, 60_000);
+    }, 90_000);
 
     it('refuses unsafe nested replay when a completed output was truncated', async () => {
         await writeFile(path.join(root, '.workflow', 'large-approval.workflow.yaml'), `

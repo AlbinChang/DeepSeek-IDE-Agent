@@ -17,6 +17,8 @@ export interface UtilityProcessWorkflowSpawnerOptions {
     /** 额外的环境变量；默认继承主进程 */
     env?: NodeJS.ProcessEnv;
     serviceNamePrefix?: string;
+    /** 测试可注入的 fork 实现（默认 utilityProcess.fork），与 LikeC4Runtime 的 seam 一致。 */
+    fork?: typeof utilityProcess.fork;
 }
 
 interface WorkerListeners {
@@ -34,11 +36,13 @@ export class UtilityProcessWorkflowSpawner implements WorkflowWorkerSpawner {
     private readonly entry: string;
     private readonly env: Record<string, string>;
     private readonly serviceNamePrefix: string;
+    private readonly fork: typeof utilityProcess.fork;
     private readonly handles = new Set<UtilityProcessWorkerHandle>();
 
     constructor(options: UtilityProcessWorkflowSpawnerOptions) {
         this.entry = options.entry;
         this.serviceNamePrefix = options.serviceNamePrefix || 'workflow-worker';
+        this.fork = options.fork ?? utilityProcess.fork;
         this.env = Object.fromEntries(
             Object.entries(options.env || process.env)
                 .filter(([, value]) => typeof value === 'string'),
@@ -46,8 +50,10 @@ export class UtilityProcessWorkflowSpawner implements WorkflowWorkerSpawner {
     }
 
     public spawn(request: WorkflowWorkerSpawnRequest): WorkflowWorkerHandle {
+        // 已经进入 shutdown 就不再 fork：否则会白白拉起一个马上就要被杀掉的进程。
+        if (this.shuttingDown) throw new Error('Workflow worker spawner is shutting down');
         const serviceName = `${this.serviceNamePrefix}-${request.sessionId}-${request.workerId}`;
-        const child = utilityProcess.fork(this.entry, [], {
+        const child = this.fork(this.entry, [], {
             serviceName,
             stdio: 'pipe',
             env: {
@@ -63,6 +69,14 @@ export class UtilityProcessWorkflowSpawner implements WorkflowWorkerSpawner {
         }
         const handle = new UtilityProcessWorkerHandle(child, serviceName);
         this.handles.add(handle);
+        // shutdown 可能在「检查 -> fork -> 建 handle」之间开始，并在那之后已经快照过 handles。
+        // 加入后必须再核一次：否则新进程不在 shutdown 的清理列表里，handles.clear() 之后
+        // 就彻底失去跟踪，退出 Electron 时留下 workflow worker 进程树。
+        if (this.shuttingDown) {
+            this.handles.delete(handle);
+            handle.kill();
+            throw new Error('Workflow worker spawner is shutting down');
+        }
         handle.onExit(() => this.handles.delete(handle));
         return handle;
     }

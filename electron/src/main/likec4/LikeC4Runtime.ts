@@ -74,8 +74,15 @@ export class LikeC4Runtime {
             event.preventDefault();
             if (/^https?:/i.test(url)) void shell.openExternal(url);
         });
-        window.once('ready-to-show', () => window.show());
-        window.on('closed', () => { void this.closeWorkspace(normalized, false); });
+        // 窗口可能在 ready-to-show 之前就被关闭：对已销毁窗口调用 show() 会抛异常。
+        window.once('ready-to-show', () => { if (!window.isDestroyed()) window.show(); });
+        window.on('closed', () => {
+            // 关闭后立刻重开同一工作区时，该 key 可能已经被新窗口接管（openPreview 里 previews.set）。
+            // closeWorkspace 按 key 查找，若不做身份校验，这条迟到的 closed 会删掉新 entry
+            // 并 kill 掉新窗口的 worker —— 用户看到的是“预览窗口打开了但永远是空白”。
+            if (this.previews.get(key) !== entry) return;
+            void this.closeWorkspace(normalized, false);
+        });
 
         if (this.options.devUrl) {
             const url = new URL(this.options.devUrl);
@@ -90,7 +97,8 @@ export class LikeC4Runtime {
         // loadURL/loadFile 期间用户可能已关闭窗口，此时不得再启动孤儿 worker。
         if (window.isDestroyed() || this.previews.get(key) !== entry) return;
         this.ensureWorker(normalized, entry);
-        window.webContents.send('likec4:watch', { root: normalized });
+        // 第 81 轮：webContents 可能已随 renderer 崩溃/重载销毁，窗口实例本身仍“活着”。
+        if (!window.webContents.isDestroyed()) window.webContents.send('likec4:watch', { root: normalized });
     }
 
     refresh(root: string): void {
@@ -136,7 +144,10 @@ export class LikeC4Runtime {
             if (!isLikeC4WorkerToMainMessage(message)) return;
             if (message.type === 'likec4.snapshot') {
                 entry.snapshot = message.snapshot;
-                if (!entry.window.isDestroyed()) entry.window.webContents.send('likec4:snapshot', message.snapshot);
+                if (!entry.window.isDestroyed()
+                    && !entry.window.webContents.isDestroyed()) {
+                    entry.window.webContents.send('likec4:snapshot', message.snapshot);
+                }
             } else if (message.type === 'worker.error') {
                 console.error('[LikeC4Runtime] Worker error:', message.message);
             }

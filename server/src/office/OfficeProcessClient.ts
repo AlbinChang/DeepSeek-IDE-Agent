@@ -221,16 +221,7 @@ export class OfficeProcessClient {
                 reject(new OfficeToolError(OFFICE_ERROR_CODES.workerExited, 'Office Worker 在就绪前退出。', this.stderrTail.slice(-2000)));
             });
         });
-        child.once('exit', (code) => {
-            if (!this.stopping) this.restarts.push(Date.now());
-            this.child = undefined;
-            this.startPromise = undefined;
-            this.rejectAll(new OfficeToolError(
-                OFFICE_ERROR_CODES.workerExited,
-                `Office Worker 退出（code=${code ?? 'null'}）。下次调用会自动重启。`,
-                this.stderrTail.slice(-2000),
-            ));
-        });
+        child.once('exit', (code) => this.handleExit(child, code));
         try { await ready; } catch (error) {
             this.terminate(child);
             throw error;
@@ -256,6 +247,12 @@ export class OfficeProcessClient {
         const child = this.child;
         if (!child) return;
         this.stopping = true;
+        // 主动停止时立刻拒绝本进程的 pending：宽限期后可能没有 exit，迟到 exit 又会被身份守卫丢弃，
+        // 否则调用方要一直等到自己的请求超时（最长 300s）。
+        this.rejectAll(new OfficeToolError(
+            OFFICE_ERROR_CODES.workerExited,
+            'Office Worker 已停止（下次调用会自动重启）。',
+        ));
         this.stopPromise = (async () => {
             this.terminate(child);
             await new Promise<void>((resolve) => {
@@ -266,6 +263,12 @@ export class OfficeProcessClient {
                 timer.unref?.();
                 child.once('exit', () => { clearTimeout(timer); resolve(); });
             });
+            // 与 Image/Document/Blender 同口径（第 77 轮）：宽限到期仍无 exit 时立即脱钩，
+            // 否则 ensureStarted() 会把垂死的旧进程当成就绪进程复用，请求要挂到自身超时（300s）。
+            if (this.child === child) {
+                this.child = undefined;
+                this.startPromise = undefined;
+            }
         })().finally(() => { this.stopPromise = undefined; });
         return this.stopPromise;
     }
@@ -363,6 +366,25 @@ export class OfficeProcessClient {
                 message.error?.detail ? String(message.error.detail) : undefined,
             ));
         }
+    }
+
+    /**
+ * 处理子进程退出。
+ *
+ * 必须校验 `child` 身份：`stop()` 最多等 `STOP_GRACE_MS` 就放行，旧进程的 exit 事件
+ * 可能在新进程已经 spawn 并进入就绪流程之后才到达。旧实现无条件把 this.child 置空、
+ * 并 rejectAll 新进程的 pending，表现为"新进程刚起来就被判定退出"、登录/转换任务随机失败。
+ */
+private handleExit(child: ChildProcessWithoutNullStreams, code: number | null): void {
+        if (this.child !== child) return;
+        if (!this.stopping) this.restarts.push(Date.now());
+        this.child = undefined;
+        this.startPromise = undefined;
+        this.rejectAll(new OfficeToolError(
+            OFFICE_ERROR_CODES.workerExited,
+            `Office Worker 退出（code=${code ?? 'null'}）。下次调用会自动重启。`,
+            this.stderrTail.slice(-2000),
+        ));
     }
 
     private rejectAll(error: OfficeToolError): void {

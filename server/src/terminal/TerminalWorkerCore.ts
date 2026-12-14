@@ -86,6 +86,8 @@ export class TerminalWorkerCore {
     private readonly maxOutputBufferChars: number;
     private ptyModule?: TerminalPtyModule;
     private disposed = false;
+    /** 同一 sessionId 的 create 串行化：并发 create 会让先起的 PTY 失去引用（进程泄漏）。 */
+    private readonly createQueues = new Map<string, Promise<void>>();
 
     constructor(private readonly options: TerminalWorkerCoreOptions) {
         this.loadPty = options.loadPty || defaultPtyLoader;
@@ -103,7 +105,7 @@ export class TerminalWorkerCore {
         if (this.disposed && message.type !== 'terminal.shutdown') return;
         switch (message.type) {
             case 'terminal.create':
-                await this.create(message.requestId, message.params);
+                await this.serializeCreate(message.params.sessionId || message.requestId, () => this.create(message.requestId, message.params));
                 return;
             case 'terminal.input':
                 this.write(message.sessionId, message.data);
@@ -121,6 +123,26 @@ export class TerminalWorkerCore {
                 this.dispose();
                 return;
         }
+    }
+
+    /**
+ * 同一 sessionId 的 create 必须串行。
+ *
+ * 并发 create（前端超时重试、双击新建）在旧实现里会这样跑：
+ * A 先 destroy（此时还没有会话）→ await mkdir → spawn pty1 → 写入 sessions；
+ * B 在 A 完成前同样 destroy（看不到 A 的会话）→ spawn pty2 → 覆盖 sessions。
+ * pty1 从此没有任何引用，`destroy`/`dispose` 都杀不到它——每个并发重试泄漏一个 shell。
+ * 串行后 B 的 destroy 一定能看到 A 写入的会话并 kill 旧 PTY。
+ */
+private serializeCreate(key: string, task: () => Promise<void>): Promise<void> {
+        const previous = this.createQueues.get(key) ?? Promise.resolve();
+        const next = previous.then(task);
+        const tail = next.then(() => undefined, () => undefined);
+        this.createQueues.set(key, tail);
+        tail.finally(() => {
+            if (this.createQueues.get(key) === tail) this.createQueues.delete(key);
+        });
+        return next;
     }
 
     public announceReady(): void {

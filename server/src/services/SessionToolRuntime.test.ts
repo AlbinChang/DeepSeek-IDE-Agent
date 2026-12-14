@@ -6,7 +6,7 @@ import {
 } from '@/services/SessionToolRuntime.js';
 
 const KEYS: SessionToolRuntimeKey[] = [
-    'workflow', 'playwright', 'desktop', 'mcp', 'image', 'document', 'office', 'duckdb', 'pg', 'esbtcp', 'powershell',
+    'workflow', 'playwright', 'desktop', 'mcp', 'image', 'document', 'office', 'duckdb', 'pg', 'esbtcp', 'powershell', 'syntax',
 ];
 const SCOPE: SessionToolRuntimeScope = {
     userId: 'u1', workspaceRoot: 'D:/workspace', sessionId: 'session-a',

@@ -336,20 +336,7 @@ export class BlenderProcessClient {
                 ));
             });
         });
-        child.once('exit', (code) => {
-            if (!this.stopping) this.restarts.push(Date.now());
-            // stop() 的 1s 宽限可能先于 exit 到期：此时新进程可能已启动，
-            // 迟到的旧 exit 不能清掉新进程的 child/startPromise，也不能拒绝新进程的请求。
-            if (this.child === child) {
-                this.child = undefined;
-                this.startPromise = undefined;
-            }
-            this.rejectFor(child, new BlenderToolError(
-                BLENDER_ERROR_CODES.workerExited,
-                `Blender Worker 退出（code=${code ?? 'null'}）。下次调用会自动重启。`,
-                this.stderrTail.slice(-2_000),
-            ));
-        });
+        child.once('exit', (code) => this.handleExit(child, code));
         try {
             await ready;
         } catch (error) {
@@ -459,6 +446,25 @@ export class BlenderProcessClient {
         for (const entry of entries) entry.finish(error);
     }
 
+    /**
+ * 子进程退出处理。
+ *
+ * 与 Document 同口径：崩溃计数只在「退出的是当前进程」时记录，旧进程迟到 exit 不得
+ * 计入 5 次/60s 熔断窗口；rejectFor 按 child 过滤，旧进程自己的 pending 仍会被拒绝。
+ */
+private handleExit(child: ChildProcessWithoutNullStreams, code: number | null): void {
+        if (this.child === child) {
+            if (!this.stopping) this.restarts.push(Date.now());
+            this.child = undefined;
+            this.startPromise = undefined;
+        }
+        this.rejectFor(child, new BlenderToolError(
+            BLENDER_ERROR_CODES.workerExited,
+            `Blender Worker 退出（code=${code ?? 'null'}）。下次调用会自动重启。`,
+            this.stderrTail.slice(-2_000),
+        ));
+    }
+
     /** 只拒绝绑定到指定子进程的请求：重启后新进程的 pending 不能被旧进程的 exit 清掉。 */
     private rejectFor(child: ChildProcessWithoutNullStreams, error: BlenderToolError): void {
         for (const [id, entry] of Array.from(this.pending.entries())) {
@@ -490,6 +496,12 @@ export class BlenderProcessClient {
             return;
         }
         this.stopping = true;
+        // 与 Document 同口径：主动停止即拒绝该进程的 pending，避免宽限期后没有 exit 时挂到请求超时。
+        this.rejectFor(child, new BlenderToolError(
+            BLENDER_ERROR_CODES.workerExited,
+            'Blender Worker 已停止（下次调用会自动重启）。',
+            this.stderrTail.slice(-2_000),
+        ));
         this.stopPromise = (async () => {
             this.terminate(child);
             await new Promise<void>((resolve) => {

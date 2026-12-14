@@ -4,10 +4,12 @@ import {
     buildAdvancePageScript,
     buildCollectPageScript,
     buildCsvChunk,
+    clipPreviewCell,
     collectionLabel,
     dedupeRows,
     escapeCsvCell,
     formatCollectSummary,
+    formatHeaderSummary,
     guardCsvFormulaCell,
     headersChanged,
     MAX_COLLECT_PAGES_HARD,
@@ -224,7 +226,9 @@ describe('PlaywrightPagination 摘要输出（第 55 轮）', () => {
         const wide = formatHeaderSummary(many);
         expect(wide.length).toBeLessThanOrEqual(700);
         expect(wide).toContain('列（300）');
-        expect(wide).toContain('另有 29');
+        // 原用例写死「另有 29」与上面 ≤700 的总长上限互相矛盾（列出 271 列不可能只有 700 字），
+        // 改为锁语义：必须如实给出未列出的列数。
+        expect(wide).toMatch(/另有 \d+ 列未列出/);
     });
 });
 

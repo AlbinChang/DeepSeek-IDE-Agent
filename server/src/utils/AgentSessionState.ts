@@ -70,3 +70,28 @@ export async function writeJsonStateAtomic(filePath: string, value: unknown): Pr
         await fs.unlink(temporary).catch(() => undefined);
     }
 }
+
+/**
+ * 同一状态文件的「读 → 改 → 写」串行化队列。
+ *
+ * 背景（第 75/76 轮）：状态文件都是 getX() → 修改 → writeJsonStateAtomic() 三段式，
+ * 原子写只保证单次写不出半个文件，不保证两次「读-改-写」不互相覆盖。并发来源真实存在：
+ * Agent 并行工具调用（todo）、并发对话/双会话同工作区（记忆文件）。
+ *
+ * 约定：队列按文件绝对路径分桶；前一个任务失败不阻断后续（链上先吞异常）；
+ * 跑完即删键，不按会话无限增长。任务内部若还要写“另一个”文件，可以嵌套调用，
+ * 但**同一个文件**内不得再次调用本函数（会自等待死锁），此时应使用裸写。
+ */
+const stateMutationQueues = new Map<string, Promise<unknown>>();
+
+export async function serializeStateMutation<T>(filePath: string, task: () => Promise<T>): Promise<T> {
+    const previous = stateMutationQueues.get(filePath) ?? Promise.resolve();
+    const run = previous.catch(() => undefined).then(task);
+    const tail = run.catch(() => undefined);
+    stateMutationQueues.set(filePath, tail);
+    try {
+        return await run;
+    } finally {
+        if (stateMutationQueues.get(filePath) === tail) stateMutationQueues.delete(filePath);
+    }
+}

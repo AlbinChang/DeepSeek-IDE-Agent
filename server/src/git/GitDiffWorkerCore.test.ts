@@ -75,6 +75,31 @@ describe('GitDiffWorkerCore line diff and mutations', () => {
             .toThrow(GitDiffStaleError);
     });
 
+    it('混合行尾只改目标行，不把无关行统一成一种 EOL（第 71 轮 R71-1）', () => {
+        const content = 'a\r\nb\nc\r\n';
+        const hunk = {
+            id: 'a:hunk:0', filePath: 'a', originalStart: 2, originalEnd: 2,
+            modifiedStart: 2, modifiedEnd: 2,
+            originalLines: ['B'], modifiedLines: ['b'], header: '@@ -2,1 +2,1 @@',
+        };
+        // 旧实现按「出现过 CRLF 就全用 CRLF」重排，结果会变成 a\r\nB\r\nc\r\n
+        expect(applyGitDiffHunk({ original: 'a\r\nB\nc\r\n', content, hunk })).toBe('a\r\nB\nc\r\n');
+    });
+
+it('删除无行尾的末行、在无行尾末行后追加时保持原语义（第 71 轮 R71-1）', () => {
+        const deleteTail = {
+            id: 'a:hunk:0', filePath: 'a', originalStart: 2, originalEnd: 2,
+            modifiedStart: 2, modifiedEnd: 1, originalLines: [], modifiedLines: ['b'], header: '@@ -2,1 +1,0 @@',
+        };
+        expect(applyGitDiffHunk({ original: '', content: 'a\nb', hunk: deleteTail })).toBe('a');
+
+        const appendTail = {
+            id: 'a:hunk:0', filePath: 'a', originalStart: 2, originalEnd: 1,
+            modifiedStart: 3, modifiedEnd: 2, originalLines: ['z'], modifiedLines: [], header: '@@ -2,0 +3,1 @@',
+        };
+        expect(applyGitDiffHunk({ original: '', content: 'a\nb', hunk: appendTail })).toBe('a\nb\nz');
+    });
+
     it('analyzes 20k lines in under 2s without recursion', () => {
         const original = Array.from({ length: 20_000 }, (_, i) => `line-${i}`).join('\n');
         const modified = original.replace('line-10000', 'changed');

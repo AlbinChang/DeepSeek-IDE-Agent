@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { sortFileEntries } from '@/utils/FileOrdering.js';
+import { compareFileSystemEntries, sortFileEntries } from '@/utils/FileOrdering.js';
 
 describe('file entry ordering', () => {
     it('sorts Chinese chapter numerals by their numeric value', () => {
@@ -50,7 +50,7 @@ describe('file entry ordering', () => {
         ]);
     });
 
-    it('sorts Arabic chapter numbers naturally as well', () => {
+it('sorts Arabic chapter numbers naturally as well', () => {
         const names = ['教程-第10章.md', '教程-第2章.md', '教程-第1章.md'];
 
         const sorted = sortFileEntries(names.map((name) => ({ name, isDirectory: false })));
@@ -60,5 +60,30 @@ describe('file entry ordering', () => {
             '教程-第2章.md',
             '教程-第10章.md',
         ]);
+    });
+
+    it('预计算章节号后与逐次比较的旧路径完全同序（第 68 轮）', () => {
+        const entries = [
+            { name: '第1章 引言.md', isDirectory: false },
+            { name: '第2章 方法.md', isDirectory: false },
+            { name: '第10章 总结.md', isDirectory: false },
+            { name: '第2章 附录.md', isDirectory: false },
+            { name: '第9章 讨论.md', isDirectory: false },
+            { name: '第10章 索引.md', isDirectory: false },
+            { name: 'docs10', isDirectory: true },
+            { name: 'docs2', isDirectory: true },
+            { name: 'file10.txt', isDirectory: false },
+            { name: 'file2.txt', isDirectory: false },
+            { name: '第〇章 前言.md', isDirectory: false },
+            { name: '第十二章 结语.md', isDirectory: false },
+        ];
+        const legacy = [...entries].sort((left, right) =>
+            compareFileSystemEntries(left.name, left.isDirectory, right.name, right.isDirectory),
+        );
+        const optimized = sortFileEntries(entries);
+        expect(optimized).toEqual(legacy);
+        // 目录优先且不修改入参
+        expect(optimized.slice(0, 2).every((entry) => entry.isDirectory)).toBe(true);
+        expect(entries[0].name).toBe('第1章 引言.md');
     });
 });

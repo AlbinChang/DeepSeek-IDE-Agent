@@ -22,7 +22,8 @@ export type SessionToolRuntimeKey =
     | 'duckdb'
     | 'pg'
     | 'esbtcp'
-    | 'powershell';
+    | 'powershell'
+    | 'syntax';
 
 export type SessionToolDisposer = (scope: SessionToolRuntimeScope) => void | Promise<unknown>;
 
@@ -100,6 +101,12 @@ const DEFAULT_DISPOSERS: Record<SessionToolRuntimeKey, SessionToolDisposer> = {
         const sessionDir = requireSessionDir(scope);
         const { PowerShellSessionManager } = await import('@/services/PowerShellSessionManager.js');
         PowerShellSessionManager.getInstance().dispose({ sessionId: scope.sessionId, sessionDir });
+    },
+    // 第 65 轮：SyntaxCheck 的 TS worker 是按 sessionId 建的，会话结束不 terminate 会按
+    // "写过文件的会话数"累积内存（每个 worker 数十 MB）。只按 sessionId 清理，无需 sessionDir。
+    syntax: async (scope) => {
+        const { shutdownSyntaxCheckSession } = await import('@/services/SyntaxCheckService.js');
+        shutdownSyntaxCheckSession(scope.sessionId);
     },
 };
 

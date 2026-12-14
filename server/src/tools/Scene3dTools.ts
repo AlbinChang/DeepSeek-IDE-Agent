@@ -1367,7 +1367,7 @@ export class Scene3dTools {
             },
             {
                 name: 'check_3d_asset',
-                description: '3D 资产静态编译检查（不渲染）：scene3d 规范/引用/光照/相机/文字屏幕可见性（重叠·遮挡·出屏·裁字），GLB/glTF 缓冲与索引越界、节点环、动画/蒙皮、POSITION 包围盒一致性，OBJ 面索引，STL 退化面，贴图尺寸，manifest 一致性；支持目录批量体检与 strict 抛错门禁。写文件/导入模型后与交付前必调用。',
+                description: '3D 资产静态编译检查（不渲染）：scene3d 规范/引用/光照/相机/文字屏幕可见性（重叠·遮挡·文字压在实体几何上·出屏·裁字），GLB/glTF 缓冲与索引越界、节点环、动画/蒙皮、POSITION 包围盒一致性，OBJ 面索引，STL 退化面，贴图尺寸，manifest 一致性；支持目录批量体检与 strict 抛错门禁。写文件/导入模型后与交付前必调用。注意：标签压在球体/柱体/锥体等实体几何表面属于不可接受版式，会按 SCENE3D_TEXT_OVERLAPS_GEOMETRY（ERROR）拦截，请把文字抬到物体上方留间隙或移到侧面。',
                 parameters: {
                     type: 'object',
                     properties: {
