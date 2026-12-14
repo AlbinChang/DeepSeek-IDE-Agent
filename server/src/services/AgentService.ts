@@ -1037,9 +1037,17 @@ case 'pg_inspect': return await tools.inspect(params, context);
     }
 
     /**
-     * 清理当前 workspace 的所有 Playwright MCP 工具
+     * 清理当前 workspace 的所有 Playwright MCP 工具（从 ToolManager 中移除）
+     *
+     * 第 53 轮：与 `clearMcpTools` 同一口径。旧实现只清 Set，导致上一会话的 46 个
+     * `playwright__*` schema 残留在 ToolManager 里（实测 E2/E3）：新会话连接失败时
+     * 模型仍看到这批工具、逐个调用必然报「Playwright MCP 未连接」并进入重试循环；
+     * 同时每轮重注册都会刷 48 行 `Overwriting existing tool` 日志。
      */
     private clearPlaywrightTools(): void {
+        for (const name of this.currentPlaywrightToolNames) {
+            this.toolManager.unregisterTool(name);
+        }
         this.currentPlaywrightToolNames.clear();
     }
 
@@ -1072,9 +1080,13 @@ case 'pg_inspect': return await tools.inspect(params, context);
     }
 
     /**
-     * 清理当前 workspace 的所有 agent-desktop 工具
+     * 清理当前 workspace 的所有 agent-desktop 工具（从 ToolManager 中移除）
+     * 第 53 轮：与 `clearMcpTools` 同口径，只清 Set 会让上一会话的 `desktop__*` schema 残留。
      */
     private clearDesktopTools(): void {
+        for (const name of this.currentDesktopToolNames) {
+            this.toolManager.unregisterTool(name);
+        }
         this.currentDesktopToolNames.clear();
     }
 

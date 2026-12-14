@@ -179,13 +179,22 @@ export const prepareNavigation = async (
 /**
  * MCP 返回内容是否表示浏览器后端已经僵死（需要立刻重建，而不是继续排队）。
  *
- * 只认「后端级」信号：`browserBackend.callTool` 是 MCP 内部包装层的名字，
- * 出现它说明整条调用链已经卡住；`Target closed` 系列说明浏览器已经没了。
+ * 只认「后端级」信号：包装层的**超时**说明整条调用链卡住；`Target closed` 系列说明浏览器已经没了。
  * 普通的 `page.goto: Timeout 120000ms exceeded` 只是单次导航慢，
  * 不能让模型丢掉当前标签/会话，所以不在此列。
+ *
+ * 第 50 轮实测收紧（探针2/4，真实 MCP 子进程）：`browserBackend.callTool:` 只是**包装层前缀**，
+ * 后面跟的是任何业务错误都会出现，与后端健康度无关。两条实测样本：
+ * - `Error: browserBackend.callTool: Error: Element is not a <select> element`
+ * - `Error: browserBackend.callTool: Error: Element is not an <input>, <textarea>, <select> or [contenteditable] ...`
+ * 旧实现用裸 `/browserBackend\.callTool/i` 把这类「元素类型不对」的业务错误也判成整链僵死，
+ * 于是模型写错一个参数就白丢掉：所有标签页、录单到一半的未提交表单、尚未落盘的会话型登录态
+ * （信贷审批/贸易背景审查这类场景代价极高），而下一次调用其实完全正常。
+ * 第 48 轮只给「超时」单独开了连续命中才重建的分支，漏了非超时的业务错误分支，本轮补上：
+ * 只认 `browserBackend.callTool: Timeout`，其余业务错误一律不触发重建。
  */
 const UNHEALTHY_PATTERNS = [
-    /browserBackend\.callTool/i,
+    /browserBackend\.callTool:\s*Timeout\b/i,
     /Target page, context or browser has been closed/i,
     /browser has been closed/i,
     /\bTarget closed\b/i,

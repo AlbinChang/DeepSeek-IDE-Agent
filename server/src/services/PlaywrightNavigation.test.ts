@@ -178,4 +178,36 @@ describe('isBrowserSessionUnhealthy', () => {
         expect(isBrowserSessionUnhealthy('### Error\nError: ENOENT: no such file or directory')).toBe(false);
         expect(isBrowserSessionUnhealthy('')).toBe(false);
     });
+
+    /**
+     * 第 50 轮反向锁（探针2 Q1f / 探针4 F4b 的实测原文）。
+     *
+     * `browserBackend.callTool:` 只是 MCP 包装层前缀，后面接的是**任何**业务错误都会带上它。
+     * 旧实现用裸 `/browserBackend\.callTool/i` 判定，于是「把 ref 指到非 select 元素」
+     * 「对按钮执行 browser_type」这类普通操作失误都会被判成整链僵死并 `worker.restart()`：
+     * 所有标签页、录单到一半的未提交表单、尚未落盘的会话型登录态一起丢掉，
+     * 而实测紧随其后的 snapshot/evaluate 全部正常。这类错误只应提示，不应重建。
+     */
+    it('包装层前缀 + 业务错误不算后端僵死（写错元素不能毁掉整会话）', () => {
+        expect(isBrowserSessionUnhealthy(
+            '### Error\nError: browserBackend.callTool: Error: Element is not a <select> element',
+        )).toBe(false);
+        expect(isBrowserSessionUnhealthy(
+            '### Error\nError: browserBackend.callTool: Error: Element is not an <input>, <textarea>, '
+            + '<select> or [contenteditable] and does not have a role allowing [aria-readonly]',
+        )).toBe(false);
+        expect(isBrowserSessionUnhealthy(
+            '### Error\nError: browserBackend.callTool: Error: "#fbtn" does not match any elements.',
+        )).toBe(false);
+        expect(isBrowserSessionUnhealthy(
+            '### Error\nError: browserBackend.callTool: Error: Ref e9999 not found in the current page snapshot.',
+        )).toBe(false);
+    });
+
+    /** 包装层超时仍要识别（第 48 轮「连续命中才重建」依赖这里先返回 true） */
+    it('包装层超时仍判为不健康，交给连续命中阈值处理', () => {
+        expect(isBrowserSessionUnhealthy(
+            '### Error\nTimeoutError: browserBackend.callTool: Timeout 5000ms exceeded.',
+        )).toBe(true);
+    });
 });

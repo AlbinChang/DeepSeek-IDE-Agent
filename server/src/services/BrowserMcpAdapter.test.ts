@@ -78,6 +78,11 @@ class FakeHandle implements PlaywrightWorkerHandle {
         this.sent.push(message);
         queueMicrotask(() => {
             if (this.killed) return;
+            // 优雅关闭指令必须有回包，否则宿主侧 dispose 会白等满优雅超时
+            if (message.type === 'mcp.dispose' || message.type === 'mcp.restart') {
+                this.emit({ type: 'mcp.result', requestId: message.requestId, ok: true, data: { disposed: true }, durationMs: 1 });
+                return;
+            }
             if (message.type === 'mcp.connect') {
                 this.emit({
                     type: 'mcp.result',

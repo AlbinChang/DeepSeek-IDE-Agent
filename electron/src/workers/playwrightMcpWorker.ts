@@ -125,7 +125,42 @@ function killProcessTree(pid: number | null | undefined): void {
     }
 }
 
-async function hardReset(reason: string): Promise<void> {
+/**
+ * 优雅关闭单项等待预算（毫秒）。
+ *
+ * `transport.close()` 会让 MCP CLI 收到 stdin EOF 并自行退出，playwright-core 正是在
+ * 这段退出流程里删除 `--isolated` 临时 profile（`tempDirectories`）。必须等它，
+ * 但也不能无限等 —— 超时后回退强杀，宁可少回收一个 profile 也不能卡住退出路径。
+ */
+const GRACEFUL_CLOSE_BUDGET_MS = 1_500;
+
+/** 关闭动作可能抛错（连接已断时 close 常抛），统一吞掉以便交给 closeWithin 计时 */
+function safeClose(target: { close?: () => Promise<unknown> } | null | undefined): Promise<unknown> | undefined {
+    if (!target?.close) return undefined;
+    try {
+        return target.close();
+    } catch {
+        return Promise.resolve();
+    }
+}
+
+/** 在预算内等待一个关闭动作完成；返回 true 表示已优雅结束 */
+function closeWithin(promise: Promise<unknown> | undefined, budgetMs: number): Promise<boolean> {    if (!promise) return Promise.resolve(true);
+    return new Promise<boolean>((resolve) => {
+        let settled = false;
+        const finish = (ok: boolean) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            resolve(ok);
+        };
+        const timer = setTimeout(() => finish(false), budgetMs);
+        timer.unref?.();
+        promise.then(() => finish(true), () => finish(false));
+    });
+}
+
+async function hardReset(reason: string, mode: 'force' | 'graceful' = 'force'): Promise<void> {
     if (resetting) return;
     resetting = true;
     const generation = ++connectionGeneration;
@@ -136,20 +171,37 @@ async function hardReset(reason: string): Promise<void> {
     const wasConnected = connected;
     connected = false;
 
-    try {
-        killProcessTree(previousTransport?.pid ?? null);
-    } catch {
-        // ignore
-    }
-    try {
-        await previousTransport?.close();
-    } catch {
-        // ignore
-    }
-    try {
-        await previousClient?.close();
-    } catch {
-        // ignore
+    if (mode === 'graceful') {
+        // 第 54 轮：先给浏览器/MCP CLI 留出自行退出的窗口，再兜底强杀。
+        // 实测对照（K2）：优雅关闭后 %TEMP% 残留 0 个 playwright_chromiumdev_profile-*，
+        // 而本函数旧顺序（先 taskkill /T /F 后 close）每次都残留 1 个（约 8–16MB，永久累积）。
+        let graceful = await closeWithin(safeClose(previousTransport), GRACEFUL_CLOSE_BUDGET_MS);
+        graceful = (await closeWithin(safeClose(previousClient), GRACEFUL_CLOSE_BUDGET_MS)) && graceful;
+        if (!graceful) {
+            log('warn', `优雅关闭超时，回退强杀进程树：${reason}`);
+        }
+        try {
+            killProcessTree(previousTransport?.pid ?? null);
+        } catch {
+            // ignore
+        }
+    } else {
+        // 僵死/连接异常场景保持强杀优先：close 可能永不返回，不能让它拖住自愈。
+        try {
+            killProcessTree(previousTransport?.pid ?? null);
+        } catch {
+            // ignore
+        }
+        try {
+            await previousTransport?.close();
+        } catch {
+            // ignore
+        }
+        try {
+            await previousClient?.close();
+        } catch {
+            // ignore
+        }
     }
 
     resetting = false;
@@ -401,7 +453,7 @@ function handleMessage(message: MainToWorkerMessage): void {
             void (async () => {
                 const startedAt = Date.now();
                 if (message.reason) log('info', `收到重启指令：${message.reason}`);
-                await hardReset(message.reason || 'restart_requested');
+                await hardReset(message.reason || 'restart_requested', 'graceful');
                 if (!lastConfig) {
                     replyError(message.requestId, 'mcp_connect_failed', '缺少连接配置，无法重连', Date.now() - startedAt);
                     return;
@@ -417,7 +469,7 @@ function handleMessage(message: MainToWorkerMessage): void {
         case 'mcp.dispose':
             void (async () => {
                 const startedAt = Date.now();
-                await hardReset('dispose');
+                await hardReset('dispose', 'graceful');
                 replyOk(message.requestId, { disposed: true }, Date.now() - startedAt);
                 setTimeout(() => process.exit(0), 50).unref?.();
             })();

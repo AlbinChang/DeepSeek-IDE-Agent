@@ -1,4 +1,4 @@
-import { mkdtemp, mkdir, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, readdir, rm, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 
@@ -6,7 +6,11 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import {
     COLLECT_FORM_FIELDS_SCRIPT,
+    FORM_MEMORY_HEADER_BYTES,
     MAX_FORM_FIELDS,
+    MAX_FORM_MEMORY_BYTES,
+    MAX_FORM_MEMORY_FILES,
+    PLAYWRIGHT_STATE_DIR,
     buildApplyFormFieldsScript,
     cookieKey,
     formMemoryFile,
@@ -16,12 +20,15 @@ import {
     listFormMemories,
     normalizeStorageState,
     playwrightStateRoot,
+    pruneFormMemories,
     readFormMemory,
     readStorageStateFile,
     removeStorageStateFile,
     resolvePlaywrightPersistMode,
     safeSegment,
     sanitizeFormFields,
+    selectFormMemory,
+    evaluateStorageStateFreshness,
     shouldAdoptStorageState,
     storageStateFile,
     summarizeStorageState,
@@ -165,6 +172,59 @@ describe('storageState 规范化', () => {
     });
 });
 
+describe('登录态可用性判定（第 60 轮 R60-2）', () => {
+    it('空快照与全过期 cookie 判为不可用', () => {
+        expect(evaluateStorageStateFreshness(null).usable).toBe(false);
+        const expired = normalizeStorageState({
+            cookies: [cookie('sid', 'a.com', { expires: Math.floor(Date.now() / 1000) - 3600 })],
+        });
+        // 读档已丢掉过期项 → 只剩空壳，但文件存在（旧实现据此照样注入）
+        expect(expired.cookies).toHaveLength(0);
+        expect(evaluateStorageStateFreshness(expired)).toEqual({
+            usable: false, nearExpiry: false, expiresInMs: null,
+        });
+    });
+
+    it('值被置空同样不可用（服务端用它实现登出）', () => {
+        const blanked = normalizeStorageState({ cookies: [cookie('sid', 'a.com', { value: '   ' })] });
+        expect(blanked.cookies).toHaveLength(1);
+        expect(evaluateStorageStateFreshness(blanked).usable).toBe(false);
+    });
+
+    it('纯 localStorage 登录态算可用且无过期时间', () => {
+        const spa = normalizeStorageState({
+            cookies: [],
+            origins: [{ origin: 'https://a.com', localStorage: [{ name: 'token', value: 'tk' }] }],
+        });
+        const verdict = evaluateStorageStateFreshness(spa);
+        expect(verdict.usable).toBe(true);
+        expect(verdict.expiresInMs).toBeNull();
+        expect(verdict.nearExpiry).toBe(false);
+    });
+
+    it('24 小时内到期标 nearExpiry，超出窗口不算临期（反向锁）', () => {
+        const now = Date.now();
+        const base = Math.floor(now / 1000);
+        const soon = normalizeStorageState({
+            cookies: [
+                cookie('a', 'a.com', { expires: base + 2 * 3600 }),
+                cookie('b', 'a.com', { expires: base + 72 * 3600 }),
+            ],
+        });
+        const verdict = evaluateStorageStateFreshness(soon, { now });
+        expect(verdict.usable).toBe(true);
+        expect(verdict.nearExpiry).toBe(true);
+        expect(verdict.expiresInMs).toBeGreaterThan(7_100_000);
+        expect(verdict.expiresInMs).toBeLessThan(7_300_000);
+
+        const far = normalizeStorageState({ cookies: [cookie('a', 'a.com', { expires: base + 30 * 86400 })] });
+        expect(evaluateStorageStateFreshness(far, { now }).nearExpiry).toBe(false);
+        // 会话型 cookie（expires=-1）永不到期 → 不报临期，避免误判
+        expect(evaluateStorageStateFreshness(normalizeStorageState({ cookies: [cookie('a')] }), { now }).expiresInMs)
+            .toBeNull();
+    });
+});
+
 describe('自动覆盖守卫', () => {
     it('空状态与首次保存', () => {
         const empty = normalizeStorageState({ cookies: [] });
@@ -192,6 +252,47 @@ describe('自动覆盖守卫', () => {
         const loggedIn = normalizeStorageState({ cookies: [cookie('JSESSIONID')] });
         const loggedOut = normalizeStorageState({ cookies: [] });
         expect(shouldAdoptStorageState(loggedOut, loggedIn).adopt).toBe(false);
+    });
+
+    /**
+     * 第 59 轮 R59-1（真实浏览器实测）：企业系统 JSESSIONID/令牌**每次登录换新值**而
+     * domain|path|name 不变。旧实现只比 key 集合 → 判 `unchanged` 拒绝保存，磁盘上永远
+     * 留着第一个已失效的 token，下次启动注入陈旧登录态（表现为「明明登录过却每次重登」）。
+     */
+    it('同 key 换新值（token 轮换）必须保存为 refreshed（反向锁：旧口径判 unchanged）', () => {
+        const previous = normalizeStorageState({ cookies: [cookie('JSESSIONID', 'oa.bank.com', { value: 'tok-OLD' })] });
+        const rotated = normalizeStorageState({ cookies: [cookie('JSESSIONID', 'oa.bank.com', { value: 'tok-NEW' })] });
+        // key 完全相同 —— 旧实现正是靠这一点判成 unchanged
+        expect(rotated.cookies.map(cookieKey)).toEqual(previous.cookies.map(cookieKey));
+        expect(shouldAdoptStorageState(rotated, previous)).toEqual({ adopt: true, reason: 'refreshed' });
+    });
+
+    it('纯 localStorage SPA 的 token 变化同样判 refreshed', () => {
+        const snap = (token: string) => normalizeStorageState({
+            cookies: [],
+            origins: [{ origin: 'https://spa.bank.com', localStorage: [{ name: 'access_token', value: token }] }],
+        });
+        expect(shouldAdoptStorageState(snap('new'), snap('old'))).toEqual({ adopt: true, reason: 'refreshed' });
+        expect(shouldAdoptStorageState(snap('old'), snap('old'))).toEqual({ adopt: false, reason: 'unchanged' });
+    });
+
+    it('服务端置空 cookie 值实现的登出，不覆盖已保存登录态', () => {
+        const loggedIn = normalizeStorageState({ cookies: [cookie('JSESSIONID', 'a.com', { value: 'tok-live' })] });
+        const cleared = normalizeStorageState({ cookies: [cookie('JSESSIONID', 'a.com', { value: '' })] });
+        expect(shouldAdoptStorageState(cleared, loggedIn)).toEqual({ adopt: false, reason: 'empty' });
+        // 白名单：值全空的 cookie 集合首次保存也不该建立登录态基线
+        expect(shouldAdoptStorageState(cleared, null).adopt).toBe(false);
+    });
+
+    it('登出保护不被值比较削弱：cookie 变少仍拒绝', () => {
+        const previous = normalizeStorageState({
+            cookies: [cookie('JSESSIONID', 'a.com', { value: 'v1' }), cookie('uid', 'a.com', { value: '7' })],
+        });
+        const subsetRotated = normalizeStorageState({ cookies: [cookie('JSESSIONID', 'a.com', { value: 'v2' })] });
+        const decision = shouldAdoptStorageState(subsetRotated, previous);
+        expect(decision.adopt).toBe(false);
+        expect(decision.reason).toBe('subset');
+        expect(decision.missingKeys).toEqual([cookieKey(previous.cookies[1])]);
     });
 });
 
@@ -332,6 +433,180 @@ describe('表单记忆文件', () => {
         await writeFile(file, 'not-json', 'utf-8');
         expect(await readFormMemory(file)).toBeNull();
         expect(await listFormMemories(workDir, 'no-such-user')).toEqual([]);
+    });
+});
+
+/** 第 52 轮：listing 改为只读文件头 + 总量上限 + 不可用可辨识（性能与可诊断性） */
+describe('表单记忆头部读取与淘汰（第 52 轮）', () => {
+    let workDir = '';
+    const mkFields = (n: number) => Array.from({ length: n }, (_, i) => ({
+        key: `f${i}`, name: `f${i}`, type: 'text' as const, value: `v${i}`,
+    }));
+
+    beforeEach(async () => {
+        workDir = await mkdtemp(path.join(tmpdir(), 'pw-form52-'));
+    });
+
+    afterEach(async () => {
+        if (workDir) await rm(workDir, { recursive: true, force: true });
+    });
+
+    it('写出的 savedAt/fieldCount 一定落在头部窗口内（长 URL 也如此）', async () => {
+        const file = formMemoryFile(workDir, 'u1', 'jsp.example.com', 'query');
+        await writeFormMemory(file, {
+            host: 'jsp.example.com',
+            // JSP 老系统的查询页常把整段条件拼进 query，长度不可控
+            url: 'https://jsp.example.com/list?' + 'cond=1&'.repeat(900),
+            savedAt: 1_700_000_000_000,
+            fields: mkFields(5),
+        });
+        const head = (await readFile(file)).subarray(0, FORM_MEMORY_HEADER_BYTES).toString('utf8');
+        expect(head).toContain('"savedAt"');
+        expect(head).toContain('"fieldCount"');
+        expect(head.length).toBeLessThanOrEqual(FORM_MEMORY_HEADER_BYTES);
+    });
+
+    /**
+     * 第 58 轮 R58-3（真实链路实测）：目录名经 safeSegment 把 `:` 换成 `_`，而 listing 旧实现
+     * 直接拿目录名当 host，导致带端口地址（内网 8080/9090 极常见）与 currentHost 恒不相等 ——
+     * 第 44 轮的跨站保护在这些页面永远判成「非本站记忆」，把别站条件当本站数据回填。
+     */
+    it('listing 的 host 用文件头原始值（带端口地址不再被目录名改写）', async () => {
+        const host = '127.0.0.1:8080';
+        const file = formMemoryFile(workDir, 'u1', host, 'query');
+        // 目录名确实被消毒成 127.0.0.1_8080（路径本身不变，避免影响存量文件定位）
+        expect(path.dirname(file).endsWith('127.0.0.1_8080')).toBe(true);
+        await writeFormMemory(file, {
+            host, url: `http://${host}/apply`, savedAt: 1_700_000_333_000, fields: mkFields(2),
+        });
+
+        const list = await listFormMemories(workDir, 'u1');
+        expect(list[0].host).toBe(host);
+        // 修复前这里是 false：item.host=`127.0.0.1_8080` ≠ currentHost
+        const picked = selectFormMemory(list, { label: 'query', currentHost: host });
+        expect(picked.hostMatched).toBe(true);
+    });
+
+    it('旧格式（头部无 host）整读兜底后仍回原始 host，不退化成目录名', async () => {
+        const file = formMemoryFile(workDir, 'u1', 'legacy.example.com:9090', 'form');
+        await mkdir(path.dirname(file), { recursive: true });
+        // 无 fieldCount → 触发整读兜底分支；host 从正文取
+        await writeFile(file, JSON.stringify({
+            host: 'legacy.example.com:9090',
+            url: 'https://legacy.example.com:9090/list?' + 'q'.repeat(1500),
+            savedAt: 1_700_000_444_000,
+            fields: mkFields(2),
+        }, null, 2), 'utf-8');
+
+        const list = await listFormMemories(workDir, 'u1');
+        expect(list[0].host).toBe('legacy.example.com:9090');
+        expect(list[0].fieldCount).toBe(2);
+    });
+
+    it('listing 只读头部，不解析正文（反向锁：头部与正文故意不一致）', async () => {
+        const file = formMemoryFile(workDir, 'u1', 'a.com', 'form');
+        await mkdir(path.dirname(file), { recursive: true });
+        // 头部声称 7 个字段、正文实际 0 个：若 listing 仍整读正文就会得到 0，
+        // 因此报 7 即证明它没有解析 fields
+        await writeFile(file, JSON.stringify({
+            savedAt: 1_700_000_111_000, fieldCount: 7, host: 'a.com', url: 'https://a.com/x', fields: [],
+        }, null, 2), 'utf-8');
+
+        const list = await listFormMemories(workDir, 'u1');
+        expect(list).toHaveLength(1);
+        expect(list[0]).toMatchObject({ fieldCount: 7, savedAt: 1_700_000_111_000, readable: true });
+        expect((await readFormMemory(file))?.fields).toHaveLength(0);
+    });
+
+    it('旧格式（无 fieldCount、长 URL 挤掉 savedAt）整读兜底并自愈', async () => {
+        const file = formMemoryFile(workDir, 'u1', 'legacy.com', 'form');
+        await mkdir(path.dirname(file), { recursive: true });
+        await writeFile(file, JSON.stringify({
+            host: 'legacy.com',
+            url: 'https://legacy.com/list?' + 'q'.repeat(1500),
+            savedAt: 1_700_000_222_000,
+            fields: mkFields(3),
+        }, null, 2), 'utf-8');
+
+        const list = await listFormMemories(workDir, 'u1');
+        expect(list[0]).toMatchObject({ fieldCount: 3, savedAt: 1_700_000_222_000, readable: true });
+
+        // 重写后回到纯头部路径
+        await writeFormMemory(file, (await readFormMemory(file))!);
+        const again = await listFormMemories(workDir, 'u1');
+        expect(again[0]).toMatchObject({ fieldCount: 3, savedAt: 1_700_000_222_000, readable: true });
+    });
+
+    it('超限文件不再被当成「没有记忆」，而是标为不可用', async () => {
+        const file = formMemoryFile(workDir, 'u1', 'big.com', 'form');
+        await mkdir(path.dirname(file), { recursive: true });
+        // 合法 JSON、头部字段齐全，但整文件超过 512KiB 整读上限
+        await writeFile(file, JSON.stringify({
+            savedAt: 1_700_000_333_000, fieldCount: 2, host: 'big.com', url: 'https://big.com/x',
+            fields: [{ key: 'a', name: 'a', type: 'text', value: 'x'.repeat(MAX_FORM_MEMORY_BYTES) }],
+        }), 'utf-8');
+
+        expect(await readFormMemory(file)).toBeNull();
+        const list = await listFormMemories(workDir, 'u1');
+        expect(list).toHaveLength(1);
+        expect(list[0]).toMatchObject({ readable: false });
+        expect(list[0]!.bytes).toBeGreaterThan(MAX_FORM_MEMORY_BYTES);
+    });
+
+    it('损坏文件标为不可用且字段数未知，不与「0 字段」混淆', async () => {
+        const file = formMemoryFile(workDir, 'u1', 'broken.com', 'form');
+        await mkdir(path.dirname(file), { recursive: true });
+        await writeFile(file, '{oops not json', 'utf-8');
+
+        const list = await listFormMemories(workDir, 'u1');
+        expect(list).toHaveLength(1);
+        expect(list[0]).toMatchObject({ readable: false, fieldCount: null, savedAt: 0 });
+    });
+
+    it('pruneFormMemories 按 mtime 保留最新并清掉空 host 目录', async () => {
+        const base = Date.UTC(2026, 11, 1);
+        for (let i = 0; i < 6; i++) {
+            const host = `h${i}.com`;
+            const file = formMemoryFile(workDir, 'u1', host, 'form');
+            await writeFormMemory(file, {
+                host, url: `https://${host}/`, savedAt: base + i * 1000, fields: mkFields(1),
+            });
+            // 越新的 i mtime 越大
+            const stamp = new Date(base + i * 1000);
+            await utimes(file, stamp, stamp);
+        }
+
+        const pruned = await pruneFormMemories(workDir, 'u1', 3);
+        expect(pruned).toBe(3);
+        const list = await listFormMemories(workDir, 'u1');
+        expect(list.map((item) => item.host).sort()).toEqual(['h3.com', 'h4.com', 'h5.com']);
+
+        // 被淘汰的 host 目录不该留下空壳
+        const formsRoot = path.join(workDir, PLAYWRIGHT_STATE_DIR, 'forms', safeSegment('u1'));
+        const hosts = (await readdir(formsRoot, { withFileTypes: true }))
+            .filter((entry) => entry.isDirectory())
+            .map((entry) => entry.name);
+        expect(hosts.sort()).toEqual(['h3.com', 'h4.com', 'h5.com']);
+    });
+
+    it('未超上限时 prune 不删任何东西', async () => {
+        for (let i = 0; i < 4; i++) {
+            const host = `keep${i}.com`;
+            await writeFormMemory(formMemoryFile(workDir, 'u1', host, 'form'), {
+                host, url: `https://${host}/`, savedAt: Date.now(), fields: mkFields(1),
+            });
+        }
+        expect(await pruneFormMemories(workDir, 'u1', 10)).toBe(0);
+        expect(await listFormMemories(workDir, 'u1')).toHaveLength(4);
+    });
+
+    it('目录不存在时 prune 与 listing 都安全退化', async () => {
+        expect(await pruneFormMemories(workDir, 'ghost-user')).toBe(0);
+        expect(await listFormMemories(workDir, 'ghost-user')).toEqual([]);
+    });
+
+    it('上限常量保持 200 份（放宽需同步改基准与文档）', () => {
+        expect(MAX_FORM_MEMORY_FILES).toBe(200);
     });
 });
 

@@ -32,6 +32,20 @@ const DEFAULT_MAX_RESTARTS = 5;
 /** 重启退避基数（毫秒），按 2^n 递增，上限 8s */
 const RESTART_BACKOFF_BASE_MS = 500;
 const RESTART_BACKOFF_MAX_MS = 8_000;
+/**
+ * 优雅关闭指令（`mcp.dispose` / `mcp.restart`）的等待上限（毫秒）。
+ *
+ * 必须有上限：worker 僵死时不能让它把退出路径拖住，到点直接强杀进程树。
+ * 实测健康链路（导航后关闭空白页）远快于该值；即便超时也只是少一次
+ * 临时 profile 回收，不会漏掉进程（随后仍会 `taskkill /T /F` 兜底）。
+ */
+const GRACEFUL_SHUTDOWN_TIMEOUT_MS = 2_000;
+
+/** 允许按部署环境收紧优雅关闭等待（测试与离线机器都可能更需要短超时） */
+function resolveGracefulShutdownTimeout(): number {
+    const raw = Number(process.env.BROWSER_MCP_GRACEFUL_SHUTDOWN_MS);
+    return Number.isFinite(raw) && raw >= 0 ? raw : GRACEFUL_SHUTDOWN_TIMEOUT_MS;
+}
 
 export interface PlaywrightWorkerCallError extends Error {
     code: PlaywrightWorkerErrorCode | 'worker_exited' | 'worker_timeout' | 'worker_not_started' | 'session_scope_mismatch';
@@ -222,14 +236,81 @@ export class PlaywrightWorkerClient {
         }
     }
 
-    /** 主动重启 Worker（杀掉进程树后重建并重连） */
+    /**
+     * 优先走 Worker 侧已实现的优雅通道（`mcp.restart` / `mcp.dispose`）。
+     *
+     * 第 54 轮：旧实现直接 `killHandle()`（Windows 下 `taskkill /T /F` 连 Chrome 一起强杀），
+     * 会跳过 playwright-core 删除 `--isolated` 临时 profile 的逻辑 —— 实测优雅关闭残留 0、
+     * 强杀残留 1（每次会话约 8–16MB 永久留在 %TEMP%，且已无进程占用、属可删死残留）。
+     * 优雅通道失败/超时一律返回 false，由调用方回退强杀，绝不因此漏回收进程。
+     */
+    private requestGraceful(kind: 'restart' | 'dispose', reason?: string): Promise<boolean> {
+        const handle = this.handle;
+        const timeoutMs = resolveGracefulShutdownTimeout();
+        if (!handle || timeoutMs <= 0) return Promise.resolve(false);
+
+        const requestId = this.nextRequestId(kind);
+        const message = kind === 'dispose'
+            ? { type: 'mcp.dispose' as const, requestId, sessionId: this.scope.sessionId }
+            : { type: 'mcp.restart' as const, requestId, sessionId: this.scope.sessionId, reason };
+
+        // 不复用 request()：其看门狗会在超时后 killHandle + scheduleRecovery，
+        // 而 restart/dispose 之后本就要各自接管重建/强杀，叠一次自动恢复会与
+        // connect() 并发重建 worker（第 53 轮已确认 worker 代际竞态是高危面）。
+        return new Promise<boolean>((resolve) => {
+            let settled = false;
+            const cleanup = () => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                offMessage();
+                offExit();
+            };
+            const timer = setTimeout(() => {
+                cleanup();
+                console.warn(`${getTS()} [PlaywrightWorker] ${kind} 优雅关闭超时（${timeoutMs}ms），回退强杀进程树`);
+                resolve(false);
+            }, timeoutMs);
+            timer.unref?.();
+
+            const offMessage = handle.onMessage((event) => {
+                // 只认本次 requestId 的回包；worker 侧 hardReset 期间也可能广播 mcp.state，
+                // 以及 mcp.restart 成功后会用同一 requestId 回 connect 结果——两种都说明浏览器已被优雅关闭。
+                if (event.type !== 'mcp.result' || event.requestId !== requestId) return;
+                cleanup();
+                // ok=false 说明 worker 虽已重置但重连失败（或本身拒绝），
+                // 此时按优雅失败处理，让调用方强杀重建，回到改造前的确定行为。
+                resolve(event.ok === true);
+            });
+            const offExit = handle.onExit(() => {
+                cleanup();
+                resolve(false);
+            });
+
+            try {
+                handle.postMessage(message);
+            } catch (error) {
+                cleanup();
+                console.warn(
+                    `${getTS()} [PlaywrightWorker] ${kind} 优雅指令下发失败，回退强杀进程树：`
+                    + `${(error as Error)?.message || error}`,
+                );
+                resolve(false);
+            }
+        });
+    }
+
+    /** 主动重启 Worker（优先优雅重置；失败才杀进程树后重建重连） */
     async restart(reason = 'manual'): Promise<void> {
         if (this.disposed) return;
         console.warn(`${getTS()} [PlaywrightWorker] Restarting worker (${reason})`);
-        this.killHandle();
         this.connected = false;
         this.restarts += 1;
         this.onStateChange?.(false, reason);
+        // 优雅重置成功时 Worker 内部已重建连接，此时再 killHandle 会把新连接一起杀掉
+        if (!await this.requestGraceful('restart', reason)) {
+            this.killHandle();
+        }
         if (!this.lastConfig) return;
         await this.connect(this.lastConfig, true).catch((error) => {
             this.lastError = String((error as Error)?.message || error);
@@ -247,6 +328,8 @@ export class PlaywrightWorkerClient {
         this.connected = false;
         // 唤醒等待者，避免调用方在退出路径上白等到超时
         this.wakeWaiters();
+        // 先让 Worker 自行关闭浏览器（回收 isolated 临时 profile / artifacts），再强杀兜底
+        await this.requestGraceful('dispose');
         this.killHandle();
     }
 

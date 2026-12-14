@@ -24,6 +24,11 @@ class FakeHandle implements PlaywrightWorkerHandle {
     public readonly pid = 4242;
     public readonly sent: MainToWorkerMessage[] = [];
     public killed = false;
+    /**
+     * 优雅指令（mcp.dispose / mcp.restart）的应答方式。
+     * ok=正常回包（真实 worker 行为）；error=回包但失败；silent=完全沉默（模拟 worker 僵死）。
+     */
+    public gracefulReply: 'ok' | 'error' | 'silent' = 'ok';
 
     private readonly messageListeners = new Set<(message: WorkerToMainMessage) => void>();
     private readonly exitListeners = new Set<(code: number | null) => void>();
@@ -36,6 +41,19 @@ class FakeHandle implements PlaywrightWorkerHandle {
         this.sent.push(message);
         queueMicrotask(() => {
             if (this.killed) return;
+            // 真实 worker 对优雅指令必有回包，桩同步应答，避免用例白等优雅超时
+            if (message.type === 'mcp.dispose' || message.type === 'mcp.restart') {
+                if (this.gracefulReply === 'silent') return;
+                if (this.gracefulReply === 'error') {
+                    this.emit({
+                        type: 'mcp.result', requestId: message.requestId, ok: false,
+                        code: 'mcp_connect_failed', error: 'graceful shutdown failed', durationMs: 1,
+                    });
+                    return;
+                }
+                this.emit({ type: 'mcp.result', requestId: message.requestId, ok: true, data: { disposed: true }, durationMs: 1 });
+                return;
+            }
             this.respond(this, message);
         });
     }
@@ -391,5 +409,93 @@ describe('PlaywrightWorkerClient', () => {
         await expect(client.connect(LAUNCH_CONFIG, true))
             .rejects.toMatchObject({ code: 'worker_not_started' });
         await client.dispose();
+    });
+
+    // ---------- 第 54 轮：会话退出路径的优雅关闭通道 ----------
+
+    describe('优雅关闭通道（避免 %TEMP% 临时 profile 永久残留）', () => {
+        const withGracefulMs = (value: string, run: () => Promise<void>) => async () => {
+            const previous = process.env.BROWSER_MCP_GRACEFUL_SHUTDOWN_MS;
+            process.env.BROWSER_MCP_GRACEFUL_SHUTDOWN_MS = value;
+            try {
+                await run();
+            } finally {
+                if (previous === undefined) delete process.env.BROWSER_MCP_GRACEFUL_SHUTDOWN_MS;
+                else process.env.BROWSER_MCP_GRACEFUL_SHUTDOWN_MS = previous;
+            }
+        };
+
+        it('dispose 先发 mcp.dispose，再强杀兜底', withGracefulMs('200', async () => {
+            const spawner = new FakeSpawner(defaultRespond);
+            const client = createClient(spawner);
+            await client.connect(LAUNCH_CONFIG, true);
+            const handle = spawner.latest;
+
+            await client.dispose();
+
+            const disposeIndex = handle.sent.findIndex((message) => message.type === 'mcp.dispose');
+            expect(disposeIndex).toBeGreaterThanOrEqual(0);
+            // 优雅成功仍要回收 worker 进程本身（disposed 后不再重建）
+            expect(handle.killed).toBe(true);
+            expect(spawner.handles).toHaveLength(1);
+        }));
+
+        it('restart 优雅重置成功时不强杀 worker、不重复 spawn', withGracefulMs('200', async () => {
+            const spawner = new FakeSpawner(defaultRespond);
+            const client = createClient(spawner);
+            await client.connect(LAUNCH_CONFIG, true);
+            const handle = spawner.latest;
+
+            await client.restart('unhealthy_result:browser_click');
+
+            expect(handle.sent.filter((message) => message.type === 'mcp.restart')).toHaveLength(1);
+            expect(handle.killed).toBe(false);
+            // worker 进程复用，只在同一进程上重连 MCP（省掉一次 spawn + ready 等待）
+            expect(handle.sent.filter((message) => message.type === 'mcp.connect')).toHaveLength(2);
+            expect(spawner.handles).toHaveLength(1);
+            expect(client.getStatus().connected).toBe(true);
+            await client.dispose();
+        }));
+
+        it('worker 对优雅指令沉默：超时后回退强杀并重建', withGracefulMs('40', async () => {
+            const spawner = new FakeSpawner(defaultRespond);
+            const client = createClient(spawner, { maxRestarts: 3 });
+            await client.connect(LAUNCH_CONFIG, true);
+            const handle = spawner.latest;
+            handle.gracefulReply = 'silent';
+
+            await client.restart('watchdog_probe');
+
+            expect(handle.killed).toBe(true);
+            await vi.waitFor(() => expect(spawner.handles.length).toBe(2), { timeout: 3000, interval: 50 });
+            expect(client.getStatus().connected).toBe(true);
+            await client.dispose();
+        }));
+
+        it('worker 回包失败（ok=false）按优雅失败处理，仍强杀兜底', withGracefulMs('200', async () => {
+            const spawner = new FakeSpawner(defaultRespond);
+            const client = createClient(spawner, { maxRestarts: 3 });
+            await client.connect(LAUNCH_CONFIG, true);
+            const handle = spawner.latest;
+            handle.gracefulReply = 'error';
+
+            await client.restart('connect_failed_probe');
+
+            expect(handle.killed).toBe(true);
+            expect(spawner.handles.length).toBe(2);
+            await client.dispose();
+        }));
+
+        it('优雅预算配为 0 时完全跳过通道，回到强杀行为', withGracefulMs('0', async () => {
+            const spawner = new FakeSpawner(defaultRespond);
+            const client = createClient(spawner);
+            await client.connect(LAUNCH_CONFIG, true);
+            const handle = spawner.latest;
+
+            await client.dispose();
+
+            expect(handle.sent.some((message) => message.type === 'mcp.dispose')).toBe(false);
+            expect(handle.killed).toBe(true);
+        }));
     });
 });
