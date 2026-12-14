@@ -14,6 +14,7 @@ import crypto from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import * as path from 'node:path';
 import { PathUtils } from '@/utils/PathUtils.js';
+import { glslStageFromPath, isGlslPath } from './glsl.js';
 
 export const SCENE3D_DIR = '.3d';
 export const SCENE3D_MANIFEST_PATH = '.3d/manifest.json';
@@ -21,10 +22,11 @@ export const SCENE3D_ASSETS_SCHEMA = '3d-assets/v1';
 export const SCENE3D_SCENES_DIR = '.3d/scenes';
 export const SCENE3D_MODELS_DIR = '.3d/models';
 export const SCENE3D_TEXTURES_DIR = '.3d/textures';
+export const SCENE3D_SHADERS_DIR = '.3d/shaders';
 export const SCENE3D_RENDERS_DIR = '.3d/renders';
 export const SCENE3D_TEMP_DIR = '.3d/.temp';
 
-export type Scene3dAssetKind = 'scene' | 'model' | 'texture';
+export type Scene3dAssetKind = 'scene' | 'model' | 'texture' | 'shader';
 
 export interface Scene3dAssetRecord {
     id: string;
@@ -68,6 +70,7 @@ const SCENE3D_README = [
     '| `scenes/` | `scene3d/v1` 声明式场景 JSON（文本，可 git diff） |',
     '| `models/` | `glb` / `gltf` / `obj` / `stl` 模型 |',
     '| `textures/` | 贴图（png/jpg/webp） |',
+    '| `shaders/` | GLSL 着色器（`<slug>.vert.glsl` / `<slug>.frag.glsl`），场景 `material.shader` 引用 |',
     '| `renders/` | 预览 PNG；动画放 `renders/<slug>/`（`frame-*.png`、`animation.apng`、`animation.wav`、`animation.mp4`/`webm`） |',
     '| `.temp/` | 临时产物，已 gitignore，任务结束清理 |',
     '| `manifest.json` | 资产索引（唯一真值），由工具自动维护 |',
@@ -81,7 +84,8 @@ const SCENE3D_README = [
     '## 工具',
     '',
     '- `create_3d_scene`：写场景 + 建档 +（可选）渲染预览。',
-    '- `check_3d_asset`：静态编译检查（规范/引用/缓冲/索引/节点环/动画/贴图/manifest），支持目录体检。',
+    '- `create_3d_shader`：校验并写入 `.3d/shaders/<slug>.vert.glsl` / `.frag.glsl`，建档并返回场景引用片段。',
+    '- `check_3d_asset`：静态编译检查（规范/引用/缓冲/索引/节点环/动画/贴图/GLSL/manifest），支持目录体检。',
     '- `render_3d_preview`：场景/模型 → PNG，返回三角面、包围盒、像素覆盖率；`time` 定格动画某一帧。',
     '- `render_3d_animation`：场景时间轴 → 逐帧 PNG + APNG + 音轨（WAV，MP4/WebM 混 AAC/Opus），返回覆盖率区间。',
     '- `render_3d_audio`：场景 audio 配置 → WAV/MP3 音轨（音效 cue + 背景 bed），可先试听再合成视频。',
@@ -121,15 +125,22 @@ export function normalizeAssetPath(relPath: string): string {
 }
 
 export function classifyScene3dKind(relPath: string): Scene3dAssetKind {
-    const lower = normalizeAssetPath(relPath).toLowerCase();
-    if (lower.endsWith('.scene3d.json')) return 'scene';
-    if (['.glb', '.gltf', '.obj', '.stl'].some((ext) => lower.endsWith(ext))) return 'model';
+    const normalized = normalizeAssetPath(relPath).toLowerCase();
+    if (normalized.endsWith('.scene3d.json')) return 'scene';
+    if (['.glb', '.gltf', '.obj', '.stl'].some((ext) => normalized.endsWith(ext))) return 'model';
+    if (isGlslPath(normalized)) return 'shader';
     return 'texture';
 }
 
 export function assetIdFromPath(relPath: string): string {
     const normalized = normalizeAssetPath(relPath);
     const fileName = normalized.split('/').pop() || normalized;
+    const stage = glslStageFromPath(fileName);
+    if (isGlslPath(fileName)) {
+        const base = fileName.replace(/\.(?:vert|vertex|vs|frag|fragment|fs)\.glsl$/i, '').replace(/\.glsl$/i, '').replace(/\.(?:vert|vs|frag|fs)$/i, '');
+        const slug = toAssetSlug(base, 'shader');
+        return stage ? `${slug}-${stage === 'vertex' ? 'vert' : 'frag'}` : slug;
+    }
     return toAssetSlug(fileName.replace(/\.(scene3d\.json|glb|gltf|obj|stl|png|jpe?g|webp|ktx2)$/i, ''));
 }
 
@@ -155,6 +166,7 @@ export async function ensureScene3dScaffold(workspaceRoot: string): Promise<stri
         SCENE3D_SCENES_DIR,
         SCENE3D_MODELS_DIR,
         SCENE3D_TEXTURES_DIR,
+        SCENE3D_SHADERS_DIR,
         SCENE3D_RENDERS_DIR,
         SCENE3D_TEMP_DIR,
     ];

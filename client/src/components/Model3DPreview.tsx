@@ -376,11 +376,17 @@ export const Model3DPreview: React.FC<Model3DPreviewProps> = ({ filePath, conten
                         <div>
                             {kind?.toUpperCase()} · {formatNumber(stats.triangles)} tris · {stats.meshes} meshes · {stats.drawCalls} calls
                             {stats.animations > 0 ? ` · ${stats.animations} anim` : ''}
+                            {stats.shaders ? ` · ${stats.shaders} shaders` : ''}
                             {stats.animation ? ` · ${stats.animation.duration.toFixed(1)}s timeline` : ''}
                         </div>
                         <div>
                             bounds {formatSize(stats.bounds.size)} · center {formatSize(stats.bounds.center)}
                         </div>
+                        {stats.shaderErrors && stats.shaderErrors.length > 0 && (
+                            <div className="max-w-[360px] truncate text-red-300/80" title={stats.shaderErrors.join('\n')}>
+                                shader error: {stats.shaderErrors[0]}
+                            </div>
+                        )}
                     </div>
                 )}
 

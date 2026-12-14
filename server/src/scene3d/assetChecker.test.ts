@@ -360,6 +360,110 @@ expect(overlap!.message).toContain('lbl2');
         expect(codes(report)).toContain('SCENE3D_SPEC');
     });
 
+    // ── GLSL 着色器 ──
+    it('.glsl 文件静态检查与 content 预检', async () => {
+        await mkdir(path.join(workspaceRoot, '.3d', 'shaders'), { recursive: true });
+        const vertex = [
+            'varying vec2 vUv;',
+            'void main() {',
+            '  vUv = uv;',
+            '  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);',
+            '}',
+        ].join('\n');
+        const fragment = [
+            'uniform float uTime;',
+            'varying vec2 vUv;',
+            'void main() {',
+            '  gl_FragColor = vec4(vUv, 0.5 + 0.5 * sin(uTime), 1.0);',
+            '}',
+        ].join('\n');
+        await writeFile(path.join(workspaceRoot, '.3d', 'shaders', 'wave.vert.glsl'), vertex);
+        await writeFile(path.join(workspaceRoot, '.3d', 'shaders', 'wave.frag.glsl'), fragment);
+
+        const ok = await checkScene3dFile(workspaceRoot, '.3d/shaders/wave.frag.glsl');
+        expect(ok.status).toBe('OK');
+        expect(ok.format).toBe('glsl');
+        expect(ok.stats.stage).toBe('fragment');
+        expect(ok.stats.uniforms).toBe(1);
+
+        const badContent = await checkScene3dContent(workspaceRoot, 'void main() { gl_Position = vec4(0.0); }', {
+            format: 'glsl',
+            stage: 'fragment',
+        });
+        expect(badContent.status).toBe('ERROR');
+        expect(codes(badContent)).toContain('GLSL_FRAGMENT_OUTPUT_MISSING');
+
+        const inlineCheck = await checkScene3dContent(workspaceRoot, '#version 300 es\nvoid main() { gl_FragColor = vec4(1.0); }', {
+            format: 'glsl',
+            filePath: 'inline.frag.glsl',
+        });
+        expect(codes(inlineCheck)).toContain('GLSL_VERSION_DIRECTIVE');
+    });
+
+    it('scene3d 引用的 GLSL 检查：源码/uniform 类型/缺失文件/贴图引用', async () => {
+        const vertex = 'varying vec2 vUv;\nvoid main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }\n';
+        const fragment = 'uniform vec3 uColor;\nuniform sampler2D uMap;\nvarying vec2 vUv;\nvoid main() { gl_FragColor = vec4(uColor * texture2D(uMap, vUv).rgb, 1.0); }\n';
+        await mkdir(path.join(workspaceRoot, '.3d', 'shaders'), { recursive: true });
+        await mkdir(path.join(workspaceRoot, '.3d', 'textures'), { recursive: true });
+        await writeFile(path.join(workspaceRoot, '.3d', 'shaders', 'mat.vert.glsl'), vertex);
+        await writeFile(path.join(workspaceRoot, '.3d', 'shaders', 'mat.frag.glsl'), fragment);
+        await writeFile(path.join(workspaceRoot, '.3d', 'textures', 'albedo.png'), Buffer.from(
+            'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+            'base64',
+        ));
+
+        const makeScene = (uniforms: Record<string, unknown>) => JSON.stringify({
+            schema: 'scene3d/v1',
+            lights: [{ type: 'ambient', intensity: 1 }],
+            objects: [{
+                type: 'sphere',
+                material: {
+                    shader: {
+                        vertex: '../shaders/mat.vert.glsl',
+                        fragment: '../shaders/mat.frag.glsl',
+                        uniforms,
+                    },
+                },
+            }],
+        });
+
+        await writeFile(
+            path.join(workspaceRoot, '.3d', 'scenes', 'shader-ok.scene3d.json'),
+            makeScene({ uColor: '#4f9cff', uMap: '../textures/albedo.png' }),
+        );
+        const ok = await checkScene3dFile(workspaceRoot, '.3d/scenes/shader-ok.scene3d.json');
+        expect(ok.status).not.toBe('ERROR');
+        expect(ok.errorCount).toBe(0);
+        expect(ok.stats.shaders).toBe(1);
+        expect(ok.stats.shaderUniforms).toBe(2);
+        expect(ok.stats.shaderSamplers).toBe(1);
+
+        await writeFile(
+            path.join(workspaceRoot, '.3d', 'scenes', 'shader-bad.scene3d.json'),
+            makeScene({ uColor: 123, uMap: '../textures/missing.png' }),
+        );
+        const bad = await checkScene3dFile(workspaceRoot, '.3d/scenes/shader-bad.scene3d.json');
+        expect(codes(bad)).toContain('SCENE3D_SHADER_UNIFORM_TYPE');
+        expect(codes(bad)).toContain('SCENE3D_REF_MISSING');
+
+        await writeFile(
+            path.join(workspaceRoot, '.3d', 'scenes', 'shader-missing.scene3d.json'),
+            JSON.stringify({
+                schema: 'scene3d/v1',
+                objects: [{
+                    type: 'box',
+                    material: { shader: { vertex: '../shaders/nope.vert.glsl', fragmentSource: fragment } },
+                }],
+            }),
+        );
+        const missing = await checkScene3dFile(workspaceRoot, '.3d/scenes/shader-missing.scene3d.json');
+        expect(codes(missing)).toContain('SCENE3D_SHADER_FILE_MISSING');
+
+        const batch = await checkScene3dDirectory(workspaceRoot, '.3d', { maxIssues: 5 });
+        expect(batch.reports.some((report) => report.target.endsWith('.vert.glsl'))).toBe(true);
+        expect(batch.reports.some((report) => report.target.endsWith('.frag.glsl'))).toBe(true);
+    });
+
     // ── glTF / GLB ──
     it('合法 glTF / GLB 通过（含深度索引与包围盒校验）', async () => {
         const gltf = await checkScene3dFile(workspaceRoot, 'good.gltf');

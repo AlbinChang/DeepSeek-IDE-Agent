@@ -8,6 +8,7 @@ import { PathUtils } from '@/utils/PathUtils.js';
 import { FileIO } from '@/utils/FileIO.js';
 import { SvgCheckService } from '@/services/SvgCheckService.js';
 import { validateScene3dSpec } from '@/scene3d/spec.js';
+import { analyzeGlsl, glslStageFromPath, inferGlslStageFromSource, isGlslPath } from '@/scene3d/glsl.js';
 
 export type SyntaxCheckStatus = 'ok' | 'error' | 'skipped';
 
@@ -210,7 +211,7 @@ export class SyntaxCheckService {
         '.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.mts', '.cts',
         '.json', '.yaml', '.yml', '.py', '.java',
         '.html', '.htm', '.css', '.xml', '.md', '.markdown',
-        '.svg'
+        '.svg', '.glsl', '.vert', '.frag'
     ]);
 
     /** 非代码文件扩展名（二进制/媒体/文档），无需语法检查，直接跳过 */
@@ -350,6 +351,10 @@ export class SyntaxCheckService {
                 return await this.checkScene3d(fullPath, relativePath, start);
             }
 
+            if (isGlslPath(relativePath)) {
+                return await this.checkGlsl(fullPath, relativePath, start);
+            }
+
             if (ext === '.json') {
                 return await this.checkJson(fullPath, relativePath, start);
             }
@@ -455,6 +460,57 @@ export class SyntaxCheckService {
             checker: 'scene3d-spec',
             status: 'error',
             message: `scene3d 规范校验失败（${validation.errors.length} 个错误${warningText}）；完整检查请调用 check_3d_asset。`,
+            diagnostics,
+            durationMs: Date.now() - start,
+        };
+    }
+
+    /** GLSL 写后门禁：阶段推断 + 入口/输出/varying/uniform 声明静态检查 */
+    private static async checkGlsl(fullPath: string, relativePath: string, start: number): Promise<SyntaxCheckResult> {
+        const source = await this.readTextFile(fullPath);
+        const extension = path.extname(relativePath).toLowerCase();
+        const stage = glslStageFromPath(relativePath) ?? inferGlslStageFromSource(source);
+        if (!stage) {
+            const message = '无法推断 GLSL 阶段：文件名请使用 .vert.glsl / .frag.glsl，或在源码中写出 gl_Position / gl_FragColor。';
+            return {
+                path: relativePath,
+                extension,
+                checker: 'glsl',
+                status: 'error',
+                message,
+                diagnostics: [{ message }],
+                durationMs: Date.now() - start,
+            };
+        }
+        const analysis = analyzeGlsl(source, stage);
+        const diagnostics: SyntaxCheckDiagnostic[] = [
+            ...analysis.errors.map((issue) => ({
+                line: issue.line,
+                message: `${issue.code}: ${issue.message}${issue.fix ? `（${issue.fix}）` : ''}`,
+            })),
+            ...analysis.warnings.map((issue) => ({
+                line: issue.line,
+                message: `${issue.code}: ${issue.message}${issue.fix ? `（${issue.fix}）` : ''}`,
+            })),
+        ];
+        const warningText = analysis.warnings.length > 0 ? `，${analysis.warnings.length} 条告警` : '';
+        if (analysis.ok) {
+            return {
+                path: relativePath,
+                extension,
+                checker: 'glsl',
+                status: 'ok',
+                message: `GLSL ${stage} 校验通过${warningText}。`,
+                ...(diagnostics.length > 0 ? { diagnostics } : {}),
+                durationMs: Date.now() - start,
+            };
+        }
+        return {
+            path: relativePath,
+            extension,
+            checker: 'glsl',
+            status: 'error',
+            message: `GLSL ${stage} 校验失败（${analysis.errors.length} 个错误${warningText}）；完整检查请调用 check_3d_asset。`,
             diagnostics,
             durationMs: Date.now() - start,
         };

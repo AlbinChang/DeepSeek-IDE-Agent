@@ -10,7 +10,7 @@
         "专项技能按需加载（read_skill）与 Workflow 编排",
         "知识图谱（kg_*：DuckDB 独立进程，百万级实体关系分析）",
         "精确数值计算与数据处理（calculate：mathjs 表达式 / JS 沙箱脚本）",
-        "3D 场景与资产（scene3d 场景 JSON + 算法可视化时间轴 + audio 音效 cue、bars/graph/text 数据基元、glb/gltf/obj/stl 查看、静态编译检查、无头预渲染与逐帧动画导出 PNG/APNG/带 AAC/Opus 音轨的 MP4/WebM、WAV/MP3 音轨、.3d 资产清单）",
+        "3D 场景与资产（scene3d 场景 JSON + 算法可视化时间轴 + audio 音效 cue、bars/graph/text 数据基元、GLSL 自定义着色器材质 create_3d_shader/material.shader、glb/gltf/obj/stl 查看、静态编译检查、无头预渲染与逐帧动画导出 PNG/APNG/带 AAC/Opus 音轨的 MP4/WebM、WAV/MP3 音轨、.3d 资产清单）",
         "Office 文档（docx/xlsx/pptx 读写与批量编辑、内置公式引擎、渲染校验，officecli 内核）",
         "企业内网 TCP 接口测试（esb_tcp_*：目标配置 + 单 Worker 多会话、短/长连接、组包解包、批量用例与断言、执行历史）"
     ],

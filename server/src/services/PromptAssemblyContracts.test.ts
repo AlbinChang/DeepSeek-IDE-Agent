@@ -111,6 +111,9 @@ describe('system prompt assembly contracts', () => {
         const threeD = await readSource('config/skills/3d-asset/SKILL.md');
         expect(threeD).toContain('scene3d/v1');
         expect(threeD).toContain('create_3d_scene');
+        expect(threeD).toContain('create_3d_shader');
+        expect(threeD).toContain('material.shader');
+        expect(threeD).toContain('uTime');
         expect(threeD).toContain('+Y Up');
         expect(threeD).toContain('.3d/.temp/');
     });

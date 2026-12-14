@@ -1,7 +1,7 @@
 # 3D 场景与资产集成
 
-> 状态：v1.2（2026-12，新增确定性音效合成与音轨混流）· 作用域：Electron 桌面端 + Agent 工具链
-> 代码入口：[scene-runtime.ts](../client/src/three/scene-runtime.ts) · [Scene3dTools.ts](../server/src/tools/Scene3dTools.ts) · [Model3DPreview.tsx](../client/src/components/Model3DPreview.tsx)
+> 状态：v1.3（2026-12，新增 GLSL 自定义着色器材质与 create_3d_shader 工具）· 作用域：Electron 桌面端 + Agent 工具链
+> 代码入口：[scene-runtime.ts](../client/src/three/scene-runtime.ts) · [Scene3dTools.ts](../server/src/tools/Scene3dTools.ts) · [glsl.ts](../server/src/scene3d/glsl.ts) · [Model3DPreview.tsx](../client/src/components/Model3DPreview.tsx)
 
 ## 1. 目标与边界
 
@@ -10,6 +10,7 @@
 | 能力 | v1.1 提供 | 不提供 |
 | --- | --- | --- |
 | 场景建模 | `scene3d/v1` JSON：基础几何体、数据基元（`bars`/`graph`/`text`/`line`）、分组、模型引用、PBR 材质、灯光、相机 | 布尔建模、雕刻、绑定、IK |
+| 运行时着色 | `material.shader` 自定义 GLSL（`.glsl` 文件或内联源码，three `ShaderMaterial`）：`uTime`/`uResolution`/`uAspect`、uniform 类型推断、`sampler2D`、轨道驱动 `uColor`/`uEmissive`/`uOpacity`、编译错误回报 | `#version`/GLSL3、`out vec4`、几何/计算着色器、自定义后期 pass |
 | 动画 | 时间轴关键帧（位置/旋转/缩放/颜色/透明度/自发光/文字）+ 对象级程序化动效（spin/bob/pulse），`setTime(t)` 确定性求值 | 骨骼动画编辑、粒子系统、物理仿真 |
 | 资产导入 | `.glb/.gltf/.obj/.stl` 解析、三角面/包围盒/动画统计、规范化归档 | Draco/Meshopt/BasisU 解码 |
 | 预览 | IDE 内可交互 3D 视口（含时间轴播放/拖动）+ Playwright 无头 PNG | 实时协作、AR/VR |
@@ -18,7 +19,7 @@
 | 资产治理 | `.3d/` 目录约定、`manifest.json`、哈希去重、缺失检测 | 资产版本控制系统（依赖 Git） |
 | AI 自检 | 三角面、draw call、包围盒、像素覆盖率、平均亮度、动画覆盖率区间 | 语义理解画面内容（需多模态模型） |
 
-**分工铁律**：资产的物理属性（建模/雕刻/UV/烘焙/绑定）归 Blender 等 DCC；显示、交互与场景编排归 Three.js。不要用代码"复原"设计稿材质。
+**分工铁律**：资产的物理属性（建模/雕刻/UV/烘焙/绑定）归 Blender 等 DCC；运行时着色（程序化材质/动态特效）归 GLSL（`material.shader`）；显示、交互与场景编排归 Three.js。不要用代码"复原"设计稿材质。
 
 ## 2. 设计原则
 
@@ -48,10 +49,11 @@
         │                                    extraResources → resources/three/
         │                                                         │
 ┌───────┴──────────────── Server (Electron Main / Worker) ─────────┴──────────────────┐
-│ Scene3dTools (8 个原子工具)                                                         │
-│   ├─ spec.ts            校验/归一化/引用收集/三角面估算/时间轴校验                  │
-│   ├─ assetInspector.ts  GLB 容器解析、glTF 节点 TRS 世界包围盒、OBJ/STL 统计         │
-│   ├─ assetChecker.ts    静态编译检查（缓冲/索引/节点环/动画/蒙皮/贴图/manifest）     │
+│ Scene3dTools (10 个原子工具)                                                        │
+│   ├─ spec.ts            校验/归一化/引用收集/三角面估算/时间轴校验/GLSL 材质校验      │
+│   ├─ glsl.ts            GLSL 静态分析（入口/输出/varying/uniform）与 scene 着色器检查 │
+│   ├─ assetInspector.ts  GLB 容器解析、glTF 节点 TRS 世界包围盒、OBJ/STL/GLSL 统计     │
+│   ├─ assetChecker.ts    静态编译检查（缓冲/索引/节点环/动画/蒙皮/贴图/GLSL/manifest） │
 │   ├─ manifest.ts        .3d 骨架、manifest 读写、哈希、缺失检测                      │
 │   ├─ apng.ts            PNG 序列 → APNG（复用 IDAT，零依赖）                        │
 │   ├─ audio.ts           声明式音效 → 确定性 PCM → WAV（零依赖）                     │
@@ -84,11 +86,11 @@
 - 单位米、Y 轴向上、`rotation` 为**角度制**。
 - 对象类型：`box` `sphere` `cylinder` `cone` `torus` `torusKnot` `plane` `ring` `capsule` `text` `line` `bars` `graph` `model` `group`。
 - 数据基元（算法可视化主力，详见 3.1.1）：`bars`（数组柱状）、`graph`（节点-连线）、`text`（billboard 文字）、`line`（折线/管道）。
-- 材质按 PBR：`color metalness roughness emissive emissiveIntensity opacity transparent wireframe flatShading side map`。
+- 材质按 PBR：`color metalness roughness emissive emissiveIntensity opacity transparent wireframe flatShading side map`；或用 `material.shader` 挂 GLSL 自定义着色器（详见 3.1.4）。
 - 未给 `camera.position` 时按包围盒自动取景；`autoFrame: true` 强制。
 - 顶层字段：`schema` `name` `description` `background` `camera` `render` `lights` `objects` `animation` `audio`。
-- 相对引用以**场景文件所在目录**为基准（`../models/x.glb`）。
-- 上限：400 个对象、16 盏灯、8 层嵌套、256KB JSON；超出在写入前报错。
+- 相对引用以**场景文件所在目录**为基准（`../models/x.glb`、`../shaders/x.frag.glsl`）。
+- 上限：400 个对象、16 盏灯、8 层嵌套、256KB JSON、单材质 ≤64 个 uniform、单个 GLSL ≤64KB；超出在写入前报错。
 
 校验器给出 `objects[2].radius` 这类精确路径与修复建议，模型可一次改对。
 
@@ -153,6 +155,46 @@
 - **确定性**：噪声用固定种子 PRNG，同一配置两次导出字节一致；WAV 为 16-bit PCM 立体声。
 - APNG 容器不支持音轨：需要有声交付时用 MP4/WebM（或单独交付 WAV + APNG/帧序列）。
 
+### 3.1.4 自定义着色器（GLSL）
+
+Blender 产出复杂几何/UV/烘焙 `.glb` 后，运行时特效（全息、扫描线、能量护盾、水面、溶解、卡通描边等）交给 GLSL 自定义材质。Agent 先用 `create_3d_shader` 写 `.3d/shaders/<slug>.vert.glsl` + `.frag.glsl`（写前静态校验并登记 manifest），再在场景对象上挂 `material.shader`。
+
+```json
+{
+  "type": "model",
+  "src": "../models/robot.glb",
+  "material": {
+    "shader": {
+      "vertex": "../shaders/holo.vert.glsl",
+      "fragment": "../shaders/holo.frag.glsl",
+      "uniforms": {
+        "uColor": "#4f9cff",
+        "uSpeed": 1.2,
+        "uMap": "../textures/scan.png",
+        "uMapLinear": { "type": "sampler2D", "value": "../textures/noise.png", "colorSpace": "linear" }
+      },
+      "blending": "additive",
+      "depthWrite": false,
+      "transparent": true
+    },
+    "side": "double"
+  }
+}
+```
+
+- 源码二选一：`vertex`/`fragment` 为相对场景文件的 `.glsl` 路径（推荐）；或 `vertexSource`/`fragmentSource` 内联源码（单个 ≤64KB）。文件名推荐 `<slug>.vert.glsl` / `<slug>.frag.glsl`，`check_3d_asset` 与 `inspect_3d_asset` 按扩展名识别阶段。
+- **GLSL 约定**：运行时按 three `ShaderMaterial`（GLSL ES 1.00 风格，three 自动转 WebGL2）编译：不写 `#version`；顶点写 `gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);`；片元写 `gl_FragColor = vec4(...)`；阶段间用 `varying`；片元不要 `out vec4`/`in`；不要重复声明 three 注入的 `position/normal/uv` 与 `modelMatrix/modelViewMatrix/projectionMatrix/viewMatrix/normalMatrix/cameraPosition`。
+- **内置 uniform**（运行时自动更新，不需要在 `uniforms` 中传值）：
+  - `uTime` (`float`)：场景时间轴秒；逐帧导出由 `setTime(t)` 求值，同一 `t` 同一帧。
+  - `uResolution` (`vec2`)：当前 drawing buffer 像素尺寸；`uAspect` (`float`)：宽高比。
+  - 若声明 `uOpacity`，初始值取材质/着色器 opacity，并跟随 `opacity` 轨道更新。
+- **自定义 uniform**：按 GLSL 声明类型从 JSON 转换：`float/int/uint/bool`、`vec2/3/4`（支持数组；`vec3/vec4` 支持颜色字符串，sRGB→线性）、`ivec*/bvec*`、`mat2/3/4`（4/9/16 数值数组）、数组（`uniform float uArr[4]`）、`sampler2D`（贴图路径或 `data:` URL；默认 sRGB，可用 `{ type:"sampler2D", value, colorSpace:"linear" }`）。也可写 `{ "type": "vec3", "value": [...] }` 显式指定，与声明不一致会被 `check_3d_asset` 拦截。
+- **材质选项**：`blending` (`normal|additive|subtractive|multiply`)、`depthWrite`、`depthTest`、`transparent`、`wireframe`、`opacity`；`side` 写在外层 `material.side`。存在 `shader` 时忽略 PBR 字段。
+- **轨道联动**：时间轴 `color`/`emissive`/`opacity`/`emissiveIntensity` 轨道会同步写入同名 uniform `uColor`/`uEmissive`/`uOpacity`/`uEmissiveIntensity`（需在 GLSL 中声明），使着色器材质也能参与确定性动画。
+- **色彩空间**：片元在 `gl_FragColor = ...` 之后包含 `#include <tonemapping_fragment>` 与 `#include <colorspace_fragment>` 才会匹配场景的 ACES Filmic + sRGB 输出；否则输出会偏暗。
+- **静态与运行时校验**：`create_3d_shader` / `create_3d_scene` / `render_*` 写前与渲染前做 GLSL 静态检查（入口/输出/varying 一致性/uniform 类型/禁止 `#version`/文件与贴图引用）；真实 WebGL 编译/链接错误由 `renderer.debug.onShaderError` 捕获，经 `stats.shaderErrors` 回到 `render_3d_preview` / `render_3d_animation` 返回值（`⚠ 着色器编译/链接失败…`）。
+- 限制：单个 shader ≤64KB、单材质 ≤64 个 uniform、采样器仅 `sampler2D`；不支持 `#version`/`out vec4`/几何或计算着色器；不支持自定义后处理 pass（后期仍用 `render.post` 预设）。
+
 ### 3.2 渲染运行时
 
 `createPreview(canvas, spec, options)` 返回句柄：
@@ -160,8 +202,9 @@
 
 - 渲染设置：sRGB 输出、ACES Filmic、PCFSoft 阴影、`preserveDrawingBuffer`。
 - 默认三点光 + `RoomEnvironment` 环境反射（`render.environment: "none"` 关闭）。
+- `material.shader` 编译为 `THREE.ShaderMaterial`：按需 `fetch` `.glsl`、加载 `sampler2D` 贴图、按声明类型初始化 uniform；`frameUpdaters` 每帧写入 `uTime`/`uResolution`/`uAspect`；`stats` 增加 `shaders` 与 `shaderErrors`。
 - 无头模式 `renderPreview()`：加载完成后按 `options.time` 求值并渲染一帧，读回帧缓冲计算覆盖率与亮度。
-- 通过 `options.resolveUrl` 解耦资源加载：客户端走 IPC → blob URL；无头端走临时 HTTP。
+- 通过 `options.resolveUrl` 解耦资源加载：客户端走 IPC → blob URL；无头端走临时 HTTP（`.glsl` 以 `text/plain` 提供）。
 
 ### 3.3 客户端查看器
 
@@ -189,14 +232,16 @@
 
 | 工具 | 作用 | 关键参数 |
 | --- | --- | --- |
-| `create_3d_scene` | 校验并写入 `.3d/scenes/<slug>.scene3d.json`，建档，默认渲染 | `name` `spec` `render` `width` `height` `tags` |
-| `check_3d_asset` | 静态编译检查（不渲染）：规范/引用/缓冲/索引/节点环/动画/蒙皮/贴图/manifest；支持目录体检与写入前 content 预检 | `path` `content` `format` `deep` `strict` `maxIssues` |
+| `create_3d_scene` | 校验并写入 `.3d/scenes/<slug>.scene3d.json`，建档，默认渲染；会先检查 `material.shader` 引用与 GLSL | `name` `spec` `render` `width` `height` `tags` |
+| `create_3d_shader` | 校验并写入 `.3d/shaders/<slug>.vert.glsl` + `.frag.glsl`，登记 manifest，返回可粘贴的 `material` 片段 | `name` `vertexSource` `fragmentSource` `vertex` `fragment` `uniforms` `description` `tags` |
+| `check_3d_asset` | 静态编译检查（不渲染）：规范/引用/缓冲/索引/节点环/动画/蒙皮/贴图/GLSL 源码与 uniform/manifest；支持目录体检与写入前 content 预检（scene3d/gltf/obj/glsl） | `path` `content` `format` `stage` `deep` `strict` `maxIssues` |
 | `render_3d_preview` | 场景/模型 → PNG，返回几何与像素统计；`time` 可定格动画任意时刻 | `path` `width` `height` `output` `background` `time` |
 | `render_3d_animation` | 场景时间轴 → 逐帧 PNG + APNG + 音轨；MP4/WebM 混 AAC/Opus，返回覆盖率区间与音轨统计 | `path` `width` `height` `fps` `from` `to` `frames` `apng` `video` `audio` `sampleRate` `format` `output` |
+| `render_3d_keyframes` | 抽取关键帧缩略图供 `view_image` 质检；有 `shots[]` 时每个镜头取中点并套用镜头相机 | `path` `count` `width` `height` `output` |
 | `render_3d_audio` | 场景 `audio` 配置 → WAV（`format=mp3` 需 ffmpeg），返回 cue 数/峰值/RMS/削波 | `path` `output` `format` `from` `to` `auto` `sampleRate` |
-| `inspect_3d_asset` | glb/gltf 节点、三角面、材质、动画、世界包围盒；obj/stl 统计；scene3d 校验 | `path` |
-| `list_3d_assets` | manifest 查询，标记 missing | `kind` `tag` `query` `limit` |
-| `register_3d_asset` | 复制进 `.3d` 规范目录、哈希、去重（`-vNN`）、登记 | `path` `name` `copy` `tags` |
+| `inspect_3d_asset` | glb/gltf 节点、三角面、材质、动画、世界包围盒；obj/stl 统计；scene3d 校验；glsl 阶段/uniform/varying/静态问题 | `path` |
+| `list_3d_assets` | manifest 查询（含 `kind=shader`），标记 missing | `kind` `tag` `query` `limit` |
+| `register_3d_asset` | 复制进 `.3d` 规范目录（models/textures/scenes/shaders）、哈希、去重（`-vNN`）、登记 | `path` `name` `copy` `tags` |
 
 Workflow 中用独立的 `call: tool` 节点执行 `inspect_3d_asset` / `check_3d_asset` / `list_3d_assets` 及创建、渲染工具；`call: agent` 不挂载工具，只根据这些节点的输出推理。
 
@@ -205,6 +250,7 @@ Workflow 中用独立的 `call: tool` 节点执行 `inspect_3d_asset` / `check_3
 `check_3d_asset` 是渲染前的静态闸门，秒级返回 `code + 位置 + 修复建议`：
 
 - **scene3d**：字段规范、引用存在性/越界、贴图头信息、零灯光、相机重合/在包围盒内、模型三角面与尺度、总三角面预算。
+- **GLSL（独立 `.glsl` 文件与 `material.shader`）**：`#version` 禁止、缺 `main`/`gl_Position`/`gl_FragColor`、括号不闭合、重复声明全局变量或 three 内置变量、fragment 中 `attribute`/`out vec4`、varying 跨阶段缺失/类型不一致（`GLSL_VARYING_*`）、uniform 声明与默认值类型不匹配（`SCENE3D_SHADER_UNIFORM_TYPE`）、未知 uniform 告警、`sampler2D` 未配贴图告警、着色器/贴图文件缺失、超过 64KB。真实 WebGL 编译/链接结果由渲染返回的 `shaderErrors` 兜底。
 - **数据基元**：`bars` 值类型/数量/高亮下标越界、`graph` 节点 id 重复/边端点不存在、`text` 文本与尺寸、`line` 点数与点格式。
 - **文字可见性（静态推演，按 960×540 导出口径与相机投影采样整个时间轴）**：文字字形盒出屏 `SCENE3D_TEXT_OFFSCREEN`、画布超 2048px 裁字 `SCENE3D_TEXT_CANVAS_CLAMP`、两条同时可见文字明显相交 `SCENE3D_TEXT_OVERLAP`、被前景不透明几何（含 `scale`/`rotation` 轨道）遮住 `SCENE3D_TEXT_OCCLUDED`、字形投影过小 `SCENE3D_TEXT_TOO_SMALL`；同时统计 `textObjects` / `textSamples`。遮挡按告警处理，其余按错误拦截。
 - **时间轴**：`duration/fps` 范围、轨道属性白名单、关键帧时间递增、取值类型（Vec3/数值/颜色/字符串）、`target` 命中检查（未命中给告警）、关键帧超出 `duration`、空动画、导出帧预算（`duration×fps>900`）、文字标签预算（>64）。
@@ -230,7 +276,7 @@ APNG 不重新编码：直接把每帧 PNG 的 IDAT 搬到 fdAT，因此体积�
 
 ### 3.7 技能与提示词
 
-- `server/src/config/skills/3d-asset/SKILL.md`：路线选择、场景速查、数据基元、时间轴、音效、工具顺序、视觉质量、性能预算、Blender 导出清单、高频错误。
+- `server/src/config/skills/3d-asset/SKILL.md`：路线选择、场景速查、数据基元、时间轴、音效、GLSL 自定义着色器、工具顺序、视觉质量、性能预算、Blender 导出清单、高频错误。
 - `main-agent.json`：在 `skill_usage_contract` 中补充"3D 产物只进 `.3d/`、先读 `3d-asset`"的约束（不新增常驻条目，保持提示词预算）；能力清单同步。
 
 ## 4. 资产治理（.3d）
@@ -240,11 +286,11 @@ APNG 不重新编码：直接把每帧 PNG 的 IDAT 搬到 fdAT，因此体积�
   manifest.json          # { schema, updatedAt, assets[] }
   README.md              # 由 ensureScene3dScaffold 首次创建
   .gitignore             # .temp/
-  scenes/ models/ textures/ renders/
+  scenes/ models/ textures/ shaders/ renders/
   .temp/<run-id>/        # 临时产物
 ```
 
-manifest 记录：`id name kind path description tags preview bytes hash meta createdAt updatedAt`。
+manifest 记录：`id name kind path description tags preview bytes hash meta createdAt updatedAt`。`kind` ∈ `scene | model | texture | shader`；shader 资产 id 带阶段后缀（`<slug>-vert` / `<slug>-frag`），`meta` 记录 `stage/lines/uniforms/varyings/samplers/usesTime/pair`。
 
 - `id` 由文件名派生（小写 kebab）；中文名回退 `asset-<hash6>` 并告警。
 - `preview` 保留最近一次渲染；`renders/` 同名覆盖。
@@ -282,12 +328,14 @@ pnpm --filter deepseek-ide-agent-server exec vitest run src/scene3d/previewRende
 ```
 
 集成用例断言：PNG 魔数、文件体积、`tris`、`coverage > 1%`、GLB 经 GLTFLoader 渲染、贴图映射、全黑场景 `coverage < 0.5%`、manifest `preview` 回填；动画用例断言"t=0 与 t=1.8 像素不同"、8 帧序列、`coverage.min/mean/max`、APNG 体积与 `acTL` 结构、manifest `lastAnimation` 回填；音效用例断言 WAV 头（RIFF/WAVE/16-bit/立体声）、相同配置字节一致、cue 时间对齐、pan 声道能量、自动推导 cue、削波/归一化、WebM 含 `OpusHead` 音轨、manifest `lastAudio` 回填。
-编译检查用例覆盖：accessor/bufferView 越界、索引越界、POSITION 包围盒漂移、节点环/多父节点、动画 output 数量、蒙皮 IBM 数量、OBJ 面索引、STL 长度/退化面、贴图头、manifest 缺失/哈希漂移/重复 id、目录批量体检、时间轴空动画/帧预算、文字标签预算、文字屏幕重叠/前景遮挡/动画中途出屏/尺度轨道遮挡、audio 音效名/范围/tone 必填项/cue 上限。
+编译检查用例覆盖：accessor/bufferView 越界、索引越界、POSITION 包围盒漂移、节点环/多父节点、动画 output 数量、蒙皮 IBM 数量、OBJ 面索引、STL 长度/退化面、贴图头、manifest 缺失/哈希漂移/重复 id、目录批量体检、时间轴空动画/帧预算、文字标签预算、文字屏幕重叠/前景遮挡/动画中途出屏/尺度轨道遮挡、audio 音效名/范围/tone 必填项/cue 上限、GLSL `#version`/缺入口输出/括号/varying 一致性/uniform 默认值类型/缺失文件/sampler 未配置/目录体检。
 客户端回归用例覆盖：动态文字标签画布变宽/变窄/换行时重建 `CanvasTexture` 并释放旧纹理、尺寸不变时只标脏不重建、文本轨道在首帧前与来回跳转时回到基准文字且结果可逆。
+真实渲染用例（`RUN_3D_RENDER_TEST=1`）覆盖：GLSL `ShaderMaterial` 编译渲染（`shaders=1`）、`uTime` 驱动不同 `time` 画面不同、运行时编译错误经 `shaderErrors` 回报。
 
 ## 7. 性能与限制
 
 - 场景对象 ≤400、灯 ≤16；超过 50 万预估三角面给出警告。
+- GLSL：单个 shader ≤64KB、单材质 uniform ≤64 项；采样器仅 `sampler2D`；内联源码计入 256KB 场景 JSON 上限；静态检查是轻量词法/结构分析（非完整 GLSL 编译器），最终编译结果以渲染返回的 `shaderErrors` 为准。
 - 数据基元：`bars` ≤256 根、`graph` ≤128 节点、`line` ≤512 点；文字标签 >64 个告警（每个一张 canvas 贴图）。
 - 动画：`duration` ≤600s；导出单次 ≤60s、≤900 帧；APNG 每个文件最多 120 帧（超出按步长抽帧，节奏不变，体积可控）。
 - 音效：单场景 ≤256 个 cue；`sampleRate` 8000–96000（默认 44100）；音轨长度与导出片段一致（≤60s）；WAV 约 176KB/秒（44.1kHz 立体声 16-bit），MP4/WebM 混流后由 AAC/Opus 压缩。自动配乐最多 64 个 cue、最小间隔 80ms。
@@ -310,6 +358,7 @@ pnpm --filter deepseek-ide-agent-server exec vitest run src/scene3d/previewRende
 | 动画用 `setTime` 逐帧导出而非实时录制 | canvas `MediaRecorder` 在该 Chromium/SwiftShader 组合下经常 0 帧；逐帧渲染确定且可复现 |
 | 视频交给 ffmpeg（可选） | 避免引入编码器依赖；缺 ffmpeg 时仍有 APNG + PNG 序列 + WAV 可用 |
 | 音效自研合成器（不引 `tone` / `node-web-audio-api` / `mediabunny`） | 2026-12 调研：`tone` 需要 AudioContext，Node 侧要 `node-web-audio-api`（原生 Rust、解包 46MB、Node ≥22）；`webm-muxer` 已废弃且 Node 缺 WebCodecs 编码器。自研 300 行纯 TS 合成器零依赖、确定性、可单测，音轨再交给 ffmpeg 混流 |
+| GLSL 静态检查轻量实现（不引 glslang/ANGLE 编译） | 目标是在无浏览器环境秒级拦截大模型高频错误（`#version`、缺入口/输出、varying 不一致、uniform 类型错），并把位置/修复建议直接回给 Agent；完整编译仍由 three/WebGL 在渲染时完成并通过 `shaderErrors` 回报 |
 
 ## 9. 路线图（v2）
 
@@ -323,16 +372,18 @@ pnpm --filter deepseek-ide-agent-server exec vitest run src/scene3d/previewRende
 
 | 文件 | 职责 |
 | --- | --- |
-| `client/src/three/scene-runtime.ts` | 场景解释器 + three.js 渲染 + 数据基元 + 时间轴求值 |
+| `client/src/three/scene-runtime.ts` | 场景解释器 + three.js 渲染 + 数据基元 + 时间轴求值 + GLSL ShaderMaterial（uniform 转换/贴图/编译错误） |
 | `client/src/components/Model3DPreview.tsx` | IDE 交互查看器（含时间轴播放/拖动） |
 | `client/src/components/FileEditor.tsx` | `3d` 视图模式与切换 |
-| `server/src/scene3d/spec.ts` | 规范校验（含时间轴/数据基元） |
-| `server/src/scene3d/assetInspector.ts` | GLB/glTF/OBJ/STL 解析 |
-| `server/src/scene3d/assetChecker.ts` | 静态编译检查（glTF 数据级/OBJ/STL/贴图/动画预算/manifest） |
-| `server/src/scene3d/manifest.ts` | `.3d` 骨架与资产索引 |
+| `server/src/scene3d/spec.ts` | 规范校验（含时间轴/数据基元/GLSL 材质） |
+| `server/src/scene3d/glsl.ts` | GLSL 静态分析（入口/输出/varying/uniform）、uniform 默认值校验、scene 着色器引用检查 |
+| `server/src/scene3d/assetInspector.ts` | GLB/glTF/OBJ/STL/GLSL 解析 |
+| `server/src/scene3d/assetChecker.ts` | 静态编译检查（glTF 数据级/OBJ/STL/贴图/动画预算/GLSL/manifest） |
+| `server/src/scene3d/manifest.ts` | `.3d` 骨架与资产索引（scenes/models/textures/shaders） |
 | `server/src/scene3d/apng.ts` | PNG 序列 → APNG 封装 |
 | `server/src/scene3d/audio.ts` | 声明式音效 → 确定性 PCM → WAV（预设/自定义 tone/背景 bed/自动配乐） |
 | `server/src/scene3d/previewRenderer.ts` | Playwright 无头渲染（单帧 + 逐帧） |
-| `server/src/tools/Scene3dTools.ts` | 8 个 Agent 工具 |
+| `server/src/tools/Scene3dTools.ts` | 10 个 Agent 工具（含 `create_3d_shader`） |
+| `server/src/services/SyntaxCheckService.ts` | 写后门禁（`.scene3d.json` / `.glsl` 静态检查） |
 | `server/src/config/skills/3d-asset/SKILL.md` | 技能规范 |
 | `electron/scripts/build-scene-runtime.mjs` | 无头运行时构建 |

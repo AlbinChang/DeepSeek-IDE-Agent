@@ -26,6 +26,7 @@ import {
     SCENE3D_MODELS_DIR,
     SCENE3D_RENDERS_DIR,
     SCENE3D_SCENES_DIR,
+    SCENE3D_SHADERS_DIR,
     SCENE3D_TEXTURES_DIR,
     assetIdFromPath,
     classifyScene3dKind,
@@ -70,6 +71,22 @@ import {
     formatScene3dCheckBatch,
     formatScene3dCheckReport,
 } from '@/scene3d/assetChecker.js';
+import {
+    analyzeGlsl,
+    checkGlslPair,
+    checkScene3dShaders,
+    formatGlslIssues,
+    formatSceneShaderIssues,
+    GLSL_MANAGED_UNIFORMS,
+    glslStageFromPath,
+    isGlslPath,
+    unwrapGlslUniformValue,
+    validateGlslUniformValue,
+    type GlslAnalysis,
+    type GlslDeclaration,
+    type GlslIssue,
+    type GlslStage,
+} from '@/scene3d/glsl.js';
 
 const MODEL_EXTENSIONS = new Set(['.glb', '.gltf', '.obj', '.stl']);
 const TEXTURE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.ktx2']);
@@ -99,14 +116,18 @@ const animation = result.stats.animation;
     const backend = result.gpu
         ? (result.gpu.backend === 'hardware' ? 'gpu' : result.gpu.backend === 'software' ? 'cpu' : 'none')
         : 'unknown';
+    const shaderErrors = Array.isArray(result.stats.shaderErrors) ? result.stats.shaderErrors : [];
     return [
         `[3d] ${outputPath} (${formatBytes(result.png.length)}, ${result.width}×${result.height})`,
-        `tris=${result.stats.triangles} meshes=${result.stats.meshes} calls=${result.stats.drawCalls} objects=${result.stats.objects}`,
+        `tris=${result.stats.triangles} meshes=${result.stats.meshes} calls=${result.stats.drawCalls} objects=${result.stats.objects}${result.stats.shaders ? ` shaders=${result.stats.shaders}` : ''}`,
         formatBounds(result.stats.bounds),
         `coverage=${coverage} meanLuma=${meanLuma} duration=${result.durationMs}ms backend=${backend}`,
         animation
             ? `anim=${animation.duration}s@${animation.fps}fps tracks=${animation.tracks} presets=${animation.presets} t=${(time ?? 0).toFixed(2)}s`
             : '',
+        ...(shaderErrors.length > 0
+            ? ['⚠ 着色器编译/链接失败（对应材质会缺失或渲染为空）：', ...shaderErrors.slice(0, 3).map((error) => `  ${error}`)]
+            : []),
         result.gpu?.backend === 'software'
             ? `⚠ 本次走 CPU 软件渲染（${result.gpu.renderer || 'SwiftShader'}）：机器无可用 GPU 或驱动被禁用，耗时偏大属预期，不要据此判定场景过重`
             : '',
@@ -142,7 +163,15 @@ async function loadSceneSpec(workspaceRoot: string, relPath: string): Promise<{ 
     } catch (error: any) {
         throw new Error(`场景 JSON 解析失败（${relPath}）：${error?.message || error}`);
     }
-    return { validation: validateScene3dSpec(parsed), raw };
+    const validation = validateScene3dSpec(parsed);
+    if (validation.ok && validation.spec) {
+        const shaderCheck = await checkScene3dShaders(workspaceRoot, relPath, validation.spec);
+        const shaderErrors = shaderCheck.issues.filter((issue) => issue.severity === 'error');
+        if (shaderErrors.length > 0) {
+            throw new Error(`场景着色器检查失败（${relPath}）：\n${formatSceneShaderIssues(shaderErrors)}`);
+        }
+    }
+    return { validation, raw };
 }
 
 async function missingRefs(workspaceRoot: string, relPath: string, spec: Record<string, any>): Promise<string[]> {
@@ -431,6 +460,11 @@ export class Scene3dTools {
         if (!spec.name) spec.name = name;
 
         const targetPath = resolveScenePath(this.workspaceRoot, name);
+        const shaderCheck = await checkScene3dShaders(this.workspaceRoot, targetPath, spec);
+        const shaderErrors = shaderCheck.issues.filter((issue) => issue.severity === 'error');
+        if (shaderErrors.length > 0) {
+            throw new Error(`场景着色器检查失败，修正后重试：\n${formatSceneShaderIssues(shaderErrors)}`);
+        }
         const created = await ensureScene3dScaffold(this.workspaceRoot);
         await writeUtf8File(this.workspaceRoot, targetPath, `${JSON.stringify(spec, null, 2)}\n`);
 
@@ -438,8 +472,13 @@ export class Scene3dTools {
         const stat = await fs.stat(absolute);
         const hash = await hashFile(absolute);
         const missing = await missingRefs(this.workspaceRoot, targetPath, spec);
-        const warnings = validation.warnings.map((issue) => `${issue.path}: ${issue.message}`);
-        for (const src of missing) warnings.push(`引用缺失：${src}（渲染前先补齐）`);
+        const warnings = Array.from(new Set([
+            ...validation.warnings.map((issue) => `${issue.path}: ${issue.message}`),
+            ...shaderCheck.issues
+                .filter((issue) => issue.severity === 'warning')
+                .map((issue) => `${issue.location}: ${issue.message}`),
+            ...missing.map((src) => `引用缺失：${src}（渲染前先补齐）`),
+        ]));
 
         let previewPath: string | undefined;
         let renderLine = '';
@@ -492,11 +531,216 @@ export class Scene3dTools {
         };
     }
 
+    /** 写入并校验 GLSL 着色器文件（.3d/shaders/<slug>.vert.glsl + .frag.glsl），返回可用片段 */
+    async createShader(params: any) {
+        const name = String(params?.name ?? '').trim();
+        if (!name) throw new Error('create_3d_shader 需要 name 参数（用于生成文件名与资产 id）');
+        const slug = toAssetSlug(name, 'shader');
+
+        const rawUniforms = params?.uniforms;
+        if (rawUniforms !== undefined && (!rawUniforms || typeof rawUniforms !== 'object' || Array.isArray(rawUniforms))) {
+            throw new Error('create_3d_shader 的 uniforms 应为对象（键为 uniform 名，值为默认值）');
+        }
+        const uniforms = (rawUniforms ?? {}) as Record<string, unknown>;
+
+        const stages: Array<{
+            stage: GlslStage;
+            inlineKey: 'vertexSource' | 'fragmentSource';
+            fileKey: 'vertex' | 'fragment';
+            targetPath: string;
+        }> = [
+            { stage: 'vertex', inlineKey: 'vertexSource', fileKey: 'vertex', targetPath: `${SCENE3D_SHADERS_DIR}/${slug}.vert.glsl` },
+            { stage: 'fragment', inlineKey: 'fragmentSource', fileKey: 'fragment', targetPath: `${SCENE3D_SHADERS_DIR}/${slug}.frag.glsl` },
+        ];
+
+        const issues: GlslIssue[] = [];
+        const analyses = new Map<GlslStage, GlslAnalysis>();
+        const contents = new Map<GlslStage, string>();
+        for (const item of stages) {
+            const inlineRaw = params?.[item.inlineKey];
+            const fileRaw = params?.[item.fileKey];
+            if (inlineRaw !== undefined && typeof inlineRaw !== 'string') {
+                throw new Error(`${item.inlineKey} 应为 GLSL 源码字符串`);
+            }
+            if (fileRaw !== undefined && (typeof fileRaw !== 'string' || !fileRaw.trim())) {
+                throw new Error(`${item.fileKey} 应为工作区内 .glsl 文件路径`);
+            }
+            const inline = typeof inlineRaw === 'string' && inlineRaw.trim() ? inlineRaw : '';
+            const filePath = typeof fileRaw === 'string' && fileRaw.trim() ? fileRaw.trim() : '';
+            if (inline && filePath) throw new Error(`${item.fileKey} 与 ${item.inlineKey} 只能二选一`);
+            if (!inline && !filePath) {
+                throw new Error(`create_3d_shader 需要 ${item.inlineKey} 或 ${item.fileKey}（顶点与片元两个阶段都要提供）`);
+            }
+            let content: string;
+            if (inline) {
+                content = inline;
+            } else {
+                const detected = glslStageFromPath(filePath);
+                if (detected && detected !== item.stage) {
+                    throw new Error(`${item.fileKey} 引用了 ${detected} 阶段文件：${filePath}`);
+                }
+                const absolute = PathUtils.resolveReadPath(filePath, this.workspaceRoot);
+                content = await fs.readFile(absolute, 'utf8');
+            }
+            if (!content.trim()) throw new Error(`${item.stage} 着色器源码为空`);
+            const analysis = analyzeGlsl(content, item.stage);
+            analyses.set(item.stage, analysis);
+            contents.set(item.stage, content);
+            for (const issue of [...analysis.errors, ...analysis.warnings]) {
+                issues.push(issue);
+            }
+        }
+        const vertexAnalysis = analyses.get('vertex')!;
+        const fragmentAnalysis = analyses.get('fragment')!;
+        issues.push(...checkGlslPair(vertexAnalysis, fragmentAnalysis));
+
+        const mergedUniforms = new Map<string, GlslDeclaration>();
+        for (const analysis of [vertexAnalysis, fragmentAnalysis]) {
+            for (const declaration of analysis.stats.uniforms) {
+                const existing = mergedUniforms.get(declaration.name);
+                if (existing && existing.type !== declaration.type) {
+                    issues.push({
+                        severity: 'error',
+                        code: 'GLSL_UNIFORM_STAGE_TYPE',
+                        message: `uniform "${declaration.name}" 在 vertex/fragment 中类型不一致：${existing.type} vs ${declaration.type}`,
+                    });
+                } else if (!existing) {
+                    mergedUniforms.set(declaration.name, declaration);
+                }
+            }
+        }
+        for (const [uniformName, raw] of Object.entries(uniforms)) {
+            if (!/^[A-Za-z_]\w*$/.test(uniformName)) {
+                issues.push({
+                    severity: 'error',
+                    code: 'SCENE3D_SHADER_UNIFORM_NAME',
+                    message: `uniform 名 "${uniformName}" 不是合法 GLSL 标识符`,
+                });
+                continue;
+            }
+            const descriptor = unwrapGlslUniformValue(raw);
+            if (Object.prototype.hasOwnProperty.call(GLSL_MANAGED_UNIFORMS, uniformName)) {
+                issues.push({
+                    severity: 'warning',
+                    code: 'SCENE3D_SHADER_BUILTIN_UNIFORM',
+                    message: `uniform "${uniformName}" 由运行时按时间轴提供，默认值会被忽略`,
+                });
+                continue;
+            }
+            const declared = mergedUniforms.get(uniformName);
+            if (!declared) {
+                issues.push({
+                    severity: 'warning',
+                    code: 'SCENE3D_SHADER_UNIFORM_UNKNOWN',
+                    message: `着色器未声明 uniform "${uniformName}"，该配置会被忽略`,
+                });
+                continue;
+            }
+            if (descriptor.type && descriptor.type !== declared.type) {
+                issues.push({
+                    severity: 'error',
+                    code: 'SCENE3D_SHADER_UNIFORM_TYPE',
+                    message: `uniform "${uniformName}" 声明为 ${declared.type}，但配置指定 type=${descriptor.type}`,
+                });
+                continue;
+            }
+            const valueError = validateGlslUniformValue(declared.type, descriptor.value, declared.arrayLength);
+            if (valueError) {
+                issues.push({
+                    severity: 'error',
+                    code: 'SCENE3D_SHADER_UNIFORM_TYPE',
+                    message: `uniform "${uniformName}"（${declared.type}）默认值不合法：${valueError}`,
+                });
+            }
+        }
+
+        const errorIssues = issues.filter((issue) => issue.severity === 'error');
+        if (errorIssues.length > 0) {
+            throw new Error(`着色器校验失败，未写入文件：\n${formatGlslIssues(errorIssues)}`);
+        }
+
+        const created = await ensureScene3dScaffold(this.workspaceRoot);
+        const targetPaths = new Map<GlslStage, string>();
+        const ids: string[] = [];
+        for (const item of stages) {
+            const content = contents.get(item.stage)!;
+            const normalizedContent = content.endsWith('\n') ? content : `${content}\n`;
+            await writeUtf8File(this.workspaceRoot, item.targetPath, normalizedContent);
+            targetPaths.set(item.stage, item.targetPath);
+            const absolute = PathUtils.resolveWritePath(item.targetPath, this.workspaceRoot);
+            const stat = await fs.stat(absolute);
+            const analysis = analyses.get(item.stage)!;
+            const id = assetIdFromPath(item.targetPath);
+            ids.push(id);
+            await upsertScene3dAsset(this.workspaceRoot, {
+                id,
+                name: `${name} ${item.stage}`,
+                kind: 'shader',
+                path: item.targetPath,
+                description: typeof params?.description === 'string' ? params.description : undefined,
+                tags: Array.isArray(params?.tags) ? params.tags.map(String).slice(0, 10) : undefined,
+                bytes: stat.size,
+                hash: await hashFile(absolute),
+                meta: {
+                    stage: item.stage,
+                    pair: slug,
+                    lines: analysis.stats.lines,
+                    uniforms: analysis.stats.uniforms,
+                    varyings: analysis.stats.varyings,
+                    samplers: analysis.stats.samplers,
+                    usesTime: analysis.stats.usesTime,
+                    ...(Object.keys(uniforms).length > 0 ? { defaultUniforms: uniforms } : {}),
+                },
+            });
+        }
+
+        const describe = (label: string, analysis: GlslAnalysis) =>
+            `${label}: ${analysis.stats.lines} lines uniforms=${analysis.stats.uniforms.length} varyings=${analysis.stats.varyings.length}` +
+            `${analysis.stats.samplers.length ? ` samplers=${analysis.stats.samplers.join(',')}` : ''}` +
+            `${analysis.stats.usesTime ? ' usesTime=true' : ''}`;
+        const vertexPath = targetPaths.get('vertex')!;
+        const fragmentPath = targetPaths.get('fragment')!;
+        const lines = [
+            `[3d] shader created: ${vertexPath} + ${fragmentPath}`,
+            `id=${ids.join(',')} | ${describe('vertex', vertexAnalysis)} | ${describe('fragment', fragmentAnalysis)}`,
+        ];
+        const uniformSummary = Array.from(mergedUniforms.values())
+            .map((declaration) => `${declaration.name}(${declaration.type}${Object.prototype.hasOwnProperty.call(GLSL_MANAGED_UNIFORMS, declaration.name) ? ', runtime' : ''})`)
+            .join(' ');
+        if (uniformSummary) lines.push(`uniforms: ${uniformSummary}`);
+        const warningIssues = issues.filter((issue) => issue.severity === 'warning');
+        if (warningIssues.length > 0) lines.push(formatGlslIssues(warningIssues));
+        if (created.length > 0) lines.push(`已初始化 .3d 目录：${created.join(', ')}`);
+        const usage = {
+            material: {
+                shader: {
+                    vertex: `../shaders/${slug}.vert.glsl`,
+                    fragment: `../shaders/${slug}.frag.glsl`,
+                    ...(Object.keys(uniforms).length > 0 ? { uniforms } : {}),
+                },
+            },
+        };
+        lines.push('在 .3d/scenes 场景中引用（objects[].material）：');
+        lines.push(JSON.stringify(usage));
+        lines.push('下一步：create_3d_scene 使用该 material.shader → render_3d_preview 验证编译与画面（返回会报告 shader 编译错误）；check_3d_asset 可静态体检 .3d/shaders。');
+        return {
+            status: 'success',
+            vertexPath,
+            fragmentPath,
+            slug,
+            materialSnippet: usage.material,
+            summary: lines.join('\n'),
+        };
+    }
+
     /** 场景或模型 → PNG 预览 */
     async renderPreview(params: any) {
         const relPath = String(params?.path ?? '').trim();
         if (!relPath) throw new Error('render_3d_preview 需要 path 参数');
         const format = detectScene3dFormat(relPath);
+        if (format === 'glsl') {
+            throw new Error('render_3d_preview 不支持直接渲染 .glsl 文件：请把着色器挂到场景 objects[].material.shader 后再渲染场景');
+        }
         if (!format) throw new Error(`不支持的 3D 资产：${relPath}（支持 .glb/.gltf/.obj/.stl/.scene3d.json）`);
 
         let spec: Record<string, any>;
@@ -903,21 +1147,35 @@ export class Scene3dTools {
 
         const extension = path.extname(sourcePath).toLowerCase();
         const isSceneSpec = sourcePath.toLowerCase().endsWith('.scene3d.json');
+        const isShader = isGlslPath(sourcePath);
         const kind: Scene3dAssetKind = MODEL_EXTENSIONS.has(extension)
             ? 'model'
             : isSceneSpec
                 ? 'scene'
-                : TEXTURE_EXTENSIONS.has(extension)
-                    ? 'texture'
-                    : classifyScene3dKind(sourcePath);
-        if (!MODEL_EXTENSIONS.has(extension) && !TEXTURE_EXTENSIONS.has(extension) && !isSceneSpec) {
-            throw new Error(`不支持的资产扩展名：${extension}（模型 glb/gltf/obj/stl，贴图 png/jpg/webp，场景 .scene3d.json）`);
+                : isShader
+                    ? 'shader'
+                    : TEXTURE_EXTENSIONS.has(extension)
+                        ? 'texture'
+                        : classifyScene3dKind(sourcePath);
+        if (!MODEL_EXTENSIONS.has(extension) && !TEXTURE_EXTENSIONS.has(extension) && !isSceneSpec && !isShader) {
+            throw new Error(`不支持的资产扩展名：${extension}（模型 glb/gltf/obj/stl，贴图 png/jpg/webp，场景 .scene3d.json，着色器 .glsl）`);
         }
 
         const requestedName = String(params?.name ?? '').trim() || path.posix.basename(sourcePath, isSceneSpec ? '.scene3d.json' : extension);
         const slug = toAssetSlug(requestedName, kind);
-        const targetDir = kind === 'model' ? SCENE3D_MODELS_DIR : kind === 'scene' ? SCENE3D_SCENES_DIR : SCENE3D_TEXTURES_DIR;
-        const suffix = isSceneSpec ? '.scene3d.json' : extension;
+        const targetDir = kind === 'model'
+            ? SCENE3D_MODELS_DIR
+            : kind === 'scene'
+                ? SCENE3D_SCENES_DIR
+                : kind === 'shader'
+                    ? SCENE3D_SHADERS_DIR
+                    : SCENE3D_TEXTURES_DIR;
+        const shaderSuffix = sourcePath.toLowerCase().endsWith('.vert.glsl')
+            ? '.vert.glsl'
+            : sourcePath.toLowerCase().endsWith('.frag.glsl')
+                ? '.frag.glsl'
+                : extension;
+        const suffix = isSceneSpec ? '.scene3d.json' : isShader ? shaderSuffix : extension;
         let targetPath = sourcePath;
 
         const copy = params?.copy !== false && !sourcePath.startsWith(`${targetDir}/`);
@@ -941,13 +1199,13 @@ export class Scene3dTools {
             }
         }
 
-        const inspected = MODEL_EXTENSIONS.has(extension) || isSceneSpec
+        const inspected = MODEL_EXTENSIONS.has(extension) || isSceneSpec || isShader
             ? await inspectScene3dAsset(this.workspaceRoot, targetPath).catch(() => null)
             : null;
         const absolute = PathUtils.resolveWritePath(targetPath, this.workspaceRoot);
         const copiedStat = await fs.stat(absolute);
         const record = await upsertScene3dAsset(this.workspaceRoot, {
-            id: toAssetSlug(requestedName, kind),
+            id: kind === 'shader' ? assetIdFromPath(targetPath) : toAssetSlug(requestedName, kind),
             name: requestedName,
             kind,
             path: targetPath,
@@ -972,7 +1230,9 @@ export class Scene3dTools {
         if (isNonAsciiName(requestedName)) {
             lines.push('⚠ name 含非 ASCII 字符，建议补一个英文 name 便于检索');
         }
-        if (kind !== 'scene' && isInsideScene3dDir(record.path)) {
+        if (kind === 'shader' && isInsideScene3dDir(record.path)) {
+            lines.push('下一步：在场景 objects[].material.shader 中引用该 .glsl（相对场景文件路径，如 ../shaders/xxx.frag.glsl），再用 render_3d_preview 验证。');
+        } else if (kind !== 'scene' && isInsideScene3dDir(record.path)) {
             lines.push(`下一步：render_3d_preview path=${record.path} 生成预览；或 create_3d_scene 把模型放进场景。`);
         }
         return lines.join('\n');
@@ -994,16 +1254,20 @@ export class Scene3dTools {
                     ? 'gltf'
                     : pathParam.toLowerCase().endsWith('.obj')
                         ? 'obj'
-                        : '';
-            const format = (explicitFormat || inferred || 'scene3d') as 'scene3d' | 'gltf' | 'obj';
-            if (!['scene3d', 'gltf', 'obj'].includes(format)) {
-                throw new Error('content 预检仅支持 scene3d/gltf/obj；STL/GLB 请先写入文件');
+                        : isGlslPath(pathParam)
+                            ? 'glsl'
+                            : '';
+            const format = (explicitFormat || inferred || 'scene3d') as 'scene3d' | 'gltf' | 'obj' | 'glsl';
+            if (!['scene3d', 'gltf', 'obj', 'glsl'].includes(format)) {
+                throw new Error('content 预检仅支持 scene3d/gltf/obj/glsl；STL/GLB 请先写入文件');
             }
+            const stage = params?.stage === 'vertex' || params?.stage === 'fragment' ? params.stage : undefined;
             const report = await checkScene3dContent(this.workspaceRoot, content, {
                 format,
                 deep,
                 maxIssues,
                 filePath: pathParam || undefined,
+                stage,
             });
             const formatted = formatScene3dCheckReport(report, maxIssues ?? 20);
             if (strict && report.errorCount > 0) {
@@ -1241,7 +1505,8 @@ export class Scene3dTools {
             const coverage = rendered.pixelStats ? `${(rendered.pixelStats.coverage * 100).toFixed(1)}%` : 'n/a';
             const luma = rendered.pixelStats ? rendered.pixelStats.meanLuma.toFixed(3) : 'n/a';
             const empty = rendered.pixelStats && rendered.pixelStats.coverage < 0.005;
-            lines.push(`- ${output} ${frame.label} coverage=${coverage} meanLuma=${luma}${empty ? ' ⚠ 画面几乎为空' : ''}`);
+            const shaderErrors = rendered.stats.shaderErrors ?? [];
+            lines.push(`- ${output} ${frame.label} coverage=${coverage} meanLuma=${luma}${empty ? ' ⚠ 画面几乎为空' : ''}${shaderErrors.length > 0 ? ` ⚠ 着色器编译/链接失败：${shaderErrors[0]}` : ''}`);
         }
         return [
             `[3d] keyframes=${frames.length} (${formatBytes(bytes)}) dir=${outputDir}`,
@@ -1265,14 +1530,14 @@ export class Scene3dTools {
         return [
             {
                 name: 'create_3d_scene',
-                description: '创建/覆盖 .3d/scenes 下的 scene3d/v1 场景 JSON（文本可 diff），自动建档，默认渲染预览。做 3D 场景与算法可视化动画的首选；完整 schema 见 read_skill("3d-asset")。',
+                description: '创建/覆盖 .3d/scenes 下的 scene3d/v1 场景 JSON（文本可 diff），自动建档，默认渲染预览。做 3D 场景与算法可视化动画的首选；完整 schema 见 read_skill("3d-asset")。material.shader 可挂载 GLSL 自定义着色器（文件引用或 vertexSource/fragmentSource 内联），由运行时编译为 ShaderMaterial。',
                 parameters: {
                     type: 'object',
                     properties: {
                         name: { type: 'string', description: '场景名，生成 kebab 文件名与资产 id；建议英文/pinyin' },
                         spec: {
                             type: 'object',
-                            description: 'scene3d/v1 规范：{ schema, background?, camera?, render?, lights?, objects:[...], animation?, audio? }。objects 至少 1 个，type ∈ box|sphere|cylinder|cone|torus|torusKnot|plane|ring|capsule|text|line|bars|graph|model|group。rotation 用角度制。算法可视化用 bars(values)/graph(nodes,edges)/text 减少对象数量；animation={duration,fps,loop,tracks:[{target,property,keys,ease}]} 或对象级 animate={spin,bob,pulse}；audio={auto,master,bed,cues:[{at,sound,gain,pan,pitch}]}，sound ∈ click|tick|pop|beep|boop|whoosh|swoosh|chime|success|error|impact|riser|tone。',
+                            description: 'scene3d/v1 规范：{ schema, background?, camera?, render?, lights?, objects:[...], animation?, audio? }。objects 至少 1 个，type ∈ box|sphere|cylinder|cone|torus|torusKnot|plane|ring|capsule|text|line|bars|graph|model|group。rotation 用角度制。算法可视化用 bars(values)/graph(nodes,edges)/text 减少对象数量；animation={duration,fps,loop,tracks:[{target,property,keys,ease}]} 或对象级 animate={spin,bob,pulse}；audio={auto,master,bed,cues:[{at,sound,gain,pan,pitch}]}，sound ∈ click|tick|pop|beep|boop|whoosh|swoosh|chime|success|error|impact|riser|tone。material.shader={vertex,fragment,uniforms,blending,depthWrite,depthTest} 使用 GLSL 着色器（vertex/fragment 为相对场景文件的 .glsl 路径，或 vertexSource/fragmentSource 内联源码；内置 uniform：uTime/uResolution/uAspect）。',
                         },
                         description: { type: 'string', description: '一句话描述，写入 manifest' },
                         tags: { type: 'array', items: { type: 'string' }, description: '检索标签，最多 10 个' },
@@ -1281,6 +1546,27 @@ export class Scene3dTools {
                         height: { type: 'number', description: '预览高度，默认 720' },
                     },
                     required: ['name', 'spec'],
+                },
+            },
+            {
+                name: 'create_3d_shader',
+                description: '创建/覆盖 .3d/shaders/<slug>.vert.glsl 与 .frag.glsl（GLSL 自定义着色器），写前做静态分析（入口/输出/varying 一致性/uniform 类型/禁止 #version），写入后登记 manifest 并返回可直接放进 objects[].material 的引用片段。运行时用 three ShaderMaterial 渲染：顶点写 gl_Position，片元写 gl_FragColor；内置 uniform：uTime(float, 场景时间轴秒)、uResolution(vec2)、uAspect(float)；常用 three 内置：position/normal/uv、modelMatrix/modelViewMatrix/projectionMatrix/cameraPosition。uniform 值按声明类型转换：float/int/bool/vec2-4/mat2-4/sampler2D（贴图路径相对场景文件）。复杂 3D 资产可由 Blender 建模导出 .glb，再用 GLSL 做运行时着色。',
+                parameters: {
+                    type: 'object',
+                    properties: {
+                        name: { type: 'string', description: '着色器名，生成 kebab 文件名 <slug>.vert.glsl / <slug>.frag.glsl；建议英文/pinyin' },
+                        vertexSource: { type: 'string', description: '顶点着色器 GLSL 源码（与 vertex 二选一）' },
+                        fragmentSource: { type: 'string', description: '片元着色器 GLSL 源码（与 fragment 二选一）' },
+                        vertex: { type: 'string', description: '已有的顶点着色器文件（工作区相对路径，与 vertexSource 二选一）；会复制到 .3d/shaders/<slug>.vert.glsl' },
+                        fragment: { type: 'string', description: '已有的片元着色器文件（工作区相对路径，与 fragmentSource 二选一）；会复制到 .3d/shaders/<slug>.frag.glsl' },
+                        uniforms: {
+                            type: 'object',
+                            description: '默认 uniform 值（键为 uniform 名）：number/boolean/string/array，或 { type, value, colorSpace? }；sampler2D 用贴图路径或 data: URL。会校验类型并写入返回片段',
+                        },
+                        description: { type: 'string', description: '一句话描述，写入 manifest' },
+                        tags: { type: 'array', items: { type: 'string' }, description: '检索标签，最多 10 个' },
+                    },
+                    required: ['name'],
                 },
             },
             {
@@ -1356,7 +1642,7 @@ export class Scene3dTools {
             },
             {
                 name: 'inspect_3d_asset',
-                description: '解析 3D 资产结构：glb/gltf 的节点/网格/三角面/材质/动画/世界包围盒；obj/stl 的顶点面数；scene3d 的校验与引用检查。导入模型后先调用。',
+                description: '解析 3D 资产结构：glb/gltf 的节点/网格/三角面/材质/动画/世界包围盒；obj/stl 的顶点面数；scene3d 的校验与引用检查；glsl 的阶段/uniform/varying/静态问题。导入模型或写着色器后先调用。',
                 parameters: {
                     type: 'object',
                     properties: {
@@ -1367,13 +1653,14 @@ export class Scene3dTools {
             },
             {
                 name: 'check_3d_asset',
-                description: '3D 资产静态编译检查（不渲染）：scene3d 规范/引用/光照/相机/文字屏幕可见性（重叠·遮挡·文字压在实体几何上·出屏·裁字），GLB/glTF 缓冲与索引越界、节点环、动画/蒙皮、POSITION 包围盒一致性，OBJ 面索引，STL 退化面，贴图尺寸，manifest 一致性；支持目录批量体检与 strict 抛错门禁。写文件/导入模型后与交付前必调用。注意：标签压在球体/柱体/锥体等实体几何表面属于不可接受版式，会按 SCENE3D_TEXT_OVERLAPS_GEOMETRY（ERROR）拦截，请把文字抬到物体上方留间隙或移到侧面。',
+                description: '3D 资产静态编译检查（不渲染）：scene3d 规范/引用/光照/相机/文字屏幕可见性（重叠·遮挡·文字压在实体几何上·出屏·裁字）、material.shader 的 GLSL 源码/uniform 类型/varying/贴图引用，独立 .glsl 文件，GLB/glTF 缓冲与索引越界、节点环、动画/蒙皮、POSITION 包围盒一致性，OBJ 面索引，STL 退化面，贴图尺寸，manifest 一致性；支持目录批量体检与 strict 抛错门禁。写文件/导入模型后与交付前必调用。注意：标签压在球体/柱体/锥体等实体几何表面属于不可接受版式，会按 SCENE3D_TEXT_OVERLAPS_GEOMETRY（ERROR）拦截，请把文字抬到物体上方留间隙或移到侧面。',
                 parameters: {
                     type: 'object',
                     properties: {
-                        path: { type: 'string', description: '工作区相对路径：文件（含 .3d/manifest.json）或目录（如 .3d）' },
-                        content: { type: 'string', description: '写入前的文本内容预检（scene3d/gltf/obj）；提供时以 content 为准' },
-                        format: { type: 'string', enum: ['scene3d', 'gltf', 'obj'], description: 'content 的格式；缺省按 path 推断，默认 scene3d' },
+                        path: { type: 'string', description: '工作区相对路径：文件（含 .3d/manifest.json、.glsl）或目录（如 .3d）' },
+                        content: { type: 'string', description: '写入前的文本内容预检（scene3d/gltf/obj/glsl）；提供时以 content 为准' },
+                        format: { type: 'string', enum: ['scene3d', 'gltf', 'obj', 'glsl'], description: 'content 的格式；缺省按 path 推断，默认 scene3d' },
+                        stage: { type: 'string', enum: ['vertex', 'fragment'], description: 'format=glsl 且文件名没有 .vert/.frag 标记时的阶段' },
                         deep: { type: 'boolean', description: '是否做数据级校验（索引范围/顶点包围盒/法线/时间轴/哈希），默认 true' },
                         strict: { type: 'boolean', description: '严格门禁：发现 error 级问题时直接抛错（供 workflow 步骤阻断后续渲染），默认 false 只返回报告' },
                         maxIssues: { type: 'number', description: '最多返回条数，默认 30' },
@@ -1387,7 +1674,7 @@ export class Scene3dTools {
                 parameters: {
                     type: 'object',
                     properties: {
-                        kind: { type: 'string', enum: ['scene', 'model', 'texture'], description: '资产类型' },
+                        kind: { type: 'string', enum: ['scene', 'model', 'texture', 'shader'], description: '资产类型' },
                         tag: { type: 'string', description: '按标签精确过滤' },
                         query: { type: 'string', description: '在 id/name/description/path/tags 中模糊搜索' },
                         limit: { type: 'number', description: '最多返回条数，默认 50' },
@@ -1397,7 +1684,7 @@ export class Scene3dTools {
             },
             {
                 name: 'register_3d_asset',
-                description: '登记/导入 3D 资产到 .3d（模型→models、贴图→textures、场景→scenes），计算哈希/三角面/包围盒并写入 manifest；同名不同内容自动加 -vNN。',
+                description: '登记/导入 3D 资产到 .3d（模型→models、贴图→textures、场景→scenes、着色器→shaders），计算哈希/三角面/包围盒/着色器统计并写入 manifest；同名不同内容自动加 -vNN。',
                 parameters: {
                     type: 'object',
                     properties: {

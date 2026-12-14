@@ -42,6 +42,22 @@ export const SCENE3D_SCHEMA = 'scene3d/v1';
 
 export type Vec3 = [number, number, number];
 
+export interface Scene3dShaderSpec {
+    /** 顶点/片元 .glsl 文件（相对场景文件）；与 vertexSource/fragmentSource 二选一 */
+    vertex?: string;
+    fragment?: string;
+    vertexSource?: string;
+    fragmentSource?: string;
+    /** 自定义 uniform 默认值：裸值或 { type, value, colorSpace } */
+    uniforms?: Record<string, unknown>;
+    blending?: 'normal' | 'additive' | 'subtractive' | 'multiply';
+    depthWrite?: boolean;
+    depthTest?: boolean;
+    transparent?: boolean;
+    wireframe?: boolean;
+    opacity?: number;
+}
+
 export interface Scene3dMaterial {
     color?: string;
     metalness?: number;
@@ -54,6 +70,8 @@ export interface Scene3dMaterial {
     flatShading?: boolean;
     side?: 'front' | 'back' | 'double';
     map?: string;
+    /** 自定义 GLSL 着色器材质（存在时忽略 PBR 字段，使用 ShaderMaterial） */
+    shader?: Scene3dShaderSpec;
 }
 
 export interface Scene3dObject {
@@ -263,6 +281,10 @@ export interface Scene3dStats {
     textures: number;
     geometries: number;
     animations: number;
+    /** 自定义 GLSL ShaderMaterial 数量 */
+    shaders?: number;
+    /** WebGL 编译/链接错误（存在时对应材质缺失或渲染为空） */
+    shaderErrors?: string[];
     bounds: Scene3dBounds;
     durationMs: number;
     animation: Scene3dAnimationInfo | null;
@@ -353,11 +375,277 @@ export function fileFormatOf(src: string): 'glb' | 'gltf' | 'obj' | 'stl' | '' {
     return '';
 }
 
+interface Scene3dShaderRuntime {
+    sourceCache: Map<string, Promise<string>>;
+    materials: Array<{ material: THREE.ShaderMaterial; label: string }>;
+}
+
+interface ParsedShaderUniform {
+    name: string;
+    type: string;
+    arrayLength?: number;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+    return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function parseShaderUniformDeclarations(source: string): ParsedShaderUniform[] {
+    const code = String(source ?? '')
+        .replace(/\/\*[\s\S]*?\*\//g, ' ')
+        .replace(/\/\/.*$/gm, ' ');
+    const declarations: ParsedShaderUniform[] = [];
+    const statement = /\buniform\s+(?:(?:highp|mediump|lowp)\s+)?(?:layout\s*\([^)]*\)\s*)?([A-Za-z_]\w*)\s+([^;{}]+);/g;
+    let match: RegExpExecArray | null;
+    while ((match = statement.exec(code)) !== null) {
+        const type = match[1];
+        for (const rawDeclarator of match[2].split(',')) {
+            const parsed = /^\s*([A-Za-z_]\w*)\s*(?:\[\s*(\d+)\s*\])?\s*$/.exec(rawDeclarator);
+            if (!parsed) continue;
+            declarations.push({
+                name: parsed[1],
+                type,
+                ...(parsed[2] ? { arrayLength: Number(parsed[2]) } : {}),
+            });
+        }
+    }
+    return declarations;
+}
+
+function unwrapShaderUniform(raw: unknown): { type?: string; value: unknown; colorSpace: 'srgb' | 'linear' } {
+    if (isPlainRecord(raw) && Object.prototype.hasOwnProperty.call(raw, 'value')) {
+        return {
+            type: typeof raw.type === 'string' && raw.type.trim() ? raw.type.trim() : undefined,
+            value: raw.value,
+            colorSpace: raw.colorSpace === 'linear' ? 'linear' : 'srgb',
+        };
+    }
+    return { value: raw, colorSpace: 'srgb' };
+}
+
+function vectorUniform(size: 2 | 3 | 4, value: unknown, allowColor: boolean): THREE.Vector2 | THREE.Vector3 | THREE.Vector4 {
+    if (allowColor && typeof value === 'string') {
+        const parsed = color(value, '#ffffff');
+        if (size === 2) return new THREE.Vector2(parsed.r, parsed.g);
+        if (size === 3) return new THREE.Vector3(parsed.r, parsed.g, parsed.b);
+        return new THREE.Vector4(parsed.r, parsed.g, parsed.b, 1);
+    }
+    if (typeof value === 'number' && Number.isFinite(value)) {
+        if (size === 2) return new THREE.Vector2(value, value);
+        if (size === 3) return new THREE.Vector3(value, value, value);
+        return new THREE.Vector4(value, value, value, value);
+    }
+    const array = Array.isArray(value) ? value : [];
+    const at = (index: number): number => (typeof array[index] === 'number' && Number.isFinite(array[index]) ? array[index] : 0);
+    if (size === 2) return new THREE.Vector2(at(0), at(1));
+    if (size === 3) return new THREE.Vector3(at(0), at(1), at(2));
+    return new THREE.Vector4(at(0), at(1), at(2), at(3));
+}
+
+function convertShaderUniformValue(type: string, value: unknown, arrayLength?: number): unknown {
+    let baseType = type;
+    let length = arrayLength;
+    const arrayMatch = /^([A-Za-z_]\w*)\s*\[\s*(\d+)\s*\]$/.exec(baseType);
+    if (arrayMatch) {
+        baseType = arrayMatch[1];
+        length = length ?? Number(arrayMatch[2]);
+    }
+    if (length !== undefined) {
+        const list = Array.isArray(value) ? value : [];
+        return Array.from({ length }, (_, index) => convertShaderUniformValue(baseType, list[index]));
+    }
+    switch (baseType) {
+        case 'float': return typeof value === 'number' && Number.isFinite(value) ? value : 0;
+        case 'int': return typeof value === 'number' && Number.isFinite(value) ? Math.trunc(value) : 0;
+        case 'uint': return typeof value === 'number' && Number.isFinite(value) ? Math.max(0, Math.trunc(value)) : 0;
+        case 'bool': return value === true;
+        case 'vec2': return vectorUniform(2, value, false);
+        case 'vec3': return vectorUniform(3, value, true);
+        case 'vec4': return vectorUniform(4, value, true);
+        case 'ivec2':
+        case 'ivec3':
+        case 'ivec4': {
+            const size = baseType === 'ivec2' ? 2 : baseType === 'ivec3' ? 3 : 4;
+            const array = Array.isArray(value) ? value : [];
+            return Array.from({ length: size }, (_, index) => (typeof array[index] === 'number' && Number.isFinite(array[index]) ? Math.trunc(array[index]) : 0));
+        }
+        case 'bvec2':
+        case 'bvec3':
+        case 'bvec4': {
+            const size = baseType === 'bvec2' ? 2 : baseType === 'bvec3' ? 3 : 4;
+            const array = Array.isArray(value) ? value : [];
+            return Array.from({ length: size }, (_, index) => array[index] === true);
+        }
+        case 'mat2': {
+            const array = Array.isArray(value) ? value : [];
+            return Array.from({ length: 4 }, (_, index) => (typeof array[index] === 'number' && Number.isFinite(array[index]) ? array[index] : 0));
+        }
+        case 'mat3': {
+            const array = Array.isArray(value) ? value : [];
+            return new THREE.Matrix3().fromArray(Array.from({ length: 9 }, (_, index) => (typeof array[index] === 'number' && Number.isFinite(array[index]) ? array[index] : 0)));
+        }
+        case 'mat4': {
+            const array = Array.isArray(value) ? value : [];
+            return new THREE.Matrix4().fromArray(Array.from({ length: 16 }, (_, index) => (typeof array[index] === 'number' && Number.isFinite(array[index]) ? array[index] : 0)));
+        }
+        case 'sampler2D': return null;
+        default: return value;
+    }
+}
+
+async function loadShaderSource(
+    filePath: string | undefined,
+    inlineSource: string | undefined,
+    resolveUrl: (src: string) => string | Promise<string>,
+    cache: Map<string, Promise<string>>,
+): Promise<string> {
+    if (typeof inlineSource === 'string' && inlineSource.trim()) return inlineSource;
+    const src = String(filePath ?? '').trim();
+    if (!src) throw new Error('着色器缺少源码或文件路径');
+    let pending = cache.get(src);
+    if (!pending) {
+        pending = (async () => {
+            const url = await resolveUrl(src);
+            const response = await fetch(url);
+            if (!response.ok) throw new Error(`读取着色器失败：${src}（HTTP ${response.status}）`);
+            return await response.text();
+        })();
+        cache.set(src, pending);
+    }
+    return await pending;
+}
+
+async function loadShaderTexture(
+    src: string,
+    colorSpace: 'srgb' | 'linear',
+    textureCache: Map<string, THREE.Texture>,
+    resolveUrl: (src: string) => string | Promise<string>,
+): Promise<THREE.Texture> {
+    const key = `shader:${colorSpace}:${src}`;
+    const existing = textureCache.get(key);
+    if (existing) return existing;
+    const url = await resolveUrl(src);
+    const texture = await new THREE.TextureLoader().loadAsync(url);
+    texture.colorSpace = colorSpace === 'linear' ? THREE.NoColorSpace : THREE.SRGBColorSpace;
+    texture.anisotropy = 4;
+    textureCache.set(key, texture);
+    return texture;
+}
+
+async function buildShaderMaterial(
+    shaderSpec: Scene3dShaderSpec,
+    materialSpec: Scene3dMaterial,
+    textureCache: Map<string, THREE.Texture>,
+    resolveUrl: (src: string) => string | Promise<string>,
+    runtime: Scene3dShaderRuntime,
+    label: string,
+): Promise<THREE.ShaderMaterial> {
+    const vertexShader = await loadShaderSource(shaderSpec.vertex, shaderSpec.vertexSource, resolveUrl, runtime.sourceCache);
+    const fragmentShader = await loadShaderSource(shaderSpec.fragment, shaderSpec.fragmentSource, resolveUrl, runtime.sourceCache);
+    const declarations = new Map<string, ParsedShaderUniform>();
+    for (const parsed of [
+        ...parseShaderUniformDeclarations(vertexShader),
+        ...parseShaderUniformDeclarations(fragmentShader),
+    ]) {
+        if (!declarations.has(parsed.name)) declarations.set(parsed.name, parsed);
+    }
+
+    const opacity = num(shaderSpec.opacity ?? materialSpec.opacity, 1, 0, 1);
+    const uniforms: Record<string, THREE.IUniform> = {
+        uTime: { value: 0 },
+        uResolution: { value: new THREE.Vector2(1, 1) },
+        uAspect: { value: 1 },
+    };
+    const provided = isPlainRecord(shaderSpec.uniforms) ? shaderSpec.uniforms : {};
+    const textureLoads: Array<Promise<void>> = [];
+    const handled = new Set<string>();
+
+    for (const [name, raw] of Object.entries(provided)) {
+        if (name === 'uTime' || name === 'uResolution' || name === 'uAspect') continue;
+        handled.add(name);
+        const descriptor = unwrapShaderUniform(raw);
+        const declared = declarations.get(name);
+        const effectiveType = descriptor.type ?? declared?.type;
+        if (effectiveType === 'sampler2D') {
+            if (typeof descriptor.value === 'string' && descriptor.value.trim()) {
+                const src = descriptor.value.trim();
+                uniforms[name] = { value: null };
+                textureLoads.push((async () => {
+                    try {
+                        uniforms[name].value = await loadShaderTexture(src, descriptor.colorSpace, textureCache, resolveUrl);
+                    } catch (error) {
+                        const message = error instanceof Error ? error.message : String(error);
+                        throw new Error(`着色器贴图加载失败（${name}）：${src}（${message}）`);
+                    }
+                })());
+            } else {
+                uniforms[name] = { value: null };
+            }
+            continue;
+        }
+        uniforms[name] = {
+            value: effectiveType
+                ? convertShaderUniformValue(effectiveType, descriptor.value, declared?.arrayLength)
+                : descriptor.value,
+        };
+    }
+
+    for (const declaration of declarations.values()) {
+        if (handled.has(declaration.name)) continue;
+        if (declaration.name === 'uTime' || declaration.name === 'uResolution' || declaration.name === 'uAspect') continue;
+        if (declaration.name === 'uOpacity') {
+            uniforms.uOpacity = { value: opacity };
+            continue;
+        }
+        if (declaration.type === 'sampler2D') {
+            uniforms[declaration.name] = { value: null };
+            continue;
+        }
+        uniforms[declaration.name] = {
+            value: convertShaderUniformValue(declaration.type, undefined, declaration.arrayLength),
+        };
+    }
+
+    if (textureLoads.length > 0) await Promise.all(textureLoads);
+
+    const material = new THREE.ShaderMaterial({
+        uniforms,
+        vertexShader,
+        fragmentShader,
+        transparent: shaderSpec.transparent ?? materialSpec.transparent ?? opacity < 1,
+        opacity,
+        depthWrite: shaderSpec.depthWrite !== false,
+        depthTest: shaderSpec.depthTest !== false,
+        side: materialSpec.side === 'back'
+            ? THREE.BackSide
+            : materialSpec.side === 'double'
+                ? THREE.DoubleSide
+                : THREE.FrontSide,
+        blending: shaderSpec.blending === 'additive'
+            ? THREE.AdditiveBlending
+            : shaderSpec.blending === 'subtractive'
+                ? THREE.SubtractiveBlending
+                : shaderSpec.blending === 'multiply'
+                    ? THREE.MultiplyBlending
+                    : THREE.NormalBlending,
+        wireframe: shaderSpec.wireframe ?? materialSpec.wireframe === true,
+    });
+    material.name = label;
+    material.userData.scene3dShader = true;
+    runtime.materials.push({ material, label });
+    return material;
+}
+
 async function materialFrom(
     spec: Scene3dMaterial | undefined,
     textureCache: Map<string, THREE.Texture>,
     resolveUrl: (src: string) => string | Promise<string>,
-): Promise<THREE.MeshStandardMaterial> {
+    shaderRuntime?: Scene3dShaderRuntime,
+    label?: string,
+): Promise<THREE.Material> {
+    if (spec?.shader && shaderRuntime) {
+        return buildShaderMaterial(spec.shader, spec, textureCache, resolveUrl, shaderRuntime, label || 'shader');
+    }
     const material = new THREE.MeshStandardMaterial({
         color: color(spec?.color, '#c9d1d9'),
         metalness: num(spec?.metalness, 0.05, 0, 1),
@@ -654,6 +942,7 @@ const planeWidth = size * (canvas.width / Math.max(1, canvas.height));
 interface SceneBuildContext {
     textureCache: Map<string, THREE.Texture>;
     resolveUrl: (src: string) => string | Promise<string>;
+    shaderRuntime: Scene3dShaderRuntime;
     /** 每帧对齐相机的文字标签 */
     billboards: THREE.Mesh[];
     /** 对象级程序化动效 */
@@ -740,6 +1029,8 @@ async function buildBarsObject(object: Scene3dObject, context: SceneBuildContext
             { ...baseSpec, color: highlight.has(index) ? highlightColor : baseColor },
             context.textureCache,
             context.resolveUrl,
+            context.shaderRuntime,
+            `${name}[${index}]`,
         );
         const mesh = new THREE.Mesh(new THREE.BoxGeometry(barWidth, height, barWidth), material);
         mesh.name = `${name}[${index}]`;
@@ -956,6 +1247,22 @@ interface Scene3dMaterialSnapshot {
     emissiveIntensity?: number;
     opacity: number;
     transparent: boolean;
+    shaderColorBase?: THREE.Color | THREE.Vector3 | THREE.Vector4;
+    shaderEmissiveBase?: THREE.Color | THREE.Vector3 | THREE.Vector4;
+    shaderOpacityBase?: number;
+}
+
+function cloneShaderColor(value: unknown): THREE.Color | THREE.Vector3 | THREE.Vector4 | null {
+    if (value instanceof THREE.Color) return value.clone();
+    if (value instanceof THREE.Vector3) return value.clone();
+    if (value instanceof THREE.Vector4) return value.clone();
+    return null;
+}
+
+function applyShaderColor(value: unknown, next: THREE.Color): void {
+    if (value instanceof THREE.Color) value.copy(next);
+    else if (value instanceof THREE.Vector3) value.set(next.r, next.g, next.b);
+    else if (value instanceof THREE.Vector4) value.set(next.r, next.g, next.b, 1);
 }
 
 interface Scene3dTrackBinding {
@@ -995,6 +1302,16 @@ function createTrackBinding(object: THREE.Object3D, labels: Map<THREE.Object3D, 
         for (const material of list) {
             if (!material) continue;
             const standard = material as THREE.MeshStandardMaterial;
+            const shader = material as THREE.ShaderMaterial;
+            const shaderColorBase = shader.isShaderMaterial && shader.uniforms?.uColor
+                ? cloneShaderColor(shader.uniforms.uColor.value) ?? undefined
+                : undefined;
+            const shaderEmissiveBase = shader.isShaderMaterial && shader.uniforms?.uEmissive
+                ? cloneShaderColor(shader.uniforms.uEmissive.value) ?? undefined
+                : undefined;
+            const shaderOpacityBase = shader.isShaderMaterial && typeof shader.uniforms?.uOpacity?.value === 'number'
+                ? shader.uniforms.uOpacity.value as number
+                : undefined;
             materials.push({
                 material,
                 color: standard.color ? standard.color.clone() : undefined,
@@ -1002,6 +1319,9 @@ function createTrackBinding(object: THREE.Object3D, labels: Map<THREE.Object3D, 
                 emissiveIntensity: typeof standard.emissiveIntensity === 'number' ? standard.emissiveIntensity : undefined,
                 opacity: material.opacity,
                 transparent: material.transparent,
+                ...(shaderColorBase ? { shaderColorBase } : {}),
+                ...(shaderEmissiveBase ? { shaderEmissiveBase } : {}),
+                ...(shaderOpacityBase !== undefined ? { shaderOpacityBase } : {}),
             });
         }
     });
@@ -1031,6 +1351,24 @@ function applyBinding(binding: Scene3dTrackBinding, time: number): void {
         if (material.transparent !== entry.transparent) {
             material.transparent = entry.transparent;
             material.needsUpdate = true;
+        }
+        const shader = entry.material as THREE.ShaderMaterial;
+        if (shader.isShaderMaterial) {
+            if (entry.shaderColorBase && shader.uniforms?.uColor) {
+                const value = shader.uniforms.uColor.value;
+                if (value instanceof THREE.Color && entry.shaderColorBase instanceof THREE.Color) value.copy(entry.shaderColorBase);
+                else if (value instanceof THREE.Vector3 && entry.shaderColorBase instanceof THREE.Vector3) value.copy(entry.shaderColorBase);
+                else if (value instanceof THREE.Vector4 && entry.shaderColorBase instanceof THREE.Vector4) value.copy(entry.shaderColorBase);
+            }
+            if (entry.shaderEmissiveBase && shader.uniforms?.uEmissive) {
+                const value = shader.uniforms.uEmissive.value;
+                if (value instanceof THREE.Color && entry.shaderEmissiveBase instanceof THREE.Color) value.copy(entry.shaderEmissiveBase);
+                else if (value instanceof THREE.Vector3 && entry.shaderEmissiveBase instanceof THREE.Vector3) value.copy(entry.shaderEmissiveBase);
+                else if (value instanceof THREE.Vector4 && entry.shaderEmissiveBase instanceof THREE.Vector4) value.copy(entry.shaderEmissiveBase);
+            }
+            if (entry.shaderOpacityBase !== undefined && shader.uniforms?.uOpacity) {
+                shader.uniforms.uOpacity.value = entry.shaderOpacityBase;
+            }
         }
     }
     if (binding.label) {
@@ -1088,12 +1426,21 @@ function applyTrack(binding: Scene3dTrackBinding, track: Scene3dParsedTrack, tim
             const material = entry.material as THREE.MeshStandardMaterial;
             if (track.property === 'color' && material.color) material.color.copy(value);
             if (track.property === 'emissive' && material.emissive) material.emissive.copy(value);
+            const shader = entry.material as THREE.ShaderMaterial;
+            if (shader.isShaderMaterial) {
+                const uniform = track.property === 'color' ? shader.uniforms?.uColor : shader.uniforms?.uEmissive;
+                if (uniform) applyShaderColor(uniform.value, value);
+            }
         }
         return;
     }
     if (track.property === 'opacity' && typeof value === 'number') {
         for (const entry of binding.materials) {
             entry.material.opacity = value;
+            const shader = entry.material as THREE.ShaderMaterial;
+            if (shader.isShaderMaterial && shader.uniforms?.uOpacity) {
+                shader.uniforms.uOpacity.value = value;
+            }
             const transparent = value < 1 || entry.transparent;
             if (entry.material.transparent !== transparent) {
                 entry.material.transparent = transparent;
@@ -1106,6 +1453,10 @@ function applyTrack(binding: Scene3dTrackBinding, track: Scene3dParsedTrack, tim
         for (const entry of binding.materials) {
             const material = entry.material as THREE.MeshStandardMaterial;
             if (typeof material.emissiveIntensity === 'number') material.emissiveIntensity = value;
+            const shader = entry.material as THREE.ShaderMaterial;
+            if (shader.isShaderMaterial && shader.uniforms?.uEmissiveIntensity) {
+                shader.uniforms.uEmissiveIntensity.value = value;
+            }
         }
     }
 }
@@ -1384,6 +1735,37 @@ export async function createPreview(
 
     const textureCache = new Map<string, THREE.Texture>();
     const modelUrlCache = new Map<string, string>();
+    const shaderRuntime: Scene3dShaderRuntime = {
+        sourceCache: new Map(),
+        materials: [],
+    };
+    const shaderErrors: string[] = [];
+    type OnShaderError = (
+        gl: WebGLRenderingContext,
+        program: WebGLProgram,
+        glVertexShader: WebGLShader,
+        glFragmentShader: WebGLShader,
+    ) => void;
+    const debugState = renderer.debug as unknown as { onShaderError?: OnShaderError | null };
+    const defaultOnShaderError = typeof debugState.onShaderError === 'function'
+        ? debugState.onShaderError.bind(debugState)
+        : null;
+    debugState.onShaderError = (gl: WebGLRenderingContext, program: WebGLProgram, glVertexShader: WebGLShader, glFragmentShader: WebGLShader) => {
+        try {
+            const logs = [
+                gl.getShaderInfoLog(glVertexShader),
+                gl.getShaderInfoLog(glFragmentShader),
+                gl.getProgramInfoLog(program),
+            ]
+                .map((item) => String(item || '').trim())
+                .filter(Boolean);
+            const message = (logs.join(' | ') || 'WebGL shader compile/link failed').slice(0, 2000);
+            if (!shaderErrors.includes(message)) shaderErrors.push(message);
+        } catch {
+            // 读取日志失败时仍保留 defaultOnShaderError 的控制台输出
+        }
+        defaultOnShaderError?.(gl, program, glVertexShader, glFragmentShader);
+    };
     const mixers: THREE.AnimationMixer[] = [];
     let animations = 0;
     let grid: THREE.GridHelper | null = null;
@@ -1395,6 +1777,7 @@ export async function createPreview(
     const buildContext: SceneBuildContext = {
         textureCache,
         resolveUrl,
+        shaderRuntime,
         billboards: [],
         motions: [],
         labels: new Map(),
@@ -1430,11 +1813,12 @@ export async function createPreview(
                 modelUrlCache.set(src, loadedUrl);
             }
             let modelRoot: THREE.Object3D;
+            const materialLabel = object.name || object.type;
             if (format === 'obj') {
                 const text = await (await fetch(loadedUrl)).text();
                 modelRoot = new OBJLoader().parse(text);
                 if (object.material) {
-                    const override = await materialFrom(object.material, textureCache, resolveUrl);
+                    const override = await materialFrom(object.material, textureCache, resolveUrl, shaderRuntime, materialLabel);
                     modelRoot.traverse((child) => {
                         const mesh = child as THREE.Mesh;
                         if (mesh.isMesh) mesh.material = override;
@@ -1444,7 +1828,10 @@ export async function createPreview(
                 const buffer = await (await fetch(loadedUrl)).arrayBuffer();
                 const stlGeometry = new STLLoader().parse(buffer);
                 stlGeometry.computeVertexNormals();
-                modelRoot = new THREE.Mesh(stlGeometry, await materialFrom(object.material, textureCache, resolveUrl));
+                modelRoot = new THREE.Mesh(
+                    stlGeometry,
+                    await materialFrom(object.material, textureCache, resolveUrl, shaderRuntime, materialLabel),
+                );
             } else {
                 const gltf = await new GLTFLoader().loadAsync(loadedUrl);
                 modelRoot = gltf.scene;
@@ -1455,7 +1842,7 @@ export async function createPreview(
                     mixers.push(mixer);
                 }
                 if (object.material) {
-                    const override = await materialFrom(object.material, textureCache, resolveUrl);
+                    const override = await materialFrom(object.material, textureCache, resolveUrl, shaderRuntime, materialLabel);
                     modelRoot.traverse((child) => {
                         const mesh = child as THREE.Mesh;
                         if (mesh.isMesh) mesh.material = override;
@@ -1495,7 +1882,10 @@ export async function createPreview(
         } else if (object.type === 'graph') {
             built = buildGraphObject(object, buildContext);
         } else {
-            built = new THREE.Mesh(geometryFrom(object), await materialFrom(object.material, textureCache, resolveUrl));
+            built = new THREE.Mesh(
+                geometryFrom(object),
+                await materialFrom(object.material, textureCache, resolveUrl, shaderRuntime, object.name || object.type),
+            );
             applyTransform(built, object);
             built.castShadow = object.castShadow !== false;
             built.receiveShadow = object.receiveShadow !== false;
@@ -1573,13 +1963,13 @@ export async function createPreview(
         }
     };
 
-    if (animationInfo || motionBindings.length > 0) {
+    if (animationInfo || motionBindings.length > 0 || shaderRuntime.materials.length > 0) {
         const requested = Number.isFinite(options.time) ? Number(options.time) : 0;
         currentTime = animationInfo && duration > 0
             ? Math.max(0, Math.min(duration, requested))
             : Math.max(0, requested);
         evaluate(currentTime);
-        // 只有 animate 预设时视为"常驻动效"：交互预览自动播放，无头端等调用方 setTime
+        // 只有 animate 预设 / 自定义着色器时视为"常驻动效"：交互预览自动播放，无头端等调用方 setTime
         playing = interactive && (animationInfo ? duration > 0 && animationSpec?.autoplay !== false : true);
     }
 
@@ -1868,6 +2258,17 @@ export async function createPreview(
             const scale = drawingSize.y / (2 * Math.tan((camera.fov * Math.PI) / 360));
             for (const material of particleMaterials) material.uniforms.uScale.value = scale;
         }
+        if (shaderRuntime.materials.length > 0) {
+            renderer.getDrawingBufferSize(drawingSize);
+            const widthPx = Math.max(1, drawingSize.x);
+            const heightPx = Math.max(1, drawingSize.y);
+            for (const entry of shaderRuntime.materials) {
+                const uniforms = entry.material.uniforms;
+                if (uniforms.uTime) uniforms.uTime.value = time;
+                if (uniforms.uResolution) uniforms.uResolution.value.set(widthPx, heightPx);
+                if (uniforms.uAspect) uniforms.uAspect.value = widthPx / heightPx;
+            }
+        }
     });
 
     const applySize = (width?: number, height?: number) => {
@@ -1943,6 +2344,8 @@ export async function createPreview(
             textures: renderer.info.memory.textures,
             geometries: renderer.info.memory.geometries,
             animations,
+            ...(shaderRuntime.materials.length > 0 ? { shaders: shaderRuntime.materials.length } : {}),
+            ...(shaderErrors.length > 0 ? { shaderErrors: [...shaderErrors] } : {}),
             bounds: boundsOf(root),
             durationMs: Date.now() - startedAt,
             animation: animationInfo,

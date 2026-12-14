@@ -15,8 +15,15 @@ import {
     validateScene3dSpec,
     type Scene3dVec3,
 } from '@/scene3d/spec.js';
+import {
+    analyzeGlsl,
+    glslStageFromPath,
+    inferGlslStageFromSource,
+    isGlslPath,
+    type GlslStage,
+} from '@/scene3d/glsl.js';
 
-export type Scene3dAssetFormat = 'glb' | 'gltf' | 'obj' | 'stl' | 'scene3d';
+export type Scene3dAssetFormat = 'glb' | 'gltf' | 'obj' | 'stl' | 'scene3d' | 'glsl';
 
 export interface Scene3dAssetRef {
     src: string;
@@ -497,6 +504,44 @@ async function inspectScene3dFile(buffer: Buffer, relPath: string, workspaceRoot
     return { path: relPath, format: 'scene3d', bytes: buffer.length, summary, meta, warnings, refs };
 }
 
+function inspectGlsl(buffer: Buffer, relPath: string): Scene3dAssetInfo {
+    const source = buffer.toString('utf8');
+    const declaredStage = glslStageFromPath(relPath);
+    const inferredStage = declaredStage ?? inferGlslStageFromSource(source);
+    const stage: GlslStage = inferredStage ?? 'fragment';
+    const analysis = analyzeGlsl(source, stage);
+    const warnings: string[] = [];
+    if (!declaredStage) {
+        warnings.push(`文件名未包含 .vert/.frag 阶段标记，已按内容推断为 ${stage}；建议命名为 <slug>.vert.glsl / .frag.glsl`);
+    }
+    for (const issue of [...analysis.errors, ...analysis.warnings]) {
+        warnings.push(`${issue.severity === 'error' ? '✗' : '⚠'} ${issue.code}${issue.line ? ` line ${issue.line}` : ''}: ${issue.message}`);
+    }
+    const uniformText = analysis.stats.uniforms.map((item) => `${item.type} ${item.name}`).join(', ');
+    const summary = `[3d] GLSL ${stage} ${formatBytes(buffer.length)} | lines=${analysis.stats.lines} uniforms=${analysis.stats.uniforms.length} varyings=${analysis.stats.varyings.length}` +
+        (analysis.stats.samplers.length > 0 ? ` samplers=${analysis.stats.samplers.join(',')}` : '') +
+        (analysis.stats.usesTime ? ' usesTime=true' : '') +
+        (analysis.ok ? '' : ` errors=${analysis.errors.length}`) +
+        (uniformText ? `\n uniforms: ${uniformText}` : '');
+    return {
+        path: relPath,
+        format: 'glsl',
+        bytes: buffer.length,
+        summary,
+        meta: {
+            stage,
+            ok: analysis.ok,
+            lines: analysis.stats.lines,
+            uniforms: analysis.stats.uniforms,
+            varyings: analysis.stats.varyings,
+            samplers: analysis.stats.samplers,
+            usesTime: analysis.stats.usesTime,
+        },
+        warnings,
+        refs: [],
+    };
+}
+
 export function detectScene3dFormat(relPath: string): Scene3dAssetFormat | null {
     const lower = relPath.toLowerCase();
     if (lower.endsWith('.scene3d.json')) return 'scene3d';
@@ -504,12 +549,13 @@ export function detectScene3dFormat(relPath: string): Scene3dAssetFormat | null 
     if (lower.endsWith('.gltf')) return 'gltf';
     if (lower.endsWith('.obj')) return 'obj';
     if (lower.endsWith('.stl')) return 'stl';
+    if (isGlslPath(lower)) return 'glsl';
     return null;
 }
 
 export async function inspectScene3dAsset(workspaceRoot: string, unsafePath: string): Promise<Scene3dAssetInfo> {
     const format = detectScene3dFormat(unsafePath);
-    if (!format) throw new Error(`不支持的 3D 资产类型：${unsafePath}（支持 .glb/.gltf/.obj/.stl/.scene3d.json）`);
+    if (!format) throw new Error(`不支持的 3D 资产类型：${unsafePath}（支持 .glb/.gltf/.obj/.stl/.glsl/.scene3d.json）`);
     const absolute = PathUtils.resolveReadPath(unsafePath, workspaceRoot);
     const stat = await fs.stat(absolute);
     if (!stat.isFile()) throw new Error(`不是文件：${unsafePath}`);
@@ -517,6 +563,7 @@ export async function inspectScene3dAsset(workspaceRoot: string, unsafePath: str
     const relPath = PathUtils.getRelativePath(absolute, workspaceRoot).replace(/\\/g, '/');
 
     if (format === 'scene3d') return inspectScene3dFile(buffer, relPath, workspaceRoot);
+    if (format === 'glsl') return inspectGlsl(buffer, relPath);
     if (format === 'obj') return inspectObj(buffer, relPath);
     if (format === 'stl') return inspectStl(buffer, relPath);
     return inspectGltfLike(buffer, format, relPath, workspaceRoot);

@@ -319,6 +319,130 @@ describe('3D 工具集', () => {
         await expect(tools.registerAsset({ path: 'nope.glb' })).rejects.toThrow(/文件不存在/);
     });
 
+    it('create_3d_shader 写入 .glsl、登记 manifest 并返回可引用片段', async () => {
+        const vertexSource = 'varying vec2 vUv;\nvoid main() {\n  vUv = uv;\n  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);\n}\n';
+        const fragmentSource = 'uniform float uTime;\nuniform vec3 uColor;\nvarying vec2 vUv;\nvoid main() {\n  gl_FragColor = vec4(uColor * (0.6 + 0.4 * sin(uTime + vUv.x * 6.0)), 1.0);\n}\n';
+
+        const result = await tools.createShader({
+            name: 'Plasma Surface',
+            description: '脉动着色器',
+            tags: ['shader'],
+            vertexSource,
+            fragmentSource,
+            uniforms: { uColor: '#4f9cff' },
+        });
+
+        expect(result.vertexPath).toBe('.3d/shaders/plasma-surface.vert.glsl');
+        expect(result.fragmentPath).toBe('.3d/shaders/plasma-surface.frag.glsl');
+        expect(result.summary).toContain('shader created');
+        expect(result.summary).toContain('uniforms: uTime(float, runtime) uColor(vec3)');
+        expect(result.summary).toContain('"vertex":"../shaders/plasma-surface.vert.glsl"');
+        expect(result.materialSnippet).toMatchObject({ shader: { vertex: '../shaders/plasma-surface.vert.glsl', uniforms: { uColor: '#4f9cff' } } });
+        const written = await readFile(path.join(workspaceRoot, '.3d', 'shaders', 'plasma-surface.frag.glsl'), 'utf8');
+        expect(written).toBe(fragmentSource);
+
+        const manifest = await readScene3dManifest(workspaceRoot);
+        const shaderAssets = manifest.assets.filter((asset) => asset.kind === 'shader');
+        expect(shaderAssets).toHaveLength(2);
+        expect(shaderAssets.map((asset) => asset.id).sort()).toEqual(['plasma-surface-frag', 'plasma-surface-vert']);
+        expect(shaderAssets.find((asset) => asset.id === 'plasma-surface-frag')?.meta).toMatchObject({ stage: 'fragment', usesTime: true });
+    });
+
+    it('create_3d_shader 静态校验失败时不落盘，也拒绝错误的 uniform 默认值', async () => {
+        await expect(tools.createShader({
+            name: 'bad-shader',
+            vertexSource: 'void main() {}',
+            fragmentSource: 'void main() {}',
+        })).rejects.toThrow(/GLSL_VERTEX_POSITION_MISSING/);
+        await expect(stat(path.join(workspaceRoot, '.3d', 'shaders', 'bad-shader.vert.glsl'))).rejects.toThrow();
+
+        const vertexSource = 'varying vec2 vUv;\nvoid main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }\n';
+        const fragmentSource = 'uniform vec3 uColor;\nvarying vec2 vUv;\nvoid main() { gl_FragColor = vec4(uColor, 1.0); }\n';
+        await expect(tools.createShader({
+            name: 'bad-uniform',
+            vertexSource,
+            fragmentSource,
+            uniforms: { uColor: 123 },
+        })).rejects.toThrow(/SCENE3D_SHADER_UNIFORM_TYPE/);
+        await expect(tools.createShader({ name: 'missing-vertex', fragmentSource })).rejects.toThrow(/vertexSource|vertex/);
+    });
+
+    it('场景可挂载 GLSL 材质并通过 check/inspect，缺失 shader 场景被拦截', async () => {
+        const vertexSource = 'varying vec2 vUv;\nvoid main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }\n';
+        const fragmentSource = 'uniform vec3 uColor;\nvarying vec2 vUv;\nvoid main() { gl_FragColor = vec4(uColor, 1.0); }\n';
+        await tools.createShader({ name: 'flat', vertexSource, fragmentSource, uniforms: { uColor: '#22c55e' } });
+
+        const created = await tools.createScene({
+            name: 'shader-demo',
+            render: false,
+            spec: {
+                lights: [{ type: 'ambient', intensity: 1 }],
+                objects: [{
+                    type: 'sphere',
+                    material: {
+                        shader: {
+                            vertex: '../shaders/flat.vert.glsl',
+                            fragment: '../shaders/flat.frag.glsl',
+                            uniforms: { uColor: '#22c55e' },
+                        },
+                    },
+                }],
+            },
+        });
+        expect(created.summary).toContain('shaders=1');
+
+        const checked = await tools.checkAsset({ path: '.3d/scenes/shader-demo.scene3d.json' });
+        expect(checked).toContain('[check_3d] OK');
+        expect(checked).toContain('shaders=1');
+
+        const batch = await tools.checkAsset({ path: '.3d/shaders' });
+        expect(batch).toContain('flat.vert.glsl');
+        expect(batch).toContain('flat.frag.glsl');
+
+        const inspected = await tools.inspectAsset({ path: '.3d/shaders/flat.frag.glsl' });
+        expect(inspected).toContain('[3d] GLSL fragment');
+        expect(inspected).toContain('uColor');
+
+        const contentCheck = await tools.checkAsset({
+            content: 'void main() { gl_FragColor = vec4(1.0); }',
+            format: 'glsl',
+            stage: 'vertex',
+        });
+        expect(contentCheck).toContain('GLSL_VERTEX_POSITION_MISSING');
+
+        await expect(tools.checkAsset({ path: '.3d/shaders/flat.frag.glsl', strict: true })).resolves.toContain('[check_3d] OK');
+        await expect(tools.renderPreview({ path: '.3d/shaders/flat.frag.glsl' })).rejects.toThrow(/\.glsl/);
+
+        await expect(tools.createScene({
+            name: 'missing-shader',
+            render: false,
+            spec: {
+                objects: [{
+                    type: 'box',
+                    material: { shader: { vertex: '../shaders/nope.vert.glsl', fragment: '../shaders/nope.frag.glsl' } },
+                }],
+            },
+        })).rejects.toThrow(/着色器检查失败/);
+    });
+
+    it('register_3d_asset 支持导入 .glsl 到 .3d/shaders 并登记 shader 资产', async () => {
+        await mkdir(path.join(workspaceRoot, 'assets'), { recursive: true });
+        await writeFile(
+            path.join(workspaceRoot, 'assets', 'custom.frag.glsl'),
+            'uniform float uTime;\nvoid main() { gl_FragColor = vec4(vec3(0.5 + 0.5 * sin(uTime)), 1.0); }\n',
+        );
+
+        const result = await tools.registerAsset({ path: 'assets/custom.frag.glsl', name: 'Custom Shader', tags: ['glsl'] });
+
+        expect(result).toContain('.3d/shaders/custom-shader.frag.glsl');
+        expect(result).toContain('kind=shader');
+        const manifest = await readScene3dManifest(workspaceRoot);
+        expect(manifest.assets[0]).toMatchObject({ kind: 'shader', path: '.3d/shaders/custom-shader.frag.glsl' });
+        expect(manifest.assets[0].meta).toMatchObject({ stage: 'fragment', usesTime: true });
+        const listed = await tools.listAssets({ kind: 'shader' });
+        expect(listed).toContain('shader/custom-shader-frag');
+    });
+
     it.skipIf(!RUN_RENDER)('render_3d_preview 产出真实 PNG 与构图统计', async () => {
         await tools.createScene({
             name: 'render-smoke',
@@ -614,6 +738,88 @@ describe('3D 工具集', () => {
         expect(withPost - plain).toBeLessThan(30_000);
         expect(withDof - plain).toBeLessThan(45_000);
     }, 300_000);
+
+    it.skipIf(!RUN_RENDER)('render_3d_preview 编译并渲染 GLSL ShaderMaterial（uTime 驱动动画）', async () => {
+        const vertexSource = 'varying vec2 vUv;\nvoid main() {\n  vUv = uv;\n  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);\n}\n';
+        const fragmentSource = [
+            'uniform float uTime;',
+            'uniform vec3 uColor;',
+            'varying vec2 vUv;',
+            'void main() {',
+            '  float pulse = 0.55 + 0.45 * sin(uTime);',
+            '  vec3 col = mix(uColor * pulse, vec3(1.0), vUv.y * 0.35);',
+            '  gl_FragColor = vec4(col, 1.0);',
+            '  #include <tonemapping_fragment>',
+            '  #include <colorspace_fragment>',
+            '}',
+        ].join('\n');
+        await tools.createShader({
+            name: 'pulse',
+            vertexSource,
+            fragmentSource,
+            uniforms: { uColor: '#ff6b35' },
+        });
+        await tools.createScene({
+            name: 'pulse-demo',
+            render: false,
+            spec: {
+                background: '#000000',
+                render: { grid: false, environment: 'none', shadows: false },
+                lights: [{ type: 'ambient', intensity: 1 }],
+                camera: { position: [0, 1.5, 4], target: [0, 0.8, 0], fov: 45 },
+                objects: [{
+                    type: 'sphere',
+                    name: 'orb',
+                    radius: 0.8,
+                    position: [0, 0.8, 0],
+                    material: {
+                        shader: {
+                            vertex: '../shaders/pulse.vert.glsl',
+                            fragment: '../shaders/pulse.frag.glsl',
+                            uniforms: { uColor: '#ff6b35' },
+                        },
+                    },
+                }],
+                animation: { duration: 2, fps: 10 },
+            },
+        });
+
+        const atZero = await tools.renderPreview({ path: '.3d/scenes/pulse-demo.scene3d.json', width: 240, height: 160, time: 0, output: '.3d/renders/pulse-0.png' });
+        const atOne = await tools.renderPreview({ path: '.3d/scenes/pulse-demo.scene3d.json', width: 240, height: 160, time: 1, output: '.3d/renders/pulse-1.png' });
+
+        expect(atZero).toContain('shaders=1');
+        expect(atZero).not.toContain('着色器编译/链接失败');
+        expect(atOne).not.toContain('着色器编译/链接失败');
+        expect(Number(/coverage=([\d.]+)%/.exec(atZero)?.[1] ?? 0)).toBeGreaterThan(1);
+        const first = await readFile(path.join(workspaceRoot, '.3d', 'renders', 'pulse-0.png'));
+        const second = await readFile(path.join(workspaceRoot, '.3d', 'renders', 'pulse-1.png'));
+        expect(first.equals(second)).toBe(false);
+    }, 180_000);
+
+    it.skipIf(!RUN_RENDER)('runtime 编译错误通过 shaderErrors 回报给工具', async () => {
+        const vertexSource = 'varying vec2 vUv;\nvoid main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }\n';
+        const fragmentSource = 'varying vec2 vUv;\nvoid main() { gl_FragColor = vec4(undeclaredThing, 0.0, 0.0, 1.0); }\n';
+        await tools.createShader({ name: 'broken-runtime', vertexSource, fragmentSource });
+        await tools.createScene({
+            name: 'broken-runtime',
+            render: false,
+            spec: {
+                lights: [{ type: 'ambient', intensity: 1 }],
+                objects: [{
+                    type: 'box',
+                    material: {
+                        shader: {
+                            vertex: '../shaders/broken-runtime.vert.glsl',
+                            fragment: '../shaders/broken-runtime.frag.glsl',
+                        },
+                    },
+                }],
+            },
+        });
+
+        const result = await tools.renderPreview({ path: '.3d/scenes/broken-runtime.scene3d.json', width: 200, height: 150 });
+        expect(result).toContain('着色器编译/链接失败');
+    }, 180_000);
 
     it.skipIf(!RUN_RENDER)('render_3d_preview 的 time 参数定格动画帧', async () => {
         await tools.createScene({

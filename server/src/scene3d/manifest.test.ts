@@ -97,6 +97,27 @@ describe('.3d 资产清单', () => {
         expect(toAssetSlug('产品控制台')).toMatch(/^asset-[0-9a-f]{6}$/);
         expect(assetIdFromPath('.3d/models/robot-arm.glb')).toBe('robot-arm');
         expect(assetIdFromPath('.3d/scenes/robot.scene3d.json')).toBe('robot');
+        expect(assetIdFromPath('.3d/shaders/plasma.vert.glsl')).toBe('plasma-vert');
+        expect(assetIdFromPath('.3d/shaders/plasma.frag.glsl')).toBe('plasma-frag');
+        expect(assetIdFromPath('.3d/shaders/shared.glsl')).toBe('shared');
+    });
+
+    it('创建 shaders 目录并支持 shader 资产类型', async () => {
+        await ensureScene3dScaffold(workspaceRoot);
+        expect(await stat(path.join(workspaceRoot, '.3d', 'shaders'))).toBeTruthy();
+        const readme = await readFile(path.join(workspaceRoot, '.3d', 'README.md'), 'utf8');
+        expect(readme).toContain('shaders/');
+        expect(readme).toContain('create_3d_shader');
+
+        await upsertScene3dAsset(workspaceRoot, {
+            id: 'plasma-vert',
+            name: 'Plasma vertex',
+            kind: 'shader',
+            path: '.3d/shaders/plasma.vert.glsl',
+        });
+        const listed = await listScene3dAssets(workspaceRoot, { kind: 'shader' });
+        expect(listed.total).toBe(1);
+        expect(listed.assets[0].id).toBe('plasma-vert');
     });
 
 it('manifest 文件为 2 空格格式化 JSON', async () => {

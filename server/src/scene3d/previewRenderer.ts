@@ -32,6 +32,10 @@ export interface Scene3dRenderStats {
     textures: number;
     geometries: number;
     animations: number;
+    /** 使用自定义 GLSL ShaderMaterial 的材质数 */
+    shaders?: number;
+    /** WebGL 编译/链接错误（存在时对应材质会缺失或渲染为空） */
+    shaderErrors?: string[];
     bounds: {
         min: [number, number, number];
         max: [number, number, number];
@@ -119,6 +123,9 @@ const MIME_BY_EXT: Record<string, string> = {
     '.jpeg': 'image/jpeg',
     '.webp': 'image/webp',
     '.ktx2': 'image/ktx2',
+    '.glsl': 'text/plain; charset=utf-8',
+    '.vert': 'text/plain; charset=utf-8',
+    '.frag': 'text/plain; charset=utf-8',
 };
 
 const MAX_VIEWPORT = 4096;
@@ -610,6 +617,12 @@ async function renderAnimationInternal(request: Scene3dAnimationRenderRequest): 
     const warnings: string[] = [];
     const session = await openPreviewSession({ ...request, width, height });
     try {
+        const shaderErrors = Array.isArray(session.state.stats?.shaderErrors)
+            ? (session.state.stats.shaderErrors as string[])
+            : [];
+        if (shaderErrors.length > 0) {
+            warnings.push(`着色器编译/链接失败：${shaderErrors.slice(0, 2).join(' | ')}`);
+        }
         const animation: Scene3dRenderAnimationInfo | null = session.state.animation ?? null;
         const fps = Math.max(1, Math.min(60, Math.round(request.fps ?? animation?.fps ?? 30)));
         const duration = animation?.duration ?? 0;

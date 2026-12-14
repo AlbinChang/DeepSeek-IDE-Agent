@@ -55,4 +55,23 @@ describe('SyntaxCheckService — scene3d 写后门禁', () => {
         expect(result.status).toBe('error');
         expect(result.checker).toBe('scene3d-spec');
     });
+
+    it('GLSL 写后门禁：合法着色器通过，缺输出/入口判错并给行号', async () => {
+        await writeFile(
+            path.join(workspaceRoot, 'wave.frag.glsl'),
+            'uniform float uTime;\nvoid main() {\n  gl_FragColor = vec4(vec3(0.5 + 0.5 * sin(uTime)), 1.0);\n}\n',
+        );
+        await writeFile(path.join(workspaceRoot, 'broken.frag.glsl'), 'uniform float uTime;\nvoid main() {\n  vec4 col = vec4(1.0);\n}\n');
+
+        const [ok] = await SyntaxCheckService.checkFiles(workspaceRoot, ['wave.frag.glsl'], { sessionId: 'scene3d-test' });
+        expect(ok.status).toBe('ok');
+        expect(ok.checker).toBe('glsl');
+        expect(SyntaxCheckService.isGatePass(ok)).toBe(true);
+
+        const [bad] = await SyntaxCheckService.checkFiles(workspaceRoot, ['broken.frag.glsl'], { sessionId: 'scene3d-test' });
+        expect(bad.status).toBe('error');
+        expect(bad.checker).toBe('glsl');
+        expect(bad.diagnostics?.[0]?.message).toContain('GLSL_FRAGMENT_OUTPUT_MISSING');
+        expect(SyntaxCheckService.isGatePass(bad)).toBe(false);
+    });
 });

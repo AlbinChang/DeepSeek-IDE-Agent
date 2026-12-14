@@ -1,11 +1,16 @@
 ---
 name: 3d-asset
-description: 3D 场景、算法可视化动画与资产全流程：scene3d 场景 JSON、bars/graph/text 数据基元、keyframe 时间轴、相机运镜与后期处理（辉光/景深/调色/颗粒/雾/HDRI/粒子/光束）、多镜头 shots 与字幕、音效 cue 与音频导出（WAV/MP3，MP4/WebM 带 AAC/Opus 音轨）、glb/gltf 模型、Three.js 预览与无头渲染、逐帧动画导出（PNG/APNG/MP4）、关键帧质检、.3d 资产治理、Blender 导出规范。
+description: 3D 场景、算法可视化动画与资产全流程：scene3d 场景 JSON、bars/graph/text 数据基元、keyframe 时间轴、相机运镜与后期处理（辉光/景深/调色/颗粒/雾/HDRI/粒子/光束）、多镜头 shots 与字幕、音效 cue 与音频导出（WAV/MP3，MP4/WebM 带 AAC/Opus 音轨）、GLSL 自定义着色器材质（material.shader / create_3d_shader，uTime/uResolution，云/水/能量/全息/卡通等运行时着色）、glb/gltf 模型、Three.js 预览与无头渲染、逐帧动画导出（PNG/APNG/MP4）、关键帧质检、.3d 资产治理、Blender 导出规范。
 triggers:
   - 3d
   - three.js
   - threejs
   - blender
+  - glsl
+  - shader
+  - 着色器
+  - 自定义材质
+  - shadermaterial
   - glb
   - gltf
   - scene3d
@@ -46,6 +51,7 @@ triggers:
 | **算法/数据结构可视化动画**（排序、图遍历、树、DP 表） | `bars`/`graph`/`text` 基元 + `animation` 时间轴 + `audio` 音效 + `render_3d_animation` | 数据驱动、帧可复现、一次导出带音轨的 MP4/WebM |
 | **镜头感动画**（科幻/大片：辉光、运镜、多镜头、字幕） | `render.post` + `camera.motion` + `shots[]` + `subtitles[]` + `render_3d_keyframes` 质检 | 声明式镜头语言，确定性逐帧，ffmpeg 转场与字幕 |
 | 需要真实建模、雕刻、绑定、动画、物理仿真、影视级渲染 | Blender 产出 `.glb` → `.3d/models/` | Three.js 不适合做资产生产管线 |
+| **复杂资产 + 运行时特效着色**（能量护盾、扫描线、全息、水面、云、溶解、卡通描边） | Blender 建模导出 `.glb` + `create_3d_shader` 写 GLSL `material.shader` | 几何归 Blender、着色归 GLSL、编排归 scene3d |
 | 扁平图表、流程图、图标 | SVG（`read_skill("svg-diagram")`） | 2D 需求不要上 3D |
 | 只差一张静态主图 | `render_3d_preview` 出 PNG | 不必引入完整 3D 前端 |
 | 只差配乐/音效 | 场景 `audio` + `render_3d_audio` 出 WAV/MP3 | 不用渲染画面，秒级出音轨 |
@@ -60,6 +66,7 @@ triggers:
   scenes/                # <slug>.scene3d.json
   models/                # <slug>.glb / gltf / obj / stl
   textures/              # 贴图
+  shaders/               # <slug>.vert.glsl / <slug>.frag.glsl（GLSL 自定义着色器）
   renders/               # <slug>.png 预览（同名覆盖，保留最新）
   .temp/<run-id>/        # 临时产物，已 gitignore，结束删除
 ```
@@ -98,7 +105,7 @@ triggers:
 
 - 对象类型：`box`(size) `sphere`(radius,widthSegments,heightSegments) `cylinder`(radiusTop,radiusBottom,height,radialSegments,openEnded) `cone`(radius,height,radialSegments) `torus`(radius,tube,radialSegments,tubularSegments,arc) `torusKnot`(radius,tube,tubularSegments,radialSegments,p,q) `plane`(width,height,widthSegments,heightSegments) `ring`(innerRadius,outerRadius,thetaSegments) `capsule`(radius,length,capSegments,radialSegments) `text` `line` `bars` `graph` `model`(src) `group`(children) `particles` `beam`（后两个见 3.4）。
 - 通用字段：`name position rotation scale material castShadow receiveShadow animate`。
-- 材质：`color metalness roughness emissive emissiveIntensity opacity transparent wireframe flatShading side(front|back|double) map`。
+- 材质：`color metalness roughness emissive emissiveIntensity opacity transparent wireframe flatShading side(front|back|double) map`；GLSL 自定义着色器见 3.5：`material.shader = { vertex, fragment, uniforms, blending, depthWrite, transparent }`。
 - 灯光：`ambient directional point spot`，`color intensity position target castShadow distance angle penumbra`；全场景最多 16 盏。
 - 相机：不给 `position` 时自动取景；`autoFrame: true` 强制自动取景；`motion` 运镜预设见 3.4。
 - 引用模型/贴图用**相对场景文件**的路径：`../models/x.glb`、`../textures/floor.png`。
@@ -262,6 +269,43 @@ triggers:
 
 **画面质检闭环**：`render_3d_keyframes path=… count=4` 抽关键帧（有 `shots` 时每个镜头取中点并套用镜头相机）→ 对返回的每张 PNG 调用 `view_image` 逐张检查主体是否在画面内、曝光与构图是否达标 → 不达标改场景后重抽。
 
+### 3.5 自定义 GLSL 着色器（运行时材质）
+
+Blender 负责复杂几何/UV/烘焙并导出 `.glb`；需要程序化表面、动态流光、扫描线、能量护盾、全息、水面、溶解、卡通着色时，用 GLSL 自定义材质（three `ShaderMaterial`）做运行时着色，不靠静态贴图硬凑。
+
+**最快路径**：`create_3d_shader` 写 `.3d/shaders/<slug>.vert.glsl` + `<slug>.frag.glsl`（写前静态校验）→ 把返回的 `material` 片段放进 `create_3d_scene` 的 `objects[].material` → `render_3d_preview` 验证编译与画面（返回 `shaderErrors` 时按日志修）→ `check_3d_asset` 复检。
+
+```json
+{
+  "type": "model",
+  "src": "../models/robot.glb",
+  "material": {
+    "shader": {
+      "vertex": "../shaders/holo.vert.glsl",
+      "fragment": "../shaders/holo.frag.glsl",
+      "uniforms": { "uColor": "#4f9cff", "uSpeed": 1.2, "uMap": "../textures/scan.png" },
+      "blending": "additive",
+      "depthWrite": false,
+      "transparent": true
+    },
+    "side": "double"
+  }
+}
+```
+
+- `material.shader` 与 PBR 字段互斥：存在 `shader` 时忽略 `color/metalness/roughness/...`；`side/transparent/wireframe/opacity` 仍可写在外层 material。
+- 源码二选一：`vertex`/`fragment` 是相对场景文件的 `.glsl` 路径（推荐，可 diff、可复用）；`vertexSource`/`fragmentSource` 可内联（≤64KB）。
+- **GLSL 约定（ES 1.00 风格，three 自动转 WebGL2）**：不要写 `#version`；顶点写 `gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);`；片元写 `gl_FragColor = vec4(...)`；阶段间用 `varying`；不要重复声明 three 已提供的 `position/normal/uv`、`modelMatrix/modelViewMatrix/projectionMatrix/viewMatrix/normalMatrix/cameraPosition`。
+- **内置 uniform（不用在 uniforms 里传）**：`uTime`(float，场景时间轴秒，确定性)、`uResolution`(vec2，像素尺寸)、`uAspect`(float)。声明 `uOpacity` 时会跟随 material/轨道透明度。
+- **自定义 uniform**：GLSL 里 `uniform <type> <name>;`，JSON 给默认值，按声明类型转换：
+  - `float/int/bool` ← 数值/布尔；`vec2/3/4` ← 数值数组，`vec3/vec4` 也接受颜色字符串（sRGB→线性）；`mat3/mat4` ← 9/16 数值；`uniform float uArr[4]` ← 长度 4 数组。
+  - `sampler2D` ← 相对场景文件的贴图路径（如 `../textures/noise.png`）或 `data:` URL；默认 sRGB，数据贴图写 `{ "type": "sampler2D", "value": "../textures/n.png", "colorSpace": "linear" }`。
+  - 也可显式写类型 `{ "type": "float", "value": 1 }`；与声明不一致会被检查拦截。
+- 材质选项：`blending: normal|additive|subtractive|multiply`、`depthWrite`、`depthTest`、`transparent`、`wireframe`、`opacity`；`side` 写在外层 material。
+- 片元末尾保留 `#include <tonemapping_fragment>` 与 `#include <colorspace_fragment>`（在 `gl_FragColor = ...` 之后），才会与场景 ACES/sRGB 输出一致，否则颜色偏暗。
+- 动画：只用 `uTime` 即可随时间轴逐帧确定性求值（场景需要 `animation.duration` 才能导出动画）；也可用轨道驱动 `uColor`/`uEmissive`/`uOpacity`/`uEmissiveIntensity`（需在 shader 同名声明的 uniform）。
+- 限制：单 shader ≤64KB、单材质 uniform ≤64 项、采样器仅 `sampler2D`；不支持 `#version`/`out vec4`/几何或计算着色器；自定义**后期**仍用 `render.post` 预设，不支持自定义 post pass。
+
 ## 4. 工具调用顺序
 
 **从零做场景**
@@ -295,15 +339,25 @@ triggers:
 
 **导入 Blender 模型**
 
-1. 把 `.glb` 放进工作区任意位置（或让用户提供）
+1. 把 `.glb` 放进工作区任意位置（或让用户提供）；复杂几何在 Blender 里建模/雕刻/UV/烘焙后导出 `.glb`
 2. `inspect_3d_asset`：看 `tris / bounds / materials / anims`，确认不是空壳、单位合理（典型 0.1–10 米）
 3. `check_3d_asset`：缓冲/索引越界、节点环、动画/蒙皮、POSITION 包围盒一致性
 4. `register_3d_asset`：复制进 `.3d/models/` 并登记（同名不同内容自动 `-v02`）
 5. `render_3d_preview` 单独出图检查，再 `create_3d_scene` 放进场景
+6. 需要运行时特效着色时：`create_3d_shader` 写 GLSL → 在场景 `material.shader` 引用（模型材质会被整体覆盖）→ `render_3d_preview` 看 `shaders=` 与 `shaderErrors`
+
+**GLSL 自定义着色器（云/水/全息/能量/溶解/卡通）**
+
+1. `create_3d_shader name=<slug> vertexSource="..." fragmentSource="..." uniforms={...}`：写前自动拦截缺 `main` / 缺 `gl_Position` / 缺 `gl_FragColor` / `#version` / varying 不一致 / uniform 类型不符；返回可直接粘贴的 `material` JSON
+2. `create_3d_scene` 把 `material.shader` 挂到 box/sphere/model 等对象；`uniforms` 默认值按 GLSL 声明类型自动转换
+3. `check_3d_asset path=.3d/scenes/x.scene3d.json`：静态复检源码、uniform 类型、贴图引用
+4. `render_3d_preview path=... time=0/1`：验证真实 WebGL 编译与画面（返回 `shaderErrors` 表示编译/链接失败；`shaders=N` 表示已启用）
+5. 调 `uTime` 驱动的参数看不同 `time` 画面是否变化；上动画时给场景加 `animation.duration`
+6. 精简/覆盖同一 slug 重写，不要建 `v2` 平行 shader
 
 **只出图**：`render_3d_preview path=.3d/models/x.glb width=1280 height=720`
 
-**写文件前预检**：`check_3d_asset content="<场景 JSON>" format=scene3d`（scene3d/gltf/obj 支持）
+**写文件前预检**：`check_3d_asset content="<场景 JSON>" format=scene3d`；GLSL 用 `check_3d_asset content="<GLSL>" format=glsl stage=vertex|fragment`（scene3d/gltf/obj/glsl 支持）
 
 ## 5. 视觉质量标准
 
@@ -343,6 +397,7 @@ triggers:
 4. 贴图：打包进 GLB（`Images: Automatic`），颜色贴图 sRGB，法线/粗糙度 Non-Color。
 5. 动画：命名可读（`Idle`/`Walk`），预览只自动播放第一条。
 6. 导出后必须 `inspect_3d_asset` 验证三角面、包围盒、材质、动画数量。
+7. 运行时特效（全息、扫描线、能量护盾、水面、溶解、卡通描边）不要靠烘死贴图：GLB 负责复杂几何，场景 `material.shader` 用 GLSL 负责运行时着色（见 3.5，`create_3d_shader`）。
 
 ## 8. 色彩与渲染
 
@@ -355,7 +410,7 @@ triggers:
 
 1. 每轮只改一个维度（相机 / 光 / 材质 / 布局），改完立即重渲染对比。
 2. 覆盖率骤降/画面全黑 → 先查：模型引用是否缺失、相机是否在物体内部、灯光是否全黑、材质 `color` 是否为 `#000`。
-3. 交付时给出：场景文件路径、预览图路径、模型来源与许可、三角面/尺寸数据。
+3. 交付时给出：场景文件路径、预览图路径、模型来源与许可、三角面/尺寸数据；使用 GLSL 时补充 `.3d/shaders/<slug>.vert.glsl` / `.frag.glsl` 与 uniform 说明。
 4. 清理：删除 `.3d/.temp/` 中间稿；`renders/` 只保留最终版；`list_3d_assets` 不应有 `missing`。
 5. 需要网页直接嵌入时，产物是 `.glb` + 场景 JSON；Three.js 侧只负责加载与交互，不再"用代码复原"材质。
 6. 交互动画交付：`.3d/renders/<slug>/animation.apng`（浏览器直接播放、可循环）+ PNG 序列；有声交付用同目录 `animation.mp4`/`animation.webm`（含 AAC/Opus 音轨），并可单独给 `animation.wav`。
@@ -389,6 +444,13 @@ triggers:
 | 镜头转场写在下一镜头上 | 转场不生效 | `shots[i].transition` 描述镜头 i 与**下一镜头**之间的转场 |
 | 配了 `render.post` 却看不到辉光 | 主体亮度低于阈值 | 自发光 `emissiveIntensity` 1–3，或调低 `bloom.threshold` |
 | HDRI 路径写成工作区相对 | 加载失败 | 相对场景文件：`../textures/studio.hdr` |
+| GLSL 里写 `#version` / `out vec4` | three 已注入版本，编译失败 | 用 GLSL ES 1.00 风格：`varying` + `gl_FragColor` |
+| 顶点忘了写 `gl_Position =` | 编译失败/不可见 | 写 `gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);` |
+| 重复声明 `attribute vec3 position` | 与 three 注入属性重定义 | 直接用 `position/normal/uv`，不要声明 |
+| fragment 的 varying 与 vertex 不一致 | 链接失败 | 两边同名同类型；`check_3d_asset` 会报 `GLSL_VARYING_*` |
+| uniform 默认值类型写错（vec3 传数字） | `SCENE3D_SHADER_UNIFORM_TYPE` 或黑屏 | 按声明给数组/颜色；sampler2D 给相对场景文件的贴图路径 |
+| shader 没引入 tonemapping/colorspace | 输出颜色偏暗/过饱和 | `gl_FragColor = ...` 后加 `#include <tonemapping_fragment>` 与 `#include <colorspace_fragment>` |
+| 用了 `uTime` 但场景无 `animation.duration` | 动画导出时只有静态帧 | 加 `animation: { duration, fps }`，逐帧导出按 `setTime(t)` 求值 |
 | 导出后不抽关键帧质检 | 构图/曝光问题带病交付 | `render_3d_keyframes` 后逐张 `view_image` |
 
 ## 11. 编译检查覆盖范围
@@ -396,6 +458,7 @@ triggers:
 `check_3d_asset` 不渲染，纯静态检查，秒级返回：
 
 - **scene3d**：规范字段、引用存在性/越界、贴图头信息、零灯光、相机重合/在物体内部、模型三角面与尺寸、总三角面预算、audio 音效名/范围/tone 必填项/cue 上限/超时长告警。
+- **GLSL 着色器**（独立 `.glsl` 文件与 scene3d `material.shader`）：`#version` 禁止、入口/输出缺失（`GLSL_MAIN_MISSING` / `GLSL_VERTEX_POSITION_MISSING` / `GLSL_FRAGMENT_OUTPUT_MISSING`）、括号不闭合、内置变量重复声明、fragment 中 attribute/out、varying 跨阶段缺失或类型不一致、uniform 声明与默认值类型不匹配、未知 uniform 告警、sampler2D 未配贴图告警、着色器/贴图文件缺失、超过 64KB。
 - **scene3d 文字可见性（按 960×540 投影采样整条时间轴）**：`SCENE3D_TEXT_OVERLAP`（文字屏幕重叠）、`SCENE3D_TEXT_OCCLUDED`（前景几何遮挡告警）、`SCENE3D_TEXT_OVERLAPS_GEOMETRY`（文字压在球体/柱体等实体几何上，ERROR 拦截）、`SCENE3D_TEXT_OFFSCREEN`（出屏）、`SCENE3D_TEXT_CANVAS_CLAMP`（超 2048 裁字）、`SCENE3D_TEXT_TOO_SMALL`（投影过小告警）；支持 `scale`/`rotation`/`opacity` 轨道。
 - **glTF / GLB**：容器长度/chunk 对齐、buffer 声明与实际、bufferView/accessor 越界、索引越界与退化三角形、POSITION min/max 与实际顶点一致、法线单位化、节点环与多父节点、材质/纹理/采样器引用、动画关键帧数量与时间递增、蒙皮 IBM 数量、压缩扩展告警。
 - **OBJ**：面索引越界/0 索引、NaN 顶点、重复索引退化面、法线单位化、`mtllib` 存在性。

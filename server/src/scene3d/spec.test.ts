@@ -440,3 +440,125 @@ describe('scene3d 科幻增强校验（后期/雾/HDRI/运镜/粒子/光束/镜�
         expect(result.warnings.some((issue) => ['shots', 'subtitles', 'render.post', 'render.fog', 'render.hdr', 'camera.motion'].includes(issue.path))).toBe(false);
     });
 });
+
+describe('scene3d GLSL 着色器材质校验', () => {
+    const VERTEX = `
+varying vec2 vUv;
+void main() {
+    vUv = uv;
+    gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+}
+`;
+    const FRAGMENT = `
+uniform float uTime;
+uniform vec3 uColor;
+uniform sampler2D uMap;
+varying vec2 vUv;
+void main() {
+    gl_FragColor = vec4(uColor + vec3(0.1 * sin(uTime)), 1.0);
+}
+`;
+
+    it('接受内联 GLSL、uniform 描述符并写入 summary', () => {
+        const result = validateScene3dSpec({
+            schema: 'scene3d/v1',
+            objects: [{
+                type: 'box',
+                material: {
+                    shader: {
+                        vertexSource: VERTEX,
+                        fragmentSource: FRAGMENT,
+                        uniforms: {
+                            uColor: '#4f9cff',
+                            uMap: { type: 'sampler2D', value: '../textures/noise.png', colorSpace: 'linear' },
+                        },
+                        blending: 'additive',
+                        depthWrite: false,
+                    },
+                },
+            }],
+        });
+
+        expect(result.ok).toBe(true);
+        expect(result.summary).toContain('shaders=1');
+        expect(result.warnings).toEqual([]);
+    });
+
+    it('内联源码错误带精确路径（缺 gl_FragColor、#version、varying 不一致）', () => {
+        const result = validateScene3dSpec({
+            objects: [{
+                type: 'box',
+                material: {
+                    shader: {
+                        vertexSource: '#version 300 es\n' + VERTEX,
+                        fragmentSource: `
+uniform float uTime;
+varying vec3 vUv;
+void main() { vec4 col = vec4(vUv, 1.0); }
+`,
+                    },
+                },
+            }],
+        });
+
+        expect(result.ok).toBe(false);
+        const paths = result.errors.map((issue) => issue.path);
+        expect(paths).toContain('objects[0].material.shader.vertexSource');
+        expect(paths).toContain('objects[0].material.shader.fragmentSource');
+        expect(result.errors.some((issue) => issue.message.includes('GLSL') || issue.message.includes('gl_FragColor'))).toBe(true);
+    });
+
+    it('校验文件引用：二选一、阶段扩展名、相对路径与 uniform 类型', () => {
+        const result = validateScene3dSpec({
+            objects: [
+                {
+                    type: 'box',
+                    material: {
+                        shader: {
+                            vertex: 'C:/abs/plasma.vert.glsl',
+                            vertexSource: VERTEX,
+                            fragment: '../shaders/wrong.vert.glsl',
+                            uniforms: {
+                                uBad: { type: 'float', value: [1, 2] },
+                            },
+                            blending: 'screen',
+                        },
+                    },
+                },
+            ],
+        });
+
+        expect(result.ok).toBe(false);
+        const paths = result.errors.map((issue) => issue.path);
+        expect(paths).toContain('objects[0].material.shader.vertex');
+        expect(paths).toContain('objects[0].material.shader.vertexSource');
+        expect(paths).toContain('objects[0].material.shader.fragment');
+        expect(paths).toContain('objects[0].material.shader.uniforms.uBad.value');
+        expect(paths).toContain('objects[0].material.shader.blending');
+    });
+
+    it('收集 shader 文件与 sampler 贴图引用', () => {
+        const result = validateScene3dSpec({
+            objects: [{
+                type: 'box',
+                material: {
+                    shader: {
+                        vertex: '../shaders/plasma.vert.glsl',
+                        fragment: '../shaders/plasma.frag.glsl',
+                        uniforms: {
+                            uColor: '#ffffff',
+                            uMap: '../textures/noise.png',
+                        },
+                    },
+                },
+            }],
+        });
+
+        expect(result.ok).toBe(true);
+        const refs = collectScene3dRefs(result.spec!);
+        expect(refs).toContain('../shaders/plasma.vert.glsl');
+        expect(refs).toContain('../shaders/plasma.frag.glsl');
+        expect(refs).toContain('../textures/noise.png');
+        expect(refs).not.toContain('#ffffff');
+    });
+});

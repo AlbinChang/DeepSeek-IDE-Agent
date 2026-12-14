@@ -150,5 +150,23 @@ describe('3D 资产解析', () => {
         expect(detectScene3dFormat('a/b.scene3d.json')).toBe('scene3d');
         expect(detectScene3dFormat('a/b.GLB')).toBe('glb');
         expect(detectScene3dFormat('a/b.png')).toBeNull();
+        expect(detectScene3dFormat('a/b.frag.glsl')).toBe('glsl');
+        expect(detectScene3dFormat('a/b.vert')).toBe('glsl');
+    });
+
+    it('解析 GLSL 着色器的阶段、uniform 与静态问题', async () => {
+        await mkdir(path.join(workspaceRoot, '.3d', 'shaders'), { recursive: true });
+        await writeFile(
+            path.join(workspaceRoot, '.3d', 'shaders', 'wave.frag.glsl'),
+            'uniform float uTime;\nvarying vec2 vUv;\nvoid main() { gl_FragColor = vec4(vUv, 0.5 + 0.5 * sin(uTime), 1.0); }\n',
+        );
+        const info = await inspectScene3dAsset(workspaceRoot, '.3d/shaders/wave.frag.glsl');
+
+        expect(info.format).toBe('glsl');
+        expect(info.summary).toContain('[3d] GLSL fragment');
+        expect(info.summary).toContain('uniforms=1');
+        expect(info.meta.stage).toBe('fragment');
+        expect(info.meta.uniforms[0]).toMatchObject({ name: 'uTime', type: 'float' });
+        expect(formatScene3dAssetInfo(info)).toContain('GLSL fragment');
     });
 });

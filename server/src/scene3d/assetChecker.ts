@@ -35,11 +35,20 @@ import {
     toAssetSlug,
     SCENE3D_DIR,
     SCENE3D_MANIFEST_PATH,
+    SCENE3D_SHADERS_DIR,
     SCENE3D_TEMP_DIR,
 } from '@/scene3d/manifest.js';
 import { analyzeScene3dTextVisibility } from '@/scene3d/textVisibility.js';
+import {
+    analyzeGlsl,
+    checkScene3dShaders,
+    glslStageFromPath,
+    inferGlslStageFromSource,
+    isGlslPath,
+    type GlslStage,
+} from '@/scene3d/glsl.js';
 
-export type Scene3dCheckFormat = 'scene3d' | 'glb' | 'gltf' | 'obj' | 'stl' | 'texture' | 'manifest';
+export type Scene3dCheckFormat = 'scene3d' | 'glb' | 'gltf' | 'obj' | 'stl' | 'texture' | 'manifest' | 'glsl';
 
 export interface Scene3dCheckIssue {
     severity: 'error' | 'warning';
@@ -75,6 +84,8 @@ export interface Scene3dCheckOptions {
     deep?: boolean;
     maxIssues?: number;
     filePath?: string;
+    /** glsl 内容预检时显式指定阶段（否则按文件名/内容推断） */
+    stage?: GlslStage;
 }
 
 const MAX_STORED_ISSUES = 400;
@@ -1730,6 +1741,8 @@ async function checkScene3dSpecContent(
             collector.warn('SCENE3D_REF_ABSOLUTE', 'objects', `引用了绝对路径/外部 URL：${src}`, '改用相对场景文件的路径，便于迁移');
             continue;
         }
+        // GLSL 文件由下方 checkScene3dShaders 统一做源码级检查（避免重复报错）
+        if (isGlslPath(src)) continue;
         refCount += 1;
         const targetRel = path.posix.normalize(path.posix.join(baseDir, src));
         let targetAbs: string;
@@ -1840,7 +1853,56 @@ async function checkScene3dSpecContent(
         }
     }
 
+    const shaderCheck = await checkScene3dShaders(workspaceRoot, relPath, spec);
+    if (shaderCheck.stats.shaders > 0) {
+        stats.shaders = shaderCheck.stats.shaders;
+        if (shaderCheck.stats.uniforms > 0) stats.shaderUniforms = shaderCheck.stats.uniforms;
+        if (shaderCheck.stats.samplers > 0) stats.shaderSamplers = shaderCheck.stats.samplers;
+        for (const issue of shaderCheck.issues) {
+            if (issue.severity === 'error') {
+                collector.error(issue.code, issue.location, issue.message, issue.fix);
+            } else {
+                collector.warn(issue.code, issue.location, issue.message, issue.fix);
+            }
+        }
+    }
+
     return finalizeReport(relPath, 'scene3d', collector, stats, options.maxIssues ?? 30, startedAt);
+}
+
+function checkGlslContent(
+    relPath: string,
+    content: string,
+    options: Scene3dCheckOptions,
+    startedAt: number,
+): Scene3dCheckReport {
+    const collector = new IssueCollector();
+    const declaredStage = glslStageFromPath(relPath);
+    const stage: GlslStage = declaredStage ?? options.stage ?? inferGlslStageFromSource(content) ?? 'fragment';
+    const analysis = analyzeGlsl(content, stage);
+    const stats: Record<string, string | number> = {
+        stage,
+        lines: analysis.stats.lines,
+        bytes: Buffer.byteLength(content, 'utf8'),
+        uniforms: analysis.stats.uniforms.length,
+        varyings: analysis.stats.varyings.length,
+    };
+    if (analysis.stats.usesTime) stats.usesTime = 'true';
+    if (analysis.stats.samplers.length > 0) stats.samplers = analysis.stats.samplers.join(',');
+    if (!declaredStage && !options.stage) {
+        collector.warn(
+            'GLSL_STAGE_UNKNOWN',
+            'stage',
+            `文件名未包含 .vert/.frag 阶段标记，已按内容推断为 ${stage}`,
+            '命名为 <slug>.vert.glsl / <slug>.frag.glsl，或在 content 预检时传 stage',
+        );
+    }
+    for (const issue of [...analysis.errors, ...analysis.warnings]) {
+        const location = issue.line ? `line ${issue.line}` : 'root';
+        if (issue.severity === 'error') collector.error(issue.code, location, issue.message, issue.fix);
+        else collector.warn(issue.code, location, issue.message, issue.fix);
+    }
+    return finalizeReport(relPath, 'glsl', collector, stats, options.maxIssues ?? 30, startedAt);
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -1883,7 +1945,13 @@ async function checkManifest(
         if (toAssetSlug(asset.id) !== asset.id) {
             collector.warn('MANIFEST_ID_FORMAT', assetPath, `id "${asset.id}" 不是小写 kebab`, '用 register_3d_asset 重新登记');
         }
-        const expectedDir = asset.kind === 'model' ? `${SCENE3D_DIR}/models/` : asset.kind === 'scene' ? `${SCENE3D_DIR}/scenes/` : `${SCENE3D_DIR}/textures/`;
+        const expectedDir = asset.kind === 'model'
+            ? `${SCENE3D_DIR}/models/`
+            : asset.kind === 'scene'
+                ? `${SCENE3D_DIR}/scenes/`
+                : asset.kind === 'shader'
+                    ? `${SCENE3D_SHADERS_DIR}/`
+                    : `${SCENE3D_DIR}/textures/`;
         if (!assetPath.startsWith(expectedDir)) {
             collector.warn('MANIFEST_KIND_PATH', assetPath, `${asset.kind} 资产不在 ${expectedDir} 下`, '归档到规范目录或修正 kind');
         }
@@ -1948,6 +2016,7 @@ function formatOfPath(relPath: string): Scene3dCheckFormat | null {
     const lower = normalizeAssetPath(relPath).toLowerCase();
     if (lower === SCENE3D_MANIFEST_PATH) return 'manifest';
     if (lower.endsWith('.scene3d.json')) return 'scene3d';
+    if (isGlslPath(lower)) return 'glsl';
     const detected = detectScene3dFormat(lower);
     if (detected) return detected;
     if (IMAGE_EXTENSIONS.has(path.extname(lower))) return 'texture';
@@ -1964,7 +2033,7 @@ export async function checkScene3dFile(
     const format = formatOfPath(relPath);
     if (!format) {
         const collector = new IssueCollector();
-        collector.error('CHECK_UNSUPPORTED', relPath, '不支持的文件类型（scene3d/glb/gltf/obj/stl/图片/manifest.json）');
+        collector.error('CHECK_UNSUPPORTED', relPath, '不支持的文件类型（scene3d/glb/gltf/obj/stl/glsl/图片/manifest.json）');
         return finalizeReport(relPath, 'texture', collector, {}, options.maxIssues ?? 30, startedAt);
     }
     const maxIssues = options.maxIssues ?? 30;
@@ -1972,6 +2041,19 @@ export async function checkScene3dFile(
         return checkManifest(workspaceRoot, relPath, options, startedAt);
     }
     const absolute = PathUtils.resolveReadPath(relPath, workspaceRoot);
+    if (format === 'glsl') {
+        let content = options.content;
+        if (content === undefined) {
+            try {
+                content = await fs.readFile(absolute, 'utf8');
+            } catch (error: any) {
+                const collector = new IssueCollector();
+                collector.error('CHECK_READ_FAILED', relPath, `读取失败：${error?.message || error}`);
+                return finalizeReport(relPath, 'glsl', collector, {}, maxIssues, startedAt);
+            }
+        }
+        return checkGlslContent(relPath, content, options, startedAt);
+    }
     if (format === 'texture') {
         const collector = new IssueCollector();
         const stats: Record<string, string | number> = {};
@@ -2040,15 +2122,16 @@ export async function checkScene3dFile(
     return checkGltfAsset(workspaceRoot, relPath, buffer, options, startedAt);
 }
 
-/** 内容预检：用于写入磁盘前的检查（scene3d / gltf / obj） */
+/** 内容预检：用于写入磁盘前的检查（scene3d / gltf / obj / glsl） */
 export async function checkScene3dContent(
     workspaceRoot: string,
     content: string,
-    options: Scene3dCheckOptions & { format: 'scene3d' | 'gltf' | 'obj' },
+    options: Scene3dCheckOptions & { format: 'scene3d' | 'gltf' | 'obj' | 'glsl' },
 ): Promise<Scene3dCheckReport> {
     const startedAt = Date.now();
-    const relPath = normalizeAssetPath(options.filePath || `inline.${options.format === 'scene3d' ? 'scene3d' : options.format}${options.format === 'scene3d' ? '.json' : ''}`);
+    const relPath = normalizeAssetPath(options.filePath || `inline.${options.format === 'scene3d' ? 'scene3d' : options.format}${options.format === 'scene3d' ? '.json' : options.format === 'glsl' ? '.glsl' : ''}`);
     if (options.format === 'scene3d') return checkScene3dSpecContent(workspaceRoot, relPath, content, options, startedAt);
+    if (options.format === 'glsl') return checkGlslContent(relPath, content, options, startedAt);
     if (options.format === 'obj') return checkObjAsset(workspaceRoot, relPath, content, startedAt, options.maxIssues ?? 30);
     const buffer = Buffer.from(content, 'utf8');
     return checkGltfAsset(workspaceRoot, relPath, buffer, options, startedAt);
@@ -2132,7 +2215,7 @@ export function formatScene3dCheckBatch(batch: Scene3dCheckBatch, maxIssuesPerFi
     ];
     for (const report of batch.reports) {
         const statsText = Object.entries(report.stats)
-            .filter(([key]) => ['assets', 'missing', 'triangles', 'objects', 'estTriangles', 'size', 'format', 'bytes'].includes(key))
+            .filter(([key]) => ['assets', 'missing', 'triangles', 'objects', 'estTriangles', 'size', 'format', 'bytes', 'stage', 'lines', 'uniforms', 'varyings', 'shaders'].includes(key))
             .map(([key, value]) => `${key}=${value}`)
             .join(' ');
         if (report.status === 'OK') {

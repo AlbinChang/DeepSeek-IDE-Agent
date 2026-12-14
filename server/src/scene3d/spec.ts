@@ -17,6 +17,17 @@ import {
 export const SCENE3D_SCHEMA = 'scene3d/v1';
 import { normalizeShots, normalizeSubtitles, totalShotDuration } from './cinematics.js';
 import { analyzeScene3dPalette } from './paletteCheck.js';
+import {
+    analyzeGlsl,
+    checkGlslPair,
+    collectSceneShaderRefs,
+    collectSceneShaderTargets,
+    glslStageFromPath,
+    GLSL_MAX_BYTES,
+    isGlslPath,
+    unwrapGlslUniformValue,
+    validateGlslUniformValue,
+} from './glsl.js';
 
 export const SCENE3D_MAX_OBJECTS = 400;
 export const SCENE3D_MAX_LIGHTS = 16;
@@ -89,8 +100,15 @@ const OBJECT_KEYS = new Set([
 
 const MATERIAL_KEYS = new Set([
     'color', 'metalness', 'roughness', 'emissive', 'emissiveIntensity', 'opacity',
-    'transparent', 'wireframe', 'flatShading', 'side', 'map',
+    'transparent', 'wireframe', 'flatShading', 'side', 'map', 'shader',
 ]);
+
+const SHADER_KEYS = new Set([
+    'vertex', 'fragment', 'vertexSource', 'fragmentSource', 'uniforms',
+    'blending', 'depthWrite', 'depthTest', 'transparent', 'wireframe', 'opacity',
+]);
+const SHADER_BLENDING = ['normal', 'additive', 'subtractive', 'multiply'] as const;
+const SCENE3D_MAX_SHADER_UNIFORMS = 64;
 
 /** text 允许直接写 color/opacity（标签自身的文字颜色与透明度），其它类型必须走 material */
 const TEXT_OBJECT_KEYS = new Set(['color', 'opacity']);
@@ -236,6 +254,163 @@ export function estimateObjectTriangles(object: Record<string, any>): number {
     }
 }
 
+function validateShaderUniforms(
+    errors: Scene3dIssue[],
+    warnings: Scene3dIssue[],
+    path: string,
+    uniforms: unknown,
+) {
+    if (!isRecord(uniforms)) {
+        pushIssue(errors, 'error', path, 'uniforms 应为对象（键为 uniform 名）');
+        return;
+    }
+    const entries = Object.entries(uniforms);
+    if (entries.length > SCENE3D_MAX_SHADER_UNIFORMS) {
+        pushIssue(errors, 'error', path, `uniform 数量不能超过 ${SCENE3D_MAX_SHADER_UNIFORMS}`);
+    }
+    for (const [name, raw] of entries) {
+        const uniformPath = `${path}.${name}`;
+        if (!/^[A-Za-z_]\w*$/.test(name)) {
+            pushIssue(errors, 'error', uniformPath, 'uniform 名应为合法 GLSL 标识符');
+            continue;
+        }
+        const descriptor = unwrapGlslUniformValue(raw);
+        if (descriptor.explicit) {
+            const record = raw as Record<string, unknown>;
+            for (const key of Object.keys(record)) {
+                if (!['type', 'value', 'colorSpace'].includes(key)) {
+                    pushIssue(warnings, 'warning', `${uniformPath}.${key}`, '未知字段（渲染时会被忽略）');
+                }
+            }
+            if (record.type !== undefined && (typeof record.type !== 'string' || !record.type.trim())) {
+                pushIssue(errors, 'error', `${uniformPath}.type`, '应为非空 GLSL 类型名，如 float / vec3 / sampler2D');
+            }
+            if (record.colorSpace !== undefined && !['srgb', 'linear'].includes(String(record.colorSpace))) {
+                pushIssue(errors, 'error', `${uniformPath}.colorSpace`, '应为 srgb | linear');
+            }
+            if (descriptor.type) {
+                const valueError = validateGlslUniformValue(descriptor.type, descriptor.value);
+                if (valueError) {
+                    pushIssue(errors, 'error', `${uniformPath}.value`, `默认值不合法：${valueError}`);
+                }
+            }
+            continue;
+        }
+        const value = descriptor.value;
+        if (typeof value === 'number') {
+            if (!Number.isFinite(value)) pushIssue(errors, 'error', uniformPath, '数值必须有限');
+        } else if (typeof value === 'boolean' || typeof value === 'string') {
+            if (typeof value === 'string' && !value.trim()) pushIssue(errors, 'error', uniformPath, '字符串不能为空');
+        } else if (Array.isArray(value)) {
+            const valid = value.every((item) => typeof item === 'number' && Number.isFinite(item)) || value.every(Array.isArray);
+            if (!valid) pushIssue(errors, 'error', uniformPath, '数组元素应为有限数值（或数值数组）');
+        } else {
+            pushIssue(errors, 'error', uniformPath, '应为 number | boolean | string | array，或 { type, value } 描述符');
+        }
+    }
+}
+
+function validateShaderFileRef(errors: Scene3dIssue[], path: string, value: unknown, stage: 'vertex' | 'fragment') {
+    if (typeof value !== 'string' || !value.trim()) {
+        pushIssue(errors, 'error', path, '应为非空 .glsl 文件路径（相对场景文件）');
+        return;
+    }
+    const trimmed = value.trim();
+    if (/^(?:[a-zA-Z]:[\\/]|\/|https?:|data:)/.test(trimmed)) {
+        pushIssue(errors, 'error', path, '着色器路径应为相对场景文件的 .glsl 路径', '如 "../shaders/plasma.frag.glsl"');
+        return;
+    }
+    if (!isGlslPath(trimmed)) {
+        pushIssue(errors, 'error', path, '应为 .glsl 文件路径（推荐 .vert.glsl / .frag.glsl）');
+        return;
+    }
+    const detected = glslStageFromPath(trimmed);
+    if (detected && detected !== stage) {
+        pushIssue(errors, 'error', path, `${stage} 着色器不应引用 ${detected} 扩展名的文件`);
+    }
+}
+
+function validateShaderConfig(
+    errors: Scene3dIssue[],
+    warnings: Scene3dIssue[],
+    path: string,
+    shader: unknown,
+) {
+    if (!isRecord(shader)) {
+        pushIssue(errors, 'error', path, 'material.shader 应为对象');
+        return;
+    }
+    for (const key of Object.keys(shader)) {
+        if (!SHADER_KEYS.has(key)) pushIssue(warnings, 'warning', `${path}.${key}`, '未知字段（渲染时会被忽略）');
+    }
+    const hasVertexFile = typeof shader.vertex === 'string' && shader.vertex.trim();
+    const hasVertexSource = typeof shader.vertexSource === 'string' && shader.vertexSource.trim();
+    const hasFragmentFile = typeof shader.fragment === 'string' && shader.fragment.trim();
+    const hasFragmentSource = typeof shader.fragmentSource === 'string' && shader.fragmentSource.trim();
+
+    if (hasVertexFile && hasVertexSource) {
+        pushIssue(errors, 'error', `${path}.vertexSource`, 'vertex 与 vertexSource 只能二选一');
+    } else if (!hasVertexFile && !hasVertexSource) {
+        pushIssue(errors, 'error', `${path}.vertex`, '缺少顶点着色器：提供 .vert.glsl 文件路径 vertex 或内联 vertexSource');
+    }
+    if (hasFragmentFile && hasFragmentSource) {
+        pushIssue(errors, 'error', `${path}.fragmentSource`, 'fragment 与 fragmentSource 只能二选一');
+    } else if (!hasFragmentFile && !hasFragmentSource) {
+        pushIssue(errors, 'error', `${path}.fragment`, '缺少片元着色器：提供 .frag.glsl 文件路径 fragment 或内联 fragmentSource');
+    }
+    if (hasVertexFile) validateShaderFileRef(errors, `${path}.vertex`, shader.vertex, 'vertex');
+    else if (!hasVertexSource && shader.vertex !== undefined) {
+        pushIssue(errors, 'error', `${path}.vertex`, '应为非空字符串');
+    }
+    if (hasFragmentFile) validateShaderFileRef(errors, `${path}.fragment`, shader.fragment, 'fragment');
+    else if (!hasFragmentSource && shader.fragment !== undefined) {
+        pushIssue(errors, 'error', `${path}.fragment`, '应为非空字符串');
+    }
+    if (shader.vertexSource !== undefined && typeof shader.vertexSource !== 'string') {
+        pushIssue(errors, 'error', `${path}.vertexSource`, '应为 GLSL 源码字符串');
+    }
+    if (shader.fragmentSource !== undefined && typeof shader.fragmentSource !== 'string') {
+        pushIssue(errors, 'error', `${path}.fragmentSource`, '应为 GLSL 源码字符串');
+    }
+
+    let vertexAnalysis: ReturnType<typeof analyzeGlsl> | null = null;
+    let fragmentAnalysis: ReturnType<typeof analyzeGlsl> | null = null;
+    if (hasVertexSource) {
+        if (Buffer.byteLength(String(shader.vertexSource), 'utf8') > GLSL_MAX_BYTES) {
+            pushIssue(errors, 'error', `${path}.vertexSource`, `顶点着色器超过 ${GLSL_MAX_BYTES} 字节上限`);
+        }
+        vertexAnalysis = analyzeGlsl(String(shader.vertexSource), 'vertex');
+        for (const issue of [...vertexAnalysis.errors, ...vertexAnalysis.warnings]) {
+            pushIssue(issue.severity === 'error' ? errors : warnings, issue.severity, `${path}.vertexSource`, `${issue.line ? `第 ${issue.line} 行：` : ''}${issue.message}`, issue.fix);
+        }
+    }
+    if (hasFragmentSource) {
+        if (Buffer.byteLength(String(shader.fragmentSource), 'utf8') > GLSL_MAX_BYTES) {
+            pushIssue(errors, 'error', `${path}.fragmentSource`, `片元着色器超过 ${GLSL_MAX_BYTES} 字节上限`);
+        }
+        fragmentAnalysis = analyzeGlsl(String(shader.fragmentSource), 'fragment');
+        for (const issue of [...fragmentAnalysis.errors, ...fragmentAnalysis.warnings]) {
+            pushIssue(issue.severity === 'error' ? errors : warnings, issue.severity, `${path}.fragmentSource`, `${issue.line ? `第 ${issue.line} 行：` : ''}${issue.message}`, issue.fix);
+        }
+    }
+    if (vertexAnalysis && fragmentAnalysis) {
+        for (const issue of checkGlslPair(vertexAnalysis, fragmentAnalysis)) {
+            pushIssue(issue.severity === 'error' ? errors : warnings, issue.severity, `${path}.fragmentSource`, `${issue.line ? `第 ${issue.line} 行：` : ''}${issue.message}`, issue.fix);
+        }
+    }
+
+    if (shader.uniforms !== undefined) validateShaderUniforms(errors, warnings, `${path}.uniforms`, shader.uniforms);
+    if (shader.blending !== undefined && !(SHADER_BLENDING as readonly string[]).includes(String(shader.blending))) {
+        pushIssue(errors, 'error', `${path}.blending`, `应为 ${SHADER_BLENDING.join(' | ')}`);
+    }
+    for (const flag of ['depthWrite', 'depthTest', 'transparent', 'wireframe']) {
+        if (shader[flag] !== undefined && typeof shader[flag] !== 'boolean') {
+            pushIssue(errors, 'error', `${path}.${flag}`, '应为布尔值');
+        }
+    }
+    if (shader.opacity !== undefined) checkNumber(errors, `${path}.opacity`, shader.opacity, { min: 0, max: 1, optional: true });
+}
+
 function validateMaterial(errors: Scene3dIssue[], warnings: Scene3dIssue[], path: string, material: unknown) {
     if (material === undefined) return;
     if (!isRecord(material)) {
@@ -255,6 +430,7 @@ function validateMaterial(errors: Scene3dIssue[], warnings: Scene3dIssue[], path
         pushIssue(errors, 'error', `${path}.side`, '应为 front | back | double');
     }
     if (material.map !== undefined) checkString(errors, `${path}.map`, material.map);
+    if (material.shader !== undefined) validateShaderConfig(errors, warnings, `${path}.shader`, material.shader);
 }
 
 function validateTextObject(errors: Scene3dIssue[], path: string, object: Record<string, any>) {
@@ -643,6 +819,7 @@ export function collectScene3dRefs(spec: Record<string, any>): string[] {
         if (Array.isArray(object.children)) object.children.forEach(walk);
     };
     for (const object of Array.isArray(spec?.objects) ? spec.objects : []) walk(object);
+    for (const ref of collectSceneShaderRefs(spec)) refs.add(ref);
     const hdrSrc = spec?.render?.hdr?.src;
     if (typeof hdrSrc === 'string' && hdrSrc.trim()) refs.add(hdrSrc.trim());
     return Array.from(refs);
@@ -1119,6 +1296,8 @@ if (estimatedTriangles > 500_000) {
         `lights=${Array.isArray(spec.lights) ? spec.lights.length : 0}`,
         `estTris≈${estimatedTriangles}`,
     ];
+    const shaderCount = collectSceneShaderTargets(spec).length;
+    if (shaderCount > 0) summaryParts.push(`shaders=${shaderCount}`);
     if (animation) {
         summaryParts.push(`anim=${animation.duration}s@${animation.fps}fps tracks=${animation.tracks} modes=${animation.presets}`);
     }

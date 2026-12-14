@@ -1186,6 +1186,7 @@ private clearMcpTools(): void {
                     const tools = new Scene3dTools(root);
                     switch (toolName) {
                         case 'create_3d_scene': return await tools.createScene(params);
+                        case 'create_3d_shader': return await tools.createShader(params);
                         case 'render_3d_preview': return await tools.renderPreview(params);
                         case 'render_3d_animation': return await tools.renderAnimation(params);
                         case 'render_3d_keyframes': return await tools.renderKeyframes(params);
