@@ -128,6 +128,13 @@ describe('3D 工具集', () => {
         });
         const file = await tools.checkAsset({ path: '.3d/scenes/check-me.scene3d.json' });
         expect(file).toContain('[check_3d] OK');
+        await expect(tools.checkAsset({
+            content: JSON.stringify({ objects: [{ type: 'nope' }] }),
+            format: 'scene3d',
+            strict: true,
+        })).rejects.toThrow(/编译检查未通过.*SCENE3D_SPEC/s);
+        await expect(tools.checkAsset({ path: '.3d/scenes/check-me.scene3d.json', strict: true }))
+            .resolves.toContain('[check_3d] OK');
 
         await mkdir(path.join(workspaceRoot, 'assets'), { recursive: true });
         await writeFile(path.join(workspaceRoot, 'assets', 'bad.obj'), 'v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 9\n');

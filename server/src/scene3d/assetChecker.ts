@@ -37,6 +37,7 @@ import {
     SCENE3D_MANIFEST_PATH,
     SCENE3D_TEMP_DIR,
 } from '@/scene3d/manifest.js';
+import { analyzeScene3dTextVisibility } from '@/scene3d/textVisibility.js';
 
 export type Scene3dCheckFormat = 'scene3d' | 'glb' | 'gltf' | 'obj' | 'stl' | 'texture' | 'manifest';
 
@@ -1818,6 +1819,27 @@ async function checkScene3dSpecContent(
 
     stats.lights = lights.length;
     stats.refsChecked = refCount;
+
+    // 文字可见性（屏幕重叠 / 前景遮挡 / 出画 / 画布裁字 / 过小）静态推演：
+    // 之前的检查只看字段合法性，不看文字投影到最终画面后的落位；计数排序场景里
+    // 柱顶数值与计数格下值在透视投影后相撞，这类版面缺陷会在渲染前被拦下。
+    // 输出分辨率默认取动画导出口径 960×540（render_3d_animation 的 clampViewport 默认值）。
+    const textVisibility = analyzeScene3dTextVisibility(spec, {
+        width: Number(spec.render?.width) || undefined,
+        height: Number(spec.render?.height) || undefined,
+    });
+    stats.textObjects = textVisibility.stats.textObjects;
+    if (textVisibility.stats.sampledTimes > 0) {
+        stats.textSamples = textVisibility.stats.sampledTimes;
+    }
+    for (const issue of textVisibility.issues) {
+        if (issue.severity === 'error') {
+            collector.error(issue.code, issue.location, issue.message, issue.fix);
+        } else {
+            collector.warn(issue.code, issue.location, issue.message, issue.fix);
+        }
+    }
+
     return finalizeReport(relPath, 'scene3d', collector, stats, options.maxIssues ?? 30, startedAt);
 }
 

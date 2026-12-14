@@ -212,6 +212,93 @@ describe('3D 资产编译检查', () => {
         expect(report.stats?.labels).toBe(80);
     });
 
+    it('文字可见性：动态重叠、几何遮挡、动画中途出屏在编译检查中拦截', async () => {
+        const camera = { position: [0, 0, 6], target: [0, 0, 0], fov: 40 };
+        await writeFile(
+            path.join(workspaceRoot, '.3d', 'scenes', 'text-overlap.scene3d.json'),
+            JSON.stringify({
+                schema: 'scene3d/v1',
+                camera,
+                lights: [{ type: 'ambient', intensity: 1 }],
+                objects: [
+                    { type: 'text', name: 'a', text: 'Hello', position: [0, 0, 0], size: 0.35 },
+                    { type: 'text', name: 'b', text: 'World', position: [1.2, 0, 0], size: 0.35 },
+                ],
+                animation: {
+                    duration: 2,
+                    fps: 30,
+                    tracks: [{ target: 'b', property: 'position.x', keys: [[0, 1.2], [1, 0], [2, 1.2]] }],
+                },
+            }),
+        );
+        const overlap = await checkScene3dFile(workspaceRoot, '.3d/scenes/text-overlap.scene3d.json');
+        expect(overlap.status).toBe('ERROR');
+        expect(codes(overlap)).toContain('SCENE3D_TEXT_OVERLAP');
+        expect(codes(overlap)).not.toContain('SCENE3D_SPEC');
+        expect(overlap.stats?.textObjects).toBe(2);
+        expect(Number(overlap.stats?.textSamples)).toBeGreaterThan(0);
+
+        await writeFile(
+            path.join(workspaceRoot, '.3d', 'scenes', 'text-occluded.scene3d.json'),
+            JSON.stringify({
+                schema: 'scene3d/v1',
+                camera,
+                lights: [{ type: 'ambient', intensity: 1 }],
+                objects: [
+                    { type: 'text', name: 'sub', text: 'Subtitle', position: [0, 0, 0], size: 0.35 },
+                    { type: 'box', name: 'wall', size: 1, position: [0, 0, 3], material: { color: '#ff0000' } },
+                ],
+            }),
+        );
+        const occluded = await checkScene3dFile(workspaceRoot, '.3d/scenes/text-occluded.scene3d.json');
+        expect(occluded.status).toBe('WARN');
+        expect(codes(occluded)).toContain('SCENE3D_TEXT_OCCLUDED');
+
+        await writeFile(
+            path.join(workspaceRoot, '.3d', 'scenes', 'text-offscreen.scene3d.json'),
+            JSON.stringify({
+                schema: 'scene3d/v1',
+                camera,
+                lights: [{ type: 'ambient', intensity: 1 }],
+                objects: [{ type: 'text', name: 'fly', text: 'Bye', position: [0, 0, 0], size: 0.35 }],
+                animation: {
+                    duration: 2,
+                    fps: 30,
+                    tracks: [{ target: 'fly', property: 'position.x', keys: [[0, 0], [1.9, 9]] }],
+                },
+            }),
+        );
+        const offscreen = await checkScene3dFile(workspaceRoot, '.3d/scenes/text-offscreen.scene3d.json');
+        expect(offscreen.status).toBe('ERROR');
+        expect(codes(offscreen)).toContain('SCENE3D_TEXT_OFFSCREEN');
+    });
+
+    it('计数排序原场景代表缺陷：柱顶数值与计数格下值投影相撞（旧检查只看字段合法性会漏检）', async () => {
+        // 坐标/相机/字号直接取自 .3d/scenes/counting-sort-demo.scene3d.json：
+        // lbl2（A 排柱顶值）与 binv2（计数格下值）因 z 深度差在透视投影后落在几乎同一屏幕行。
+        const spec = {
+            schema: 'scene3d/v1',
+            camera: { position: [0, 8.607, 12.6], target: [0, 3.315, 0], fov: 40 },
+            lights: [{ type: 'ambient', intensity: 1 }],
+            objects: [
+                { type: 'text', name: 'lbl2', text: '5', position: [-0.55, 1.92, -1.9], size: 0.552 },
+                { type: 'text', name: 'binv2', text: '0', position: [-0.43, 2.84, 0], size: 0.5, padding: 0.03 },
+            ],
+        };
+        await writeFile(
+            path.join(workspaceRoot, '.3d', 'scenes', 'counting-overlap.scene3d.json'),
+            JSON.stringify(spec),
+        );
+        const report = await checkScene3dFile(workspaceRoot, '.3d/scenes/counting-overlap.scene3d.json');
+        const overlap = report.issues.find((issue) => issue.code === 'SCENE3D_TEXT_OVERLAP');
+
+        expect(report.status).toBe('ERROR');
+        expect(codes(report)).not.toContain('SCENE3D_SPEC');
+        expect(overlap).toBeTruthy();
+        expect(overlap!.message).toContain('lbl2');
+        expect(overlap!.message).toContain('binv2');
+    });
+
     it('非法贴图引用判错，合法贴图通过', async () => {
         await writeFile(
             path.join(workspaceRoot, '.3d', 'scenes', 'texture.scene3d.json'),

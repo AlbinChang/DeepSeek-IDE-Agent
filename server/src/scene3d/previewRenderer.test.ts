@@ -1,10 +1,78 @@
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
+import { inflateSync } from 'node:zlib';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { renderScene3dAnimation, renderScene3dPreview } from './previewRenderer.js';
 
 const RUN_RENDER = process.env.RUN_3D_RENDER_TEST === '1';
+
+/** 解码 8-bit 非隔行 RGB/RGBA PNG，用于比较截图像素而不是 PNG 编码字节（预览走 page.screenshot 是 RGB，动画走 toDataURL 是 RGBA）。 */
+function decodePng(png: Buffer): { width: number; height: number; channels: number; data: Buffer } {
+    let pos = 8;
+    let width = 0;
+    let height = 0;
+    let bitDepth = 0;
+    let colorType = 0;
+    const idat: Buffer[] = [];
+    while (pos + 12 <= png.length) {
+        const length = png.readUInt32BE(pos);
+        const type = png.toString('ascii', pos + 4, pos + 8);
+        const chunk = png.subarray(pos + 8, pos + 8 + length);
+        if (type === 'IHDR') {
+            width = chunk.readUInt32BE(0);
+            height = chunk.readUInt32BE(4);
+            bitDepth = chunk[8];
+            colorType = chunk[9];
+        } else if (type === 'IDAT') {
+            idat.push(chunk);
+        }
+        pos += 12 + length;
+    }
+    if (bitDepth !== 8 || (colorType !== 2 && colorType !== 6)) {
+        throw new Error(`测试仅支持 8-bit RGB/RGBA PNG，收到 depth=${bitDepth} color=${colorType}`);
+    }
+    const channels = colorType === 6 ? 4 : 3;
+    const raw = inflateSync(Buffer.concat(idat));
+    const stride = width * channels;
+    const out = Buffer.alloc(stride * height);
+    const prev = Buffer.alloc(stride);
+    for (let y = 0; y < height; y += 1) {
+        const filter = raw[y * (stride + 1)];
+        const row = raw.subarray(y * (stride + 1) + 1, (y + 1) * (stride + 1));
+        const cur = out.subarray(y * stride, (y + 1) * stride);
+        for (let x = 0; x < stride; x += 1) {
+            const a = x >= channels ? cur[x - channels] : 0;
+            const b = prev[x];
+            const c = x >= channels ? prev[x - channels] : 0;
+            let value = row[x];
+            if (filter === 1) value = (value + a) & 255;
+            else if (filter === 2) value = (value + b) & 255;
+            else if (filter === 3) value = (value + ((a + b) >> 1)) & 255;
+            else if (filter === 4) {
+                const p = a + b - c;
+                const pa = Math.abs(p - a);
+                const pb = Math.abs(p - b);
+                const pc = Math.abs(p - c);
+                value = (value + (pa <= pb && pa <= pc ? a : pb <= pc ? b : c)) & 255;
+            }
+            cur[x] = value;
+        }
+        cur.copy(prev);
+    }
+    return { width, height, channels, data: out };
+}
+
+function samePngPixels(left: Buffer, right: Buffer): boolean {
+    const a = decodePng(left);
+    const b = decodePng(right);
+    if (a.width !== b.width || a.height !== b.height) return false;
+    if (a.channels === b.channels) return a.data.equals(b.data);
+    for (let i = 0, j = 0; i < a.data.length; i += a.channels, j += b.channels) {
+        if (a.data[i] !== b.data[j] || a.data[i + 1] !== b.data[j + 1] || a.data[i + 2] !== b.data[j + 2]) return false;
+    }
+    return true;
+}
 
 function buildTriangleGlb(): Buffer {
     const positions = new Float32Array([-1, -1, 0, 1, -1, 0, 0, 1, 0]);
@@ -161,6 +229,48 @@ describe('3D 无头渲染', () => {
         expect(atZero.stats.animation).toBeNull();
         expect(atZero.png.equals(atHalf.png)).toBe(false);
     }, 180_000);
+
+    it.skipIf(!RUN_RENDER)('动画导出的覆盖率预采样不会污染 t=0 文字（时间可逆）', async () => {
+        // 复现 counting-sort 的结构：phase 的文本轨道首帧晚于 0，caption 在动画中途由长变短。
+        // render_3d_animation 出帧前会先用 pixelStatsAt 在整段时间上采样（最后停在末尾），
+        // 若 setTime 不能回到基准文字或文字贴图尺寸变化复用旧纹理，首帧会显示后续文字/残影。
+        const spec = {
+            schema: 'scene3d/v1',
+            background: '#000000',
+            render: { grid: false, environment: 'none', shadows: false },
+            camera: { position: [0, 0, 6], target: [0, 0, 0], fov: 40 },
+            lights: [{ type: 'ambient', intensity: 3 }],
+            objects: [
+                { type: 'text', name: 'phase', text: '① 找最大值', size: 0.5, position: [0, 1.1, 0], color: '#ffffff' },
+                { type: 'text', name: 'caption', text: '数组 [5, 2, 5, 1, 2, 3] · 先数，再写回', size: 0.5, position: [0, 0.2, 0], color: '#ffffff' },
+            ],
+            animation: {
+                duration: 2,
+                fps: 10,
+                tracks: [
+                    { target: 'phase', property: 'text', ease: 'step', keys: [[1.3, '① 找最大值'], [1.8, '✓ 排好了']] },
+                    { target: 'caption', property: 'text', ease: 'step', keys: [[0, '数组 [5, 2, 5, 1, 2, 3] · 先数，再写回'], [1, '✓ 排好了']] },
+                ],
+            },
+        };
+
+        const reference = await renderScene3dPreview({ workspaceRoot, spec, width: 240, height: 160, time: 0 });
+        const frames: Buffer[] = [];
+        await renderScene3dAnimation({
+            workspaceRoot,
+            spec,
+            width: 240,
+            height: 160,
+            fps: 10,
+            from: 0,
+            to: 2,
+            frames: true,
+            onFrame: ({ png }) => frames.push(png),
+        });
+
+        expect(frames.length).toBeGreaterThan(0);
+        expect(samePngPixels(frames[0], reference.png)).toBe(true);
+    }, 240_000);
 
     it.skipIf(!RUN_RENDER)('时间轴：不同时刻画面不同，并可导出帧序列与 WebM', async () => {
         const spec = {

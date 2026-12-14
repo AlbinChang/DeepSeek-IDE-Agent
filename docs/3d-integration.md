@@ -190,7 +190,7 @@
 | 工具 | 作用 | 关键参数 |
 | --- | --- | --- |
 | `create_3d_scene` | 校验并写入 `.3d/scenes/<slug>.scene3d.json`，建档，默认渲染 | `name` `spec` `render` `width` `height` `tags` |
-| `check_3d_asset` | 静态编译检查（不渲染）：规范/引用/缓冲/索引/节点环/动画/蒙皮/贴图/manifest；支持目录体检与写入前 content 预检 | `path` `content` `format` `deep` `maxIssues` |
+| `check_3d_asset` | 静态编译检查（不渲染）：规范/引用/缓冲/索引/节点环/动画/蒙皮/贴图/manifest；支持目录体检与写入前 content 预检 | `path` `content` `format` `deep` `strict` `maxIssues` |
 | `render_3d_preview` | 场景/模型 → PNG，返回几何与像素统计；`time` 可定格动画任意时刻 | `path` `width` `height` `output` `background` `time` |
 | `render_3d_animation` | 场景时间轴 → 逐帧 PNG + APNG + 音轨；MP4/WebM 混 AAC/Opus，返回覆盖率区间与音轨统计 | `path` `width` `height` `fps` `from` `to` `frames` `apng` `video` `audio` `sampleRate` `format` `output` |
 | `render_3d_audio` | 场景 `audio` 配置 → WAV（`format=mp3` 需 ffmpeg），返回 cue 数/峰值/RMS/削波 | `path` `output` `format` `from` `to` `auto` `sampleRate` |
@@ -206,6 +206,7 @@ Workflow 中用独立的 `call: tool` 节点执行 `inspect_3d_asset` / `check_3
 
 - **scene3d**：字段规范、引用存在性/越界、贴图头信息、零灯光、相机重合/在包围盒内、模型三角面与尺度、总三角面预算。
 - **数据基元**：`bars` 值类型/数量/高亮下标越界、`graph` 节点 id 重复/边端点不存在、`text` 文本与尺寸、`line` 点数与点格式。
+- **文字可见性（静态推演，按 960×540 导出口径与相机投影采样整个时间轴）**：文字字形盒出屏 `SCENE3D_TEXT_OFFSCREEN`、画布超 2048px 裁字 `SCENE3D_TEXT_CANVAS_CLAMP`、两条同时可见文字明显相交 `SCENE3D_TEXT_OVERLAP`、被前景不透明几何（含 `scale`/`rotation` 轨道）遮住 `SCENE3D_TEXT_OCCLUDED`、字形投影过小 `SCENE3D_TEXT_TOO_SMALL`；同时统计 `textObjects` / `textSamples`。遮挡按告警处理，其余按错误拦截。
 - **时间轴**：`duration/fps` 范围、轨道属性白名单、关键帧时间递增、取值类型（Vec3/数值/颜色/字符串）、`target` 命中检查（未命中给告警）、关键帧超出 `duration`、空动画、导出帧预算（`duration×fps>900`）、文字标签预算（>64）。
 - **音效**：`audio` 字段白名单、音效名枚举、`gain/pan/pitch/duration` 范围、`tone` 必填 `freq`、`wave/filter` 枚举、`bed` 枚举、cue 上限（256）、cue 超出 `animation.duration`、空 cues 未开 `auto` 的静音告警。
 - **glTF / GLB**：容器长度与 chunk 对齐、buffer 声明/实际长度、bufferView/accessor 越界、索引越界、退化三角形、POSITION min/max 与实际顶点一致、法线单位化、节点环/多父节点、材质/纹理/采样器引用、动画 output 数量与时间递增、蒙皮 IBM 数量、压缩扩展告警。
@@ -214,7 +215,7 @@ Workflow 中用独立的 `call: tool` 节点执行 `inspect_3d_asset` / `check_3
 - **贴图**：PNG/JPEG/WebP/KTX2 头识别、扩展名一致、>2048、非 2 的幂、>5MB。
 - **manifest**：重复 id/path、文件缺失、大小/哈希漂移、kind 与目录不一致、预览缺失、`.3d/.temp` 未清理。
 
-`deep:false` 跳过数据级校验（索引范围/包围盒/法线/时间轴/哈希），仅做结构与引用检查。
+`deep:false` 跳过数据级校验（索引范围/包围盒/法线/时间轴/哈希），仅做结构与引用检查。`strict:true` 时只要存在 error 级问题就直接抛错（消息含完整报告），用于 workflow 的 `call: tool` 步骤把检查变成真正的门禁。
 
 ### 3.6 动画导出格式
 
@@ -281,7 +282,8 @@ pnpm --filter deepseek-ide-agent-server exec vitest run src/scene3d/previewRende
 ```
 
 集成用例断言：PNG 魔数、文件体积、`tris`、`coverage > 1%`、GLB 经 GLTFLoader 渲染、贴图映射、全黑场景 `coverage < 0.5%`、manifest `preview` 回填；动画用例断言"t=0 与 t=1.8 像素不同"、8 帧序列、`coverage.min/mean/max`、APNG 体积与 `acTL` 结构、manifest `lastAnimation` 回填；音效用例断言 WAV 头（RIFF/WAVE/16-bit/立体声）、相同配置字节一致、cue 时间对齐、pan 声道能量、自动推导 cue、削波/归一化、WebM 含 `OpusHead` 音轨、manifest `lastAudio` 回填。
-编译检查用例覆盖：accessor/bufferView 越界、索引越界、POSITION 包围盒漂移、节点环/多父节点、动画 output 数量、蒙皮 IBM 数量、OBJ 面索引、STL 长度/退化面、贴图头、manifest 缺失/哈希漂移/重复 id、目录批量体检、时间轴空动画/帧预算、文字标签预算、audio 音效名/范围/tone 必填项/cue 上限。
+编译检查用例覆盖：accessor/bufferView 越界、索引越界、POSITION 包围盒漂移、节点环/多父节点、动画 output 数量、蒙皮 IBM 数量、OBJ 面索引、STL 长度/退化面、贴图头、manifest 缺失/哈希漂移/重复 id、目录批量体检、时间轴空动画/帧预算、文字标签预算、文字屏幕重叠/前景遮挡/动画中途出屏/尺度轨道遮挡、audio 音效名/范围/tone 必填项/cue 上限。
+客户端回归用例覆盖：动态文字标签画布变宽/变窄/换行时重建 `CanvasTexture` 并释放旧纹理、尺寸不变时只标脏不重建、文本轨道在首帧前与来回跳转时回到基准文字且结果可逆。
 
 ## 7. 性能与限制
 

@@ -131,7 +131,7 @@ triggers:
 
 - `bars` 的柱高按 `maxHeight / max(|values|)` 归一化，负值向下生长；`labels:true` 会在柱顶生成数值标签（标签是独立文字对象，参与计数但不参与动画寻址）。
 - `graph` 的节点默认带标签；`edgeWidth: 0` 用细线，`>0` 用管道。
-- `text` 默认 billboard（始终面向相机），适合标题、步数、数值注解；文字越长越宽，不要把 `size` 写得比主体还大。
+- `text` 默认 billboard（始终面向相机），适合标题、步数、数值注解；文字越长越宽，不要把 `size` 写得比主体还大。动态 `text` 轨道逐句变宽/变窄时运行时会重建文字贴图；布局上仍应避免两条文字投影重叠、文字被前景几何遮住或动画中途出屏（`check_3d_asset` 会做全时间轴静态推演）。
 
 ### 3.2 时间轴动画
 
@@ -267,7 +267,7 @@ triggers:
 **从零做场景**
 
 1. `create_3d_scene`（`render` 默认 true，会立即出预览图并返回三角面/包围盒/覆盖率）
-2. `check_3d_asset`：静态编译检查引用/光照/相机/数据合法性（不渲染，秒级）
+2. `check_3d_asset`：静态编译检查引用/光照/相机/数据合法性/文字屏幕可见性（不渲染，秒级）；workflow 门禁用 `strict: true` 让 error 直接抛错
 3. 看返回值：`coverage` 低于 0.5% 说明主体过小/在相机后/材质全黑；高于 70% 说明视角过近
 4. 改 `camera` / `position` / `scale` / `lights` → `create_3d_scene` 覆盖同一文件（不要建 v2）
 5. 交付前 `check_3d_asset path=.3d` 全目录体检 + `list_3d_assets` 确认 manifest 一致
@@ -396,10 +396,11 @@ triggers:
 `check_3d_asset` 不渲染，纯静态检查，秒级返回：
 
 - **scene3d**：规范字段、引用存在性/越界、贴图头信息、零灯光、相机重合/在物体内部、模型三角面与尺寸、总三角面预算、audio 音效名/范围/tone 必填项/cue 上限/超时长告警。
+- **scene3d 文字可见性（按 960×540 投影采样整条时间轴）**：`SCENE3D_TEXT_OVERLAP`（文字屏幕重叠）、`SCENE3D_TEXT_OCCLUDED`（前景几何遮挡告警）、`SCENE3D_TEXT_OFFSCREEN`（出屏）、`SCENE3D_TEXT_CANVAS_CLAMP`（超 2048 裁字）、`SCENE3D_TEXT_TOO_SMALL`（投影过小告警）；支持 `scale`/`rotation`/`opacity` 轨道。
 - **glTF / GLB**：容器长度/chunk 对齐、buffer 声明与实际、bufferView/accessor 越界、索引越界与退化三角形、POSITION min/max 与实际顶点一致、法线单位化、节点环与多父节点、材质/纹理/采样器引用、动画关键帧数量与时间递增、蒙皮 IBM 数量、压缩扩展告警。
 - **OBJ**：面索引越界/0 索引、NaN 顶点、重复索引退化面、法线单位化、`mtllib` 存在性。
 - **STL**：二进制长度、NaN/零面积面、法线绕序一致性。
 - **贴图**：PNG/JPEG/WebP/KTX2 头识别、扩展名与格式一致、>2048、非 2 的幂、>5MB。
 - **manifest**：重复 id/path、文件缺失、大小/哈希漂移、kind 与目录不一致、预览缺失、`.3d/.temp` 未清理。
 
-输出带 `code + 位置 + 修复建议`，例如 `✗ GLTF_INDEX_OUT_OF_RANGE accessors[1]: 3 个索引超出顶点数 3`。`deep:false` 可跳过数据级校验（哈希/索引/包围盒）。
+输出带 `code + 位置 + 修复建议`，例如 `✗ GLTF_INDEX_OUT_OF_RANGE accessors[1]: 3 个索引超出顶点数 3`。`deep:false` 可跳过数据级校验（哈希/索引/包围盒）；`strict:true` 时存在 error 级问题会直接抛错（供 workflow 步骤阻断后续渲染）。

@@ -519,7 +519,7 @@ export interface Scene3dLabelHandle {
     dispose(): void;
 }
 
-interface Scene3dLabelOptions {
+export interface Scene3dLabelOptions {
     text: string;
     size: number;
     color: string;
@@ -529,7 +529,7 @@ interface Scene3dLabelOptions {
     opacity?: number;
 }
 
-function createLabel(options: Scene3dLabelOptions): Scene3dLabelHandle {
+export function createLabel(options: Scene3dLabelOptions): Scene3dLabelHandle {
     const canvas = document.createElement('canvas');
     const context = canvas.getContext('2d');
     const size = num(options.size, 0.35, 0.01);
@@ -545,6 +545,19 @@ function createLabel(options: Scene3dLabelOptions): Scene3dLabelHandle {
     mesh.renderOrder = 10;
     let texture: THREE.CanvasTexture | null = null;
     let current = '';
+    /**
+     * 上一次创建纹理时的画布尺寸。
+     *
+     * three.js 的 WebGLTextures 只在 texture.source 首次上传时用 texStorage2D
+     * 分配**不可变**的 GL 纹理存储，之后 needsUpdate 只走 texSubImage2D，不会按
+     * canvas 新尺寸重新分配。文字变短时，多出来的旧纹理像素留在右侧；文字变长时
+     * 上传区域超过旧存储直接失败。而平面几何按新画布宽高比变窄/变宽，UV 0..1
+     * 仍采样整张旧纹理，于是旧文字被压进新平面，形成字幕残影/叠字。
+     * 画布尺寸一变就必须换一个新的 CanvasTexture（新的 Source → 重新 texStorage2D），
+     * 不能复用旧纹理做局部上传。
+     */
+    let textureWidth = 0;
+    let textureHeight = 0;
 
     const draw = (text: string) => {
         const lines = String(text ?? '').split('\n').slice(0, 8);
@@ -580,7 +593,9 @@ function createLabel(options: Scene3dLabelOptions): Scene3dLabelHandle {
             const x = options.align === 'left' ? padding : options.align === 'right' ? canvas.width - padding : canvas.width / 2;
             lines.forEach((line, index) => context.fillText(line, x, padding + lineHeight * (index + 0.5)));
         }
-        if (!texture) {
+        if (!texture || textureWidth !== canvas.width || textureHeight !== canvas.height) {
+            // 尺寸变化必须换一个新的 Source/Texture，不能复用旧 GL 分配做局部上传。
+            const previous = texture;
             texture = new THREE.CanvasTexture(canvas);
             texture.colorSpace = THREE.SRGBColorSpace;
             texture.anisotropy = 4;
@@ -589,6 +604,9 @@ function createLabel(options: Scene3dLabelOptions): Scene3dLabelHandle {
             texture.generateMipmaps = false;
             material.map = texture;
             material.needsUpdate = true;
+            textureWidth = canvas.width;
+            textureHeight = canvas.height;
+            previous?.dispose();
         } else {
             texture.needsUpdate = true;
         }
@@ -932,7 +950,26 @@ interface Scene3dTrackBinding {
     scale: THREE.Vector3;
     materials: Scene3dMaterialSnapshot[];
     label?: Scene3dLabelHandle;
+    baseText: string;
     tracks: Scene3dParsedTrack[];
+}
+
+export interface Scene3dTextTrackLike {
+    property: string;
+    keys: ReadonlyArray<{ time: number; value: unknown }>;
+}
+
+/** 轨道在任意时刻的最终文字：无生效文本轨道时必须回到场景基准文字，保证 setTime 可反复跳转。 */
+export function resolveBindingText(baseText: string, tracks: ReadonlyArray<Scene3dTextTrackLike>, time: number): string {
+    let text = baseText;
+    for (const track of tracks) {
+        if (track.property !== 'text') continue;
+        for (const key of track.keys) {
+            if (key.time > time + 1e-9) break;
+            if (typeof key.value === 'string') text = key.value;
+        }
+    }
+    return text;
 }
 
 function createTrackBinding(object: THREE.Object3D, labels: Map<THREE.Object3D, Scene3dLabelHandle>): Scene3dTrackBinding {
@@ -953,13 +990,15 @@ function createTrackBinding(object: THREE.Object3D, labels: Map<THREE.Object3D, 
             });
         }
     });
+    const label = labels.get(object);
     return {
         object,
         position: object.position.clone(),
         rotation: object.rotation.clone(),
         scale: object.scale.clone(),
         materials,
-        label: labels.get(object),
+        label,
+        baseText: label?.text ?? '',
         tracks: [],
     };
 }
@@ -979,7 +1018,14 @@ function applyBinding(binding: Scene3dTrackBinding, time: number): void {
             material.needsUpdate = true;
         }
     }
-    for (const track of binding.tracks) applyTrack(binding, track, time);
+    if (binding.label) {
+        const text = resolveBindingText(binding.baseText, binding.tracks, time);
+        if (binding.label.text !== text) binding.label.setText(text);
+    }
+    for (const track of binding.tracks) {
+        if (track.property === 'text') continue;
+        applyTrack(binding, track, time);
+    }
 }
 
 function applyTrack(binding: Scene3dTrackBinding, track: Scene3dParsedTrack, time: number): void {
@@ -1046,10 +1092,6 @@ function applyTrack(binding: Scene3dTrackBinding, track: Scene3dParsedTrack, tim
             const material = entry.material as THREE.MeshStandardMaterial;
             if (typeof material.emissiveIntensity === 'number') material.emissiveIntensity = value;
         }
-        return;
-    }
-    if (track.property === 'text' && typeof value === 'string') {
-        binding.label?.setText(value);
     }
 }
 

@@ -983,6 +983,7 @@ export class Scene3dTools {
         const content = typeof params?.content === 'string' ? params.content : undefined;
         const pathParam = String(params?.path ?? '').trim();
         const deep = params?.deep !== false;
+        const strict = params?.strict === true;
         const maxIssues = params?.maxIssues;
 
         if (content !== undefined) {
@@ -1004,7 +1005,11 @@ export class Scene3dTools {
                 maxIssues,
                 filePath: pathParam || undefined,
             });
-            return formatScene3dCheckReport(report, maxIssues ?? 20);
+            const formatted = formatScene3dCheckReport(report, maxIssues ?? 20);
+            if (strict && report.errorCount > 0) {
+                throw new Error(`3D 资产编译检查未通过（${report.errorCount} 个错误）：\n${formatted}`);
+            }
+            return formatted;
         }
 
         if (!pathParam) throw new Error('check_3d_asset 需要 path（文件或目录）或 content');
@@ -1013,10 +1018,19 @@ export class Scene3dTools {
         if (!stat) throw new Error(`路径不存在：${pathParam}`);
         if (stat.isDirectory()) {
             const batch = await checkScene3dDirectory(this.workspaceRoot, pathParam, { deep, maxIssues });
+            if (strict && batch.errorCount > 0) {
+                throw new Error(
+                    `3D 资产编译检查未通过（${batch.errorCount} 个错误，${batch.warningCount} 个告警）：\n${formatScene3dCheckBatch(batch)}`,
+                );
+            }
             return formatScene3dCheckBatch(batch);
         }
         const report = await checkScene3dFile(this.workspaceRoot, pathParam, { deep, maxIssues });
-        return formatScene3dCheckReport(report, maxIssues ?? 20);
+        const formatted = formatScene3dCheckReport(report, maxIssues ?? 20);
+        if (strict && report.errorCount > 0) {
+            throw new Error(`3D 资产编译检查未通过（${report.errorCount} 个错误）：\n${formatted}`);
+        }
+        return formatted;
     }
 
     /** 单镜头场景规范：叠加镜头相机覆盖与运镜时间窗 */
@@ -1353,7 +1367,7 @@ export class Scene3dTools {
             },
             {
                 name: 'check_3d_asset',
-                description: '3D 资产静态编译检查（不渲染）：scene3d 规范/引用/光照/相机，GLB/glTF 缓冲与索引越界、节点环、动画/蒙皮、POSITION 包围盒一致性，OBJ 面索引，STL 退化面，贴图尺寸，manifest 一致性；支持目录批量体检。写文件/导入模型后与交付前必调用。',
+                description: '3D 资产静态编译检查（不渲染）：scene3d 规范/引用/光照/相机/文字屏幕可见性（重叠·遮挡·出屏·裁字），GLB/glTF 缓冲与索引越界、节点环、动画/蒙皮、POSITION 包围盒一致性，OBJ 面索引，STL 退化面，贴图尺寸，manifest 一致性；支持目录批量体检与 strict 抛错门禁。写文件/导入模型后与交付前必调用。',
                 parameters: {
                     type: 'object',
                     properties: {
@@ -1361,6 +1375,7 @@ export class Scene3dTools {
                         content: { type: 'string', description: '写入前的文本内容预检（scene3d/gltf/obj）；提供时以 content 为准' },
                         format: { type: 'string', enum: ['scene3d', 'gltf', 'obj'], description: 'content 的格式；缺省按 path 推断，默认 scene3d' },
                         deep: { type: 'boolean', description: '是否做数据级校验（索引范围/顶点包围盒/法线/时间轴/哈希），默认 true' },
+                        strict: { type: 'boolean', description: '严格门禁：发现 error 级问题时直接抛错（供 workflow 步骤阻断后续渲染），默认 false 只返回报告' },
                         maxIssues: { type: 'number', description: '最多返回条数，默认 30' },
                     },
                     required: [],
