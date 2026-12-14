@@ -61,6 +61,17 @@ export function estimateBase64Bytes(base64: string): number {
 
 /** base64 → ArrayBuffer（renderer 只拿到 base64，解析库需要二进制）。 */
 export function base64ToArrayBuffer(base64: string): ArrayBuffer {
+    // 新版 Chromium/Node 提供原生 base64 解码器，省去整段 JS 逐字节 charCodeAt 拷贝。
+    const nativeFromBase64 = (Uint8Array as unknown as {
+        fromBase64?: (value: string) => Uint8Array;
+    }).fromBase64;
+    if (typeof nativeFromBase64 === 'function') {
+        const decoded = nativeFromBase64.call(Uint8Array, base64);
+        if (decoded.byteOffset === 0 && decoded.byteLength === decoded.buffer.byteLength) {
+            return decoded.buffer as ArrayBuffer;
+        }
+        return decoded.buffer.slice(decoded.byteOffset, decoded.byteOffset + decoded.byteLength) as ArrayBuffer;
+    }
     const binary = atob(base64);
     const bytes = new Uint8Array(binary.length);
     for (let index = 0; index < binary.length; index += 1) {

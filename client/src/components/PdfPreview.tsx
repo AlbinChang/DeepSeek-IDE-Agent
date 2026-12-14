@@ -1,5 +1,6 @@
 import React, { useEffect, useState, useRef, useMemo } from 'react';
 import { Loader2, AlertTriangle } from 'lucide-react';
+import { base64ToArrayBuffer } from '@/utils/officePreview';
 
 interface PdfPreviewProps {
     base64: string;
@@ -26,12 +27,8 @@ const PdfPreview: React.FC<PdfPreviewProps> = ({ base64 }) => {
     // 将 Base64 转换为 Blob URL（浏览器原生 PDF 阅读器可直接加载 Blob URL）
     const { pdfUrl, decodeError } = useMemo<{ pdfUrl: string | null; decodeError: string | null }>(() => {
         try {
-            const binaryStr = atob(base64);
-            const bytes = new Uint8Array(binaryStr.length);
-            for (let i = 0; i < binaryStr.length; i++) {
-                bytes[i] = binaryStr.charCodeAt(i);
-            }
-            const blob = new Blob([bytes], { type: 'application/pdf' });
+            const buffer = base64ToArrayBuffer(base64);
+            const blob = new Blob([buffer], { type: 'application/pdf' });
             return { pdfUrl: URL.createObjectURL(blob), decodeError: null };
         } catch (e: any) {
             return { pdfUrl: null, decodeError: e?.message || 'PDF Base64 解码失败' };

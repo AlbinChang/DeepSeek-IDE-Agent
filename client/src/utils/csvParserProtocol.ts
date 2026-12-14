@@ -1,5 +1,5 @@
-import { parseCsvContent } from './csvParser';
-import type { CsvData } from './csvParser';
+import { createIndexedCsvDataset, sliceIndexedCsvPage } from './csvParser';
+import type { CsvData, IndexedCsvDataset } from './csvParser';
 import type { CsvWorkerRequest, CsvWorkerResponse, CsvPage } from './csvParserClient';
 
 export const CSV_ROW_PAGE_SIZE = 500;
@@ -7,7 +7,7 @@ export const CSV_COLUMN_PAGE_SIZE = 50;
 
 interface CsvDataset {
   sessionId: number;
-  data: CsvData;
+  data: IndexedCsvDataset;
 }
 
 /** Slice only the requested window; the complete dataset never leaves the worker. */
@@ -51,7 +51,7 @@ export function createCsvWorkerMessageHandler(
       if (request.type === 'parse') {
         currentDataset = null;
         const sessionId = ++nextSessionId;
-        const data = parseCsvContent(request.content, request.isTsv);
+        const data = createIndexedCsvDataset(request.content, request.isTsv);
         if (!data) {
           postMessage({ requestId: request.requestId, result: null });
           return;
@@ -59,7 +59,14 @@ export function createCsvWorkerMessageHandler(
         currentDataset = { sessionId, data };
         postMessage({
           requestId: request.requestId,
-          result: sliceCsvPage(data, sessionId, 0, 0),
+          result: sliceIndexedCsvPage(
+            data,
+            sessionId,
+            0,
+            0,
+            CSV_ROW_PAGE_SIZE,
+            CSV_COLUMN_PAGE_SIZE,
+          ),
         });
         return;
       }
@@ -69,11 +76,13 @@ export function createCsvWorkerMessageHandler(
       }
       postMessage({
         requestId: request.requestId,
-        result: sliceCsvPage(
+        result: sliceIndexedCsvPage(
           currentDataset.data,
           currentDataset.sessionId,
           request.rowOffset,
           request.columnOffset,
+          CSV_ROW_PAGE_SIZE,
+          CSV_COLUMN_PAGE_SIZE,
         ),
       });
     } catch (error) {

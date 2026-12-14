@@ -79,6 +79,9 @@ export const XlsxPreview: React.FC<XlsxPreviewProps> = ({ result }) => {
                     <TableVirtuoso
                         style={{ height: '100%' }}
                         data={rows}
+                        fixedItemHeight={28}
+                        defaultItemHeight={28}
+                        increaseViewportBy={160}
                         fixedHeaderContent={() => (
                             <tr>
                                 <th className={`${headClass} w-12 text-right`}>#</th>

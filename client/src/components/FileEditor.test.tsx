@@ -8,11 +8,12 @@ const harness = vi.hoisted(() => {
     contentListener: null as null | ((event: { isFlush: boolean }) => void),
     editorMounts: 0,
     diffMounts: 0,
-    editorOptions: [] as unknown[],
+    editorOptions: [] as any[],
     diffSetModel: vi.fn(),
     diffOptions: [] as any[],
     modifiedContentListener: null as null | ((event: { isFlush: boolean }) => void),
     modifiedCommands: [] as Array<() => void>,
+    editorCommands: [] as Array<{ key: number; command: () => void }>,
     diagnosticsSchedule: vi.fn(),
     diagnosticsCancel: vi.fn(),
   };
@@ -145,7 +146,7 @@ const fakeEditor = {
   getModel: vi.fn(() => null),
   setModel: vi.fn((model: any) => fakeEditor.getModel.mockReturnValue(model)),
   getValue: vi.fn(() => ''),
-  addCommand: vi.fn(),
+  addCommand: vi.fn((key: number, command: () => void) => { harness.editorCommands.push({ key, command }); }),
   onDidChangeModelContent: vi.fn((listener: (event: { isFlush: boolean }) => void) => {
     harness.contentListener = listener;
   }),
@@ -197,6 +198,7 @@ describe('FileEditor performance regressions', () => {
     harness.diffOptions.length = 0;
     harness.modifiedContentListener = null;
     harness.modifiedCommands.length = 0;
+    harness.editorCommands.length = 0;
     harness.diagnosticsSchedule.mockClear();
     harness.diagnosticsCancel.mockClear();
     fakeEditor.getModel.mockReturnValue(null);
@@ -273,6 +275,94 @@ describe('FileEditor performance regressions', () => {
     await waitFor(() => expect(model.getValue()).toBe('agent version'));
     expect(screen.queryByTestId('editor-disk-change-notice')).not.toBeInTheDocument();
     expect(screen.queryByTestId('editor-unsaved-indicator')).not.toBeInTheDocument();
+  });
+
+  it('大文件自动启用 Monaco 大文件优化：关闭折行/折叠/富交互与长行分词', async () => {
+    const largeContent = Array.from(
+      { length: 13_000 },
+      (_, index) => `const line${index} = "${'x'.repeat(30)}";`,
+    ).join('\n');
+    vi.mocked(electronBridge.readFile).mockResolvedValue({ success: true, content: largeContent, encoding: 'utf8' } as any);
+
+    render(<FileEditor activeFile="large.ts" isLocked={false} />);
+
+    await waitFor(() => expect(harness.editorOptions.at(-1)?.wordWrap).toBe('off'));
+    expect(harness.editorOptions.at(-1)).toMatchObject({
+      wordWrap: 'off',
+      wrappingStrategy: 'simple',
+      folding: false,
+      links: false,
+      occurrencesHighlight: 'off',
+      selectionHighlight: false,
+      colorDecorators: false,
+      codeLens: false,
+      quickSuggestions: false,
+      inlineSuggest: { enabled: false, showToolbar: 'never' },
+      largeFileOptimizations: true,
+      maxTokenizationLineLength: 1000,
+      bracketPairColorization: { enabled: false },
+    });
+  });
+
+  it('长单行文件（minified）即使体积不大也关闭 advanced wrapping', async () => {
+    const longLine = `const payload = "${'a'.repeat(4_500)}";`;
+    vi.mocked(electronBridge.readFile).mockResolvedValue({ success: true, content: longLine, encoding: 'utf8' } as any);
+
+    render(<FileEditor activeFile="minified.js" isLocked={false} />);
+
+    await waitFor(() => expect(harness.editorOptions.at(-1)?.wordWrap).toBe('off'));
+    expect(harness.editorOptions.at(-1)?.wrappingStrategy).toBe('simple');
+  });
+
+  it('大 diff 自动关闭 diff wordWrap/折叠并使用简单分词', async () => {
+    const largeOriginal = 'old line\n'.repeat(35_000);
+    vi.mocked(electronBridge.gitDiff).mockResolvedValue({
+      scope: 'staged',
+      path: 'large-diff.ts',
+      original: { content: largeOriginal, truncated: false },
+      modified: { content: `${largeOriginal}new`, truncated: false },
+      binary: false,
+      revision: 'r1',
+    });
+
+    render(<FileEditor activeFile="large-diff.ts" isLocked={false} mode="diff" diffScope="staged" />);
+
+    await waitFor(() => expect(harness.diffOptions.at(-1)?.wordWrap).toBe('off'));
+    expect(harness.diffOptions.at(-1)).toMatchObject({
+      readOnly: true,
+      wordWrap: 'off',
+      wrappingStrategy: 'simple',
+      folding: false,
+      largeFileOptimizations: true,
+      maxTokenizationLineLength: 1000,
+      occurrencesHighlight: 'off',
+      selectionHighlight: false,
+      codeLens: false,
+    });
+  });
+
+  it('未修改的大文件按 Ctrl+S 不读取全文也不重复写盘', async () => {
+    const largeContent = 'saved content';
+    vi.mocked(electronBridge.readFile).mockResolvedValue({ success: true, content: largeContent, encoding: 'utf8' } as any);
+    render(<FileEditor activeFile="clean-save.txt" isLocked={false} />);
+
+    await waitFor(() => expect(harness.editorCommands.length).toBeGreaterThan(0));
+    const model = await waitFor(() => {
+      const found = harness.models.get('file:///clean-save.txt');
+      expect(found).toBeDefined();
+      return found;
+    });
+    const readsBeforeSave = model.getValue.mock.calls.length;
+
+    const saveCommand = harness.editorCommands.find(entry => entry.key === (monacoMock.KeyMod.CtrlCmd | monacoMock.KeyCode.KeyS));
+    expect(saveCommand).toBeDefined();
+    await act(async () => {
+      saveCommand!.command();
+      await Promise.resolve();
+    });
+
+    expect(model.getValue).toHaveBeenCalledTimes(readsBeforeSave);
+    expect(electronBridge.writeFile).not.toHaveBeenCalled();
   });
 
   it('普通输入不读取全文、不创建隐藏 DiffEditor，无关 render 复用 options', async () => {

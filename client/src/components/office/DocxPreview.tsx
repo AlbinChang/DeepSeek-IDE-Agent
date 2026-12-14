@@ -73,6 +73,8 @@ export const DocxPreview: React.FC<DocxPreviewProps> = ({ data }) => {
                     background: #fff;
                     box-shadow: 0 1px 3px rgba(15, 23, 42, 0.16);
                     margin: 0 auto 20px;
+                    content-visibility: auto;
+                    contain-intrinsic-size: auto 1123px;
                 }
             `}</style>
             {rendering && (

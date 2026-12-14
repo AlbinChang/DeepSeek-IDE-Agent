@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { AlertTriangle, Box, Download, Grid3x3, Loader2, Pause, Play, Repeat, RotateCcw } from 'lucide-react';
 import { electronBridge } from '@/services/electron-bridge';
 import { isSameFilePath } from '@/utils/path';
+import { base64ToArrayBuffer } from '@/utils/officePreview';
 import {
     createPreview,
     SCENE3D_SCHEMA,
@@ -64,10 +65,7 @@ function dirnameOf(filePath: string): string {
 }
 
 function base64ToBlob(base64: string, mime: string): Blob {
-    const binary = atob(base64);
-    const bytes = new Uint8Array(binary.length);
-    for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
-    return new Blob([bytes], { type: mime });
+    return new Blob([base64ToArrayBuffer(base64)], { type: mime });
 }
 
 function mimeOf(path: string): string {
@@ -161,17 +159,29 @@ export const Model3DPreview: React.FC<Model3DPreviewProps> = ({ filePath, conten
             return blobUrl(await readBinary(absolute));
         };
 
-        // .gltf 的外部 .bin/贴图先内联成 blob URL，避免 GLTFLoader 以 blob 基址解析相对路径失败
+        // .gltf 的外部 .bin/贴图先内联成 blob URL，避免 GLTFLoader 以 blob 基址解析相对路径失败。
+        // 多个资源并行读取，并复用同一路径的读取结果，减少多贴图模型的串行等待。
         const inlineGltfResources = async (text: string, absolute: string): Promise<string> => {
             const json = JSON.parse(text);
             const baseDir = dirnameOf(absolute) || dirnameOf(filePath);
-            const inline = async (entry: { uri?: unknown } | undefined) => {
+            const pendingResources = new Map<string, Promise<string>>();
+            const resolveResourceBlobUrl = (target: string): Promise<string> => {
+                let pending = pendingResources.get(target);
+                if (!pending) {
+                    pending = readBinary(target).then((blob) => blobUrl(blob));
+                    pendingResources.set(target, pending);
+                }
+                return pending;
+            };
+            const entries: Array<{ uri?: unknown }> = [
+                ...(json.buffers ?? []),
+                ...(json.images ?? []),
+            ];
+            await Promise.all(entries.map(async (entry) => {
                 if (!entry || typeof entry.uri !== 'string' || entry.uri.startsWith('data:')) return;
                 const target = joinWorkspacePath(baseDir, entry.uri);
-                entry.uri = blobUrl(await readBinary(target));
-            };
-            for (const buffer of json.buffers ?? []) await inline(buffer);
-            for (const image of json.images ?? []) await inline(image);
+                entry.uri = await resolveResourceBlobUrl(target);
+            }));
             return JSON.stringify(json);
         };
 

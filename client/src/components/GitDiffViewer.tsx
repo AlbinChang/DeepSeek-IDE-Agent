@@ -3,6 +3,7 @@ import * as monaco from 'monaco-editor';
 import { Columns2, FileDiff, Rows3, X } from 'lucide-react';
 import { DiffReviewControls } from '@/components/DiffReviewControls';
 import type { GitDiffResult } from '@/hooks/useGitRepository';
+import { isLargeDiffContent } from '@/utils/editorLargeFile';
 import './GitDiffViewer.css';
 
 interface ManagedDiffEditorProps {
@@ -10,7 +11,33 @@ interface ManagedDiffEditorProps {
   original: string;
   modified: string;
   sideBySide: boolean;
+  largeFile: boolean;
   targetChange?: { id: string; line: number };
+}
+
+function buildManagedDiffOptions(sideBySide: boolean, largeFile: boolean) {
+  return {
+    readOnly: true,
+    originalEditable: false,
+    renderSideBySide: sideBySide,
+    automaticLayout: true,
+    minimap: { enabled: false },
+    scrollBeyondLastLine: false,
+    wordWrap: (largeFile ? 'off' : 'on') as 'off' | 'on',
+    wrappingStrategy: (largeFile ? 'simple' : 'advanced') as 'simple' | 'advanced',
+    fontSize: 12,
+    padding: { top: 8, bottom: 8 },
+    largeFileOptimizations: true,
+    maxTokenizationLineLength: largeFile ? 1000 : 20000,
+    ...(largeFile ? {
+      folding: false,
+      occurrencesHighlight: 'off' as const,
+      selectionHighlight: false,
+      renderLineHighlight: 'none' as const,
+      codeLens: false,
+      'semanticHighlighting.enabled': false,
+    } : {}),
+  };
 }
 
 /** Own exactly two Git-only models and one editor for the component lifetime. */
@@ -19,6 +46,7 @@ const ManagedDiffEditor: React.FC<ManagedDiffEditorProps> = ({
   original,
   modified,
   sideBySide,
+  largeFile,
   targetChange,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
@@ -32,17 +60,10 @@ const ManagedDiffEditor: React.FC<ManagedDiffEditorProps> = ({
     if (!containerRef.current) return;
     const originalModel = monaco.editor.createModel(original, language);
     const modifiedModel = monaco.editor.createModel(modified, language);
-    const editor = monaco.editor.createDiffEditor(containerRef.current, {
-      readOnly: true,
-      originalEditable: false,
-      renderSideBySide: sideBySide,
-      automaticLayout: true,
-      minimap: { enabled: false },
-      scrollBeyondLastLine: false,
-      wordWrap: 'on',
-      fontSize: 12,
-      padding: { top: 8, bottom: 8 },
-    });
+    const editor = monaco.editor.createDiffEditor(
+      containerRef.current,
+      buildManagedDiffOptions(sideBySide, largeFile),
+    );
     editor.setModel({ original: originalModel, modified: modifiedModel });
     diffEditorRef.current = editor;
     modelsRef.current = { original: originalModel, modified: modifiedModel };
@@ -70,8 +91,8 @@ const ManagedDiffEditor: React.FC<ManagedDiffEditorProps> = ({
   }, [language, original, modified]);
 
   useEffect(() => {
-    diffEditorRef.current?.updateOptions({ renderSideBySide: sideBySide });
-  }, [sideBySide]);
+    diffEditorRef.current?.updateOptions(buildManagedDiffOptions(sideBySide, largeFile));
+  }, [sideBySide, largeFile]);
 
   useEffect(() => {
     if (!targetChange) return;
@@ -240,6 +261,7 @@ export const GitDiffViewer: React.FC<GitDiffViewerProps> = ({
             original={diff.original.content}
             modified={diff.modified.content}
             sideBySide={sideBySide}
+            largeFile={isLargeDiffContent(diff.original.content.length, diff.modified.content.length)}
             targetChange={targetChange}
           />
         )}

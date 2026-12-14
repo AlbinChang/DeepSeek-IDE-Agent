@@ -90,11 +90,11 @@ export const CsvTableView: React.FC<CsvTableViewProps> = ({ csvData, fileName, o
     }
   };
 
-  const openCell = (cell: SelectedCell, trigger: HTMLButtonElement) => {
+  const openCell = useCallback((cell: SelectedCell, trigger: HTMLButtonElement) => {
     triggerRef.current = trigger;
     setCopyState('idle');
     setSelectedCell(cell);
-  };
+  }, []);
 
   const closeCell = useCallback(() => {
     setSelectedCell(null);
@@ -132,6 +132,57 @@ export const CsvTableView: React.FC<CsvTableViewProps> = ({ csvData, fileName, o
   const hasNextRows = page.rowOffset + page.rows.length < page.totalRows;
   const hasPreviousColumns = page.columnOffset > 0;
   const hasNextColumns = page.columnOffset + page.headers.length < page.totalColumns;
+
+  const renderHeaderRow = useCallback(() => (
+    <tr className="bg-[#21262d]">
+      <th className="sticky left-0 z-20 whitespace-nowrap border-b border-r border-white/10 bg-[#21262d] px-3 py-1.5 text-left text-[8pt] font-bold text-white/40 select-none">
+        #
+      </th>
+      {page.headers.map((header, visibleColumnIndex) => {
+        const columnIndex = page.columnOffset + visibleColumnIndex;
+        return (
+          <th
+            key={columnIndex}
+            className="whitespace-nowrap border-b border-white/10 bg-[#21262d] px-3 py-1.5 text-left text-[8pt] font-bold text-white/70"
+            title={header}
+          >
+            {header || `Col ${columnIndex + 1}`}
+          </th>
+        );
+      })}
+    </tr>
+  ), [page.headers, page.columnOffset]);
+
+  const renderRow = useCallback((visibleRowIndex: number) => {
+    const row = page.rows[visibleRowIndex];
+    // Virtuoso may briefly call itemContent with an old index while the
+    // data shrinks from a full page to a short final page.
+    if (!row) return null;
+    const rowIndex = page.rowOffset + visibleRowIndex;
+    return (
+      <>
+        <td className="sticky left-0 z-10 whitespace-nowrap border-r border-white/5 bg-[#0d1117] px-3 py-1 text-[8pt] text-white/25 select-none">
+          {rowIndex + 1}
+        </td>
+        {page.headers.map((_, visibleColumnIndex) => {
+          const columnIndex = page.columnOffset + visibleColumnIndex;
+          const cell = row[visibleColumnIndex] ?? '';
+          return (
+            <td key={columnIndex} className="max-w-[360px] border-b border-white/5 px-1 py-0.5 text-white/80">
+              <button
+                type="button"
+                className="block w-full max-w-[340px] truncate rounded px-2 py-0.5 text-left whitespace-nowrap outline-none hover:bg-white/10 focus-visible:ring-1 focus-visible:ring-white/50"
+                aria-label={`查看第 ${rowIndex + 1} 行第 ${columnIndex + 1} 列的完整值`}
+                onClick={(event) => openCell({ rowIndex, columnIndex, value: cell }, event.currentTarget)}
+              >
+                {cell}
+              </button>
+            </td>
+          );
+        })}
+      </>
+    );
+  }, [page.rows, page.headers, page.rowOffset, page.columnOffset, openCell]);
 
   return (
     <div className="flex h-full flex-col">
@@ -207,55 +258,8 @@ export const CsvTableView: React.FC<CsvTableViewProps> = ({ csvData, fileName, o
           initialItemCount={Math.min(30, page.rows.length)}
           increaseViewportBy={160}
           components={tableComponents}
-          fixedHeaderContent={() => (
-            <tr className="bg-[#21262d]">
-              <th className="sticky left-0 z-20 whitespace-nowrap border-b border-r border-white/10 bg-[#21262d] px-3 py-1.5 text-left text-[8pt] font-bold text-white/40 select-none">
-                #
-              </th>
-              {page.headers.map((header, visibleColumnIndex) => {
-                const columnIndex = page.columnOffset + visibleColumnIndex;
-                return (
-                  <th
-                    key={columnIndex}
-                    className="whitespace-nowrap border-b border-white/10 bg-[#21262d] px-3 py-1.5 text-left text-[8pt] font-bold text-white/70"
-                    title={header}
-                  >
-                    {header || `Col ${columnIndex + 1}`}
-                  </th>
-                );
-              })}
-            </tr>
-          )}
-          itemContent={(visibleRowIndex) => {
-            const row = page.rows[visibleRowIndex];
-            // Virtuoso may briefly call itemContent with an old index while the
-            // data shrinks from a full page to a short final page.
-            if (!row) return null;
-            const rowIndex = page.rowOffset + visibleRowIndex;
-            return (
-              <>
-                <td className="sticky left-0 z-10 whitespace-nowrap border-r border-white/5 bg-[#0d1117] px-3 py-1 text-[8pt] text-white/25 select-none">
-                  {rowIndex + 1}
-                </td>
-                {page.headers.map((_, visibleColumnIndex) => {
-                  const columnIndex = page.columnOffset + visibleColumnIndex;
-                  const cell = row[visibleColumnIndex] ?? '';
-                  return (
-                    <td key={columnIndex} className="max-w-[360px] border-b border-white/5 px-1 py-0.5 text-white/80">
-                      <button
-                        type="button"
-                        className="block w-full max-w-[340px] truncate rounded px-2 py-0.5 text-left whitespace-nowrap outline-none hover:bg-white/10 focus-visible:ring-1 focus-visible:ring-white/50"
-                        aria-label={`查看第 ${rowIndex + 1} 行第 ${columnIndex + 1} 列的完整值`}
-                        onClick={(event) => openCell({ rowIndex, columnIndex, value: cell }, event.currentTarget)}
-                      >
-                        {cell}
-                      </button>
-                    </td>
-                  );
-                })}
-              </>
-            );
-          }}
+          fixedHeaderContent={renderHeaderRow}
+          itemContent={renderRow}
         />
       </div>
 

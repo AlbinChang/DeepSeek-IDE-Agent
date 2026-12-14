@@ -7,6 +7,7 @@ import { LazySyntaxHighlighter } from './LazySyntaxHighlighter';
 import { electronBridge } from '@/services/electron-bridge';
 import { resolveMarkdownLinkCandidates } from '@/utils/markdownLinks';
 import { estimateBase64Bytes } from '@/utils/officePreview';
+import { estimateMarkdownChunkHeight, splitMarkdownIntoChunks } from '@/utils/markdownChunks';
 
 const Mermaid = lazy(() => import('@/components/Mermaid').then((mod) => ({ default: mod.Mermaid })));
 
@@ -143,6 +144,90 @@ const MarkdownDocument = React.memo(({ content, filePath, workspaceRoot }: Markd
     {content}
   </ReactMarkdown>
 ));
+
+interface ChunkedMarkdownDocumentProps extends Omit<MarkdownPreviewProps, 'content'> {
+  chunks: string[];
+  forceRenderAll: boolean;
+}
+
+/**
+ * 大 Markdown 渐进渲染：首帧只解析首个分块，其余分块在空闲时段逐块挂载。
+ * 每块使用 content-visibility:auto 跳过屏外布局/绘制；打开查找时立即全量挂载，
+ * 保证 Ctrl+F 仍能命中整篇文档。
+ */
+const ChunkedMarkdownDocument: React.FC<ChunkedMarkdownDocumentProps> = React.memo(({
+  chunks,
+  filePath,
+  workspaceRoot,
+  forceRenderAll,
+}) => {
+  const [renderedCount, setRenderedCount] = useState(1);
+  const [sourceChunks, setSourceChunks] = useState(chunks);
+  const total = chunks.length;
+
+  if (sourceChunks !== chunks) {
+    setSourceChunks(chunks);
+    setRenderedCount(1);
+  }
+
+  useEffect(() => {
+    if (forceRenderAll) {
+      if (renderedCount !== total) setRenderedCount(total);
+      return;
+    }
+    if (renderedCount >= total) return;
+
+    let cancelled = false;
+    let idleId: number | null = null;
+    let timeoutId: number | null = null;
+    const renderNext = () => {
+      idleId = null;
+      timeoutId = null;
+      if (cancelled) return;
+      setRenderedCount(count => (count >= total ? count : Math.min(total, count + 1)));
+    };
+    const windowWithIdle = window as Window & {
+      requestIdleCallback?: (callback: IdleRequestCallback, options?: IdleRequestOptions) => number;
+      cancelIdleCallback?: (handle: number) => void;
+    };
+    if (typeof windowWithIdle.requestIdleCallback === 'function') {
+      idleId = windowWithIdle.requestIdleCallback(renderNext, { timeout: 120 });
+    } else {
+      timeoutId = window.setTimeout(renderNext, 0);
+    }
+    return () => {
+      cancelled = true;
+      if (idleId !== null) windowWithIdle.cancelIdleCallback?.(idleId);
+      if (timeoutId !== null) window.clearTimeout(timeoutId);
+    };
+  }, [chunks, renderedCount, total, forceRenderAll]);
+
+  const effectiveRenderedCount = forceRenderAll ? total : Math.min(renderedCount, total);
+  const remainingHeight = React.useMemo(
+    () => chunks
+      .slice(effectiveRenderedCount)
+      .reduce((sum, chunk) => sum + estimateMarkdownChunkHeight(chunk), 0),
+    [chunks, effectiveRenderedCount],
+  );
+
+  return (
+    <>
+      {chunks.slice(0, effectiveRenderedCount).map((chunk, index) => (
+        <div key={index} className="markdown-chunk" data-markdown-chunk-index={index}>
+          <MarkdownDocument content={chunk} filePath={filePath} workspaceRoot={workspaceRoot} />
+        </div>
+      ))}
+      {remainingHeight > 0 && (
+        <div
+          className="markdown-chunk-placeholder"
+          data-testid="markdown-chunk-placeholder"
+          style={{ height: `${remainingHeight}px` }}
+          aria-hidden="true"
+        />
+      )}
+    </>
+  );
+});
 
 const MARKDOWN_PREVIEW_CHAR_LIMIT = 200_000;
 
@@ -458,6 +543,10 @@ export const MarkdownPreview: React.FC<MarkdownPreviewProps> = ({ content, fileP
     if (content.length <= MARKDOWN_PREVIEW_CHAR_LIMIT) return content;
     return `${content.slice(0, MARKDOWN_PREVIEW_CHAR_LIMIT)}\n\n> Markdown 预览内容过长，已截断渲染以避免页面内存溢出；原始字符数：${content.length.toLocaleString('zh-CN')}`;
   }, [content]);
+  const markdownChunks = React.useMemo(
+    () => splitMarkdownIntoChunks(previewContent),
+    [previewContent],
+  );
 
   // ── 阅读位置保持（scroll 恢复）──
   // 卸载前保存、重挂载后恢复；因图片懒加载 / Mermaid 异步渲染导致内容高度持续增长，
@@ -1109,8 +1198,17 @@ export const MarkdownPreview: React.FC<MarkdownPreviewProps> = ({ content, fileP
         onPointerDown={handleUserInteraction}
         className="h-full w-full overflow-auto px-8 pb-8 pt-px font-sans scrollbar-thin scrollbar-thumb-white/10 scrollbar-track-transparent"
       >
-        <div ref={contentContainerRef} className="markdown-body max-w-4xl mx-auto">
-          <MarkdownDocument content={previewContent} filePath={filePath} workspaceRoot={workspaceRoot} />
+        <div ref={contentContainerRef} className="markdown-body max-w-4xl mx-auto" data-markdown-mode={markdownChunks.length > 1 ? 'chunked' : 'single'}>
+          {markdownChunks.length > 1 ? (
+            <ChunkedMarkdownDocument
+              chunks={markdownChunks}
+              filePath={filePath}
+              workspaceRoot={workspaceRoot}
+              forceRenderAll={isFindOpen}
+            />
+          ) : (
+            <MarkdownDocument content={previewContent} filePath={filePath} workspaceRoot={workspaceRoot} />
+          )}
         </div>
       </div>
 
@@ -1129,6 +1227,19 @@ export const MarkdownPreview: React.FC<MarkdownPreviewProps> = ({ content, fileP
         .markdown-body > * {
           content-visibility: auto;
           contain-intrinsic-size: auto 120px;
+        }
+
+        .markdown-body > .markdown-chunk {
+          content-visibility: auto;
+          contain-intrinsic-size: auto 600px;
+        }
+
+        .markdown-body > .markdown-chunk-placeholder {
+          content-visibility: auto;
+        }
+
+        .markdown-body > .markdown-chunk:first-child > :first-child {
+          margin-top: 0 !important;
         }
 
         .markdown-body strong {

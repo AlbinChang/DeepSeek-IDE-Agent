@@ -22,9 +22,15 @@ import { getMonacoModelFilePath, normalizeEditorCacheKey } from '@/utils/editorF
 import { resolveMarkdownLinkCandidates } from '@/utils/markdownLinks';
 import { CsvParseWorkerClient, StaleCsvParseError } from '@/utils/csvParserClient';
 import type { CsvPage } from '@/utils/csvParserClient';
-import { readContentAfterModelChange, isModelDirtyAtSavedVersion } from '@/utils/monacoContent';
+import { readContentAfterModelChange, isModelDirtyAtSavedVersion, readSelectionSnapshot } from '@/utils/monacoContent';
 import { CsvTableView } from '@/components/CsvTableView';
 import { OFFICE_PREVIEW_MAX_BYTES, estimateBase64Bytes, resolveOfficePreviewKind } from '@/utils/officePreview';
+import {
+  analyzeTextFileMetrics,
+  createEditorPerformanceProfile,
+  isLargeDiffContent,
+  type TextFileMetrics,
+} from '@/utils/editorLargeFile';
 import type { GitDiffAnalysis, GitDiffResult, GitDiffScope } from '@/types/git';
 
 
@@ -55,6 +61,9 @@ const fileSavedContentCache = new Map<string, string>();
 
 /** Monaco alternative version at the last clean load/save point. */
 const fileSavedVersionCache = new Map<string, number>();
+
+/** 文件规模指标缓存（全文加载/刷新时扫描一次，后续热路径复用，避免反复 getValue）。 */
+const fileTextMetricsCache = new Map<string, TextFileMetrics>();
 
 /**
  * 判断打开的 Monaco 模型相对「最后一次保存/加载点」是否有未保存修改。
@@ -95,6 +104,7 @@ export function clearEditorWorkspaceCaches(): void {
   fileContentCache.clear();
   fileSavedContentCache.clear();
   fileSavedVersionCache.clear();
+  fileTextMetricsCache.clear();
   fileEncodingCache.clear();
   fileViewModeCache.clear();
   for (const model of monaco.editor.getModels()) {
@@ -103,6 +113,33 @@ export function clearEditorWorkspaceCaches(): void {
       try { model.dispose(); } catch { /* ignore */ }
     }
   }
+}
+
+function cacheTextMetrics(cacheKey: string, content: string): TextFileMetrics {
+  const metrics = analyzeTextFileMetrics(content);
+  fileTextMetricsCache.set(cacheKey, metrics);
+  return metrics;
+}
+
+/**
+ * 读取模型规模指标：真实 Monaco 模型提供 O(1) 的 getValueLength/getLineCount，
+ * 不需要调用 getValue() 复制全文；测试/降级模型才回退完整读取。
+ */
+function readModelTextMetrics(model: monaco.editor.ITextModel, cacheKey: string): TextFileMetrics {
+  const cached = fileTextMetricsCache.get(cacheKey);
+  const source = model as unknown as {
+    getValueLength?: () => number;
+    getLineCount?: () => number;
+  };
+  if (typeof source.getValueLength === 'function' && typeof source.getLineCount === 'function') {
+    const chars = source.getValueLength();
+    const lines = Math.max(1, source.getLineCount());
+    if (cached && cached.chars === chars && cached.lines === lines) return cached;
+    return { chars, lines };
+  }
+  // 测试/降级模型没有 O(1) 规模接口：已有缓存时直接复用，避免普通按键触发全文读取。
+  if (cached) return cached;
+  return cacheTextMetrics(cacheKey, model.getValue());
 }
 
 const MODEL_3D_EXTENSIONS = new Set(['glb', 'gltf', 'obj', 'stl']);
@@ -230,6 +267,8 @@ export const FileEditor: React.FC<FileEditorProps> = ({
   const activeFileRef = useRef(activeFile);
   const workspaceRootRef = useRef(workspaceRoot);
   workspaceRootRef.current = workspaceRoot;
+  /** layout effect 刚同步过的模型全文快照，避免随后的 passive effect 再 getValue 一次。 */
+  const syncedFullContentRef = useRef<{ filePath: string; content: string } | null>(null);
   const fileChangeRequestRef = useRef(new Map<string, number>());
   useLayoutEffect(() => {
     // 在被动 effect 启动前更新路径，避免旧文件的异步读取在切换后通过过期检查。
@@ -238,11 +277,28 @@ export const FileEditor: React.FC<FileEditorProps> = ({
   const [prevActiveFile, setPrevActiveFile] = useState(activeFile);
   const [fileContent, setFileContent] = useState<string>(() => {
     if (!activeFile) return '';
+    const cacheKey = normalizeEditorCacheKey(activeFile, workspaceRoot);
+    const cachedContent = fileContentCache.get(cacheKey);
     const mainUri = getFixedUri(activeFile, 'file');
     const existingModel = monaco.editor.getModel(mainUri);
-    if (existingModel) return existingModel.getValue();
-    return fileContentCache.get(normalizeEditorCacheKey(activeFile, workspaceRoot)) || '';
-
+    const initialViewMode = resolveTargetViewMode(activeFile, mode);
+    // 编辑模式由 Monaco 模型直接展示内容；复用已有模型时无需 getValue() 复制全文。
+    if (existingModel) {
+      return initialViewMode === 'editor' ? (cachedContent ?? '') : existingModel.getValue();
+    }
+    return cachedContent ?? '';
+  });
+  const [editorLargeMode, setEditorLargeMode] = useState<boolean>(() => {
+    if (!activeFile) return false;
+    const cacheKey = normalizeEditorCacheKey(activeFile, workspaceRoot);
+    const existingModel = monaco.editor.getModel(getFixedUri(activeFile, 'file'));
+    if (existingModel) {
+      return createEditorPerformanceProfile(readModelTextMetrics(existingModel, cacheKey)).isLargeFile;
+    }
+    const cachedContent = fileContentCache.get(cacheKey);
+    const metrics = fileTextMetricsCache.get(cacheKey)
+      ?? (cachedContent !== undefined ? analyzeTextFileMetrics(cachedContent) : null);
+    return metrics ? createEditorPerformanceProfile(metrics).isLargeFile : false;
   });
   const [savedContent, setSavedContent] = useState<string>(() => {
     if (!activeFile) return '';
@@ -293,20 +349,50 @@ export const FileEditor: React.FC<FileEditorProps> = ({
       setSavedContent('');
       setFileEncoding('utf8');
       setIsDirty(false);
+      setEditorLargeMode(false);
       setOriginalContent('');
     } else {
+      const cacheKey = normalizeEditorCacheKey(activeFile, workspaceRoot);
       const mainUri = getFixedUri(activeFile, 'file');
       const existingModel = monaco.editor.getModel(mainUri);
-      const cachedContent = existingModel ? existingModel.getValue() : fileContentCache.get(normalizeEditorCacheKey(activeFile, workspaceRoot));
-      const cachedSaved = fileSavedContentCache.get(normalizeEditorCacheKey(activeFile, workspaceRoot));
-      const cachedEncoding = fileEncodingCache.get(normalizeEditorCacheKey(activeFile, workspaceRoot)) || 'utf8';
+      const cachedFromCache = fileContentCache.get(cacheKey);
+      const cachedSaved = fileSavedContentCache.get(cacheKey);
+      const cachedEncoding = fileEncodingCache.get(cacheKey) || 'utf8';
+      const needsContent = targetViewMode !== 'editor';
+      const savedVersion = fileSavedVersionCache.get(cacheKey);
 
-      if (cachedContent !== undefined) {
-        setFileContent(cachedContent);
-        const saved = cachedSaved ?? cachedContent;
+      if (existingModel) {
+        // 有模型时 Model 是权威数据源；编辑模式无需为了切换 Tab 调用 getValue() 复制整份全文，
+        // 只有 Markdown/CSV/3D/Diff 等全文消费者才读取模型内容。
+        const contentForUi = needsContent
+          ? existingModel.getValue()
+          : (cachedFromCache ?? '');
+        const metrics = needsContent
+          ? cacheTextMetrics(cacheKey, contentForUi)
+          : readModelTextMetrics(existingModel, cacheKey);
+        const nextLarge = createEditorPerformanceProfile(metrics).isLargeFile;
+        if (nextLarge !== editorLargeMode) setEditorLargeMode(nextLarge);
+
+        setFileContent(contentForUi);
+        const saved = cachedSaved ?? (needsContent ? contentForUi : '');
         setSavedContent(saved);
         setFileEncoding(cachedEncoding);
-        setIsDirty(cachedContent !== saved);
+        if (savedVersion !== undefined) {
+          setIsDirty(existingModel.getAlternativeVersionId() !== savedVersion);
+        } else if (cachedSaved !== undefined) {
+          setIsDirty(cachedFromCache === undefined || cachedFromCache !== cachedSaved);
+        } else {
+          setIsDirty(false);
+        }
+      } else if (cachedFromCache !== undefined) {
+        const metrics = fileTextMetricsCache.get(cacheKey) ?? cacheTextMetrics(cacheKey, cachedFromCache);
+        const nextLarge = createEditorPerformanceProfile(metrics).isLargeFile;
+        if (nextLarge !== editorLargeMode) setEditorLargeMode(nextLarge);
+        setFileContent(cachedFromCache);
+        const saved = cachedSaved ?? cachedFromCache;
+        setSavedContent(saved);
+        setFileEncoding(cachedEncoding);
+        setIsDirty(cachedFromCache !== saved);
       } else {
         const initialFileName = activeFile.split(/[/\\]/).pop() || activeFile;
         const loadingPlaceholder = `/** \n * [LOADING] ${initialFileName}...\n * SYSTEM: 正在从服务器提取物理内容\n */`;
@@ -378,13 +464,17 @@ export const FileEditor: React.FC<FileEditorProps> = ({
     lineNumbersMinChars: 3,
     automaticLayout: true,
     readOnly: isEffectivelyReadOnly,
-    renderLineHighlight: 'all',
-    inlineSuggest: { enabled: true, showToolbar: 'always' },
-    quickSuggestions: { other: true, comments: true, strings: true },
-    cursorSmoothCaretAnimation: 'on',
+    renderLineHighlight: editorLargeMode ? 'none' : 'all',
+    inlineSuggest: editorLargeMode
+      ? { enabled: false, showToolbar: 'never' }
+      : { enabled: true, showToolbar: 'always' },
+    quickSuggestions: editorLargeMode ? false : { other: true, comments: true, strings: true },
+    wordBasedSuggestions: editorLargeMode ? 'off' : 'currentDocument',
+    'semanticHighlighting.enabled': !editorLargeMode,
+    cursorSmoothCaretAnimation: editorLargeMode ? 'off' : 'on',
     scrollBeyondLastLine: false,
-    wordWrap: 'on',
-    wrappingStrategy: 'advanced',
+    wordWrap: editorLargeMode ? 'off' : 'on',
+    wrappingStrategy: editorLargeMode ? 'simple' : 'advanced',
     wrappingIndent: 'same',
     padding: { top: 8, bottom: 8 },
     find: {
@@ -394,14 +484,40 @@ export const FileEditor: React.FC<FileEditorProps> = ({
     },
     fixedOverflowWidgets: true,
     glyphMargin: false,
-    folding: true,
-    links: true,
-  }), [isEffectivelyReadOnly]);
+    folding: !editorLargeMode,
+    links: !editorLargeMode,
+    occurrencesHighlight: editorLargeMode ? 'off' : 'singleFile',
+    selectionHighlight: !editorLargeMode,
+    colorDecorators: !editorLargeMode,
+    codeLens: !editorLargeMode,
+    largeFileOptimizations: true,
+    maxTokenizationLineLength: editorLargeMode ? 1000 : 20000,
+    bracketPairColorization: { enabled: !editorLargeMode },
+    guides: editorLargeMode
+      ? { bracketPairs: false, indentation: false, highlightActiveIndentation: false }
+      : { bracketPairs: true, indentation: true, highlightActiveIndentation: true },
+  }), [isEffectivelyReadOnly, editorLargeMode]);
+  const isLargeDiff = isLargeDiffContent(
+    originalContent.length,
+    Math.max(readonlyDiffContent.length, fileContent.length),
+  );
   const diffEditorOptions = useMemo<monaco.editor.IDiffEditorConstructionOptions>(() => ({
     ...DIFF_EDITOR_OPTIONS,
     readOnly: isDiffReadOnly,
     originalEditable: false,
-  }), [isDiffReadOnly]);
+    ...(isLargeDiff ? {
+      wordWrap: 'off' as const,
+      wrappingStrategy: 'simple' as const,
+      folding: false,
+      largeFileOptimizations: true,
+      maxTokenizationLineLength: 1000,
+      occurrencesHighlight: 'off' as const,
+      selectionHighlight: false,
+      renderLineHighlight: 'none' as const,
+      codeLens: false,
+      'semanticHighlighting.enabled': false,
+    } : {}),
+  }), [isDiffReadOnly, isLargeDiff]);
 
 
   // PDF 预览状态
@@ -417,6 +533,15 @@ export const FileEditor: React.FC<FileEditorProps> = ({
   const [imageLoading, setImageLoading] = useState(false);
   const [imageError, setImageError] = useState<string | null>(null);
   const [imageMimeType, setImageMimeType] = useState<string>('');
+  // 大图 base64 拼接 data URI 会完整复制一份字符串；仅在数据变化时构造一次。
+  const imageDataUrl = useMemo(
+    () => (imageBase64 ? `data:${imageMimeType || 'image/png'};base64,${imageBase64}` : null),
+    [imageBase64, imageMimeType],
+  );
+  const svgBinaryDataUrl = useMemo(
+    () => (imageBase64 ? `data:image/svg+xml;base64,${imageBase64}` : null),
+    [imageBase64],
+  );
 
   // ── CSV Worker 解析：仅保留最新文件/内容任务，避免旧结果覆盖新结果 ──
   const csvParserRef = useRef<CsvParseWorkerClient | null>(null);
@@ -529,9 +654,17 @@ export const FileEditor: React.FC<FileEditorProps> = ({
     const filePath = activeFile;
     if (!filePath || isLocked || isJarEntry || isDiffSaveBlocked || viewMode === 'preview' || viewMode === 'pdf' || viewMode === 'image' || viewMode === 'table' || viewMode === '3d' || viewMode === 'office' || isPdf || isRasterImage || isSaving) return;
 
-    const contentToSave = getCurrentEditorContent();
+    const cacheKey = normalizeEditorCacheKey(filePath, workspaceRoot);
     const modelAtSave = monaco.editor.getModel(getFixedUri(filePath, 'file'));
     const versionAtSave = modelAtSave?.getAlternativeVersionId();
+    const savedVersion = fileSavedVersionCache.get(cacheKey);
+    // 保存点版本未变化时无需 getValue() 复制并比较整份大文件内容。
+    if (modelAtSave && savedVersion !== undefined && versionAtSave === savedVersion) {
+      setIsDirty(false);
+      return;
+    }
+
+    const contentToSave = getCurrentEditorContent();
     if (contentToSave === savedContent) {
       if (versionAtSave !== undefined) fileSavedVersionCache.set(normalizeEditorCacheKey(filePath, workspaceRoot), versionAtSave);
       setIsDirty(false);
@@ -598,6 +731,9 @@ export const FileEditor: React.FC<FileEditorProps> = ({
     fileContentCache.set(cacheKey, pending.content);
     fileSavedContentCache.set(cacheKey, pending.content);
     fileEncodingCache.set(normalizeEditorCacheKey(pending.filePath, workspaceRoot), pending.encoding);
+    const nextMetrics = cacheTextMetrics(cacheKey, pending.content);
+    const nextLarge = createEditorPerformanceProfile(nextMetrics).isLargeFile;
+    setEditorLargeMode(previous => previous === nextLarge ? previous : nextLarge);
     setFileContent(pending.content);
     setSavedContent(pending.content);
     setFileEncoding(pending.encoding);
@@ -824,6 +960,7 @@ export const FileEditor: React.FC<FileEditorProps> = ({
     if (!model) return;
     const latestContent = model.getValue();
     fileContentCache.set(normalizeEditorCacheKey(activeFile, workspaceRoot), latestContent);
+    syncedFullContentRef.current = { filePath: activeFile, content: latestContent };
     setFileContent((current) => current === latestContent ? current : latestContent);
   }, [activeFile, viewMode]);
 
@@ -1044,6 +1181,7 @@ export const FileEditor: React.FC<FileEditorProps> = ({
     if (!targetPath) return;
     // Alternative version ids are scoped to a model instance, not a file path.
     fileSavedVersionCache.delete(normalizeEditorCacheKey(targetPath, workspaceRoot));
+    fileTextMetricsCache.delete(normalizeEditorCacheKey(targetPath, workspaceRoot));
     monaco.editor.getModel(getFixedUri(targetPath, 'file'))?.dispose();
     monaco.editor.getModel(getFixedUri(targetPath, 'git-original'))?.dispose();
     monaco.editor.getModel(getFixedUri(targetPath, 'git-modified'))?.dispose();
@@ -1095,25 +1233,56 @@ export const FileEditor: React.FC<FileEditorProps> = ({
     }
     const mainUri = getFixedUri(activeFile, 'file');
     const existingModel = monaco.editor.getModel(mainUri);
-    const cachedContent = existingModel ? existingModel.getValue() : fileContentCache.get(normalizeEditorCacheKey(activeFile, workspaceRoot));
+    const cacheKey = normalizeEditorCacheKey(activeFile, workspaceRoot);
+    const cachedFromCache = fileContentCache.get(cacheKey);
 
     // ── 内存缓存快速恢复（0ms 无感秒切）──
     // 当文件此前已打开过（Model 或 Cache 存在），直接复用内存状态，绝不设置 [LOADING] 占位符，
     // 避免重复从磁盘拉取导致的白屏/黑屏闪烁，同时完整保留未保存的编辑内容与光标/撤销栈。
-    if (cachedContent !== undefined) {
-      const saved = fileSavedContentCache.get(normalizeEditorCacheKey(activeFile, workspaceRoot));
-      const encoding = fileEncodingCache.get(normalizeEditorCacheKey(activeFile, workspaceRoot)) || 'utf8';
-      const isAtSavedContent = saved !== undefined && cachedContent === saved;
-      if (existingModel && isAtSavedContent && !fileSavedVersionCache.has(normalizeEditorCacheKey(activeFile, workspaceRoot))) {
-        fileSavedVersionCache.set(normalizeEditorCacheKey(activeFile, workspaceRoot), existingModel.getAlternativeVersionId());
+    // 编辑模式下已有 Model 是权威来源，无需 getValue() 复制大文件全文；
+    // 只有预览/表格/Diff 等全文消费者才读取模型内容。
+    if (existingModel) {
+      const needsContent = viewMode !== 'editor';
+      const synced = syncedFullContentRef.current;
+      const syncedContent = needsContent && synced?.filePath === activeFile ? synced.content : null;
+      const contentForUi = syncedContent
+        ?? (needsContent ? existingModel.getValue() : (cachedFromCache ?? ''));
+      const metrics = needsContent
+        ? cacheTextMetrics(cacheKey, contentForUi)
+        : readModelTextMetrics(existingModel, cacheKey);
+      const nextLarge = createEditorPerformanceProfile(metrics).isLargeFile;
+      setEditorLargeMode(previous => previous === nextLarge ? previous : nextLarge);
+
+      const saved = fileSavedContentCache.get(cacheKey);
+      const encoding = fileEncodingCache.get(cacheKey) || 'utf8';
+      const savedVersion = fileSavedVersionCache.get(cacheKey);
+      if (!needsContent && saved !== undefined && cachedFromCache !== undefined && cachedFromCache === saved && savedVersion === undefined) {
+        fileSavedVersionCache.set(cacheKey, existingModel.getAlternativeVersionId());
       }
       setFileEncoding(encoding);
+      setSavedContent(saved ?? (needsContent ? contentForUi : ''));
+      setFileContent(contentForUi);
+      if (savedVersion !== undefined) {
+        setIsDirty(existingModel.getAlternativeVersionId() !== savedVersion);
+      } else if (saved !== undefined) {
+        setIsDirty(needsContent ? contentForUi !== saved : (cachedFromCache === undefined || cachedFromCache !== saved));
+      } else {
+        setIsDirty(false);
+      }
+      return;
+    }
 
+    if (cachedFromCache !== undefined) {
+      const metrics = fileTextMetricsCache.get(cacheKey) ?? cacheTextMetrics(cacheKey, cachedFromCache);
+      const nextLarge = createEditorPerformanceProfile(metrics).isLargeFile;
+      setEditorLargeMode(previous => previous === nextLarge ? previous : nextLarge);
+      const saved = fileSavedContentCache.get(cacheKey);
+      const encoding = fileEncodingCache.get(cacheKey) || 'utf8';
+      const isAtSavedContent = saved !== undefined && cachedFromCache === saved;
+      setFileEncoding(encoding);
       setSavedContent(saved ?? '');
-      setFileContent(cachedContent);
+      setFileContent(cachedFromCache);
       setIsDirty(!isAtSavedContent);
-
-
       return;
     }
 
@@ -1151,9 +1320,11 @@ export const FileEditor: React.FC<FileEditorProps> = ({
             console.log(`[Editor] JAR entry fetched for ${activeFile}, length: ${jarResult.content?.length || 0}`);
             const content = jarResult.content || '';
             const encoding = jarResult.encoding || 'utf8';
-            fileContentCache.set(normalizeEditorCacheKey(activeFile, workspaceRoot), content);
-            fileSavedContentCache.set(normalizeEditorCacheKey(activeFile, workspaceRoot), content);
-            fileEncodingCache.set(normalizeEditorCacheKey(activeFile, workspaceRoot), encoding);
+            const jarCacheKey = normalizeEditorCacheKey(activeFile, workspaceRoot);
+            fileContentCache.set(jarCacheKey, content);
+            fileSavedContentCache.set(jarCacheKey, content);
+            fileEncodingCache.set(jarCacheKey, encoding);
+            const jarMetrics = cacheTextMetrics(jarCacheKey, content);
 
             // 精准同步/创建对应 activeFile 的 Model
             const targetUri = getFixedUri(activeFile, 'file');
@@ -1173,6 +1344,8 @@ export const FileEditor: React.FC<FileEditorProps> = ({
               setSavedContent(content);
               setIsDirty(false);
               setFileContent(content);
+              const nextLarge = createEditorPerformanceProfile(jarMetrics).isLargeFile;
+              setEditorLargeMode(previous => previous === nextLarge ? previous : nextLarge);
               if (editorRef.current && model && editorRef.current.getModel() !== model) {
                 editorRef.current.setModel(model);
               }
@@ -1199,9 +1372,11 @@ export const FileEditor: React.FC<FileEditorProps> = ({
           console.log(`[Editor] Content fetched (IPC) for ${activeFile}, length: ${result.content.length}`);
           const content = result.content;
           const encoding = result.encoding || 'utf8';
-          fileContentCache.set(normalizeEditorCacheKey(activeFile, workspaceRoot), content);
-          fileSavedContentCache.set(normalizeEditorCacheKey(activeFile, workspaceRoot), content);
-          fileEncodingCache.set(normalizeEditorCacheKey(activeFile, workspaceRoot), encoding);
+          const fetchCacheKey = normalizeEditorCacheKey(activeFile, workspaceRoot);
+          fileContentCache.set(fetchCacheKey, content);
+          fileSavedContentCache.set(fetchCacheKey, content);
+          fileEncodingCache.set(fetchCacheKey, encoding);
+          const fetchMetrics = cacheTextMetrics(fetchCacheKey, content);
 
           // 精准同步/创建对应 activeFile 的 Model
           const targetUri = getFixedUri(activeFile, 'file');
@@ -1219,6 +1394,8 @@ export const FileEditor: React.FC<FileEditorProps> = ({
             setSavedContent(content);
             setIsDirty(false);
             setFileContent(content);
+            const nextLarge = createEditorPerformanceProfile(fetchMetrics).isLargeFile;
+            setEditorLargeMode(previous => previous === nextLarge ? previous : nextLarge);
             if (editorRef.current && model && editorRef.current.getModel() !== model) {
               editorRef.current.setModel(model);
             }
@@ -1262,6 +1439,7 @@ export const FileEditor: React.FC<FileEditorProps> = ({
       fileContentCache.delete(normalizeEditorCacheKey(closedPath, workspaceRoot));
       fileSavedContentCache.delete(normalizeEditorCacheKey(closedPath, workspaceRoot));
       fileSavedVersionCache.delete(normalizeEditorCacheKey(closedPath, workspaceRoot));
+      fileTextMetricsCache.delete(normalizeEditorCacheKey(closedPath, workspaceRoot));
       fileEncodingCache.delete(normalizeEditorCacheKey(closedPath, workspaceRoot));
 
       fileViewModeCache.delete(closedPath);
@@ -1631,6 +1809,9 @@ export const FileEditor: React.FC<FileEditorProps> = ({
           setSavedContent(newContent);
           setIsDirty(false);
           setFileContent(newContent);
+          const activeMetrics = cacheTextMetrics(normalizeEditorCacheKey(currentActive, effectiveRoot), newContent);
+          const nextLarge = createEditorPerformanceProfile(activeMetrics).isLargeFile;
+          setEditorLargeMode(previous => previous === nextLarge ? previous : nextLarge);
           setPendingDiskUpdate(null);
 
           if (viewMode === 'diff') setDiffRefreshToken((token) => token + 1);
@@ -1684,6 +1865,12 @@ export const FileEditor: React.FC<FileEditorProps> = ({
     else fileContentCache.set(cacheKey, current);
 
     if (isSameFilePath(modelUriPath, activeFileRef.current, workspaceRoot)) {
+      // 普通按键不读取全文；真实 Monaco 模型用 O(1) 的长度/行数接口维护大文件分级。
+      const metrics = current !== undefined
+        ? cacheTextMetrics(cacheKey, current)
+        : readModelTextMetrics(model, cacheKey);
+      const nextLarge = createEditorPerformanceProfile(metrics).isLargeFile;
+      setEditorLargeMode(previous => previous === nextLarge ? previous : nextLarge);
       if (current !== undefined) setFileContent(current);
       if (savedVersion !== undefined) {
         setIsDirty(isModelDirtyAtSavedVersion(model.getAlternativeVersionId(), savedVersion));
@@ -1868,19 +2055,26 @@ export const FileEditor: React.FC<FileEditorProps> = ({
       // 判断是否有实际的文本选中（非零宽光标）
       const sel = e.selection;
       const hasSelection = sel.startLineNumber !== sel.endLineNumber || sel.startColumn !== sel.endColumn;
-      // 获取选中文本内容（用于附加到用户指令上下文）
-      const rawSelectedText: string = hasSelection ? (editor.getModel()?.getValueInRange(sel) || '') : '';
       const MAX_SELECTION_CHARS = 5000;
-      const selectedText = rawSelectedText.length > MAX_SELECTION_CHARS
-          ? rawSelectedText.slice(0, MAX_SELECTION_CHARS) + `\n...(选中内容过长，已截断前 ${MAX_SELECTION_CHARS} 字符，原始共 ${rawSelectedText.length} 字符)`
-          : rawSelectedText;
+      const snapshot = hasSelection
+        ? readSelectionSnapshot(
+            editor.getModel(),
+            sel,
+            MAX_SELECTION_CHARS,
+            (startLineNumber, startColumn, endLineNumber, endColumn) =>
+              new monaco.Range(startLineNumber, startColumn, endLineNumber, endColumn),
+          )
+        : { text: '', totalChars: 0, truncated: false };
+      const selectedText = snapshot.truncated
+          ? snapshot.text + `\n...(选中内容过长，已截断前 ${MAX_SELECTION_CHARS} 字符，原始共 ${snapshot.totalChars} 字符)`
+          : snapshot.text;
 
       window.dispatchEvent(new CustomEvent('ui:cursor:update', {
         detail: {
             line: sel.positionLineNumber,
             column: sel.positionColumn,
             totalLines: editor.getModel()?.getLineCount() || 0,
-            selection: rawSelectedText.length || 0,
+            selection: snapshot.totalChars,
             // 选中行列区间与文本内容（用于附加到用户指令）
             hasSelection,
             startLine: sel.startLineNumber,
@@ -2303,13 +2497,14 @@ export const FileEditor: React.FC<FileEditorProps> = ({
                   className="max-h-full max-w-full object-contain"
                   style={{ imageRendering: 'auto' }}
                 />
-              ) : imageBase64 ? (
+              ) : svgBinaryDataUrl ? (
                 // 文本读不出来（超大/非 UTF-8）时退回二进制渲染，保证至少「能看」。
                 <img
-                  src={`data:image/svg+xml;base64,${imageBase64}`}
+                  src={svgBinaryDataUrl}
                   alt={fileName}
                   data-testid="svg-preview-image-binary"
                   className="max-h-full max-w-full object-contain"
+                  decoding="async"
                 />
               ) : imageLoading ? (
                 <div className="flex flex-col items-center gap-2 text-[9pt] text-white/40">
@@ -2339,12 +2534,13 @@ export const FileEditor: React.FC<FileEditorProps> = ({
                 <span className="text-[10pt] font-bold">图片加载失败</span>
                 <span className="max-w-[520px] break-words text-[8pt] text-white/30">{imageError}</span>
               </div>
-            ) : imageBase64 ? (
+            ) : imageDataUrl ? (
               <img
-                src={`data:${imageMimeType || 'image/png'};base64,${imageBase64}`}
+                src={imageDataUrl}
                 alt={fileName}
                 className="max-h-full max-w-full object-contain"
                 style={{ imageRendering: 'auto' }}
+                decoding="async"
               />
             ) : null}
           </div>

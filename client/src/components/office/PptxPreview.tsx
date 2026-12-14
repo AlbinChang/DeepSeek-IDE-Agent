@@ -102,6 +102,12 @@ export const PptxPreview: React.FC<PptxPreviewProps> = ({ data }) => {
 
     return (
         <div className="relative h-full overflow-auto bg-[#eef0f3] py-6">
+            <style>{`
+                .pptx-preview-slide-wrapper {
+                    content-visibility: auto;
+                    contain-intrinsic-size: auto 540px;
+                }
+            `}</style>
             {rendering && (
                 <div className="pointer-events-none absolute inset-x-0 top-0 z-10 flex items-center justify-center gap-2 bg-[#eef0f3]/90 py-2 text-[9pt] text-slate-500">
                     <Loader2 size={13} className="animate-spin" />
