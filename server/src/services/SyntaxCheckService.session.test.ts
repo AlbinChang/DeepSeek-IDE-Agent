@@ -1,11 +1,10 @@
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { SyntaxCheckService, shutdownSyntaxCheckSession } from './SyntaxCheckService.js';
-const workerPath = fileURLToPath(new URL('../workers/typescriptProgramCheck.worker.mjs', import.meta.url));
+import { SyntaxCheckService, resolveTsCheckWorkerEntry, shutdownSyntaxCheckSession } from './SyntaxCheckService.js';
+const workerEntry = resolveTsCheckWorkerEntry();
 describe('SyntaxCheckService session-scoped TypeScript worker', () => { let workspaceRoot = '';
     beforeAll(async () => { workspaceRoot = await mkdtemp(path.join(tmpdir(), 'syntax-session-'));
         await writeFile(path.join(workspaceRoot, 'tsconfig.json'), JSON.stringify({
@@ -40,7 +39,8 @@ describe('SyntaxCheckService session-scoped TypeScript worker', () => { let work
         expect(survivorResult[0]).toMatchObject({ status: 'ok', checker: 'ts-program' });
     }, 60000);
     it('worker 初始化绑定 session，并拒绝异 session 请求', async () => {
-        const worker = new Worker(workerPath, { workerData: { sessionId: 'worker-A' } });
+        const worker = new Worker(workerEntry.path, { workerData: { sessionId: 'worker-A' },
+            ...(workerEntry.execArgv ? { execArgv: workerEntry.execArgv } : {}) });
         try { const mismatch = await new Promise<any>((resolve, reject) => {
                 const timer = setTimeout(() => reject(new Error('worker response timeout')), 15000);
                 worker.on('error', reject);

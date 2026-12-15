@@ -4,15 +4,17 @@
   "scripts": {
     "test": "pnpm --filter deepseek-ide-agent-server test",
     "dev": "pnpm run electron:dev",
-    "electron:dev": "node electron/scripts/dev.mjs",
-    "agent:live": "node electron/scripts/agent-live.mjs",
+    "electron:dev": "pnpm --dir electron exec tsx scripts/dev.ts",
+    "agent:live": "pnpm --dir electron exec tsx scripts/agent-live.ts",
     "electron:build": "pnpm --filter deepseek-ide-agent-electron run build",
     "electron:build:preload": "pnpm --filter deepseek-ide-agent-electron run build:preload",
     "electron:build:main": "pnpm --filter deepseek-ide-agent-electron run build:main",
     "electron:dist": "pnpm --filter deepseek-ide-agent-electron run dist",
     "electron:pack": "pnpm --filter deepseek-ide-agent-electron run pack",
     "electron:layers": "pnpm --filter deepseek-ide-agent-electron run pack:layers",
-    "electron:deploy": "pnpm --filter deepseek-ide-agent-electron run deploy:layers"
+    "electron:deploy": "pnpm --filter deepseek-ide-agent-electron run deploy:layers",
+    "typecheck:tools": "pnpm --dir server exec tsc --noEmit -p ../tools/tsconfig.json",
+    "prune:temp": "pnpm --dir electron exec tsx ../tools/prune-temp-dirs.ts"
   },
   "dependencies": {
     "sharp": "^0.35.6"

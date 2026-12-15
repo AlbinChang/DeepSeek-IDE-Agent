@@ -2,7 +2,7 @@ import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
-import { productionModulePathsBanner } from './production-module-paths.mjs';
+import { productionModulePathsBanner } from './production-module-paths.ts';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const electronRoot = path.resolve(__dirname, '..');
 const workersDir = path.join(electronRoot, 'dist', 'workers');

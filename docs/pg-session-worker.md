@@ -202,7 +202,7 @@ pnpm --filter deepseek-ide-agent-electron run build:pg-worker
 ```
 
 - 产物：`electron/dist/workers/pgWorker.cjs`（`pg` 已打进 bundle，仅 `pg-native` 为可选 external）。
-- 打包时 `dist/workers` 通过 `extraResources` → `resources/workers`，`package-probe.cjs` 会检查 `pgWorker.cjs` 是否存在。
+- 打包时 `dist/workers` 通过 `extraResources` → `resources/workers`，`package-probe.ts`（构建时生成 `package-probe.cjs`）会检查 `pgWorker.cjs` 是否存在。
 
 ## 8. 验证
 

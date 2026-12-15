@@ -33,11 +33,11 @@ extraResources:
   - from: resources/docling-models
     to: docling-models
   # OfficeCLI 二进制随包分发（约 33MB）：离线生产环境不得依赖首次使用下载。
-  # 由 `pnpm run build:officecli`（scripts/copy-officecli.mjs）在构建前准备到 resources/officecli。
+  # 由 `pnpm run build:officecli`（scripts/copy-officecli.ts）在构建前准备到 resources/officecli。
   - from: resources/officecli
     to: officecli
   # ripgrep 二进制随包分发：文件内容检索（搜索面板 + Agent search_in_files）的底层引擎，
-  # 离线生产环境不得依赖目标机已装 rg。由 `pnpm run build:ripgrep`（scripts/copy-ripgrep.mjs）准备。
+  # 离线生产环境不得依赖目标机已装 rg。由 `pnpm run build:ripgrep`（scripts/copy-ripgrep.ts）准备。
   - from: resources/ripgrep
     to: ripgrep
   # electron-builder 会无条件剔除 node_modules 下的 *.d.ts（excludedExts 含 d.ts），

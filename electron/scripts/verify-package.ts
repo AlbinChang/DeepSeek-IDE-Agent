@@ -5,24 +5,25 @@
  * 加载 app.asar / resources 中的真实模块，避免「安装包打得出来、目标机器跑不起来」。
  *
  * 用法：
- *   node scripts/verify-package.mjs            # 默认检查 release/win-unpacked
- *   node scripts/verify-package.mjs --dir <path>
- *   node scripts/verify-package.mjs --skip-browser
+ *   tsx scripts/verify-package.ts            # 默认检查 release/win-unpacked
+ *   tsx scripts/verify-package.ts --dir <path>
+ *   tsx scripts/verify-package.ts --skip-browser
  */
 import { spawn } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { ensurePackageProbe } from './build-hooks.ts';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ELECTRON_ROOT = path.resolve(__dirname, '..');
-function readArg(name, fallback) { const index = process.argv.indexOf(name);
+function readArg(name: any, fallback: any) { const index = process.argv.indexOf(name);
     if (index === -1)
         return fallback;
     return process.argv[index + 1] || fallback;
 }
 const unpackedDir = path.resolve(ELECTRON_ROOT, readArg('--dir', 'release/win-unpacked'));
 const skipBrowser = process.argv.includes('--skip-browser');
-const exePath = ['DeepSeek IDE Agent.exe']
+const exePath: any = ['DeepSeek IDE Agent.exe']
     .map((name) => path.join(unpackedDir, name))
     .find((candidate) => fs.existsSync(candidate));
 if (!exePath) {
@@ -30,11 +31,11 @@ if (!exePath) {
     process.exit(1);
 }
 const resourcesDir = path.join(unpackedDir, 'resources');
-const probePath = path.join(__dirname, 'package-probe.cjs');
-function runProbe() { return new Promise((resolve) => { const child = spawn(exePath, [probePath], { cwd: unpackedDir,
+const probePath = await ensurePackageProbe();
+function runProbe(): Promise<{ code: number; stdout: string; stderr: string }> { return new Promise((resolve) => { const child = spawn(exePath, [probePath], { cwd: unpackedDir,
             env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', VERIFY_RESOURCES: resourcesDir,
-                ...(skipBrowser ? { VERIFY_SKIP_BROWSER: '1' } : {}), }, windowsHide: true,
-            stdio: ['ignore', 'pipe', 'pipe'], });
+                ...(skipBrowser ? { VERIFY_SKIP_BROWSER: '1' } : {}), } as NodeJS.ProcessEnv, windowsHide: true,
+            stdio: ['ignore', 'pipe', 'pipe'] as const, });
         let stdout = '';
         let stderr = '';
         const timer = setTimeout(() => { if (process.platform === 'win32' && child.pid) {
@@ -60,7 +61,7 @@ function runProbe() { return new Promise((resolve) => { const child = spawn(exeP
     });
 }
 const { code, stdout, stderr } = await runProbe();
-const checks = [];
+const checks: any[] = [];
 for (const line of stdout.split(/\r?\n/)) { if (!line.startsWith('@@CHECK@@ '))
         continue;
     try { checks.push(JSON.parse(line.slice('@@CHECK@@ '.length)));

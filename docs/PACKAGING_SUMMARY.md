@@ -57,8 +57,8 @@
 ### 2. 构建产物自动归集流水线
 - **问题现象**：前端产物输出在 `client/dist`，而 `electron-builder` 打包时以 `electron/` 目录为打包上下文，若手动复制极易遗漏或版本不一致。
 - **解决方案**：
-  - 新增自动化拷贝脚本 `electron/scripts/copy-renderer.mjs`。
-  - 修改 `electron/package.json` 中的 `build:renderer` 脚本为：`pnpm --filter client run build && node scripts/copy-renderer.mjs`。
+  - 新增自动化拷贝脚本 `electron/scripts/copy-renderer.ts`。
+  - 修改 `electron/package.json` 中的 `build:renderer` 脚本为：`pnpm --filter client run build && tsx scripts/copy-renderer.ts`。
   - 自动将 Vite 产物同步到 `electron/dist/renderer` 并在打包时封装入 `app.asar`。
 
 ### 3. 生产模式多环境路径自适应

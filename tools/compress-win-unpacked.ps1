@@ -108,7 +108,7 @@ try {
     else {
         # 分层包只含 resources 下的条目，解压到安装目录即可覆盖；没有 exe 属正常。
         if (-not (Test-Path -LiteralPath (Join-Path $Source 'resources') -PathType Container)) {
-            throw "分层目录缺少 resources：$Source（先执行 node scripts/pack-layers.mjs）"
+            throw "分层目录缺少 resources：$Source（先执行 pnpm --dir electron exec tsx scripts/pack-layers.ts）"
         }
         $layerManifest = Join-Path (Split-Path -Parent $Source) 'manifest.json'
         if (-not (Test-Path -LiteralPath $layerManifest -PathType Leaf)) {

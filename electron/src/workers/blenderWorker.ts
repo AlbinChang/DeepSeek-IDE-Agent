@@ -13,7 +13,7 @@ import * as path from 'node:path';
 import { BlenderPythonProcess } from '@/blender/BlenderPythonProcess.js';
 import { BLENDER_ERROR_CODES, BLENDER_MAX_MESSAGE_BYTES, BLENDER_PROTOCOL_VERSION, BlenderToolError, isBlenderClientMessage, isBlenderPythonOperation, normalizeBlenderTimeout, type BlenderRequest, type BlenderWorkerMessage, } from '@/blender/blenderProtocol.js';
 import { NdjsonLineDecoder, encodeNdjsonLine } from '@/blender/ndjson.js';
-/** 由 electron/scripts/build-blender-worker.mjs 注入的 bpy_worker.py 源码；未打包运行时缺省。 */
+/** 由 electron/scripts/build-blender-worker.ts 注入的 bpy_worker.py 源码；未打包运行时缺省。 */
 declare const __BPY_WORKER_SOURCE__: string | undefined;
 const MAX_QUEUE = 8;
 /** bpy 启动失败后的冷却：冷却期内直接回放上一次的结构化错误，避免反复拉起。 */

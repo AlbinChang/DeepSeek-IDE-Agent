@@ -14,7 +14,7 @@
  * 运行前置：
  *   pnpm --filter deepseek-ide-agent-electron run build:desktop-worker
  * 运行：
- *   node electron/scripts/test-desktop-worker.mjs
+ *   tsx electron/scripts/test-desktop-worker.ts
  */
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
@@ -26,12 +26,12 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ELECTRON_ROOT = path.resolve(__dirname, '..');
 const WORKER_ENTRY = path.join(ELECTRON_ROOT, 'dist', 'workers', 'agentDesktopMcpWorker.cjs');
 const reports = [];
-function report(name, detail = '') { reports.push({ name, detail });
+function report(name: any, detail: any = '') { reports.push({ name, detail });
     console.log(`PASS ${name}${detail ? ` — ${detail}` : ''}`);
 }
-function processExists(pid) { if (!pid)
+function processExists(pid: any): any { if (!pid)
         return false;
-    return new Promise((resolve) => { const probe = spawn('powershell.exe', ['-NoProfile', '-Command',
+    return new Promise<any>((resolve) => { const probe = spawn('powershell.exe', ['-NoProfile', '-Command',
             `if (Get-Process -Id ${Number(pid)} -ErrorAction SilentlyContinue) { '1' } else { '0' }`,
         ], { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
         let out = '';
@@ -42,30 +42,35 @@ function processExists(pid) { if (!pid)
 }
 /** 最小 worker 宿主：child_process.fork + IPC 协议（与服务端 DesktopWorkerClient 同协议） */
 class TestWorkerHandle {
-    constructor(child) { this.child = child;
+    child: any;
+    pid: any;
+    _msg: Set<any>;
+    _exit: Set<any>;
+    _stderr: string[];
+    constructor(child: any) { this.child = child;
         this.pid = child.pid;
         this._msg = new Set();
         this._exit = new Set();
         this._stderr = [];
         child.stdout?.on('data', () => { });
         child.stderr?.setEncoding?.('utf8');
-        child.stderr?.on('data', (d) => { for (const line of String(d).split(/\r?\n/)) { if (line.trim()) {
+        child.stderr?.on('data', (d: any) => { for (const line of String(d).split(/\r?\n/)) { if (line.trim()) {
                     this._stderr.push(line);
                     if (this._stderr.length > 30)
                         this._stderr.shift();
                 }
             }
         });
-        child.on('message', (m) => { for (const l of [...this._msg])
+        child.on('message', (m: any) => { for (const l of [...this._msg])
                 l(m);
         });
-        child.on('exit', (code) => { for (const l of [...this._exit])
+        child.on('exit', (code: any) => { for (const l of [...this._exit])
                 l(code);
         });
     }
-    onMessage(l) { this._msg.add(l); return () => this._msg.delete(l); }
-    onExit(l) { this._exit.add(l); return () => this._exit.delete(l); }
-    postMessage(m) { this.child.send(m); }
+    onMessage(l: any) { this._msg.add(l); return () => this._msg.delete(l); }
+    onExit(l: any) { this._exit.add(l); return () => this._exit.delete(l); }
+    postMessage(m: any) { this.child.send(m); }
     kill() { if (process.platform === 'win32' && this.pid) {
             spawn('taskkill', ['/PID', String(this.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
         } else { try { this.child.kill('SIGKILL');
@@ -86,9 +91,9 @@ async function main() { const wsRoot = await fs.mkdtemp(path.join(os.tmpdir(), '
     assert.ok(handle.pid && handle.pid !== process.pid, `worker pid=${handle.pid} host pid=${process.pid}`);
     report('Worker 进程隔离', `worker pid=${handle.pid}, host pid=${process.pid}`);
     // 等待 worker.ready
-    const readyWait = new Promise((resolve, reject) => {
+    const readyWait = new Promise<any>((resolve, reject) => {
         const timer = setTimeout(() => reject(new Error('worker.ready 超时')), 15000);
-        const off = handle.onMessage((m) => { if (m.type === 'worker.ready') { clearTimeout(timer);
+        const off = handle.onMessage((m: any) => { if (m.type === 'worker.ready') { clearTimeout(timer);
                 off();
                 resolve(m);
             }
@@ -98,7 +103,7 @@ async function main() { const wsRoot = await fs.mkdtemp(path.join(os.tmpdir(), '
     assert.equal(ready.protocolVersion, 2, 'protocol version');
     report('Worker 就绪握手', `protocolVersion=${ready.protocolVersion}`);
     // 解析 agent-desktop 原生二进制
-    const npmRoot = await new Promise((resolve) => {
+    const npmRoot = await new Promise<any>((resolve) => {
         const p = spawn('npm', ['root', '-g'], { shell: true, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
         let out = '';
         p.stdout.on('data', (d) => { out += d.toString(); });
@@ -116,7 +121,7 @@ async function main() { const wsRoot = await fs.mkdtemp(path.join(os.tmpdir(), '
     // 请求/响应助手
     let seq = 0;
     const pending = new Map();
-    handle.onMessage((m) => { if (m.type !== 'mcp.result')
+    handle.onMessage((m: any) => { if (m.type !== 'mcp.result')
             return;
         const p = pending.get(m.requestId);
         if (!p)
@@ -126,13 +131,13 @@ async function main() { const wsRoot = await fs.mkdtemp(path.join(os.tmpdir(), '
             p.resolve(m.data); else
             p.reject(new Error(`${m.code}: ${m.error}`));
     });
-    function rpc(message, timeoutMs = 30000) {
+    function rpc(message: any, timeoutMs: any = 30000) {
         const requestId = `t-${++seq}`;
-        return new Promise((resolve, reject) => { const timer = setTimeout(() => { pending.delete(requestId);
+        return new Promise<any>((resolve, reject) => { const timer = setTimeout(() => { pending.delete(requestId);
                 reject(new Error(`rpc ${message.type} 超时`));
             }, timeoutMs);
-            pending.set(requestId, { resolve: (v) => { clearTimeout(timer); resolve(v); },
-                reject: (e) => { clearTimeout(timer); reject(e); }, });
+            pending.set(requestId, { resolve: (v: any) => { clearTimeout(timer); resolve(v); },
+                reject: (e: any) => { clearTimeout(timer); reject(e); }, });
             handle.postMessage({ ...message, requestId, scope: SCOPE });
         });
     }
@@ -141,7 +146,7 @@ async function main() { const wsRoot = await fs.mkdtemp(path.join(os.tmpdir(), '
         config: { command, args: ['mcp'], cwd: wsRoot, env: { ...process.env } }, }, 30000);
     assert.ok(Array.isArray(connectResult.tools), 'tools must be array');
     assert.ok(connectResult.tools.length > 50, `expected >50 tools, got ${connectResult.tools.length}`);
-    const toolNames = connectResult.tools.map((t) => t.name);
+    const toolNames = connectResult.tools.map((t: any) => t.name);
     assert.ok(toolNames.includes('desktop_snapshot'), 'must include desktop_snapshot');
     assert.ok(toolNames.includes('desktop_status'), 'must include desktop_status');
     assert.ok(toolNames.includes('desktop_click'), 'must include desktop_click');
@@ -184,7 +189,7 @@ async function main() { const wsRoot = await fs.mkdtemp(path.join(os.tmpdir(), '
     // 这里验证的是「worker 崩溃后可在新进程中重新握手+调用」这一隔离前提。
     const oldPid = handle.pid;
     handle.kill();
-    await new Promise((resolve) => { const off = handle.onExit(() => { off(); resolve(); });
+    await new Promise<void>((resolve) => { const off = handle.onExit(() => { off(); resolve(); });
         setTimeout(resolve, 3000);
     });
     const stillAlive = await processExists(oldPid);
@@ -195,9 +200,9 @@ async function main() { const wsRoot = await fs.mkdtemp(path.join(os.tmpdir(), '
         env: { ...process.env, AGENT_SESSION_ID: SCOPE.sessionId, AGENT_SESSION_DIR: SCOPE.sessionDir, DESKTOP_SESSION_ID: SCOPE.sessionId, DESKTOP_SESSION_DIR: SCOPE.sessionDir },
     });
     const handle2 = new TestWorkerHandle(child2);
-    const ready2 = await new Promise((resolve, reject) => {
+    const ready2 = await new Promise<any>((resolve, reject) => {
         const timer = setTimeout(() => reject(new Error('worker2.ready 超时')), 15000);
-        const off = handle2.onMessage((m) => { if (m.type === 'worker.ready') { clearTimeout(timer);
+        const off = handle2.onMessage((m: any) => { if (m.type === 'worker.ready') { clearTimeout(timer);
                 off();
                 resolve(m);
             }
@@ -206,7 +211,7 @@ async function main() { const wsRoot = await fs.mkdtemp(path.join(os.tmpdir(), '
     assert.ok(handle2.pid !== oldPid, 'new worker must have new pid');
     report('Worker 重建握手', `new pid=${handle2.pid}`);
     const pending2 = new Map();
-    handle2.onMessage((m) => { if (m.type !== 'mcp.result')
+    handle2.onMessage((m: any) => { if (m.type !== 'mcp.result')
             return;
         const p = pending2.get(m.requestId);
         if (!p)
@@ -216,12 +221,12 @@ async function main() { const wsRoot = await fs.mkdtemp(path.join(os.tmpdir(), '
             p.resolve(m.data); else
             p.reject(new Error(`${m.code}: ${m.error}`));
     });
-    function rpc2(message, timeoutMs = 30000) {
+    function rpc2(message: any, timeoutMs: any = 30000) {
         const requestId = `t2-${++seq}`;
-        return new Promise((resolve, reject) => {
+        return new Promise<any>((resolve, reject) => {
             const timer = setTimeout(() => { pending2.delete(requestId); reject(new Error('rpc2 超时')); }, timeoutMs);
-            pending2.set(requestId, { resolve: (v) => { clearTimeout(timer); resolve(v); },
-                reject: (e) => { clearTimeout(timer); reject(e); }, });
+            pending2.set(requestId, { resolve: (v: any) => { clearTimeout(timer); resolve(v); },
+                reject: (e: any) => { clearTimeout(timer); reject(e); }, });
             handle2.postMessage({ ...message, requestId, scope: SCOPE });
         });
     }
@@ -242,11 +247,11 @@ async function main() { const wsRoot = await fs.mkdtemp(path.join(os.tmpdir(), '
     console.log(`   snapshot 验证：${snapshotDone ? '已验证' : '已跳过（无可用窗口，不影响核心验收）'}`);
     process.exit(0);
 }
-function extractText(raw) { if (!raw || typeof raw !== 'object')
+function extractText(raw: any) { if (!raw || typeof raw !== 'object')
         return String(raw ?? '');
     if (Array.isArray(raw.content)) { return raw.content
-            .filter((c) => c && c.type === 'text' && typeof c.text === 'string')
-            .map((c) => c.text)
+            .filter((c: any) => c && c.type === 'text' && typeof c.text === 'string')
+            .map((c: any) => c.text)
             .join('\n');
     }
     return JSON.stringify(raw);

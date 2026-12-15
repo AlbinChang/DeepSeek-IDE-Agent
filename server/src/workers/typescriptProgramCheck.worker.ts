@@ -1,27 +1,31 @@
-import { parentPort, workerData } from 'node:worker_threads';
+﻿import { parentPort, workerData } from 'node:worker_threads';
 import { createRequire } from 'node:module';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-if (!parentPort) { throw new Error('typescriptProgramCheck.worker 必须在 worker_threads 环境下运行');
-}
+import type * as TypeScript from 'typescript';
+interface CheckDiagnostic { line: number; column: number; message: string; }
+interface CheckResult { ok: boolean; error?: string; hasTsconfig?: boolean; tsconfigBasename?: string;
+    diagnostics?: CheckDiagnostic[]; errorCount?: number; warnCount?: number; defaultLib?: string; typescriptVersion?: string; }
+interface CheckRequest { requestId?: number; fullPath: string; sessionId?: string; }
+if (!parentPort)
+    throw new Error('typescriptProgramCheck.worker 必须在 worker_threads 环境下运行');
+const port = parentPort;
 const sessionId = typeof workerData?.sessionId === 'string' ? workerData.sessionId.trim() : '';
-if (!sessionId) { throw new Error('typescriptProgramCheck.worker 需要非空 workerData.sessionId，禁止 default 共享');
-}
-parentPort.on('message', async (msg) => { const requestId = msg && msg.requestId;
-    const fullPath = msg && msg.fullPath;
-    if (!msg || msg.sessionId !== sessionId) { if (Number.isInteger(requestId)) { parentPort.postMessage({
-                type: 'result', requestId, sessionId, ok: false,
-                error: 'TypeScript 检查请求 session 与 worker 初始化 scope 不匹配', });
-        }
+if (!sessionId)
+    throw new Error('typescriptProgramCheck.worker 需要非空 workerData.sessionId，禁止 default 共享');
+port.on('message', async (msg: CheckRequest | undefined) => { const requestId = msg && msg.requestId;
+    if (!msg || msg.sessionId !== sessionId) { if (Number.isInteger(requestId))
+            port.postMessage({ type: 'result', requestId, sessionId, ok: false,
+                error: 'TypeScript 检查请求 session 与 worker 初始化 scope 不匹配' });
         return;
     }
-    try { const result = await runCheck(fullPath);
-        parentPort.postMessage({ type: 'result', requestId, sessionId, ...result });
-    } catch (err) { parentPort.postMessage({ type: 'result', requestId, sessionId, ok: false,
-            error: (err && err.message) || String(err), });
+    try { const result = await runCheck(msg.fullPath);
+        port.postMessage({ type: 'result', requestId, sessionId, ...result });
+    } catch (err: any) { port.postMessage({ type: 'result', requestId, sessionId, ok: false,
+            error: (err && err.message) || String(err) });
     }
 });
-async function runCheck(fullPath) { let ts;
+async function runCheck(fullPath: string): Promise<CheckResult> { let ts: typeof TypeScript;
     try { const runtimeRequire = process.resourcesPath
             ? createRequire(path.join(process.resourcesPath, 'app.asar', 'package.json'))
             : createRequire(import.meta.url);
@@ -31,9 +35,9 @@ async function runCheck(fullPath) { let ts;
         const packagedRuntime = process.resourcesPath
             ? path.join(process.resourcesPath, 'typescript-runtime', 'lib', 'typescript.js')
             : '';
-        ts = packagedRuntime && fs.existsSync(packagedRuntime)
+        ts = (packagedRuntime && fs.existsSync(packagedRuntime)
             ? runtimeRequire(packagedRuntime)
-            : runtimeRequire('typescript');
+            : runtimeRequire('typescript')) as typeof TypeScript;
     } catch { return { ok: false, error: '未安装 TypeScript 运行时解析器，无法完成 TS/JS 语法门禁。' };
     }
     const dir = path.dirname(fullPath);
@@ -44,14 +48,11 @@ async function runCheck(fullPath) { let ts;
     const parsedConfig = ts.parseJsonConfigFileContent(configFile.config, ts.sys, dir, {}, tsconfigPath);
     const fileNames = parsedConfig.fileNames.length > 0 ? parsedConfig.fileNames : [fullPath];
     const program = ts.createProgram({ rootNames: fileNames.includes(fullPath) ? fileNames : [...fileNames, fullPath],
-        options: { ...parsedConfig.options, noEmit: true }, host: ts.createCompilerHost(parsedConfig.options), });
-    const allDiagnostics = ts.getPreEmitDiagnostics(program).filter((d) => { if (!d.file)
-            return false;
-        return path.normalize(d.file.fileName) === path.normalize(fullPath);
-    });
-    const diagnostics = allDiagnostics.slice(0, 30).map((d) => {
-        const pos = (d.file && d.file.getLineAndCharacterOfPosition && d.file.getLineAndCharacterOfPosition(d.start || 0))
-            || { line: 0, character: 0 };
+        options: { ...parsedConfig.options, noEmit: true }, host: ts.createCompilerHost(parsedConfig.options) });
+    const allDiagnostics = ts.getPreEmitDiagnostics(program).filter((d) => Boolean(d.file)
+        && path.normalize(d.file!.fileName) === path.normalize(fullPath));
+    const diagnostics: CheckDiagnostic[] = allDiagnostics.slice(0, 30).map((d) => {
+        const pos = d.file ? d.file.getLineAndCharacterOfPosition(d.start ?? 0) : { line: 0, character: 0 };
         const message = ts.flattenDiagnosticMessageText(d.messageText, '\n');
         const severity = d.category === 0 ? 'warning' : 'error';
         return { line: pos.line + 1, column: pos.character + 1,
@@ -62,6 +63,7 @@ async function runCheck(fullPath) { let ts;
         errorCount: allDiagnostics.filter((d) => d.category !== 0).length,
         warnCount: allDiagnostics.filter((d) => d.category === 0).length,
         // 供生产自检确认打包后仍能解析 typescript 标准库（lib.*.d.ts）
-        defaultLib: ts.getDefaultLibFilePath(parsedConfig.options), typescriptVersion: ts.version, };
+        defaultLib: ts.getDefaultLibFilePath(parsedConfig.options), typescriptVersion: ts.version,
+    };
 }
-parentPort.postMessage({ type: 'ready', sessionId });
+port.postMessage({ type: 'ready', sessionId });

@@ -64,7 +64,7 @@ pnpm run electron:layers    # 约 7 s
 
 ### 1.2 必须手工准备的打包输入（不入库）
 
-构建开始的 `check-package-inputs.mjs` 会校验前两项，缺失直接中断（避免打出「能装但功能静默降级」的包）：
+构建开始的 `check-package-inputs.ts` 会校验前两项，缺失直接中断（避免打出「能装但功能静默降级」的包）：
 
 | 输入 | 位置 | 缺失时的补救 |
 | --- | --- | --- |
@@ -92,13 +92,13 @@ $env:ELECTRON_BUILDER_BINARIES_MIRROR="https://npmmirror.com/mirrors/electron-bu
 
 | 命令 | 实际执行 | 产物 | 用途 |
 | --- | --- | --- | --- |
-| `pnpm run electron:dev` | `node electron/scripts/dev.mjs` | — | 开发调试（Vite + Electron 热更新） |
-| `pnpm run electron:build` | `check-package-inputs → clean → officecli/ripgrep → 19 个并行编译 → 主进程 → 渲染层` | `electron/dist/**`、`client/dist/**` | 只编译，验证代码能构建 |
+| `pnpm run electron:dev` | `pnpm --dir electron exec tsx scripts/dev.ts` | — | 开发调试（Vite + Electron 热更新） |
+| `pnpm run electron:build` | `check-package-inputs → clean → build:hooks → officecli/ripgrep → 19 个并行编译 → 主进程 → 渲染层` | `electron/dist/**`、`client/dist/**` | 只编译，验证代码能构建 |
 | `pnpm run electron:pack` | `build → electron-builder --dir → verify:package → pack-layers` | `release/win-unpacked/` + `release/layers/` | 绿色版（免安装）出包 |
 | `pnpm run electron:dist` | `build → electron-builder（NSIS）→ verify:package → pack-layers` | `release/win-unpacked/` + `Setup x.y.z.exe` + `release/layers/` | 正式安装包出包 |
-| `pnpm run electron:layers` | `node scripts/pack-layers.mjs` | `release/layers/` | 已有 win-unpacked，只重算分层（秒级） |
-| `pnpm run electron:deploy -- <参数>` | `node scripts/deploy-layers.mjs <参数>` | 目标安装目录 | 把层铺到生产目录 |
-| `pnpm --filter deepseek-ide-agent-electron run verify:package [-- --skip-browser]` | `node scripts/verify-package.mjs` | — | 只对已有产物做自检 |
+| `pnpm run electron:layers` | `tsx scripts/pack-layers.ts` | `release/layers/` | 已有 win-unpacked，只重算分层（秒级） |
+| `pnpm run electron:deploy -- <参数>` | `tsx scripts/deploy-layers.ts <参数>` | 目标安装目录 | 把层铺到生产目录 |
+| `pnpm --filter deepseek-ide-agent-electron run verify:package [-- --skip-browser]` | `tsx scripts/verify-package.ts` | — | 只对已有产物做自检 |
 
 > `electron:pack` / `electron:dist` 内部已包含完整编译，**不要再手动加 `electron:build`**（会重复编译一遍）。
 
@@ -106,10 +106,10 @@ $env:ELECTRON_BUILDER_BINARIES_MIRROR="https://npmmirror.com/mirrors/electron-bu
 
 ```powershell
 # 只重算分层，可把上一版层存档成回滚点
-node scripts/pack-layers.mjs --archive
+pnpm exec tsx scripts/pack-layers.ts --archive
 
 # 分层部署
-node scripts/deploy-layers.mjs --target <安装目录> [--layer static|app|all] [--layers-dir <层目录>] [--dry-run] [--verify] [--prune] [--force]
+pnpm exec tsx scripts/deploy-layers.ts --target <安装目录> [--layer static|app|all] [--layers-dir <层目录>] [--dry-run] [--verify] [--prune] [--force]
 ```
 
 ### 2.3 压缩传输包
@@ -145,15 +145,16 @@ check-package-inputs ──▶ clean ──▶ officecli + ripgrep ──▶ 19 
 
 | # | 阶段 | 执行者 | 输入 → 输出 | 失败表现 |
 | --- | --- | --- | --- | --- |
-| 1 | 打包输入预检 | `scripts/check-package-inputs.mjs` | `resources/document-runtime`、`resources/docling-models` → 校验 | `[package-inputs] 打包输入不完整，已中断构建` |
-| 2 | 清理 | `scripts/clean.mjs` | 删除 `electron/dist`、`client/dist` | — |
-| 3 | 外部二进制准备 | `copy-officecli.mjs`、`copy-ripgrep.mjs` | 缓存/网络 → `electron/resources/{officecli,ripgrep}` | 提示可用 `OFFICECLI_PATH` / `DUMATE_RIPGREP_PATH` |
+| 1 | 打包输入预检 | `scripts/check-package-inputs.ts` | `resources/document-runtime`、`resources/docling-models` → 校验 | `[package-inputs] 打包输入不完整，已中断构建` |
+| 2 | 清理 | `scripts/clean.ts` | 删除 `electron/dist`、`client/dist` | — |
+| 2.1 | 构建钩子 | `scripts/build-hooks.ts` | `package-probe.ts`、`after-pack-document-runtime.ts` → 同名 `.cjs` 运行产物 | 产物为空 / 语法校验失败 |
+| 3 | 外部二进制准备 | `copy-officecli.ts`、`copy-ripgrep.ts` | 缓存/网络 → `electron/resources/{officecli,ripgrep}` | 提示可用 `OFFICECLI_PATH` / `DUMATE_RIPGREP_PATH` |
 | 4 | 并行编译 19 个入口 | `concurrently` + `build:workers` | `src/**` → `dist/preload.cjs`、`dist/workers/*.cjs`、`dist/three/scene-runtime.js` | 任一子任务失败整组失败（`--kill-others-on-fail`） |
 | 5 | 主进程 | `esbuild build:main` | `src/main/index.ts`（`@` 别名指向 `server/src`）→ `dist/main/index.js`（约 17.6 MB） | 打包期别名/外部依赖错误 |
-| 6 | 渲染层 | `tsc -b && vite build` + `copy-renderer.mjs` | `client/src/**` → `client/dist` → `electron/dist/renderer` | TS 类型错误、Vite 构建失败 |
-| 7 | electron-builder | `electron-builder.yml` + `after-pack-document-runtime.cjs` | `dist/**` + `extraResources` → `release/win-unpacked`（+ NSIS 安装包） | asar/资源缺失、原生模块缺失 |
-| 8 | 产物自检 | `scripts/verify-package.mjs` → `package-probe.cjs` | `win-unpacked` → 34 项结构化检查 | `[Verify] 自检失败: <项名>` |
-| 9 | 产物分层 | `scripts/pack-layers.mjs` | `win-unpacked/resources/*` → `release/layers/{static,app}` + `manifest.json` | 未归类条目 / 配置过期 |
+| 6 | 渲染层 | `tsc -b && vite build` + `copy-renderer.ts` | `client/src/**` → `client/dist` → `electron/dist/renderer` | TS 类型错误、Vite 构建失败 |
+| 7 | electron-builder | `electron-builder.yml` + 生成的 `after-pack-document-runtime.cjs` | `dist/**` + `extraResources` → `release/win-unpacked`（+ NSIS 安装包） | asar/资源缺失、原生模块缺失 |
+| 8 | 产物自检 | `scripts/verify-package.ts` → 生成的 `package-probe.cjs` | `win-unpacked` → 34 项结构化检查 | `[Verify] 自检失败: <项名>` |
+| 9 | 产物分层 | `scripts/pack-layers.ts` | `win-unpacked/resources/*` → `release/layers/{static,app}` + `manifest.json` | 未归类条目 / 配置过期 |
 
 ### 3.1 第 4 阶段包含的 19 个编译任务
 
@@ -161,7 +162,7 @@ check-package-inputs ──▶ clean ──▶ officecli + ripgrep ──▶ 19 
 
 agent（`agentWorker.cjs`）、image、document、office、workflow、duckdb、pg、esb-tcp、playwright、
 desktop（`agentDesktopMcpWorker.cjs`）、terminal、diagnostics、filetree、git-diff、typescript
-（`typescriptProgramCheck.worker.mjs`）、scene（`dist/three/scene-runtime.js`）、likec4、blender。
+（`typescriptProgramCheck.worker.mjs`，由 `server/src/workers/typescriptProgramCheck.worker.ts` 构建）、scene（`dist/three/scene-runtime.js`）、likec4、blender。
 
 > 新增 worker 时必须在 `electron/package.json` 的 `build:workers` 与对应 `build:xxx-worker` 里登记，
 > 否则产物里不会有该文件（`verify-package` 的 `resources:workers` 会列出实际打进包的 worker 清单）。
@@ -251,7 +252,7 @@ Start-Process "electron\release\DeepSeek IDE Agent Setup 1.0.0.exe"
 Copy-Item -Recurse "electron\release\win-unpacked\*" "D:\apps\DeepSeek IDE Agent\" -Force
 
 # C. 先铺基座，再按层覆盖（基座可由旧版本或 Setup 安装得到）
-node electron\scripts\deploy-layers.mjs --target "D:\apps\DeepSeek IDE Agent" --layer all --verify
+pnpm --dir electron exec tsx scripts/deploy-layers.ts --target "D:\apps\DeepSeek IDE Agent" --layer all --verify
 ```
 
 ### 5.3 日常代码更新
@@ -294,10 +295,10 @@ pnpm run electron:deploy -- --target "D:\apps\DeepSeek IDE Agent" --layer app --
 
 ```powershell
 # 构建时就留回滚点：上一版 layers 会被移到 layers-archive/<时间戳>
-node electron\scripts\pack-layers.mjs --archive
+pnpm --dir electron exec tsx scripts/pack-layers.ts --archive
 
 # 回滚：用存档层覆盖生产目录的代码层（时间戳换成 layers-archive 下的实际目录名）
-node electron\scripts\deploy-layers.mjs --target "D:\apps\DeepSeek IDE Agent" `
+pnpm --dir electron exec tsx scripts/deploy-layers.ts --target "D:\apps\DeepSeek IDE Agent" `
     --layer app --layers-dir "release/layers-archive/<时间戳>" --verify
 ```
 
@@ -358,7 +359,7 @@ pnpm run electron:pack
 | OfficeCLI 构建阶段下载失败 | 无本地缓存且网络受限 | 预置 `electron/resources/officecli/<版本>/officecli.exe`，或 `OFFICECLI_PATH` 指定；彻底不需要 Office 能力可用 `OFFICECLI_BUNDLE_SKIP=1` |
 | electron / NSIS 下载超时 | 未配镜像 | 设 1.3 节两个镜像变量后重试 |
 | `[Verify] 自检失败: <项名>` | 对应模块没进包或运行时加载失败 | 看该行 `—` 后面的细节；`resources:*` 多为 `extraResources` 配置/输入缺失，`runtime:*` 多为生产依赖被裁掉 |
-| `[pack-layers] resources 下存在未归类条目` | 新增了 `extraResources` 但没归层 | 在 `electron/scripts/pack-layers.mjs` 的 `LAYERS` 里归类；只有随基座更新的文件（如 NSIS 的 `elevate.exe`）才登记到 `BASE_ENTRIES`（故意设计成硬失败，避免漏层） |
+| `[pack-layers] resources 下存在未归类条目` | 新增了 `extraResources` 但没归层 | 在 `electron/scripts/pack-layers.ts` 的 `LAYERS` 里归类；只有随基座更新的文件（如 NSIS 的 `elevate.exe`）才登记到 `BASE_ENTRIES`（故意设计成硬失败，避免漏层） |
 | `[pack-layers] LAYERS 中声明的条目在产物里不存在（配置已过期）` | 移除了资源但层配置没改 | 同步删除 `LAYERS` 中的条目 |
 | `[deploy-layers] 目标文件不可写` | 应用还在运行，或目标文件只读/被安全软件锁定 | 退出应用（含托盘/子进程）后重试；仍失败则检查文件属性 |
 | `[deploy-layers] 目标目录缺少可执行文件` | 指错目录或目录是空的 | 确认路径；确属特殊场景加 `--force` |
@@ -373,7 +374,7 @@ pnpm run electron:pack
 
 ## 8. 维护约定
 
-1. **新增 `extraResources` 必须同步归层**：`pack-layers.mjs` 会校验 `resources/` 下每个条目都被
+1. **新增 `extraResources` 必须同步归层**：`pack-layers.ts` 会校验 `resources/` 下每个条目都被
    `static` / `app` 覆盖（或登记在 `BASE_ENTRIES` 表示随基座更新），未归类直接让打包失败。
    目前唯一的基座条目是 NSIS 构建生成的 `resources/elevate.exe`（`pack` 构建没有它）。
 2. **新增 worker 必须登记 `build:workers`**，并确认它出现在 `verify-package` 的 `resources:workers`

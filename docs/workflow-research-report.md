@@ -1152,7 +1152,7 @@ flowchart TD
 | `server/src/services/EvaluationAgentService.ts` | 可选：增加 `persistReport?: boolean`；workflow 评估步骤传 `false`，避免覆盖 `.evaluate/evl_result.md` | 5–10 | 可选（评估步骤复用） |
 | `server/src/services/TelemetryService.ts` / `AgentTurnEngine.ts` | Worker 模式：`skipTelemetry` 或把 usage 回传主进程，避免多 Worker 并发写 `~/.deepseek-ide-agent/.dau` | 10–20 | **Worker 模式强烈建议** |
 | `electron/src/main/index.ts` | `app.whenReady()` 后 `scheduler.start()`；`before-quit` 中 `await scheduler.shutdown()` | 15–25 | **Worker 模式必须** |
-| `electron/scripts/dev.mjs` + `electron/package.json` | 新增 `build:workflow-worker`，与 main 一起构建 | 10–20 | **Worker 模式必须** |
+| `electron/scripts/dev.ts` + `electron/package.json` | 新增 `build:workflow-worker`，与 main 一起构建 | 10–20 | **Worker 模式必须** |
 | `electron/electron-builder.yml` | `asarUnpack: ["dist/workers/**"]` 或 `extraResources` 暴露 Worker 入口 | 2–4 | **Worker 模式必须** |
 
 **最小版本**：只改前两个文件即可跑通“顺序 + tool/shell + 运行日志”；Agent 步骤固定无工具，所有工具操作由独立节点执行。若复用评估 Agent，务必加 `persistReport: false`，否则 workflow 的评估步骤会覆盖主 Agent 的 `.evaluate/evl_result.md`。若启用进程 Worker，再增加 Electron 生命周期/构建/打包 4 处改动（约 30–50 行）。
@@ -1866,7 +1866,7 @@ flowchart TD
 | 限流 | `run.permit` 协议按 `provider:model` 限制 agent/evaluator 并发（默认 2）；可选主进程请求令牌桶覆盖每次模型请求及重试，默认关闭 |
 | Worker 协议/运行时 | `server/src/workflow/workerProtocol.ts` + `WorkerHost.ts` + `RemoteWorkflowRunSession.ts`：`worker.init`/`run.start`/`run.event`/`run.step`/`run.checkpoint`/`run.result`/`run.cancel`/heartbeat；Worker 内只跑 `WorkflowRunner` |
 | Electron Worker 适配 | `electron/src/workers/workflowWorker.ts`、`electron/src/main/workflow/utility-process-spawner.ts`：`utilityProcess.fork`、`serviceName`、`stdio:pipe`、堆上限、stdout/stderr 排空、`taskkill /T /F`、`app.getAppMetrics()` |
-| Worker 构建/打包 | `electron/scripts/build-workflow-worker.mjs`（CJS 单文件 + `import.meta.url` 兼容 banner）、`build:workflow-worker`、dev 自动构建、`extraResources: dist/workers → resources/workers` |
+| Worker 构建/打包 | `electron/scripts/build-workflow-worker.ts`（CJS 单文件 + `import.meta.url` 兼容 banner）、`build:workflow-worker`、dev 自动构建、`extraResources: dist/workers → resources/workers` |
 | 检查点/恢复 | 顶层步骤 checkpoint 与嵌套审批重放；校验定义哈希及脱敏/截断数据；审批/取消串行化，敏感输入重启后可重新提供 |
 | 工具面 | `server/src/tools/WorkflowTools.ts`：`list_workflows`/`get_workflow`/`validate_workflow`/`run_workflow`/`get_workflow_run`/`list_workflow_runs`/`cancel_workflow`/`resume_workflow` |
 | 客户端面板 | `client/src/components/WorkflowPanel.tsx`：侧边栏工作流列表、输入表单、运行、时间线、取消/审批/中断恢复、Mermaid 图预览及恢复输入 |
@@ -2150,7 +2150,7 @@ wf-worker-b pid=8828  spawnMs=37 pongMs=135
 **验证 5：`utilityProcess.kill()` 与进程树**
 
 - `kill()` 返回 `true`，正常退出码 0；父进程可收到 `exit`。
-- Windows 上若 Worker 还有 shell 子进程，`kill()` 不保证子树全部退出；生产代码需按 `childPid` 列表 `taskkill /T /F`（项目 `dev.mjs`/`ProcessSafetyGuard` 已有类似逻辑）。
+- Windows 上若 Worker 还有 shell 子进程，`kill()` 不保证子树全部退出；生产代码需按 `childPid` 列表 `taskkill /T /F`（项目 `dev.ts`/`ProcessSafetyGuard` 已有类似逻辑）。
 
 **验证 6：ESM Worker**
 

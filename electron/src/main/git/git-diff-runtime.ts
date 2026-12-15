@@ -15,7 +15,7 @@ export function getGitDiffWorkerClient(): GitDiffWorkerClient { if (client)
         return client;
     const entry = resolveGitDiffWorkerEntry();
     if (!entry)
-        throw new Error('gitDiffWorker.cjs not found; run `node scripts/build-git-diff-worker.mjs`');
+        throw new Error('gitDiffWorker.cjs not found; run `pnpm run build:git-diff-worker`');
     client = new GitDiffWorkerClient({ entry, env: process.env, onError: message => console.error('[GitDiffWorker]', message) });
     return client;
 }

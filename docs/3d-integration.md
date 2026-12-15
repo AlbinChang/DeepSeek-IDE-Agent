@@ -302,7 +302,7 @@ manifest 记录：`id name kind path description tags preview bytes hash meta cr
 | 环节 | 命令 / 配置 |
 | --- | --- |
 | 构建无头运行时 | `pnpm --filter deepseek-ide-agent-electron run build:scene-runtime` → `electron/dist/three/scene-runtime.js` |
-| 开发模式 | `electron/scripts/dev.mjs` 第 2.8 步自动构建 |
+| 开发模式 | `electron/scripts/dev.ts` 第 2.8 步自动构建 |
 | 生产打包 | `electron-builder.yml`：`dist/three` → `resources/three` |
 | 运行时定位 | Electron 主进程注入 `SCENE3D_RUNTIME`；服务端回退 `electron/dist/three/scene-runtime.js` |
 | Playwright | 主进程构建把 `playwright` / `playwright-core` 标为 external；依赖声明在 `electron/package.json` |
@@ -386,4 +386,4 @@ pnpm --filter deepseek-ide-agent-server exec vitest run src/scene3d/previewRende
 | `server/src/tools/Scene3dTools.ts` | 10 个 Agent 工具（含 `create_3d_shader`） |
 | `server/src/services/SyntaxCheckService.ts` | 写后门禁（`.scene3d.json` / `.glsl` 静态检查） |
 | `server/src/config/skills/3d-asset/SKILL.md` | 技能规范 |
-| `electron/scripts/build-scene-runtime.mjs` | 无头运行时构建 |
+| `electron/scripts/build-scene-runtime.ts` | 无头运行时构建 |

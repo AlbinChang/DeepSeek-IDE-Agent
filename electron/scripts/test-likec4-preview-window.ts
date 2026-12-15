@@ -80,6 +80,6 @@ const child = spawn(electronBinary, [bundledEntry], { cwd: tempDir, env: { ...pr
         LIKEC4_WORKER_ENTRY: path.join(electronRoot, 'dist', 'workers', 'likec4Worker.cjs'),
         LIKEC4_PRELOAD_PATH: path.join(electronRoot, 'dist', 'preload.cjs'),
         LIKEC4_RENDERER_INDEX: path.join(repoRoot, 'client', 'dist', 'index.html'), }, stdio: 'inherit', });
-const code = await new Promise((resolve) => child.on('exit', resolve));
+const code = await new Promise<any>((resolve) => child.on('exit', resolve));
 await fs.rm(tempDir, { recursive: true, force: true });
 process.exitCode = code === 0 ? 0 : 1;

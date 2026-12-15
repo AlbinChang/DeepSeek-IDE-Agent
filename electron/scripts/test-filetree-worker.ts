@@ -125,13 +125,13 @@ try { const child = spawn(electronBinary, [mainEntry], { env: { ...process.env, 
     let stderr = '';
     child.stdout.setEncoding('utf8');
     child.stderr.setEncoding('utf8');
-    child.stdout.on('data', chunk => { stdout += chunk; });
-    child.stderr.on('data', chunk => { stderr += chunk; });
+    child.stdout.on('data', (chunk) => { stdout += chunk; });
+    child.stderr.on('data', (chunk) => { stderr += chunk; });
     const timer = setTimeout(() => { try { child.kill();
         }
         catch { /* ignore */ }
     }, 30000);
-    const code = await new Promise(resolve => child.once('exit', resolve));
+    const code = await new Promise<any>((resolve) => child.once('exit', resolve));
     clearTimeout(timer);
     console.log(stdout.trim());
     if (stderr.trim())

@@ -9,10 +9,10 @@
  * 运行时 `process.resourcesPath/*` 的解析路径完全不变。
  *
  * 用法：
- *   node scripts/pack-layers.mjs                 # 处理 release/win-unpacked
- *   node scripts/pack-layers.mjs --dir <packed>  # 指定其它完整产物目录
- *   node scripts/pack-layers.mjs --out <dir>     # 指定层输出目录
- *   node scripts/pack-layers.mjs --archive       # 重建前把上一版层存档到 layers-archive/<时间戳>
+ *   tsx scripts/pack-layers.ts                 # 处理 release/win-unpacked
+ *   tsx scripts/pack-layers.ts --dir <packed>  # 指定其它完整产物目录
+ *   tsx scripts/pack-layers.ts --out <dir>     # 指定层输出目录
+ *   tsx scripts/pack-layers.ts --archive       # 重建前把上一版层存档到 layers-archive/<时间戳>
  *
  * 设计约束：构建产物每次都会被 electron-builder 全量重写，所以这里只做「提取 + 清单 +
  * 覆盖校验」，不改变主打包流程；一旦 resources 下出现未归类条目会直接失败，避免漏层。
@@ -31,7 +31,7 @@ const LAYERS = { static: ['resources/docling-models', 'resources/officecli', 're
  * 增量部署不碰它们（`--dir` 构建不含 elevate.exe，`dist` 构建才有）。
  */
 const BASE_ENTRIES = ['resources/elevate.exe',];
-function readArg(name, fallback) { const index = process.argv.indexOf(name);
+function readArg(name: any, fallback: any) { const index = process.argv.indexOf(name);
     if (index === -1)
         return fallback;
     return process.argv[index + 1] || fallback;
@@ -40,7 +40,7 @@ const unpackedDir = path.resolve(ELECTRON_ROOT, readArg('--dir', 'release/win-un
 const outputDir = path.resolve(ELECTRON_ROOT, readArg('--out', 'release/layers'));
 const archiveDir = path.resolve(ELECTRON_ROOT, readArg('--archive-dir', 'release/layers-archive'));
 const keepArchive = process.argv.includes('--archive');
-async function entrySize(target) { const stat = await fs.lstat(target);
+async function entrySize(target: any) { const stat = await fs.lstat(target);
     if (!stat.isDirectory())
         return stat.size;
     const entries = await fs.readdir(target, { withFileTypes: true });
@@ -49,7 +49,7 @@ async function entrySize(target) { const stat = await fs.lstat(target);
         total += await entrySize(path.join(target, entry.name));
     return total;
 }
-async function countFiles(target) { const stat = await fs.lstat(target);
+async function countFiles(target: any) { const stat = await fs.lstat(target);
     if (!stat.isDirectory())
         return 1;
     const entries = await fs.readdir(target, { withFileTypes: true });
@@ -58,12 +58,12 @@ async function countFiles(target) { const stat = await fs.lstat(target);
         total += await countFiles(path.join(target, entry.name));
     return total;
 }
-async function assertExists(target, label) { try { await fs.access(target);
+async function assertExists(target: any, label: any) { try { await fs.access(target);
     } catch {
         throw new Error(`缺少${label}：${target}`);
     }
 }
-function formatBytes(bytes) { if (bytes < 1024)
+function formatBytes(bytes: any) { if (bytes < 1024)
         return `${bytes}B`;
     if (bytes < 1024 * 1024)
         return `${(bytes / 1024).toFixed(1)}KB`;
@@ -81,11 +81,11 @@ async function main() { const unpackedStat = await fs.stat(unpackedDir).catch(()
     // 2. 覆盖校验：resources 下的每个条目都必须归属某一层或基座
     const resourcesDir = path.join(unpackedDir, 'resources');
     const actualEntries = await fs.readdir(resourcesDir);
-    const toName = (entry) => entry.replace(/^resources[\\/]/, '').replace(/\\/g, '/');
+    const toName = (entry: any) => entry.replace(/^resources[\\/]/, '').replace(/\\/g, '/');
     const covered = new Set(Object.values(LAYERS).flat().map(toName));
     const baseCovered = new Set(BASE_ENTRIES.map(toName));
     const missing = actualEntries.filter((name) => !covered.has(name) && !baseCovered.has(name));
-    if (missing.length > 0) { throw new Error('resources 下存在未归类条目，请在 scripts/pack-layers.mjs 的 LAYERS（或 BASE_ENTRIES，'
+    if (missing.length > 0) { throw new Error('resources 下存在未归类条目，请在 scripts/pack-layers.ts 的 LAYERS（或 BASE_ENTRIES，'
             + `仅限随基座更新的文件）中归类：${missing.join(', ')}`);
     }
     const stale = Array.from(covered).filter((name) => !actualEntries.includes(name));
@@ -102,9 +102,9 @@ async function main() { const unpackedStat = await fs.stat(unpackedDir).catch(()
         }
     }
     await fs.rm(outputDir, { recursive: true, force: true });
-    const manifest = { generatedAt: new Date().toISOString(), source: unpackedDir, layers: {}, base: {}, };
+    const manifest: any = { generatedAt: new Date().toISOString(), source: unpackedDir, layers: {}, base: {}, };
     for (const [layer, entries] of Object.entries(LAYERS)) { const layerRoot = path.join(outputDir, layer);
-        const detail = {};
+        const detail: Record<string, any> = {};
         for (const entry of entries) { const source = path.join(unpackedDir, entry);
             const destination = path.join(layerRoot, entry);
             await fs.mkdir(path.dirname(destination), { recursive: true });
@@ -131,7 +131,7 @@ async function main() { const unpackedStat = await fs.stat(unpackedDir).catch(()
     await fs.writeFile(path.join(outputDir, 'manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
     console.log(`[pack-layers] 输出目录：${outputDir}`);
     console.log('[pack-layers] 层清单：');
-    for (const [layer, info] of Object.entries(manifest.layers)) {
+    for (const [layer, info] of Object.entries(manifest.layers) as [string, any][]) {
         console.log(`  ${layer.padEnd(6)} ${formatBytes(info.bytes).padStart(9)}  ${info.files} 个文件  (${info.entries.join(', ')})`);
     }
     console.log(`[pack-layers] 首次部署 static+app；后续只部署 app（占两层总量 ${(manifest.summary.appShareOfTotal * 100).toFixed(1)}%）。`);

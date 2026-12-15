@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs';
 import * as fs from 'fs/promises';
 import * as path from 'path';
 import { spawn } from 'child_process';
@@ -95,11 +96,21 @@ export function shutdownSyntaxCheckSession(sessionId: string): boolean { const e
     void entry.worker.terminate();
     return true;
 }
+export function resolveTsCheckWorkerEntry(): { path: string; execArgv?: string[] } {
+    const compiled = fileURLToPath(new URL('../workers/typescriptProgramCheck.worker.mjs', import.meta.url));
+    if (existsSync(compiled))
+        return { path: compiled };
+    const source = fileURLToPath(new URL('../workers/typescriptProgramCheck.worker.ts', import.meta.url));
+    if (existsSync(source))
+        return { path: source, execArgv: ['--import', 'tsx'] };
+    return { path: compiled };
+}
 function getTsCheckWorker(sessionId: string): TsCheckWorkerEntry { const existing = tsCheckWorkers.get(sessionId);
     if (existing)
         return existing;
-    const workerUrl = new URL('../workers/typescriptProgramCheck.worker.mjs', import.meta.url);
-    const worker = new Worker(fileURLToPath(workerUrl), { workerData: { sessionId } });
+    const workerEntry = resolveTsCheckWorkerEntry();
+    const worker = new Worker(workerEntry.path, { workerData: { sessionId },
+        ...(workerEntry.execArgv ? { execArgv: workerEntry.execArgv } : {}) });
     let markReady: () => void = () => undefined;
     let failReady: (error: Error) => void = () => undefined;
     let isReady = false;
@@ -407,7 +418,7 @@ export class SyntaxCheckService {
         try {
             // ── 增强策略：优先搜索 tsconfig.json 做项目级类型检查 ──
             // 🚀 项目级类型检查（ts.createProgram — 等价于 tsc --noEmit）在独立 worker 线程执行，
-            // 避免这类 CPU 密集型同步计算阻塞 Electron 主线程 / Node 主事件循环（详见 typescriptProgramCheck.worker.mjs）。
+            // 避免这类 CPU 密集型同步计算阻塞 Electron 主线程 / Node 主事件循环（详见 typescriptProgramCheck.worker.ts）。
             const workerResult = await runTsProgramCheckInWorker(fullPath, this.COMMAND_TIMEOUT_MS, sessionId, options.signal);
             if (!workerResult.ok) { return { path: relativePath, extension: ext, checker: 'ts-program', status: 'error',
                     message: workerResult.error || 'TypeScript 项目级类型检查执行失败。', durationMs: Date.now() - start

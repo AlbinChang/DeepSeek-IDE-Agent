@@ -351,7 +351,7 @@ web-ide-agent/
     │   ├── preload.ts            # 预加载脚本（contextBridge 安全注入）
     │   └── ipc/                  # IPC 处理器（agent, file, terminal, git, settings, context 等）
     ├── scripts/
-    │   └── dev.mjs               # 开发模式一键编排脚本
+    │   └── dev.ts               # 开发模式一键编排脚本
     ├── package.json
     └── electron-builder.yml      # 跨平台桌面打包配置
 ```

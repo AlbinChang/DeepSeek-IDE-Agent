@@ -29,7 +29,7 @@
 
 两层合计 757.3MB，覆盖 `resources/` 下全部条目；Electron 基座（`DeepSeek IDE Agent.exe` 193MB、`locales`、`icudtl.dat`、`*.dll`、`resources.pak` 等）不参与分层，随完整包/Electron 升级更新。
 
-NSIS 构建还会在 `resources/` 下额外产出 `elevate.exe`（提权卸载用，107KB），它在 `pack-layers.mjs` 里登记为
+NSIS 构建还会在 `resources/` 下额外产出 `elevate.exe`（提权卸载用，107KB），它在 `pack-layers.ts` 里登记为
 `BASE_ENTRIES`（基座条目）：不参与分层、不随增量部署更新，只随整包/安装包更新，并记录在 `manifest.json` 的 `base` 字段。
 
 
@@ -48,16 +48,16 @@ electron/release/
 
 ## 2. 构建
 
-`pack` / `dist` 已自动在 `verify-package.mjs` 之后生成两层，无需额外操作：
+`pack` / `dist` 已自动在 `verify-package.ts` 之后生成两层，无需额外操作：
 
 ```powershell
 pnpm run electron:pack      # 编译 + 完整体检 + 完整产物 + 两层
 pnpm run electron:dist      # 编译 + NSIS 安装包 + 两层
 pnpm run electron:layers    # 已有 win-unpacked 时，只重算分层
-node electron\scripts\pack-layers.mjs --archive   # 重算分层，并把上一版存档到 layers-archive/<时间戳>
+pnpm --dir electron exec tsx scripts/pack-layers.ts --archive   # 重算分层，并把上一版存档到 layers-archive/<时间戳>
 ```
 
-`pack-layers.mjs` 会做三项校验，任何一项失败即退出非 0：
+`pack-layers.ts` 会做三项校验，任何一项失败即退出非 0：
 
 1. 每个层条目在完整产物中存在；
 2. `resources/` 下**每个条目都被某一层覆盖或登记为基座条目**（新增资源未归类会直接报错，避免漏层）；
@@ -74,13 +74,13 @@ node electron\scripts\pack-layers.mjs --archive   # 重算分层，并把上一�
 Copy-Item -Recurse electron\release\win-unpacked\* "D:\apps\DeepSeek IDE Agent\" -Force
 
 # 方式 B：先放完整基座（或已有旧版本），再按层覆盖
-node electron\scripts\deploy-layers.mjs --target "D:\apps\DeepSeek IDE Agent" --layer all --verify
+pnpm --dir electron exec tsx scripts/deploy-layers.ts --target "D:\apps\DeepSeek IDE Agent" --layer all --verify
 ```
 
 后续代码更新（只拷约 172MB，压缩后约 14MB）：
 
 ```powershell
-node electron\scripts\deploy-layers.mjs --target "D:\apps\DeepSeek IDE Agent" --layer app --verify
+pnpm --dir electron exec tsx scripts/deploy-layers.ts --target "D:\apps\DeepSeek IDE Agent" --layer app --verify
 ```
 
 参数说明：
@@ -111,11 +111,11 @@ node electron\scripts\deploy-layers.mjs --target "D:\apps\DeepSeek IDE Agent" --
 
 ## 5. 回滚
 
-`release/layers/` 每次构建都会被整体重建。用 `pack-layers.mjs --archive` 时，上一版层会被移动到
+`release/layers/` 每次构建都会被整体重建。用 `pack-layers.ts --archive` 时，上一版层会被移动到
 `release/layers-archive/<时间戳>/`（同盘 rename，不占额外空间），回滚就是把它铺回去：
 
 ```powershell
-node electron\scripts\deploy-layers.mjs --target "D:\apps\DeepSeek IDE Agent" `
+pnpm --dir electron exec tsx scripts/deploy-layers.ts --target "D:\apps\DeepSeek IDE Agent" `
     --layer app --layers-dir "release/layers-archive/2026-12-14T01-12-34-431Z" --verify
 ```
 

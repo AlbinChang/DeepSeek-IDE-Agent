@@ -611,7 +611,7 @@ kg_import { target: "nodes", path: "data/nodes.parquet", mode: "replace", confir
 # 仅构建 DuckDB Worker
 pnpm --filter deepseek-ide-agent-electron run build:duckdb-worker
 
-# 完整构建（dev.mjs / electron:build 会自动包含）
+# 完整构建（dev.ts / electron:build 会自动包含）
 pnpm run electron:build
 ```
 

@@ -5,11 +5,11 @@
  * 存在于目标机的 System32；离线生产包必须和 docling 的 .node 放在同一目录，
  * 让 Windows loader 按 altered search path 优先命中。
  */
-const fs = require('node:fs');
-const path = require('node:path');
+import * as fs from 'node:fs';
+import * as path from 'node:path';
 const REQUIRED_RUNTIME_FILES = ['DirectML.dll', 'msvcp140.dll', 'msvcp140_1.dll', 'vcruntime140.dll',
     'vcruntime140_1.dll',];
-function assertPeMachine(filePath, expectedMachine) { const fd = fs.openSync(filePath, 'r');
+function assertPeMachine(filePath: string, expectedMachine: number) { const fd = fs.openSync(filePath, 'r');
     try { const dosHeader = Buffer.alloc(0x100);
         const bytesRead = fs.readSync(fd, dosHeader, 0, dosHeader.length, 0);
         if (bytesRead < 0x40 || dosHeader.readUInt16LE(0) !== 0x5a4d) {
@@ -33,7 +33,7 @@ function assertPeMachine(filePath, expectedMachine) { const fd = fs.openSync(fil
     } finally { fs.closeSync(fd);
     }
 }
-module.exports = async function afterPackDocumentRuntime(context) {
+export default async function afterPackDocumentRuntime(context: { electronPlatformName: string; appOutDir: string }) {
     if (context.electronPlatformName !== 'win32')
         return;
     const sourceDir = path.resolve(__dirname, '..', 'resources', 'document-runtime', 'win-x64');

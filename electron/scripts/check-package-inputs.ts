@@ -12,13 +12,13 @@ import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
-const problems = [];
-function requireFile(relativePath, hint) { const target = path.join(ROOT, relativePath);
+const problems: string[] = [];
+function requireFile(relativePath: string, hint: string) { const target = path.join(ROOT, relativePath);
     if (!fs.existsSync(target))
         problems.push(`${relativePath} 缺失（${hint}）`);
 }
-function requireOnnxModel(relativeDir) { const directory = path.join(ROOT, relativeDir);
-    let entries = [];
+function requireOnnxModel(relativeDir: string) { const directory = path.join(ROOT, relativeDir);
+    let entries: string[] = [];
     try { entries = fs.readdirSync(directory);
     } catch {
         problems.push(`${relativeDir} 目录不存在（DOCLING_RS_MODELS_DIR=${relativeDir} pnpm run models:document）`);

@@ -11,7 +11,7 @@
  *   3. node_modules/@vscode/ripgrep-<suffix>/bin/rg（平台包，无 postinstall）
  *   4. PATH 上的真实 rg（校验 PE/ELF 头，避免把 shell 包装脚本当二进制）
  *
- * 用法：node scripts/copy-ripgrep.mjs [--force]
+ * 用法：tsx scripts/copy-ripgrep.ts [--force]
  */
 import { execFileSync } from 'node:child_process';
 import * as crypto from 'node:crypto';
@@ -27,7 +27,7 @@ const TARGET_DIR = path.join(ELECTRON_ROOT, 'resources', 'ripgrep', SUFFIX);
 const TARGET = path.join(TARGET_DIR, BINARY_NAME);
 const MIN_BYTES = 1000000;
 const force = process.argv.includes('--force');
-function isRealBinary(candidate) { try { const stat = fs.statSync(candidate);
+function isRealBinary(candidate: any) { try { const stat = fs.statSync(candidate);
         if (!stat.isFile() || stat.size < MIN_BYTES)
             return false;
         const fd = fs.openSync(candidate, 'r');
@@ -53,12 +53,12 @@ function nodeModulesCandidates() { const candidates = [];
 function pathCandidates() { const entries = String(process.env.PATH ?? '').split(path.delimiter).filter(Boolean);
     return entries.map((entry) => path.join(entry, BINARY_NAME));
 }
-function firstRealBinary(candidates) { for (const candidate of candidates) { if (isRealBinary(candidate))
+function firstRealBinary(candidates: any) { for (const candidate of candidates) { if (isRealBinary(candidate))
             return candidate;
     }
     return null;
 }
-function versionOf(binary) { const output = String(execFileSync(binary, ['--version'], {
+function versionOf(binary: any) { const output = String(execFileSync(binary, ['--version'], {
         timeout: 30000, windowsHide: true, encoding: 'utf8', })).trim();
     if (!/ripgrep\s+\d+\.\d+/i.test(output)) {
         throw new Error(`unexpected --version output for ${binary}: ${output.split(/\r?\n/)[0]}`);

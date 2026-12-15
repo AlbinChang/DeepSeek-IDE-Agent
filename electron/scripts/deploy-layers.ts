@@ -6,11 +6,11 @@
  * 后续代码更新：只部署 app
  *
  * 用法：
- *   node scripts/deploy-layers.mjs --target "D:\\app" --layer app
- *   node scripts/deploy-layers.mjs --target "D:\\app" --layer all --verify
- *   node scripts/deploy-layers.mjs --target "D:\\app" --layer static --dry-run
- *   node scripts/deploy-layers.mjs --target "D:\\app" --layer app --prune --verify
- *   node scripts/deploy-layers.mjs --target "D:\\app" --layer app \\
+ *   tsx scripts/deploy-layers.ts --target "D:\\app" --layer app
+ *   tsx scripts/deploy-layers.ts --target "D:\\app" --layer all --verify
+ *   tsx scripts/deploy-layers.ts --target "D:\\app" --layer static --dry-run
+ *   tsx scripts/deploy-layers.ts --target "D:\\app" --layer app --prune --verify
+ *   tsx scripts/deploy-layers.ts --target "D:\\app" --layer app \\
  *       --layers-dir release/layers-archive/2026-12-14T10-00-00   # 回滚到旧层
  *
  * 安全约定：目标目录必须已有完整基座（可执行文件存在），否则拒绝部署；
@@ -25,7 +25,7 @@ const ELECTRON_ROOT = path.resolve(__dirname, '..');
 const EXE_NAMES = ['DeepSeek IDE Agent.exe', 'DeepSeek IDE Agent'];
 const LAYER_ORDER = ['static', 'app'];
 const DEFAULT_LAYERS_DIR = path.join(ELECTRON_ROOT, 'release', 'layers');
-function parseArgs(argv) { const options = { target: null, layer: 'app', layersDir: null, dryRun: false, verify: false,
+function parseArgs(argv: any) { const options = { target: null, layer: 'app', layersDir: null, dryRun: false, verify: false,
         prune: false, force: false, };
     for (let index = 0; index < argv.length; index += 1) { const arg = argv[index];
         if (arg === '--target') { options.target = argv[index + 1];
@@ -38,7 +38,7 @@ function parseArgs(argv) { const options = { target: null, layer: 'app', layersD
         } else if (arg === '--verify') { options.verify = true;
         } else if (arg === '--prune') { options.prune = true;
         } else if (arg === '--force') { options.force = true;
-        } else if (arg === '--help' || arg === '-h') { console.log('用法：node scripts/deploy-layers.mjs --target <安装目录> '
+        } else if (arg === '--help' || arg === '-h') { console.log('用法：tsx scripts/deploy-layers.ts --target <安装目录> '
                 + '[--layer static|app|all] [--layers-dir <层目录>] [--dry-run] [--verify] [--prune] [--force]');
             process.exit(0);
         } else {
@@ -55,14 +55,14 @@ function parseArgs(argv) { const options = { target: null, layer: 'app', layersD
     }
     return options;
 }
-function formatBytes(bytes) { if (bytes < 1024)
+function formatBytes(bytes: any) { if (bytes < 1024)
         return `${bytes}B`;
     if (bytes < 1024 * 1024)
         return `${(bytes / 1024).toFixed(1)}KB`;
     return `${(bytes / 1024 / 1024).toFixed(1)}MB`;
 }
 /** 递归收集条目下的文件 → 相对路径到字节数的映射；单文件条目视为根文件。 */
-async function collectFiles(target, base = target, acc = new Map()) { const stat = await fs.stat(target);
+async function collectFiles(target: any, base: any = target, acc: any = new Map()) { const stat = await fs.stat(target);
     if (!stat.isDirectory()) {
         acc.set(path.relative(base, target).replace(/\\/g, '/') || path.basename(target), stat.size);
         return acc;
@@ -72,13 +72,13 @@ async function collectFiles(target, base = target, acc = new Map()) { const stat
         await collectFiles(path.join(target, entry.name), base, acc);
     return acc;
 }
-function sumBytes(files) { let total = 0;
+function sumBytes(files: any) { let total = 0;
     for (const size of files.values())
         total += size;
     return total;
 }
 /** 运行中的应用会独占 app.asar 与原生模块；写入前先探测，把 EBUSY 变成可操作的提示。 */
-async function assertWritable(destination) { const stat = await fs.stat(destination).catch(() => null);
+async function assertWritable(destination: any) { const stat = await fs.stat(destination).catch(() => null);
     if (!stat || stat.isDirectory())
         return;
     try { const handle = await fs.open(destination, 'r+');
@@ -92,7 +92,7 @@ async function assertWritable(destination) { const stat = await fs.stat(destinat
     }
 }
 /** 逐文件比对大小：只比对顶层文件会漏掉 workers/config/three 这些目录型条目。 */
-async function verifyEntry(source, destination, entry) { const expected = await collectFiles(source);
+async function verifyEntry(source: any, destination: any, entry: any) { const expected = await collectFiles(source);
     const actual = await collectFiles(destination).catch(() => new Map());
     const problems = [];
     for (const [relative, size] of expected) { const copied = actual.get(relative);
@@ -107,7 +107,7 @@ async function verifyEntry(source, destination, entry) { const expected = await 
     return expected;
 }
 /** --prune：镜像删除目标里已被源层移除的文件（只作用于本层条目内部）。 */
-async function pruneEntry(source, destination) { const expected = await collectFiles(source);
+async function pruneEntry(source: any, destination: any) { const expected = await collectFiles(source);
     const existing = await collectFiles(destination);
     const removed = [];
     for (const relative of existing.keys()) { if (expected.has(relative))
@@ -118,16 +118,16 @@ async function pruneEntry(source, destination) { const expected = await collectF
     return removed;
 }
 /** 层内容必须与清单一致：半拷贝/手工改过的层目录会在这里被拦住。 */
-function assertLayerMatchesManifest(files, entry, expected) {
+function assertLayerMatchesManifest(files: any, entry: any, expected: any) {
     if (!expected || typeof expected.files !== 'number' || typeof expected.bytes !== 'number')
         return;
     const bytes = sumBytes(files);
     if (files.size !== expected.files || bytes !== expected.bytes) {
         throw new Error(`层内容与清单不一致（${entry}）：清单 ${expected.files} 个文件/${expected.bytes}B，`
-            + `实际 ${files.size} 个文件/${bytes}B。请重新执行 node scripts/pack-layers.mjs。`);
+            + `实际 ${files.size} 个文件/${bytes}B。请重新执行 tsx scripts/pack-layers.ts。`);
     }
 }
-async function main() { const options = parseArgs(process.argv.slice(2));
+async function main() { const options: any = parseArgs(process.argv.slice(2));
     const target = path.resolve(options.target);
     const layersDir = options.layersDir
         ? path.resolve(ELECTRON_ROOT, options.layersDir)
@@ -135,7 +135,7 @@ async function main() { const options = parseArgs(process.argv.slice(2));
     const manifestPath = path.join(layersDir, 'manifest.json');
     const manifestRaw = await fs.readFile(manifestPath, 'utf8').catch(() => null);
     if (!manifestRaw) {
-        throw new Error(`未找到层清单：${manifestPath}（先运行 node scripts/pack-layers.mjs）`);
+        throw new Error(`未找到层清单：${manifestPath}（先运行 tsx scripts/pack-layers.ts）`);
     }
     const manifest = JSON.parse(manifestRaw);
     const targetStat = await fs.stat(target).catch(() => null);
@@ -176,7 +176,7 @@ async function main() { const options = parseArgs(process.argv.slice(2));
             const sourceFiles = await collectFiles(source).catch(() => null);
             if (!sourceFiles) {
                 throw new Error(`层目录缺少条目：${source}\n`
-                    + '  层目录与 manifest.json 不同源，请重新执行 node scripts/pack-layers.mjs。');
+                    + '  层目录与 manifest.json 不同源，请重新执行 tsx scripts/pack-layers.ts。');
             }
             const entryBytes = sumBytes(sourceFiles);
             assertLayerMatchesManifest(sourceFiles, entry, info.entriesDetail?.[entry]);

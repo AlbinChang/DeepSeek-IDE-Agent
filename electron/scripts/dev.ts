@@ -10,7 +10,7 @@
  * 4. 启动 Vite dev server（Renderer 热更新）
  * 5. 启动 Electron（加载编译后的 main process）
  *
- * 使用: node electron/scripts/dev.mjs
+ * 使用: tsx electron/scripts/dev.ts
  */
 import { spawn, execSync } from 'child_process';
 import * as path from 'path';
@@ -25,7 +25,7 @@ const VITE_PORT = process.env.VITE_DEV_PORT || '5174';
 // 颜色输出
 const colors = { reset: '\x1b[0m', cyan: '\x1b[36m', yellow: '\x1b[33m', green: '\x1b[32m', red: '\x1b[31m',
     magenta: '\x1b[35m', };
-function log(tag, color, ...args) { const ts = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+function log(tag: any, color: any, ...args: any[]) { const ts = new Date().toLocaleTimeString('zh-CN', { hour12: false });
     console.log(`${color}[${ts}][${tag}]${colors.reset}`, ...args);
 }
 // ── 确保 dist 目录存在 ──
@@ -82,7 +82,7 @@ function buildPreload() { log('PRELOAD', colors.magenta, 'Building preload scrip
 }
 // ── 编译会话级 Agent Worker ──
 function buildAgentWorker() { log('AGENT-WORKER', colors.magenta, 'Building Agent worker...');
-    try { execSync('node scripts/build-agent-worker.mjs', { cwd: ELECTRON_ROOT, stdio: 'pipe' });
+    try { execSync('tsx scripts/build-agent-worker.ts', { cwd: ELECTRON_ROOT, stdio: 'pipe' });
         log('AGENT-WORKER', colors.green, 'Agent worker built → dist/workers/agentWorker.cjs');
     } catch (err) { log('AGENT-WORKER', colors.red, 'Agent worker build failed:', err.message);
         process.exit(1);
@@ -90,7 +90,7 @@ function buildAgentWorker() { log('AGENT-WORKER', colors.magenta, 'Building Agen
 }
 // ── 编译独立图像转换 Worker ──
 function buildImageWorker() { log('IMAGE-WORKER', colors.magenta, 'Building image conversion worker...');
-    try { execSync('node scripts/build-image-worker.mjs', { cwd: ELECTRON_ROOT, stdio: 'pipe' });
+    try { execSync('tsx scripts/build-image-worker.ts', { cwd: ELECTRON_ROOT, stdio: 'pipe' });
         log('IMAGE-WORKER', colors.green, 'Image worker built → dist/workers/imageWorker.cjs');
     } catch (err) { log('IMAGE-WORKER', colors.red, 'Image worker build failed:', err.message);
         process.exit(1);
@@ -98,7 +98,7 @@ function buildImageWorker() { log('IMAGE-WORKER', colors.magenta, 'Building imag
 }
 // ── 编译独立文档 Markdown Worker ──
 function buildDocumentWorker() { log('DOCUMENT-WORKER', colors.magenta, 'Building document Markdown worker...');
-    try { execSync('node scripts/build-document-worker.mjs', { cwd: ELECTRON_ROOT, stdio: 'pipe' });
+    try { execSync('tsx scripts/build-document-worker.ts', { cwd: ELECTRON_ROOT, stdio: 'pipe' });
         log('DOCUMENT-WORKER', colors.green, 'Document worker built → dist/workers/documentWorker.cjs');
     } catch (err) { log('DOCUMENT-WORKER', colors.red, 'Document worker build failed:', err.message);
         process.exit(1);
@@ -106,7 +106,7 @@ function buildDocumentWorker() { log('DOCUMENT-WORKER', colors.magenta, 'Buildin
 }
 // ── 编译会话级 Office Worker ──
 function buildOfficeWorker() { log('OFFICE-WORKER', colors.magenta, 'Building session Office worker...');
-    try { execSync('node scripts/build-office-worker.mjs', { cwd: ELECTRON_ROOT, stdio: 'pipe' });
+    try { execSync('tsx scripts/build-office-worker.ts', { cwd: ELECTRON_ROOT, stdio: 'pipe' });
         log('OFFICE-WORKER', colors.green, 'Office worker built → dist/workers/officeWorker.cjs');
     } catch (err) { log('OFFICE-WORKER', colors.red, 'Office worker build failed:', err.message);
         process.exit(1);
@@ -114,7 +114,7 @@ function buildOfficeWorker() { log('OFFICE-WORKER', colors.magenta, 'Building se
 }
 // ── 步骤 2: 编译 Workflow Worker ──
 function buildWorkflowWorker() { log('WORKER', colors.magenta, 'Building workflow worker...');
-    try { execSync('node scripts/build-workflow-worker.mjs', { cwd: ELECTRON_ROOT, stdio: 'pipe', });
+    try { execSync('tsx scripts/build-workflow-worker.ts', { cwd: ELECTRON_ROOT, stdio: 'pipe', });
         log('WORKER', colors.green, 'Workflow worker built → dist/workers/workflowWorker.cjs');
     } catch (err) { log('WORKER', colors.red, 'Workflow worker build failed:', err.message);
         process.exit(1);
@@ -122,7 +122,7 @@ function buildWorkflowWorker() { log('WORKER', colors.magenta, 'Building workflo
 }
 // ── 步骤 2.5: 编译 DuckDB Worker ──
 function buildDuckdbWorker() { log('DUCKDB', colors.magenta, 'Building DuckDB worker...');
-    try { execSync('node scripts/build-duckdb-worker.mjs', { cwd: ELECTRON_ROOT, stdio: 'pipe', });
+    try { execSync('tsx scripts/build-duckdb-worker.ts', { cwd: ELECTRON_ROOT, stdio: 'pipe', });
         log('DUCKDB', colors.green, 'DuckDB worker built → dist/workers/duckdbWorker.cjs');
     } catch (err) { log('DUCKDB', colors.red, 'DuckDB worker build failed:', err.message);
         process.exit(1);
@@ -130,7 +130,7 @@ function buildDuckdbWorker() { log('DUCKDB', colors.magenta, 'Building DuckDB wo
 }
 // ── 步骤 2.6: 编译 PostgreSQL Worker ──
 function buildPgWorker() { log('PG-WORKER', colors.magenta, 'Building PostgreSQL worker...');
-    try { execSync('node scripts/build-pg-worker.mjs', { cwd: ELECTRON_ROOT, stdio: 'pipe', });
+    try { execSync('tsx scripts/build-pg-worker.ts', { cwd: ELECTRON_ROOT, stdio: 'pipe', });
         log('PG-WORKER', colors.green, 'PostgreSQL worker built → dist/workers/pgWorker.cjs');
     } catch (err) { log('PG-WORKER', colors.red, 'PostgreSQL worker build failed:', err.message);
         process.exit(1);
@@ -138,7 +138,7 @@ function buildPgWorker() { log('PG-WORKER', colors.magenta, 'Building PostgreSQL
 }
 // ── 步骤 2.7: 编译 ESB TCP Worker ──
 function buildEsbTcpWorker() { log('ESBTCP', colors.magenta, 'Building ESB TCP worker...');
-    try { execSync('node scripts/build-esb-tcp-worker.mjs', { cwd: ELECTRON_ROOT, stdio: 'pipe', });
+    try { execSync('tsx scripts/build-esb-tcp-worker.ts', { cwd: ELECTRON_ROOT, stdio: 'pipe', });
         log('ESBTCP', colors.green, 'ESB TCP worker built → dist/workers/esbTcpWorker.cjs');
     } catch (err) { log('ESBTCP', colors.red, 'ESB TCP worker build failed:', err.message);
         process.exit(1);
@@ -146,7 +146,7 @@ function buildEsbTcpWorker() { log('ESBTCP', colors.magenta, 'Building ESB TCP w
 }
 // ── 步骤 2.8: 编译 Playwright MCP Worker ──
 function buildPlaywrightWorker() { log('PW-WORKER', colors.magenta, 'Building Playwright MCP worker...');
-    try { execSync('node scripts/build-playwright-worker.mjs', { cwd: ELECTRON_ROOT, stdio: 'pipe', });
+    try { execSync('tsx scripts/build-playwright-worker.ts', { cwd: ELECTRON_ROOT, stdio: 'pipe', });
         log('PW-WORKER', colors.green, 'Playwright worker built → dist/workers/playwrightMcpWorker.cjs');
     } catch (err) { log('PW-WORKER', colors.red, 'Playwright worker build failed:', err.message);
         process.exit(1);
@@ -154,7 +154,7 @@ function buildPlaywrightWorker() { log('PW-WORKER', colors.magenta, 'Building Pl
 }
 // ── 步骤 2.8: 编译终端 PTY Worker ──
 function buildTerminalWorker() { log('TERMINAL-WORKER', colors.magenta, 'Building terminal worker...');
-    try { execSync('node scripts/build-terminal-worker.mjs', { cwd: ELECTRON_ROOT, stdio: 'pipe', });
+    try { execSync('tsx scripts/build-terminal-worker.ts', { cwd: ELECTRON_ROOT, stdio: 'pipe', });
         log('TERMINAL-WORKER', colors.green, 'Terminal worker built → dist/workers/terminalWorker.cjs');
     } catch (err) { log('TERMINAL-WORKER', colors.red, 'Terminal worker build failed:', err.message);
         process.exit(1);
@@ -162,7 +162,7 @@ function buildTerminalWorker() { log('TERMINAL-WORKER', colors.magenta, 'Buildin
 }
 // ── 步骤 2.8: 编译诊断 Worker ──
 function buildDiagnosticsWorker() { log('DIAGNOSTICS-WORKER', colors.magenta, 'Building diagnostics worker...');
-    try { execSync('node scripts/build-diagnostics-worker.mjs', { cwd: ELECTRON_ROOT, stdio: 'pipe' });
+    try { execSync('tsx scripts/build-diagnostics-worker.ts', { cwd: ELECTRON_ROOT, stdio: 'pipe' });
         log('DIAGNOSTICS-WORKER', colors.green, 'Diagnostics worker built → dist/workers/diagnosticsWorker.cjs');
     } catch (err) { log('DIAGNOSTICS-WORKER', colors.red, 'Diagnostics worker build failed:', err.message);
         process.exit(1);
@@ -170,7 +170,7 @@ function buildDiagnosticsWorker() { log('DIAGNOSTICS-WORKER', colors.magenta, 'B
 }
 // ── 编译 Git Diff 检视与合并 Worker ──
 function buildGitDiffWorker() { log('GIT-DIFF-WORKER', colors.magenta, 'Building Git diff worker...');
-    try { execSync('node scripts/build-git-diff-worker.mjs', { cwd: ELECTRON_ROOT, stdio: 'pipe' });
+    try { execSync('tsx scripts/build-git-diff-worker.ts', { cwd: ELECTRON_ROOT, stdio: 'pipe' });
         log('GIT-DIFF-WORKER', colors.green, 'Git diff worker built → dist/workers/gitDiffWorker.cjs');
     } catch (err) { log('GIT-DIFF-WORKER', colors.red, 'Git diff worker build failed:', err.message);
         process.exit(1);
@@ -178,7 +178,7 @@ function buildGitDiffWorker() { log('GIT-DIFF-WORKER', colors.magenta, 'Building
 }
 // ── 步骤 2.9: 构建 scene3d 无头渲染运行时（浏览器 IIFE） ──
 function buildSceneRuntime() { log('SCENE3D', colors.magenta, 'Building 3D scene runtime...');
-    try { execSync('node scripts/build-scene-runtime.mjs', { cwd: ELECTRON_ROOT, stdio: 'pipe', });
+    try { execSync('tsx scripts/build-scene-runtime.ts', { cwd: ELECTRON_ROOT, stdio: 'pipe', });
         log('SCENE3D', colors.green, '3D runtime built → dist/three/scene-runtime.js');
     } catch (err) { log('SCENE3D', colors.red, '3D runtime build failed:', err.message);
         process.exit(1);
@@ -186,7 +186,7 @@ function buildSceneRuntime() { log('SCENE3D', colors.magenta, 'Building 3D scene
 }
 // ── 编译文件树 Worker（主进程 utilityProcess 入口）──
 function buildFiletreeWorker() { log('FILETREE-WORKER', colors.magenta, 'Building file tree worker...');
-    try { execSync('node scripts/build-filetree-worker.mjs', { cwd: ELECTRON_ROOT, stdio: 'pipe' });
+    try { execSync('tsx scripts/build-filetree-worker.ts', { cwd: ELECTRON_ROOT, stdio: 'pipe' });
         log('FILETREE-WORKER', colors.green, 'File tree worker built → dist/workers/fileTreeWorker.cjs');
     } catch (err) { log('FILETREE-WORKER', colors.red, 'File tree worker build failed:', err.message);
         process.exit(1);
@@ -194,7 +194,7 @@ function buildFiletreeWorker() { log('FILETREE-WORKER', colors.magenta, 'Buildin
 }
 // ── 编译 LikeC4 预览 Worker（主进程 utilityProcess 入口）──
 function buildLikec4Worker() { log('LIKEC4-WORKER', colors.magenta, 'Building LikeC4 worker...');
-    try { execSync('node scripts/build-likec4-worker.mjs', { cwd: ELECTRON_ROOT, stdio: 'pipe' });
+    try { execSync('tsx scripts/build-likec4-worker.ts', { cwd: ELECTRON_ROOT, stdio: 'pipe' });
         log('LIKEC4-WORKER', colors.green, 'LikeC4 worker built → dist/workers/likec4Worker.cjs');
     } catch (err) { log('LIKEC4-WORKER', colors.red, 'LikeC4 worker build failed:', err.message);
         process.exit(1);
@@ -202,7 +202,7 @@ function buildLikec4Worker() { log('LIKEC4-WORKER', colors.magenta, 'Building Li
 }
 // ── 编译 TypeScript 项目级检查 Worker ──
 function buildTypescriptWorker() { log('TS-WORKER', colors.magenta, 'Building TypeScript program check worker...');
-    try { execSync('node scripts/build-typescript-worker.mjs', { cwd: ELECTRON_ROOT, stdio: 'pipe' });
+    try { execSync('tsx scripts/build-typescript-worker.ts', { cwd: ELECTRON_ROOT, stdio: 'pipe' });
         log('TS-WORKER', colors.green, 'TypeScript worker built → dist/workers/typescriptProgramCheck.worker.mjs');
     } catch (err) { log('TS-WORKER', colors.red, 'TypeScript worker build failed:', err.message);
         process.exit(1);
@@ -210,7 +210,7 @@ function buildTypescriptWorker() { log('TS-WORKER', colors.magenta, 'Building Ty
 }
 // ── 编译 Desktop MCP Worker（agent-desktop 桥接）──
 function buildDesktopWorker() { log('DESKTOP-WORKER', colors.magenta, 'Building desktop MCP worker...');
-    try { execSync('node scripts/build-desktop-worker.mjs', { cwd: ELECTRON_ROOT, stdio: 'pipe' });
+    try { execSync('tsx scripts/build-desktop-worker.ts', { cwd: ELECTRON_ROOT, stdio: 'pipe' });
         log('DESKTOP-WORKER', colors.green, 'Desktop worker built → dist/workers/agentDesktopMcpWorker.cjs');
     } catch (err) { log('DESKTOP-WORKER', colors.red, 'Desktop worker build failed:', err.message);
         process.exit(1);
@@ -218,7 +218,7 @@ function buildDesktopWorker() { log('DESKTOP-WORKER', colors.magenta, 'Building 
 }
 // ── 编译内嵌 Blender（bpy）Worker ──
 function buildBlenderWorker() { log('BLENDER-WORKER', colors.magenta, 'Building Blender worker...');
-    try { execSync('node scripts/build-blender-worker.mjs', { cwd: ELECTRON_ROOT, stdio: 'pipe' });
+    try { execSync('tsx scripts/build-blender-worker.ts', { cwd: ELECTRON_ROOT, stdio: 'pipe' });
         log('BLENDER-WORKER', colors.green, 'Blender worker built → dist/workers/blenderWorker.cjs');
     } catch (err) { log('BLENDER-WORKER', colors.red, 'Blender worker build failed:', err.message);
         process.exit(1);
@@ -243,11 +243,11 @@ function buildMainProcess() { log('MAIN', colors.magenta, 'Building main process
     }
 }
 // ── 全局子进程句柄与退出清理标志 ──
-let viteProcess = null;
-let electronProcess = null;
+let viteProcess: any = null;
+let electronProcess: any = null;
 let isCleaningUp = false;
 // ── 终止进程树（跨平台杀死进程及其所有子进程） ──
-function killProcessTree(proc) { if (!proc || !proc.pid)
+function killProcessTree(proc: any) { if (!proc || !proc.pid)
         return;
     try { if (process.platform === 'win32') {
             execSync(`taskkill /PID ${proc.pid} /T /F`, { stdio: 'ignore' });
@@ -262,7 +262,7 @@ function killProcessTree(proc) { if (!proc || !proc.pid)
     }
 }
 // ── 端口清理：强力杀掉占用目标端口的所有进程 ──
-function killPortProcess(port) { try { if (process.platform === 'win32') {
+function killPortProcess(port: any) { try { if (process.platform === 'win32') {
             // 方案 1: netstat + taskkill（原生秒级精准终止）
             try {
                 const output = execSync('netstat -ano -p tcp', { encoding: 'utf8', stdio: ['pipe', 'pipe', 'ignore'] });
@@ -300,7 +300,7 @@ function killPortProcess(port) { try { if (process.platform === 'win32') {
     }
 }
 // ── 统一清理退出函数 ──
-function cleanup(exitCode = 0) { if (isCleaningUp)
+function cleanup(exitCode: any = 0) { if (isCleaningUp)
         return;
     isCleaningUp = true;
     log('DEV', colors.yellow, 'Shutting down dev environment and releasing port 5174...');
@@ -325,7 +325,7 @@ function resolveViteEntry() { const candidates = [path.join(CLIENT_DIR, 'node_mo
 // ── 构建 Vite 子进程环境变量 ──
 // vite-plugin-monaco-editor 内部使用已弃用的 fs.rmdirSync(path, { recursive: true })（DEP0147），
 // 属于第三方插件噪音，此处仅为 Vite 子进程屏蔽该弃用警告，保持启动日志干净。
-function buildViteEnv() { const env = { ...process.env, VITE_DEV_PORT: VITE_PORT };
+function buildViteEnv() { const env: NodeJS.ProcessEnv = { ...process.env, VITE_DEV_PORT: VITE_PORT };
     const major = parseInt(String(process.versions?.node || '').split('.')[0], 10) || 0;
     if (major >= 22) {
         env.NODE_OPTIONS = `${process.env.NODE_OPTIONS || ''} --disable-warning=DEP0147`.trim();
@@ -333,7 +333,7 @@ function buildViteEnv() { const env = { ...process.env, VITE_DEV_PORT: VITE_PORT
     return env;
 }
 // ── 步骤 3: 启动 Vite Dev Server ──
-function startViteDevServer() { return new Promise((resolve) => {
+function startViteDevServer() { return new Promise<any>((resolve) => {
         // 启动前先强力清理端口占用
         killPortProcess(VITE_PORT);
         log('VITE', colors.yellow, `Starting Vite dev server on port ${VITE_PORT}...`);

@@ -63,7 +63,7 @@ function officeCliAssetName() { const { platform, arch } = process;
     }
     throw new Error(`OfficeCLI 不支持当前平台：${platform} ${arch}`);
 }
-async function downloadToFile(url, targetPath, timeoutMs = 180000) {
+async function downloadToFile(url: any, targetPath: any, timeoutMs: any = 180000) {
     const response = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
     if (!response.ok || !response.body) {
         throw new Error(`HTTP ${response.status}`);
@@ -71,7 +71,7 @@ async function downloadToFile(url, targetPath, timeoutMs = 180000) {
     const temporary = `${targetPath}.${process.pid}.download`;
     await fs.mkdir(path.dirname(targetPath), { recursive: true });
     try { const file = await fs.open(temporary, 'w');
-        try { for await (const chunk of response.body) { await file.write(chunk);
+        try { for await (const chunk of response.body as any) { await file.write(chunk);
             }
         } finally { await file.close();
         }
@@ -84,7 +84,7 @@ async function downloadToFile(url, targetPath, timeoutMs = 180000) {
         throw error;
     }
 }
-async function fetchChecksum(base, version, asset) { try {
+async function fetchChecksum(base: any, version: any, asset: any) { try {
         const response = await fetch(`${base.replace(/\/+$/, '')}/releases/download/v${version}/SHA256SUMS`, { signal: AbortSignal.timeout(30000) });
         if (!response.ok)
             return null;
@@ -134,11 +134,11 @@ async function findCachedBinary() { const homeDirs = [(process.env.OFFICECLI_HOM
             return expected;
     }
     // 缓存目录里已有其它版本（例如二进制自更新过）：取版本号最大的一个
-    for (const home of homeDirs) { let versions;
+    for (const home of homeDirs) { let versions: any;
         try { versions = await fs.readdir(home);
         } catch { continue;
         }
-        versions.sort((left, right) => right.localeCompare(left, undefined, { numeric: true }));
+        versions.sort((left: any, right: any) => right.localeCompare(left, undefined, { numeric: true }));
         for (const version of versions) { const candidate = path.join(home, version, BINARY_NAME);
             if (existsSync(candidate))
                 return candidate;
@@ -146,7 +146,7 @@ async function findCachedBinary() { const homeDirs = [(process.env.OFFICECLI_HOM
     }
     return null;
 }
-function readReportedVersion(binaryPath) { try { const output = execFileSync(binaryPath, ['--version'], {
+function readReportedVersion(binaryPath: any) { try { const output = execFileSync(binaryPath, ['--version'], {
             encoding: 'utf8', timeout: 30000, windowsHide: true, });
         const match = String(output).match(/\d+\.\d+(?:\.\d+)?/);
         return match ? match[0] : null;

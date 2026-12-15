@@ -9,7 +9,7 @@ import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
-import { productionModulePathsBanner } from './production-module-paths.mjs';
+import { productionModulePathsBanner } from './production-module-paths.ts';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ELECTRON_ROOT = path.resolve(__dirname, '..');
 const SERVER_SRC = path.resolve(ELECTRON_ROOT, '..', 'server', 'src');

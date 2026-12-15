@@ -1,48 +1,50 @@
 /**
  * 打包产物自检探针。
  *
- * 由 verify-package.mjs 用打包后的 Electron 以 Node 模式执行：
+ * 由 verify-package.ts 用打包后的 Electron 以 Node 模式执行：
  *   ELECTRON_RUN_AS_NODE=1 VERIFY_RESOURCES=<...>/resources "DeepSeek IDE Agent.exe" package-probe.cjs
  *
  * 只做只读检查，验证离线环境下 Agent 依赖的资源与原生模块都能真正加载：
  *   asar 入口 / 渲染层 / workers / 3D 运行时 / 配置与技能 / Playwright MCP / DuckDB / node-pty / 浏览器
  */
-const fs = require('node:fs');
-const path = require('node:path');
-const resources = process.env.VERIFY_RESOURCES;
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import { createRequire } from 'node:module';
+const nodeRequire = createRequire(__filename);
+const resources = process.env.VERIFY_RESOURCES || '';
 if (!resources || !fs.existsSync(resources)) {
     console.error('VERIFY_RESOURCES is missing or does not exist:', resources);
     process.exit(2);
 }
 const asar = path.join(resources, 'app.asar');
-const results = [];
-function report(name, ok, detail = '') { results.push({ name, ok });
+const results: any[] = [];
+function report(name: any, ok: any, detail: any = '') { results.push({ name, ok });
     console.log(`@@CHECK@@ ${JSON.stringify({ name, ok, detail: String(detail).slice(0, 800) })}`);
 }
-function check(name, fn) { try { const detail = fn();
+function check(name: any, fn: any) { try { const detail = fn();
         report(name, true, detail || '');
     } catch (error) { report(name, false, error && error.message ? error.message : String(error));
     }
 }
-async function checkAsync(name, fn) { try { const detail = await fn();
+async function checkAsync(name: any, fn: any) { try { const detail = await fn();
         report(name, true, detail || '');
     } catch (error) { report(name, false, error && error.message ? error.message : String(error));
     }
 }
-function requireFromAsar(id) { return require(path.join(asar, 'node_modules', id));
+function requireFromAsar(id: any) { return nodeRequire(path.join(asar, 'node_modules', id));
 }
-function asarPath(...parts) { return path.join(asar, ...parts);
+function asarPath(...parts: any[]) { return path.join(asar, ...parts);
 }
-function probeWorkerPing(fileName, withSession = false) { const entry = path.join(resources, 'workers', fileName);
+function probeWorkerPing(fileName: any, withSession: any = false) { const entry = path.join(resources, 'workers', fileName);
     if (!fs.existsSync(entry))
         return Promise.reject(new Error(`missing ${entry}`));
-    const { spawn } = require('node:child_process');
-    const os = require('node:os');
+    const { spawn } = nodeRequire('node:child_process');
+    const os = nodeRequire('node:os');
     const sessionId = `probe-${path.basename(fileName)}-${process.pid}`;
     const sessionDir = path.join(os.tmpdir(), sessionId);
     if (withSession)
         fs.mkdirSync(sessionDir, { recursive: true });
-    const env = { ...process.env, ELECTRON_RUN_AS_NODE: '1' };
+    const env: NodeJS.ProcessEnv = { ...process.env, ELECTRON_RUN_AS_NODE: '1' };
     delete env.NODE_PATH;
     if (withSession) { env.AGENT_SESSION_ID = sessionId;
         env.AGENT_SESSION_DIR = sessionDir;
@@ -52,10 +54,10 @@ function probeWorkerPing(fileName, withSession = false) { const entry = path.joi
     }
     const child = spawn(process.execPath, [entry], {
         cwd: os.tmpdir(), env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, });
-    return new Promise((resolve, reject) => { let buffer = '';
+    return new Promise<any>((resolve, reject) => { let buffer = '';
         let stderr = '';
         let settled = false;
-        const finish = (error, detail) => { if (settled)
+        const finish = (error: any, detail: any = '') => { if (settled)
                 return;
             settled = true;
             clearTimeout(timer);
@@ -73,19 +75,19 @@ function probeWorkerPing(fileName, withSession = false) { const entry = path.joi
         };
         const timer = setTimeout(() => finish(new Error(`${fileName} ready/ping timed out; stderr=${stderr.slice(-400)}`)), 20000);
         child.stderr.setEncoding('utf8');
-        child.stderr.on('data', (chunk) => { stderr += chunk; });
-        child.once('error', (error) => finish(error));
-        child.once('exit', (code) => { if (!settled)
+        child.stderr.on('data', (chunk: any) => { stderr += chunk; });
+        child.once('error', (error: any) => finish(error));
+        child.once('exit', (code: any) => { if (!settled)
                 finish(new Error(`${fileName} exited early (code=${code}); stderr=${stderr.slice(-400)}`));
         });
         child.stdout.setEncoding('utf8');
-        child.stdout.on('data', (chunk) => { buffer += chunk;
-            let index;
+        child.stdout.on('data', (chunk: any) => { buffer += chunk;
+            let index: any;
             while ((index = buffer.indexOf('\n')) >= 0) { const line = buffer.slice(0, index).trim();
                 buffer = buffer.slice(index + 1);
                 if (!line)
                     continue;
-                let message;
+                let message: any;
                 try { message = JSON.parse(line);
                 } catch { continue;
                 }
@@ -111,8 +113,8 @@ function probeWorkerPing(fileName, withSession = false) { const entry = path.joi
         });
     });
 }
-function probeDocumentQualityOffline() { const { spawn } = require('node:child_process');
-    const os = require('node:os');
+function probeDocumentQualityOffline() { const { spawn } = nodeRequire('node:child_process');
+    const os = nodeRequire('node:os');
     const entry = path.join(resources, 'workers', 'documentWorker.cjs');
     const fixture = path.resolve(__dirname, '../../server/src/document/__fixtures__/sample.pdf');
     if (!fs.existsSync(entry) || !fs.existsSync(fixture))
@@ -123,7 +125,7 @@ function probeDocumentQualityOffline() { const { spawn } = require('node:child_p
     const emptyHome = path.join(root, 'empty-home');
     fs.mkdirSync(sessionDir, { recursive: true });
     fs.mkdirSync(emptyHome, { recursive: true });
-    const env = { ...process.env, ELECTRON_RUN_AS_NODE: '1', AGENT_SESSION_ID: sessionId, AGENT_SESSION_DIR: sessionDir,
+    const env: NodeJS.ProcessEnv = { ...process.env, ELECTRON_RUN_AS_NODE: '1', AGENT_SESSION_ID: sessionId, AGENT_SESSION_DIR: sessionDir,
         HOME: emptyHome, USERPROFILE: emptyHome, PROJECT_ROOT: root, };
     // 禁止回退到开发机缓存或用户手工指定的模型；只能使用打包 resources。
     for (const name of ['DOCLING_RS_HOME', 'DOCLING_RS_MODELS_DIR', 'DOCLING_LAYOUT_ONNX',
@@ -131,10 +133,10 @@ function probeDocumentQualityOffline() { const { spawn } = require('node:child_p
         delete env[name];
     const child = spawn(process.execPath, [entry], { cwd: root, env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
     });
-    return new Promise((resolve, reject) => { let buffer = '';
+    return new Promise<any>((resolve, reject) => { let buffer = '';
         let stderr = '';
         let settled = false;
-        const finish = (error, detail) => { if (settled)
+        const finish = (error: any, detail: any = '') => { if (settled)
                 return;
             settled = true;
             clearTimeout(timer);
@@ -159,19 +161,19 @@ function probeDocumentQualityOffline() { const { spawn } = require('node:child_p
         };
         const timer = setTimeout(() => finish(new Error(`offline PDF quality timed out; stderr=${stderr.slice(-800)}`)), 120000);
         child.stderr.setEncoding('utf8');
-        child.stderr.on('data', (chunk) => { stderr += chunk; });
-        child.once('error', (error) => finish(error));
-        child.once('exit', (code) => { if (!settled)
+        child.stderr.on('data', (chunk: any) => { stderr += chunk; });
+        child.once('error', (error: any) => finish(error));
+        child.once('exit', (code: any) => { if (!settled)
                 finish(new Error(`document worker exited early (code=${code}); stderr=${stderr.slice(-800)}`));
         });
         child.stdout.setEncoding('utf8');
-        child.stdout.on('data', (chunk) => { buffer += chunk;
-            let index;
+        child.stdout.on('data', (chunk: any) => { buffer += chunk;
+            let index: any;
             while ((index = buffer.indexOf('\n')) >= 0) { const line = buffer.slice(0, index).trim();
                 buffer = buffer.slice(index + 1);
                 if (!line)
                     continue;
-                let message;
+                let message: any;
                 try { message = JSON.parse(line);
                 } catch { continue;
                 }
@@ -204,8 +206,8 @@ function probeDocumentQualityOffline() { const { spawn } = require('node:child_p
         });
     });
 }
-function probeTypescriptWorker() { const os = require('node:os');
-    const { Worker } = require('node:worker_threads');
+function probeTypescriptWorker() { const os = nodeRequire('node:os');
+    const { Worker } = nodeRequire('node:worker_threads');
     const entry = path.join(resources, 'workers', 'typescriptProgramCheck.worker.mjs');
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'typescript-worker-probe-'));
     const fullPath = path.join(root, 'sample.ts');
@@ -218,8 +220,8 @@ function probeTypescriptWorker() { const os = require('node:os');
         include: ['sample.ts', 'globals.ts'], }), 'utf8');
     const sessionId = `typescript-probe-${process.pid}`;
     const worker = new Worker(entry, { workerData: { sessionId } });
-    return new Promise((resolve, reject) => { let settled = false;
-        const finish = (error, detail) => { if (settled)
+    return new Promise<any>((resolve, reject) => { let settled = false;
+        const finish = (error: any, detail: any = '') => { if (settled)
                 return;
             settled = true;
             clearTimeout(timer);
@@ -230,18 +232,18 @@ function probeTypescriptWorker() { const os = require('node:os');
                 resolve(detail);
         };
         const timer = setTimeout(() => finish(new Error('typescript worker diagnostics timed out')), 20000);
-        worker.on('error', (error) => finish(error));
-        worker.on('exit', (code) => { if (!settled)
+        worker.on('error', (error: any) => finish(error));
+        worker.on('exit', (code: any) => { if (!settled)
                 finish(new Error(`typescript worker exited early (code=${code})`));
         });
         const verifyGlobals = () => worker.postMessage({ requestId: 2, fullPath: globalsPath, sessionId });
-        worker.on('message', (message) => { if (message.requestId === 1) {
+        worker.on('message', (message: any) => { if (message.requestId === 1) {
                 if (!message.ok || message.hasTsconfig !== true || !(message.errorCount > 0)
                     || !Array.isArray(message.diagnostics) || message.diagnostics.length === 0) {
                     finish(new Error(`unexpected TypeScript diagnostics: ${JSON.stringify(message)}`));
                     return;
                 }
-                const stdlibNoise = message.diagnostics.find((item) => /Cannot find name|Cannot find global type/i.test(item.message || ''));
+                const stdlibNoise = message.diagnostics.find((item: any) => /Cannot find name|Cannot find global type/i.test(item.message || ''));
                 if (stdlibNoise) {
                     finish(new Error(`TypeScript stdlib noise in packaged diagnostics: ${JSON.stringify(stdlibNoise)}`));
                     return;
@@ -272,7 +274,7 @@ function resolveBrowserChannel() { const env = process.env;
     const programFiles = env.PROGRAMFILES || 'C:\\Program Files';
     const programFilesX86 = env['PROGRAMFILES(X86)'] || 'C:\\Program Files (x86)';
     const localAppData = env.LOCALAPPDATA || '';
-    const candidates = [['chrome', [path.join(programFiles, 'Google/Chrome/Application/chrome.exe'),
+    const candidates: [string, string[]][] = [['chrome', [path.join(programFiles, 'Google/Chrome/Application/chrome.exe'),
                 path.join(programFilesX86, 'Google/Chrome/Application/chrome.exe'),
                 localAppData ? path.join(localAppData, 'Google/Chrome/Application/chrome.exe') : '',]], ['msedge', [
                 path.join(programFilesX86, 'Microsoft/Edge/Application/msedge.exe'),
@@ -350,7 +352,7 @@ async function main() { check('asar:dist/main/index.js', () => { const entry = a
         const missing = required.filter((name) => !fs.existsSync(path.join(libDir, name)));
         if (missing.length)
             throw new Error(`missing TypeScript runtime files: ${missing.join(', ')}`);
-        const ts = require(path.join(libDir, 'typescript.js'));
+        const ts = nodeRequire(path.join(libDir, 'typescript.js'));
         if (typeof ts.createSourceFile !== 'function' || !ts.version) {
             throw new Error('TypeScript runtime module did not expose the compiler API');
         }
@@ -365,8 +367,8 @@ async function main() { check('asar:dist/main/index.js', () => { const entry = a
     check('workers:module-resolution', () => {
         // 覆盖「声明了运行时依赖但没打进包」的回归：逐个 worker 抽取 bundle 里的裸 require，
         // 再到生产 node_modules（app.asar / app.asar.unpacked）里解析。
-        const { createRequire } = require('node:module');
-        const builtin = new Set(require('node:module').builtinModules);
+        const { createRequire } = nodeRequire('node:module');
+        const builtin = new Set(nodeRequire('node:module').builtinModules);
         const unpackedModules = path.join(resources, 'app.asar.unpacked', 'node_modules');
         const packedModules = path.join(asar, 'node_modules');
         const searchPaths = [unpackedModules, packedModules];
@@ -379,7 +381,7 @@ async function main() { check('asar:dist/main/index.js', () => { const entry = a
             const source = fs.readFileSync(entry, 'utf8');
             const names = new Set();
             const pattern = /\brequire\(\s*["']([^"']+)["']\s*\)/g;
-            let match;
+            let match: any;
             while ((match = pattern.exec(source))) { const spec = match[1];
                 if (spec.startsWith('.') || spec.startsWith('/') || spec.startsWith('node:') || builtin.has(spec))
                     continue;
@@ -454,14 +456,14 @@ async function main() { check('asar:dist/main/index.js', () => { const entry = a
         const helper = path.join(resources, 'workers', 'agentWorkerModulePaths.cjs');
         if (!fs.existsSync(helper))
             throw new Error(`missing external worker module-path helper: ${helper}`);
-        const initAgentWorkerModulePaths = require(helper);
+        const initAgentWorkerModulePaths = nodeRequire(helper);
         const roots = initAgentWorkerModulePaths();
         if (!roots.length)
             throw new Error('agent worker module-path helper added no packaged node_modules');
         // Use the exact external worker's require context. The probe script itself is
-        // executed from the development tree, so a plain require() could accidentally
+        // executed from the development tree, so a plain nodeRequire() could accidentally
         // find the development sharp installation and produce a false positive.
-        const { createRequire } = require('node:module');
+        const { createRequire } = nodeRequire('node:module');
         const workerRequire = createRequire(path.join(resources, 'workers', 'agentWorker.cjs'));
         const sharpPath = workerRequire.resolve('sharp');
         const resourcesRoot = path.resolve(resources);
@@ -513,7 +515,7 @@ async function main() { check('asar:dist/main/index.js', () => { const entry = a
             } finally { fs.closeSync(fd);
             }
         }
-        const { execFileSync } = require('node:child_process');
+        const { execFileSync } = nodeRequire('node:child_process');
         const output = String(execFileSync(binary, ['--version'], { timeout: 30000, windowsHide: true, encoding: 'utf8',
         })).trim();
         if (!/\d+\.\d+/.test(output))
@@ -543,13 +545,13 @@ async function main() { check('asar:dist/main/index.js', () => { const entry = a
         if (!stat.isFile() || stat.size < 1000000) {
             throw new Error(`ripgrep binary looks invalid: ${binary} (${stat.size} bytes)`);
         }
-        const { execFileSync } = require('node:child_process');
+        const { execFileSync } = nodeRequire('node:child_process');
         const version = String(execFileSync(binary, ['--version'], {
             timeout: 30000, windowsHide: true, encoding: 'utf8', })).trim();
         if (!/ripgrep\s+\d+\.\d+/i.test(version)) {
             throw new Error(`unexpected rg --version output: ${version.split(/\r?\n/)[0]}`);
         }
-        const sandbox = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'rg-probe-'));
+        const sandbox = fs.mkdtempSync(path.join(nodeRequire('node:os').tmpdir(), 'rg-probe-'));
         try { fs.writeFileSync(path.join(sandbox, 'probe.txt'), 'packaged ripgrep probe token\n', 'utf8');
             fs.mkdirSync(path.join(sandbox, 'node_modules', 'dep'), { recursive: true });
             fs.writeFileSync(path.join(sandbox, 'node_modules', 'dep', 'x.js'), 'packaged ripgrep probe token\n', 'utf8');
@@ -569,7 +571,7 @@ async function main() { check('asar:dist/main/index.js', () => { const entry = a
             'LICENSE-Apache-2.0.txt', 'LICENSE-CDLA-Permissive-2.0.txt',
             'tableformer/encoder_fp16.onnx', 'tableformer/decoder_int8.onnx',
             'tableformer/bbox.onnx', 'tableformer/bbox.onnx.data',];
-        const missing = required.filter(file => !fs.existsSync(path.join(models, file)));
+        const missing = required.filter((file) => !fs.existsSync(path.join(models, file)));
         if (missing.length)
             throw new Error(`missing offline models: ${missing.join(', ')}`);
         return `${required.length} model/license files packaged`;
@@ -645,8 +647,8 @@ async function main() { check('asar:dist/main/index.js', () => { const entry = a
         const entry = path.join(resources, 'workers', 'duckdbWorker.cjs');
         if (!fs.existsSync(entry))
             throw new Error(`missing ${entry}`);
-        const { spawn } = require('node:child_process');
-        const os = require('node:os');
+        const { spawn } = nodeRequire('node:child_process');
+        const os = nodeRequire('node:os');
         const sessionId = `package-probe-duckdb-${process.pid}`;
         const sessionDir = path.join(os.tmpdir(), sessionId);
         fs.mkdirSync(sessionDir, { recursive: true });
@@ -657,22 +659,22 @@ async function main() { check('asar:dist/main/index.js', () => { const entry = a
             windowsHide: true, });
         let stderr = '';
         child.stderr.setEncoding('utf8');
-        child.stderr.on('data', (chunk) => { stderr += chunk; });
-        try { const pong = await new Promise((resolve, reject) => { let buffer = '';
+        child.stderr.on('data', (chunk: any) => { stderr += chunk; });
+        try { const pong = await new Promise<any>((resolve, reject) => { let buffer = '';
                 const timer = setTimeout(() => {
                     reject(new Error(`duckdb worker handshake timed out; stderr=${stderr.slice(-400)}`));
                 }, 15000);
-                child.once('exit', (code) => { clearTimeout(timer);
+                child.once('exit', (code: any) => { clearTimeout(timer);
                     reject(new Error(`duckdb worker exited early (code=${code}); stderr=${stderr.slice(-400)}`));
                 });
                 child.stdout.setEncoding('utf8');
-                child.stdout.on('data', (chunk) => { buffer += chunk;
-                    let index;
+                child.stdout.on('data', (chunk: any) => { buffer += chunk;
+                    let index: any;
                     while ((index = buffer.indexOf('\n')) >= 0) { const line = buffer.slice(0, index).trim();
                         buffer = buffer.slice(index + 1);
                         if (!line)
                             continue;
-                        let message;
+                        let message: any;
                         try { message = JSON.parse(line);
                         } catch { continue;
                         }
@@ -715,25 +717,26 @@ async function main() { check('asar:dist/main/index.js', () => { const entry = a
     await checkAsync('runtime:git-diff-worker-load', async () => {
         // resources/workers 在 app.asar 之外：外部依赖必须靠 bundle 内的模块解析引导，
         // 从生产 node_modules 解析（而不是恰好走到仓库里同名的开发依赖）。
-        const Module = require('node:module');
+        const Module = nodeRequire('node:module');
         const entry = path.join(resources, 'workers', 'gitDiffWorker.cjs');
         if (!fs.existsSync(entry))
             throw new Error(`missing ${entry}`);
-        const resolved = [];
+        const resolved: any[] = [];
         const originalResolve = Module._resolveFilename;
-        const previousPort = process.parentPort;
-        process.parentPort = { postMessage() { }, on() { }, };
-        Module._resolveFilename = function (request, parent, isMain, options) {
+        const processAny = process as any;
+        const previousPort = processAny.parentPort;
+        processAny.parentPort = { postMessage() { }, on() { }, };
+        Module._resolveFilename = function (request: any, parent: any, isMain: any, options: any) {
             const output = originalResolve.call(this, request, parent, isMain, options);
             if (request === 'simple-git')
                 resolved.push(output);
             return output;
         };
-        try { require(entry);
+        try { nodeRequire(entry);
         } finally { Module._resolveFilename = originalResolve;
             if (previousPort === undefined)
-                delete process.parentPort; else
-                process.parentPort = previousPort;
+                delete (process as any).parentPort; else
+                processAny.parentPort = previousPort;
         }
         if (resolved.length === 0)
             throw new Error('gitDiffWorker did not require simple-git');
@@ -746,8 +749,8 @@ async function main() { check('asar:dist/main/index.js', () => { const entry = a
     await checkAsync('runtime:pg-worker', async () => { const entry = path.join(resources, 'workers', 'pgWorker.cjs');
         if (!fs.existsSync(entry))
             throw new Error(`missing ${entry}`);
-        const { spawn } = require('node:child_process');
-        const os = require('node:os');
+        const { spawn } = nodeRequire('node:child_process');
+        const os = nodeRequire('node:os');
         const sessionId = `package-probe-pg-${process.pid}`;
         const sessionDir = path.join(os.tmpdir(), sessionId);
         fs.mkdirSync(sessionDir, { recursive: true });
@@ -756,22 +759,22 @@ async function main() { check('asar:dist/main/index.js', () => { const entry = a
             windowsHide: true, });
         let stderr = '';
         child.stderr.setEncoding('utf8');
-        child.stderr.on('data', (chunk) => { stderr += chunk; });
-        try { const pong = await new Promise((resolve, reject) => { let buffer = '';
+        child.stderr.on('data', (chunk: any) => { stderr += chunk; });
+        try { const pong = await new Promise<any>((resolve, reject) => { let buffer = '';
                 const timer = setTimeout(() => {
                     reject(new Error(`pg worker handshake timed out; stderr=${stderr.slice(-400)}`));
                 }, 15000);
-                child.once('exit', (code) => { clearTimeout(timer);
+                child.once('exit', (code: any) => { clearTimeout(timer);
                     reject(new Error(`pg worker exited early (code=${code}); stderr=${stderr.slice(-400)}`));
                 });
                 child.stdout.setEncoding('utf8');
-                child.stdout.on('data', (chunk) => { buffer += chunk;
-                    let index;
+                child.stdout.on('data', (chunk: any) => { buffer += chunk;
+                    let index: any;
                     while ((index = buffer.indexOf('\n')) >= 0) { const line = buffer.slice(0, index).trim();
                         buffer = buffer.slice(index + 1);
                         if (!line)
                             continue;
-                        let message;
+                        let message: any;
                         try { message = JSON.parse(line);
                         } catch { continue;
                         }
@@ -811,31 +814,31 @@ async function main() { check('asar:dist/main/index.js', () => { const entry = a
         const entry = path.join(resources, 'workers', 'officeWorker.cjs');
         if (!fs.existsSync(entry))
             throw new Error(`missing ${entry}`);
-        const { spawn } = require('node:child_process');
+        const { spawn } = nodeRequire('node:child_process');
         const sessionId = `package-probe-office-${process.pid}`;
-        const sessionDir = path.join(require('node:os').tmpdir(), sessionId);
+        const sessionDir = path.join(nodeRequire('node:os').tmpdir(), sessionId);
         fs.mkdirSync(sessionDir, { recursive: true });
         const child = spawn(process.execPath, [entry], { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1',
                 AGENT_SESSION_ID: sessionId, AGENT_SESSION_DIR: sessionDir, }, stdio: ['pipe', 'pipe', 'pipe'],
             windowsHide: true, });
         let stderr = '';
         child.stderr.setEncoding('utf8');
-        child.stderr.on('data', (chunk) => { stderr += chunk; });
-        try { const pong = await new Promise((resolve, reject) => { let buffer = '';
+        child.stderr.on('data', (chunk: any) => { stderr += chunk; });
+        try { const pong = await new Promise<any>((resolve, reject) => { let buffer = '';
                 const timer = setTimeout(() => {
                     reject(new Error(`office worker handshake timed out; stderr=${stderr.slice(-400)}`));
                 }, 15000);
-                child.once('exit', (code) => { clearTimeout(timer);
+                child.once('exit', (code: any) => { clearTimeout(timer);
                     reject(new Error(`office worker exited early (code=${code}); stderr=${stderr.slice(-400)}`));
                 });
                 child.stdout.setEncoding('utf8');
-                child.stdout.on('data', (chunk) => { buffer += chunk;
-                    let index;
+                child.stdout.on('data', (chunk: any) => { buffer += chunk;
+                    let index: any;
                     while ((index = buffer.indexOf('\n')) >= 0) { const line = buffer.slice(0, index).trim();
                         buffer = buffer.slice(index + 1);
                         if (!line)
                             continue;
-                        let message;
+                        let message: any;
                         try { message = JSON.parse(line);
                         } catch { continue;
                         }
@@ -869,17 +872,17 @@ async function main() { check('asar:dist/main/index.js', () => { const entry = a
         const entry = path.join(resources, 'workers', 'esbTcpWorker.cjs');
         if (!fs.existsSync(entry))
             throw new Error(`missing ${entry}`);
-        const { spawn } = require('node:child_process');
-        const { createServer } = require('node:net');
-        const os = require('node:os');
+        const { spawn } = nodeRequire('node:child_process');
+        const { createServer } = nodeRequire('node:net');
+        const os = nodeRequire('node:os');
         const sessionId = `package-probe-esb-${process.pid}`;
         const sessionDir = path.join(os.tmpdir(), sessionId);
         fs.mkdirSync(sessionDir, { recursive: true });
-        const server = createServer((socket) => {
+        const server = createServer((socket: any) => {
             // ishead=true + msglength=5：总长 = 5(头) + 4(body) = 9 → "00009" + "PONG"
             socket.once('data', () => socket.end('00009PONG'));
         });
-        const port = await new Promise((resolve, reject) => { server.once('error', reject);
+        const port = await new Promise<any>((resolve, reject) => { server.once('error', reject);
             server.listen(0, '127.0.0.1', () => resolve(server.address().port));
         });
         const child = spawn(process.execPath, [entry], { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1',
@@ -887,13 +890,13 @@ async function main() { check('asar:dist/main/index.js', () => { const entry = a
             windowsHide: true, });
         let stderr = '';
         child.stderr.setEncoding('utf8');
-        child.stderr.on('data', (chunk) => { stderr += chunk; });
-        try { const reply = await new Promise((resolve, reject) => { let buffer = '';
+        child.stderr.on('data', (chunk: any) => { stderr += chunk; });
+        try { const reply = await new Promise<any>((resolve, reject) => { let buffer = '';
                 let sequence = 0;
                 const timer = setTimeout(() => {
                     reject(new Error(`esb-tcp worker handshake timed out; stderr=${stderr.slice(-400)}`));
                 }, 15000);
-                const sendRequest = (op, payload) => {
+                const sendRequest = (op: any, payload: any) => {
                     child.stdin.write(`${JSON.stringify({
                         id: ++sequence,
                         op,
@@ -902,17 +905,17 @@ async function main() { check('asar:dist/main/index.js', () => { const entry = a
                         agentSessionDir: sessionDir,
                     })}\n`);
                 };
-                child.once('exit', (code) => { clearTimeout(timer);
+                child.once('exit', (code: any) => { clearTimeout(timer);
                     reject(new Error(`esb-tcp worker exited early (code=${code}); stderr=${stderr.slice(-400)}`));
                 });
                 child.stdout.setEncoding('utf8');
-                child.stdout.on('data', (chunk) => { buffer += chunk;
-                    let index;
+                child.stdout.on('data', (chunk: any) => { buffer += chunk;
+                    let index: any;
                     while ((index = buffer.indexOf('\n')) >= 0) { const line = buffer.slice(0, index).trim();
                         buffer = buffer.slice(index + 1);
                         if (!line)
                             continue;
-                        let message;
+                        let message: any;
                         try { message = JSON.parse(line);
                         } catch { continue;
                         }
@@ -947,12 +950,12 @@ async function main() { check('asar:dist/main/index.js', () => { const entry = a
         }
     });
     await checkAsync('runtime:node-pty-spawn', async () => { const pty = requireFromAsar('node-pty');
-        const output = await new Promise((resolve, reject) => {
+        const output = await new Promise<any>((resolve, reject) => {
             const child = pty.spawn(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', 'echo pty-ok'], {
                 name: 'xterm-color', cols: 80, rows: 24, cwd: process.cwd(), env: process.env, });
             let data = '';
             const timer = setTimeout(() => reject(new Error('node-pty spawn timed out')), 10000);
-            child.onData((chunk) => { data += chunk; });
+            child.onData((chunk: any) => { data += chunk; });
             child.onExit(() => { clearTimeout(timer); resolve(data); });
         });
         if (!output.includes('pty-ok'))

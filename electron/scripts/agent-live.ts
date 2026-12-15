@@ -30,11 +30,11 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const ELECTRON_ROOT = path.resolve(__dirname, '..');
 const PROJECT_ROOT = path.resolve(ELECTRON_ROOT, '..');
-function fail(message) {
+function fail(message: any) {
     console.error(`\n[agent:live] ${message}\n`);
     process.exit(1);
 }
-function readArg(name) { const index = process.argv.indexOf(name);
+function readArg(name: any) { const index = process.argv.indexOf(name);
     if (index === -1)
         return undefined;
     const value = process.argv[index + 1];
@@ -66,7 +66,7 @@ const userDataDir = explicitUserData
     ? path.resolve(explicitUserData)
     : path.join(PROJECT_ROOT, '.agent-live', fresh ? `userdata-${Date.now()}` : 'userdata');
 fs.mkdirSync(userDataDir, { recursive: true });
-// ── 定位 Electron 可执行文件（与 dev.mjs 同款解析，保证走同一份二进制）──
+// ── 定位 Electron 可执行文件（与 dev.ts 同款解析，保证走同一份二进制）──
 function resolveElectronExecutable() { try {
         const resolved = fileURLToPath(import.meta.resolve('electron', import.meta.url));
         const pkgDir = path.dirname(resolved);

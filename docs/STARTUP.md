@@ -226,7 +226,7 @@ web-ide-agent/
 │   ├── package.json              # Electron 33 + electron-builder
 │   ├── electron-builder.yml      # 打包配置
 │   ├── scripts/
-│   │   └── dev.mjs               # 开发启动脚本
+│   │   └── dev.ts               # 开发启动脚本
 │   └── src/
 │       └── main/
 │           ├── index.ts          # 主进程入口

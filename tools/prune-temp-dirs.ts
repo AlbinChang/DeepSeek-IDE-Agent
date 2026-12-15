@@ -11,14 +11,17 @@
  * - 排序依据目录 mtime（最近修改的在最前），保留前 N 个。
  *
  * 用法：
- *   node tools/prune-temp-dirs.mjs                       # 检查 ./.temp，保留 100 个
- *   node tools/prune-temp-dirs.mjs --apply               # 实际删除超出部分
- *   node tools/prune-temp-dirs.mjs --dir .temp --keep 20 --apply
+ *   pnpm --dir electron exec tsx ../tools/prune-temp-dirs.ts                       # 检查 ./.temp，保留 100 个
+ *   pnpm --dir electron exec tsx ../tools/prune-temp-dirs.ts --apply               # 实际删除超出部分
+ *   pnpm --dir electron exec tsx ../tools/prune-temp-dirs.ts --dir .temp --keep 20 --apply
  */
 import { promises as fs } from 'node:fs';
+import type { Dirent } from 'node:fs';
 import * as path from 'node:path';
 const PROTECTED_NAMES = new Set(['.git']);
-function parseArgs(argv) { const options = { dir: '.temp', keep: 100, apply: false };
+interface Options { dir: string; keep: number; apply: boolean }
+interface Candidate { name: string; fullPath: string; mtimeMs: number }
+function parseArgs(argv: string[]): Options { const options: Options = { dir: '.temp', keep: 100, apply: false };
     for (let index = 0; index < argv.length; index += 1) { const arg = argv[index];
         if (arg === '--apply') { options.apply = true;
         } else if (arg === '--dir') { options.dir = argv[index + 1] ?? options.dir;
@@ -26,7 +29,7 @@ function parseArgs(argv) { const options = { dir: '.temp', keep: 100, apply: fal
         } else if (arg === '--keep') { options.keep = Number.parseInt(argv[index + 1] ?? '', 10);
             index += 1;
         } else if (arg === '--help' || arg === '-h') {
-            console.log('用法：node tools/prune-temp-dirs.mjs [--dir .temp] [--keep 100] [--apply]');
+            console.log('用法：pnpm --dir electron exec tsx ../tools/prune-temp-dirs.ts [--dir .temp] [--keep 100] [--apply]');
             process.exit(0);
         } else {
             console.error(`未知参数：${arg}`);
@@ -40,15 +43,15 @@ function parseArgs(argv) { const options = { dir: '.temp', keep: 100, apply: fal
 }
 async function main() { const options = parseArgs(process.argv.slice(2));
     const target = path.resolve(options.dir);
-    let entries;
+    let entries: Dirent[];
     try { entries = await fs.readdir(target, { withFileTypes: true });
-    } catch (error) { if (error?.code === 'ENOENT') {
+    } catch (error) { if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
             console.log(`[prune-temp] 目录不存在：${target}（无需处理）`);
             return;
         }
         throw error;
     }
-    const directories = [];
+    const directories: Candidate[] = [];
     for (const entry of entries) { if (!entry.isDirectory() || PROTECTED_NAMES.has(entry.name))
             continue;
         const fullPath = path.join(target, entry.name);

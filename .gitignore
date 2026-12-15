@@ -86,10 +86,10 @@ release/
 # 忽略 OfficeCLI 二进制缓存（首次使用时按需下载）
 .officecli/
 
-# 忽略构建期拷入的 OfficeCLI 随包副本（由 scripts/copy-officecli.mjs 生成）
+# 忽略构建期拷入的 OfficeCLI 随包副本（由 scripts/copy-officecli.ts 生成）
 electron/resources/officecli/
 
-# 忽略构建期拷入的 ripgrep 随包副本（由 scripts/copy-ripgrep.mjs 生成）
+# 忽略构建期拷入的 ripgrep 随包副本（由 scripts/copy-ripgrep.ts 生成）
 electron/resources/ripgrep/
 
 # 忽略 DuckDB 知识图谱数据目录（数据库文件只能通过 kg_* 工具访问）
@@ -197,7 +197,11 @@ secret/
 # 忽略 .dumate 目录
 .dumate/
 
-# 忽略 ONNX 模型权重（大体积二进制文件，通过 electron/scripts/install-document-models.mjs 下载）
+# 由 electron/scripts/build-hooks.ts 从同名 TS 源生成的 CJS 构建钩子/探针
+electron/scripts/package-probe.cjs
+electron/scripts/after-pack-document-runtime.cjs
+
+# 忽略 ONNX 模型权重（大体积二进制文件，通过 electron/scripts/install-document-models.ts 下载）
 *.onnx
 *.onnx.data
 

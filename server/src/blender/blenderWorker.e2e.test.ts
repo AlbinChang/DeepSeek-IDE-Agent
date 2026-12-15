@@ -17,13 +17,14 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const SERVER_ROOT = path.resolve(here, '..', '..');
 const PROJECT_ROOT = path.resolve(SERVER_ROOT, '..');
 const python = resolveBlenderPython();
-const buildScript = path.join(PROJECT_ROOT, 'electron', 'scripts', 'build-blender-worker.mjs');
+const buildScript = path.join(PROJECT_ROOT, 'electron', 'scripts', 'build-blender-worker.ts');
+const tsxCli = path.join(PROJECT_ROOT, 'electron', 'node_modules', 'tsx', 'dist', 'cli.mjs');
 const workerEntry = path.join(PROJECT_ROOT, 'electron', 'dist', 'workers', 'blenderWorker.cjs');
 const workerScript = path.join(SERVER_ROOT, 'src', 'blender', 'bpy_worker.py');
 let built = false;
 let buildError = '';
-if (python && existsSync(buildScript)) { try {
-        await execFileAsync(process.execPath, [buildScript], { cwd: PROJECT_ROOT, timeout: 120000 });
+if (python && existsSync(buildScript) && existsSync(tsxCli)) { try {
+        await execFileAsync(process.execPath, [tsxCli, buildScript], { cwd: PROJECT_ROOT, timeout: 120000 });
         built = existsSync(workerEntry);
     } catch (error) { buildError = (error as Error)?.message || String(error);
     }

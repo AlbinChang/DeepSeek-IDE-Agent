@@ -1,7 +1,7 @@
 /**
  * agent-desktop Worker 的 Electron utilityProcess 生产路径端到端验收。
  *
- * 与 test-desktop-worker.mjs（child_process 兜底路径）互补：
+ * 与 test-desktop-worker.ts（child_process 兜底路径）互补：
  * 生产环境走的是 Electron utilityProcess + process.parentPort 通道，
  * 本脚本在真实 Electron 主进程里用 UtilityProcess 同款语义拉起
  * agentDesktopMcpWorker.cjs，验证：
@@ -12,7 +12,7 @@
  *   5. utilityProcess 可被整树终止，无残留。
  *
  * 运行前置：pnpm --filter deepseek-ide-agent-electron run build:desktop-worker
- * 运行：node electron/scripts/test-desktop-utility-process.mjs
+ * 运行：tsx electron/scripts/test-desktop-utility-process.ts
  */
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
@@ -27,10 +27,10 @@ const WORKER_ENTRY = path.join(ELECTRON_ROOT, 'dist', 'workers', 'agentDesktopMc
 const require = createRequire(path.join(ELECTRON_ROOT, 'package.json'));
 const electronBinary = require('electron');
 const reports = [];
-function report(name, detail = '') { reports.push({ name, detail });
+function report(name: any, detail: any = '') { reports.push({ name, detail });
     console.log(`PASS ${name}${detail ? ` — ${detail}` : ''}`);
 }
-function processExists(pid) { if (!pid)
+function processExists(pid: any) { if (!pid)
         return false;
     const result = spawnSync('powershell.exe', ['-NoProfile', '-Command',
         `if (Get-Process -Id ${Number(pid)} -ErrorAction SilentlyContinue) { '1' } else { '0' }`,
@@ -38,7 +38,7 @@ function processExists(pid) { if (!pid)
     return result.status === 0 && result.stdout.trim() === '1';
 }
 /** 生成在 Electron 主进程内运行的 harness（CJS，避免 ESM/打包差异） */
-function buildHarnessSource(workerEntry, cliCommand, cliArgs, wsRoot) {
+function buildHarnessSource(workerEntry: any, cliCommand: any, cliArgs: any, wsRoot: any) {
     return `'use strict';
 const { app, utilityProcess } = require('electron');
 const WORKER_ENTRY = ${JSON.stringify(workerEntry)};
@@ -146,10 +146,10 @@ async function main() { await fs.access(WORKER_ENTRY);
     const harnessPath = path.join(wsRoot, 'utility-e2e-main.cjs');
     await fs.writeFile(harnessPath, buildHarnessSource(WORKER_ENTRY, cliCommand, ['mcp'], wsRoot), 'utf8');
     // 启动真实 Electron（不开窗口，只跑主进程 harness）
-    const env = { ...process.env };
+    const env: NodeJS.ProcessEnv = { ...process.env };
     delete env.ELECTRON_RUN_AS_NODE;
     const child = spawn(electronBinary, [harnessPath], { stdio: ['ignore', 'pipe', 'pipe'], env, windowsHide: true, });
-    const probes = {};
+    const probes: Record<string, any> = {};
     let stderrTail = '';
     let exited = null;
     child.stdout.setEncoding('utf8');
@@ -167,7 +167,7 @@ async function main() { await fs.access(WORKER_ENTRY);
     child.stderr.setEncoding('utf8');
     child.stderr.on('data', (chunk) => { stderrTail = (stderrTail + String(chunk)).slice(-2000);
     });
-    const exitCode = await new Promise((resolve) => { const timer = setTimeout(() => { try { child.kill();
+    const exitCode = await new Promise<any>((resolve) => { const timer = setTimeout(() => { try { child.kill();
             } catch { }
             resolve(-1);
         }, 60000);

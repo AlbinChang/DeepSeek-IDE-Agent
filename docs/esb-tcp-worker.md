@@ -304,7 +304,7 @@ pnpm --filter deepseek-ide-agent-electron run build:esb-tcp-worker
 
 - 入口 `server/src/esbtcp/esbTcpWorkerMain.ts` → 产物 `electron/dist/workers/esbTcpWorker.cjs`（CJS，单文件）。
 - `electron-builder.yml` 的 `extraResources` 已把 `dist/workers` 全量拷到 `resources/workers`，打包后走 `resourcesPath` 查找。
-- `scripts/package-probe.cjs` 的 `runtime:esb-tcp-worker` 会拉起 Worker 做一次真实 TCP 往返（`00009PONG`）自检。
+- `scripts/package-probe.ts`（构建时生成 `package-probe.cjs`）的 `runtime:esb-tcp-worker` 会拉起 Worker 做一次真实 TCP 往返（`00009PONG`）自检。
 
 ## 10. 与 tcp-client（Java 桌面版）的对应关系
 

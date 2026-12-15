@@ -3,7 +3,7 @@
  *
  * 这是 3D 能力的唯一渲染实现，两个消费者共用：
  * - IDE 客户端：Model3DPreview 直接 import 本模块（Vite 打包）；
- * - 服务端预渲染：electron/scripts/build-scene-runtime.mjs 用 esbuild 打成 IIFE，
+ * - 服务端预渲染：electron/scripts/build-scene-runtime.ts 用 esbuild 打成 IIFE，
  *   由 Playwright 载入后截图 PNG / 逐帧导出动画，供 Agent 自检。
  *
  * 除静态几何体外，运行时内置算法可视化所需的数据型基元（bars/graph/text/line）

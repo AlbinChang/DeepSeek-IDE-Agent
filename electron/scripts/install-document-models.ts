@@ -23,10 +23,10 @@ const ASSETS = [
     ['LICENSE-Apache-2.0.txt', 'LICENSE-Apache-2.0.txt', '074e6e32c86a4c0ef8b3ed25b721ca23aca83df277cd88106ef7177c354615ff'],
     ['LICENSE-CDLA-Permissive-2.0.txt', 'LICENSE-CDLA-Permissive-2.0.txt', '4531a67d443284d93ffed0803df5b10634aff21c3d77e381f2d48af01d875868'],
 ];
-async function sha256(filePath) { const data = await fs.readFile(filePath);
+async function sha256(filePath: any) { const data = await fs.readFile(filePath);
     return createHash('sha256').update(data).digest('hex');
 }
-async function download(url) { let lastError;
+async function download(url: any) { let lastError: any;
     for (let attempt = 1; attempt <= 3; attempt += 1) { try {
             const response = await fetch(url, { signal: AbortSignal.timeout(TIMEOUT_MS), redirect: 'follow' });
             if (!response.ok)
@@ -34,7 +34,7 @@ async function download(url) { let lastError;
             return Buffer.from(await response.arrayBuffer());
         } catch (error) { lastError = error;
             if (attempt < 3)
-                await new Promise((resolve) => setTimeout(resolve, attempt * 2000));
+                await new Promise<any>((resolve) => setTimeout(resolve, attempt * 2000));
         }
     }
     throw lastError;
