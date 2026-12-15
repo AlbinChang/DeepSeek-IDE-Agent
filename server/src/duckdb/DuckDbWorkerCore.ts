@@ -1,4 +1,4 @@
-/**
+﻿/**
  * DuckDB Worker 核心：所有数据库读写都发生在这里（独立子进程内）。
  *
  * 设计要点：
@@ -256,6 +256,23 @@ export interface DuckDbQueryResult {
     elapsedMs: number;
 }
 
+interface CachedGraph {
+    ids: string[];
+    idToIndex: Map<string, number>;
+    typeCode: Map<string, number>;
+    typeNames: string[];
+    outStart: Int32Array;
+    outTarget: Int32Array;
+    outType: Int32Array;
+    inStart: Int32Array;
+    inTarget: Int32Array;
+    inType: Int32Array;
+    undirStart: Int32Array;
+    undirTarget: Int32Array;
+    edgeCount: number;
+    hasOrphanEdges: boolean;
+}
+
 export interface DuckDbTraverseResult {
     startIds: string[];
     depth: number;
@@ -323,6 +340,18 @@ export class DuckDbWorkerCore {
     private openOptions?: DuckDbOpenOptions;
     private openedAt = 0;
     private activeReasonAbort?: AbortController;
+    private graphCache: CachedGraph | null = null;
+    private graphCacheOversized = false;
+    private attrDefsCache: AttributeDefinition[] | null = null;
+    private vocabDefsCache: VocabDefinition[] | null = null;
+    private semanticRulesCache: {
+        vocab: VocabDefinition[];
+        classes: ReturnType<typeof buildTypeClosure>;
+        properties: ReturnType<typeof buildTypeClosure>;
+        rules: Map<string, EffectivePropertyRule>;
+        attrDefs: AttributeDefinition[];
+    } | null = null;
+    private validationChecksCache: { checks: Record<string, unknown>[]; issues: string[]; ok: boolean } | null = null;
     private readonly log: (level: 'info' | 'warn' | 'error', message: string) => void;
 
     constructor(options: { log?: (level: 'info' | 'warn' | 'error', message: string) => void } = {}) {
@@ -379,6 +408,7 @@ export class DuckDbWorkerCore {
     }
 
     public async close(): Promise<void> {
+        this.invalidateGraphCache();
         try {
             this.connection?.closeSync();
         } catch {
@@ -392,6 +422,8 @@ export class DuckDbWorkerCore {
         this.connection = undefined;
         this.instance = undefined;
         this.openOptions = undefined;
+        this.invalidateGraphCache();
+        this.invalidateMetadataCaches();
     }
 
     public async handle(op: string, payload: Record<string, unknown> = {}): Promise<unknown> {
@@ -514,37 +546,44 @@ export class DuckDbWorkerCore {
     }
 
     public async stats(): Promise<Record<string, unknown>> {
-        const con = this.requireConnection();
-        const counts = await this.rows(
+        this.requireConnection();
+        const rows = await this.rows(
             `SELECT (SELECT count(*)::BIGINT FROM kg_nodes) AS nodes,
                     (SELECT count(*)::BIGINT FROM kg_edges) AS edges,
                     (SELECT count(*)::BIGINT FROM kg_metrics) AS metrics,
                     (SELECT count(*)::BIGINT FROM kg_attr_defs) AS attr_defs,
-                    (SELECT count(*)::BIGINT FROM kg_attr_defs WHERE indexed) AS indexed_attrs`,
-        );
-        const settings = await this.rows(
-            `SELECT current_setting('memory_limit') AS memory_limit,
+                    (SELECT count(*)::BIGINT FROM kg_attr_defs WHERE indexed) AS indexed_attrs,
+                    current_setting('memory_limit') AS memory_limit,
                     current_setting('threads') AS threads,
-                    current_setting('temp_directory') AS temp_directory`,
+                    current_setting('temp_directory') AS temp_directory,
+                    version() AS duckdb_version,
+                    COALESCE((SELECT value FROM kg_meta WHERE key = 'graph_revision'), '0') AS graph_revision`,
         );
+        const row = rows[0] ?? {};
+        const revision = Number(row.graph_revision ?? '0');
+        if (!Number.isSafeInteger(revision) || revision < 0) {
+            throw new DuckDbToolError(DUCKDB_ERROR_CODES.duckdbError, 'kg_meta.graph_revision 非法。');
+        }
         const dbPath = this.openOptions?.dbPath || '';
-        const fileBytes = await this.fileSize(dbPath);
-        const walBytes = await this.fileSize(`${dbPath}.wal`);
+        const [fileBytes, walBytes] = await Promise.all([
+            this.fileSize(dbPath),
+            this.fileSize(`${dbPath}.wal`),
+        ]);
         return {
-            duckdbVersion: await this.duckdbVersion(),
+            duckdbVersion: String(row.duckdb_version ?? 'unknown'),
             dbPath,
             dbBytes: fileBytes,
             walBytes,
             schemaVersion: KG_SCHEMA_VERSION,
-            graphRevision: await this.graphRevision(),
-            nodes: counts[0]?.nodes ?? '0',
-            edges: counts[0]?.edges ?? '0',
-            metrics: counts[0]?.metrics ?? '0',
-            attrDefs: counts[0]?.attr_defs ?? '0',
-            indexedAttrs: counts[0]?.indexed_attrs ?? '0',
-            memoryLimit: settings[0]?.memory_limit ?? null,
-            threads: settings[0]?.threads ?? null,
-            tempDirectory: settings[0]?.temp_directory ?? null,
+            graphRevision: revision,
+            nodes: row.nodes ?? '0',
+            edges: row.edges ?? '0',
+            metrics: row.metrics ?? '0',
+            attrDefs: row.attr_defs ?? '0',
+            indexedAttrs: row.indexed_attrs ?? '0',
+            memoryLimit: row.memory_limit ?? null,
+            threads: row.threads ?? null,
+            tempDirectory: row.temp_directory ?? null,
             uptimeMs: this.openedAt ? Date.now() - this.openedAt : 0,
             pid: process.pid,
         };
@@ -586,134 +625,164 @@ export class DuckDbWorkerCore {
 
     public async validate(): Promise<Record<string, unknown>> {
         const started = Date.now();
-        const checks = [
-            {
-                name: 'orphan_edges_src',
-                sql: `SELECT count(*)::BIGINT AS c FROM kg_edges e
-                      LEFT JOIN kg_nodes n ON n.id = e.src WHERE n.id IS NULL`,
-                hint: '边的 src 指向不存在的节点',
-            },
-            {
-                name: 'orphan_edges_dst',
-                sql: `SELECT count(*)::BIGINT AS c FROM kg_edges e
-                      LEFT JOIN kg_nodes n ON n.id = e.dst WHERE n.id IS NULL`,
-                hint: '边的 dst 指向不存在的节点',
-            },
-            {
-                name: 'invalid_node_rows',
-                sql: `SELECT count(*)::BIGINT AS c FROM kg_nodes
-                      WHERE id IS NULL OR id = '' OR type IS NULL OR type = ''`,
-                hint: '节点缺少 id / type',
-            },
-            {
-                name: 'invalid_edge_rows',
-                sql: `SELECT count(*)::BIGINT AS c FROM kg_edges
-                      WHERE src IS NULL OR src = '' OR dst IS NULL OR dst = '' OR type IS NULL OR type = ''`,
-                hint: '边缺少 src / dst / type',
-            },
-            {
-                name: 'self_loops',
-                sql: `SELECT count(*)::BIGINT AS c FROM kg_edges WHERE src = dst`,
-                hint: '自环边数量（不一定是错误）',
-            },
-            {
-                name: 'isolated_nodes',
-                sql: `WITH active AS (SELECT src AS id FROM kg_edges UNION SELECT dst FROM kg_edges)
-                      SELECT count(*)::BIGINT AS c FROM kg_nodes n
-                      LEFT JOIN active a ON a.id = n.id WHERE a.id IS NULL`,
-                hint: '没有任何连接的孤立节点数量',
-            },
-        ];
-
-        const results: Record<string, unknown>[] = [];
-        for (const check of checks) {
-            const value = await this.scalar(check.sql);
-            results.push({ check: check.name, value, hint: check.hint });
+        if (this.validationChecksCache) {
+            return {
+                ok: this.validationChecksCache.ok,
+                issues: [...this.validationChecksCache.issues],
+                checks: this.validationChecksCache.checks.map((item) => ({ ...item })),
+                stats: await this.stats(),
+                elapsedMs: Date.now() - started,
+            };
         }
-
         const defs = await this.loadAttrDefs();
-        for (const def of defs) {
-            const table = def.scope === 'node' ? 'kg_nodes' : 'kg_edges';
+        const indexCounts = new Map<string, number>();
+        for (const row of await this.rows(
+            `SELECT 'node' AS scope, key, count(*)::BIGINT AS c FROM kg_node_props GROUP BY key
+             UNION ALL
+             SELECT 'edge', key, count(*)::BIGINT AS c FROM kg_edge_props GROUP BY key`,
+        )) {
+            indexCounts.set(`${(row as any).scope}:${(row as any).key}`, Number((row as any).c) || 0);
+        }
+        const withAlias = (expr: string, alias: string): string => expr.replace(/\bprops\b/g, `${alias}.props`);
+        type PendingCheck = { alias: string; check: string; hint: string };
+        type DefPlan = {
+            def: AttributeDefinition;
+            scope: AttrScope;
+            pending: PendingCheck[];
+            indexAlias?: string;
+        };
+        const plans: DefPlan[] = [];
+        const scopeSelects: Record<AttrScope, string[]> = { node: [], edge: [] };
+        const scopeParams: Record<AttrScope, SqlParam[]> = { node: [], edge: [] };
+        const aliasPrefix = (index: number) => `d${index}`;
+        for (let index = 0; index < defs.length; index++) {
+            const def = defs[index];
+            const scope = def.scope;
+            const alias = scope === 'node' ? 'n' : 'e';
+            const prefix = aliasPrefix(index);
             const path = `'$."${def.key}"'`;
-            const presence = `json_extract_string(props, ${path})`;
-            const label = `${def.scope}_attr_${def.key}`;
+            const presence = `json_extract_string(${alias}.props, ${path})`;
+            const plan: DefPlan = { def, scope, pending: [] };
+            const addPending = (field: string, check: string, hint: string, sql: string, params: SqlParam[] = []) => {
+                const fieldAlias = `${prefix}_${field}`;
+                scopeSelects[scope].push(`${sql} AS ${fieldAlias}`);
+                scopeParams[scope].push(...params);
+                plan.pending.push({ alias: fieldAlias, check, hint });
+            };
+            const label = `${scope}_attr_${def.key}`;
             if (def.required) {
-                results.push({
-                    check: `${label}_required_missing`,
-                    value: await this.scalar(`SELECT count(*)::BIGINT AS c FROM ${table} WHERE ${presence} IS NULL`),
-                    hint: `必填属性 ${def.key}（${def.value_type}）缺失`,
-                });
+                addPending(
+                    'required',
+                    `${label}_required_missing`,
+                    `必填属性 ${def.key}（${def.value_type}）缺失`,
+                    `count(CASE WHEN ${presence} IS NULL THEN 1 END)::BIGINT`,
+                );
             }
             if (def.value_type === 'number') {
-                results.push({
-                    check: `${label}_type_invalid`,
-                    value: await this.scalar(
-                        `SELECT count(*)::BIGINT AS c FROM ${table}
-                         WHERE ${presence} IS NOT NULL AND TRY_CAST(${presence} AS DOUBLE) IS NULL`,
-                    ),
-                    hint: 'number 类型属性无法转换为数字',
-                });
+                addPending(
+                    'type_invalid',
+                    `${label}_type_invalid`,
+                    'number 类型属性无法转换为数字',
+                    `count(CASE WHEN ${presence} IS NOT NULL AND TRY_CAST(${presence} AS DOUBLE) IS NULL THEN 1 END)::BIGINT`,
+                );
             } else if (def.value_type === 'boolean') {
-                results.push({
-                    check: `${label}_type_invalid`,
-                    value: await this.scalar(
-                        `SELECT count(*)::BIGINT AS c FROM ${table}
-                         WHERE ${presence} IS NOT NULL AND lower(${presence}) NOT IN ('true', 'false')`,
-                    ),
-                    hint: 'boolean 类型属性不是 true/false',
-                });
+                addPending(
+                    'type_invalid',
+                    `${label}_type_invalid`,
+                    'boolean 类型属性不是 true/false',
+                    `count(CASE WHEN ${presence} IS NOT NULL AND lower(${presence}) NOT IN ('true', 'false') THEN 1 END)::BIGINT`,
+                );
             } else if (def.value_type === 'date') {
-                results.push({
-                    check: `${label}_type_invalid`,
-                    value: await this.scalar(
-                        `SELECT count(*)::BIGINT AS c FROM ${table}
-                         WHERE ${presence} IS NOT NULL AND TRY_CAST(${presence} AS TIMESTAMP) IS NULL`,
-                    ),
-                    hint: 'date 类型属性不是可解析的 ISO 时间',
-                });
+                addPending(
+                    'type_invalid',
+                    `${label}_type_invalid`,
+                    'date 类型属性不是可解析的 ISO 时间',
+                    `count(CASE WHEN ${presence} IS NOT NULL AND TRY_CAST(${presence} AS TIMESTAMP) IS NULL THEN 1 END)::BIGINT`,
+                );
             }
             if (def.enum_values?.length) {
-                results.push({
-                    check: `${label}_enum_invalid`,
-                    value: await this.scalar(
-                        `SELECT count(*)::BIGINT AS c FROM ${table}
-                         WHERE ${presence} IS NOT NULL
-                           AND ${presence} NOT IN (
-                               SELECT json_extract_string(value, '$') FROM json_each(?::JSON)
-                           )`,
-                        [JSON.stringify(def.enum_values)],
-                    ),
-                    hint: `属性值不在枚举范围内：${def.enum_values.join(', ')}`,
-                });
+                addPending(
+                    'enum_invalid',
+                    `${label}_enum_invalid`,
+                    `属性值不在枚举范围内：${def.enum_values.join(', ')}`,
+                    `count(CASE WHEN ${presence} IS NOT NULL AND ${presence} NOT IN (
+                        SELECT json_extract_string(value, '$') FROM json_each(?::JSON)
+                    ) THEN 1 END)::BIGINT`,
+                    [JSON.stringify(def.enum_values)],
+                );
             }
             if (def.indexed) {
                 const expressions = this.attrIndexExpressions(def);
-                const expected = Number(await this.scalar(
-                    `SELECT count(*)::BIGINT AS c FROM ${table} WHERE ${expressions.present}`,
-                ) || 0);
-                const indexTable = this.attrIndexTable(def.scope);
-                const actual = Number(await this.scalar(
-                    `SELECT count(*)::BIGINT AS c FROM ${indexTable} WHERE key = ?`,
-                    [def.key],
-                ) || 0);
+                const presentExpr = withAlias(expressions.present, alias);
+                const fieldAlias = `${prefix}_index_present`;
+                scopeSelects[scope].push(`count(CASE WHEN ${presentExpr} THEN 1 END)::BIGINT AS ${fieldAlias}`);
+                plan.indexAlias = fieldAlias;
+            }
+            plans.push(plan);
+        }
+
+        const nodeSelects = [
+            `count(CASE WHEN n.id IS NULL OR n.id = '' OR n.type IS NULL OR n.type = '' THEN 1 END)::BIGINT AS invalid_nodes`,
+            `count(CASE WHEN a.id IS NULL THEN 1 END)::BIGINT AS isolated_nodes`,
+            ...scopeSelects.node,
+            `list_distinct(flatten(list(json_keys(COALESCE(n.props, CAST('{}' AS JSON)))))) AS undeclared_keys`,
+        ];
+        const nodeRow = ((await this.rows(
+            `WITH active AS (SELECT src AS id FROM kg_edges UNION SELECT dst FROM kg_edges)
+             SELECT ${nodeSelects.join(', ')}
+             FROM kg_nodes n LEFT JOIN active a ON a.id = n.id`,
+            scopeParams.node,
+        ))[0] ?? {}) as Record<string, any>;
+
+        const edgeSelects = [
+            `count(CASE WHEN s.id IS NULL THEN 1 END)::BIGINT AS orphan_src`,
+            `count(CASE WHEN d.id IS NULL THEN 1 END)::BIGINT AS orphan_dst`,
+            `count(CASE WHEN e.src IS NULL OR e.src = '' OR e.dst IS NULL OR e.dst = ''
+                              OR e.type IS NULL OR e.type = '' THEN 1 END)::BIGINT AS invalid_edges`,
+            `count(CASE WHEN e.src = e.dst THEN 1 END)::BIGINT AS self_loops`,
+            ...scopeSelects.edge,
+            `list_distinct(flatten(list(json_keys(COALESCE(e.props, CAST('{}' AS JSON)))))) AS undeclared_keys`,
+        ];
+        const edgeRow = ((await this.rows(
+            `SELECT ${edgeSelects.join(', ')}
+             FROM kg_edges e
+             LEFT JOIN kg_nodes s ON s.id = e.src
+             LEFT JOIN kg_nodes d ON d.id = e.dst`,
+            scopeParams.edge,
+        ))[0] ?? {}) as Record<string, any>;
+
+        const results: Record<string, unknown>[] = [
+            { check: 'orphan_edges_src', value: Number(edgeRow.orphan_src ?? 0), hint: '边的 src 指向不存在的节点' },
+            { check: 'orphan_edges_dst', value: Number(edgeRow.orphan_dst ?? 0), hint: '边的 dst 指向不存在的节点' },
+            { check: 'invalid_node_rows', value: Number(nodeRow.invalid_nodes ?? 0), hint: '节点缺少 id / type' },
+            { check: 'invalid_edge_rows', value: Number(edgeRow.invalid_edges ?? 0), hint: '边缺少 src / dst / type' },
+            { check: 'self_loops', value: Number(edgeRow.self_loops ?? 0), hint: '自环边数量（不一定是错误）' },
+            { check: 'isolated_nodes', value: Number(nodeRow.isolated_nodes ?? 0), hint: '没有任何连接的孤立节点数量' },
+        ];
+        for (const plan of plans) {
+            const row = plan.scope === 'node' ? nodeRow : edgeRow;
+            for (const item of plan.pending) {
                 results.push({
-                    check: `${label}_index_drift`,
-                    value: actual - expected,
+                    check: item.check,
+                    value: Number(row[item.alias] ?? 0),
+                    hint: item.hint,
+                });
+            }
+            if (plan.indexAlias) {
+                results.push({
+                    check: `${plan.scope}_attr_${plan.def.key}_index_drift`,
+                    value: (indexCounts.get(`${plan.scope}:${plan.def.key}`) || 0) - Number(row[plan.indexAlias] ?? 0),
                     hint: '属性索引行数 - 应有行数；≠0 时执行 kg_admin reindex',
                 });
             }
         }
 
         for (const scope of ['node', 'edge'] as AttrScope[]) {
-            const table = scope === 'node' ? 'kg_nodes' : 'kg_edges';
             const defined = new Set(defs.filter((def) => def.scope === scope).map((def) => def.key));
-            const keyRows = await this.rows(
-                `SELECT DISTINCT unnest(json_keys(props)) AS key
-                 FROM ${table} WHERE props IS NOT NULL`,
-            );
-            const extra = keyRows
-                .map((row: any) => String(row.key))
-                .filter((key) => !defined.has(key))
+            const rawKeys = scope === 'node' ? nodeRow.undeclared_keys : edgeRow.undeclared_keys;
+            const extra = (Array.isArray(rawKeys) ? rawKeys : [])
+                .map((key: unknown) => String(key))
+                .filter((key: string) => !defined.has(key))
                 .sort();
             results.push({
                 check: `${scope}_undeclared_attrs`,
@@ -722,37 +791,41 @@ export class DuckDbWorkerCore {
             });
         }
 
+        const nodePropRow = ((await this.rows(
+            `SELECT count(CASE WHEN n.id IS NULL THEN 1 END)::BIGINT AS orphans,
+                    count(DISTINCT p.key) FILTER (WHERE p.key NOT IN (
+                        SELECT key FROM kg_attr_defs WHERE scope = 'node' AND indexed
+                    ))::BIGINT AS undefined_keys
+             FROM kg_node_props p LEFT JOIN kg_nodes n ON n.id = p.node_id`,
+        ))[0] ?? {}) as Record<string, any>;
+        const edgePropRow = ((await this.rows(
+            `SELECT count(CASE WHEN e.src IS NULL THEN 1 END)::BIGINT AS orphans,
+                    count(DISTINCT p.key) FILTER (WHERE p.key NOT IN (
+                        SELECT key FROM kg_attr_defs WHERE scope = 'edge' AND indexed
+                    ))::BIGINT AS undefined_keys
+             FROM kg_edge_props p
+             LEFT JOIN kg_edges e ON e.src = p.src AND e.dst = p.dst AND e.type = p.type`,
+        ))[0] ?? {}) as Record<string, any>;
         results.push({
             check: 'node_prop_index_orphans',
-            value: await this.scalar(
-                `SELECT count(*)::BIGINT AS c FROM kg_node_props p
-                 LEFT JOIN kg_nodes n ON n.id = p.node_id WHERE n.id IS NULL`,
-            ),
+            value: Number(nodePropRow.orphans ?? 0),
             hint: '节点属性索引中存在已删除节点',
         });
         results.push({
             check: 'edge_prop_index_orphans',
-            value: await this.scalar(
-                `SELECT count(*)::BIGINT AS c FROM kg_edge_props p
-                 LEFT JOIN kg_edges e ON e.src = p.src AND e.dst = p.dst AND e.type = p.type
-                 WHERE e.src IS NULL`,
-            ),
+            value: Number(edgePropRow.orphans ?? 0),
             hint: '边属性索引中存在已删除边',
         });
-        for (const scope of ['node', 'edge'] as AttrScope[]) {
-            const indexTable = this.attrIndexTable(scope);
-            results.push({
-                check: `${scope}_prop_index_undefined_keys`,
-                value: await this.scalar(
-                    `SELECT count(DISTINCT key)::BIGINT AS c FROM ${indexTable}
-                     WHERE key NOT IN (
-                        SELECT key FROM kg_attr_defs WHERE scope = ? AND indexed
-                     )`,
-                    [scope],
-                ),
-                hint: '属性索引中存在无对应规范的 key；执行 kg_admin reindex 清理',
-            });
-        }
+        results.push({
+            check: 'node_prop_index_undefined_keys',
+            value: Number(nodePropRow.undefined_keys ?? 0),
+            hint: '属性索引中存在无对应规范的 key；执行 kg_admin reindex 清理',
+        });
+        results.push({
+            check: 'edge_prop_index_undefined_keys',
+            value: Number(edgePropRow.undefined_keys ?? 0),
+            hint: '属性索引中存在无对应规范的 key；执行 kg_admin reindex 清理',
+        });
 
         const infoChecks = new Set(['self_loops', 'isolated_nodes']);
         for (const item of results) {
@@ -764,15 +837,16 @@ export class DuckDbWorkerCore {
         const issues = results
             .filter((item) => item.severity === 'error' && Number(item.value) !== 0)
             .map((item) => String(item.check));
+        const ok = issues.length === 0;
+        this.validationChecksCache = { checks: results, issues, ok };
         return {
-            ok: issues.length === 0,
+            ok,
             issues,
             checks: results,
             stats: counts,
             elapsedMs: Date.now() - started,
         };
     }
-
     // ─── 读查询 ────────────────────────────────────────────
 
     public async query(payload: Record<string, unknown>): Promise<DuckDbQueryResult> {
@@ -825,6 +899,7 @@ export class DuckDbWorkerCore {
     // ─── 写入 ──────────────────────────────────────────────
 
     public async upsert(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
+        this.invalidateGraphCache();
         const con = this.requireConnection();
         const nodes = this.validateNodes(payload.nodes);
         const edges = this.validateEdges(payload.edges);
@@ -864,10 +939,16 @@ export class DuckDbWorkerCore {
             let changedNodes = 0;
             let changedEdges = 0;
             if (nodes.length) {
-                const result = await con.run(NODE_UPSERT_SQL, [JSON.stringify(nodes)]);
+                const nodesJson = JSON.stringify(nodes);
+                const result = await con.run(NODE_UPSERT_SQL, [nodesJson]);
                 changedNodes = result.rowsChanged;
-                await this.syncNodeAttrIndex(nodes.map((node: any) => node.id), nodeDefs);
-                await this.syncIdentityIndex(nodes.map((node: any) => String(node.id)));
+                const allPropsProvided = nodes.every((node: any) => node.props !== null);
+                await this.syncNodeAttrIndex(
+                    nodes.map((node: any) => node.id),
+                    nodeDefs,
+                    allPropsProvided ? nodesJson : undefined,
+                );
+                await this.syncIdentityIndex(nodes.map((node: any) => String(node.id)), nodeDefs);
             }
             if (edges.length) {
                 const result = await con.run(EDGE_UPSERT_SQL, [JSON.stringify(edges)]);
@@ -895,6 +976,7 @@ export class DuckDbWorkerCore {
     }
 
     public async deleteData(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
+        this.invalidateGraphCache();
         const con = this.requireConnection();
         const nodeIds = normalizeStringArray(payload.nodeIds, 'nodeIds', KG_LIMITS.upsertBatchMax);
         const nodeTypes = normalizeStringArray(payload.nodeTypes, 'nodeTypes');
@@ -1344,15 +1426,23 @@ export class DuckDbWorkerCore {
     /** 调用方必须已开启包含 nodes/edges 变更的事务。 */
     private async bumpGraphRevision(): Promise<number> {
         const con = this.requireConnection();
-        const next = await this.graphRevision() + 1;
+        const rows = await this.rows(
+            `UPDATE kg_meta
+             SET value = CAST(CAST(value AS HUGEINT) + 1 AS VARCHAR)
+             WHERE key = 'graph_revision'
+             RETURNING CAST(value AS BIGINT) AS v`,
+        );
+        if (!rows.length) {
+            await con.run(
+                `INSERT INTO kg_meta (key, value) VALUES ('graph_revision', '1')
+                 ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
+            );
+            return 1;
+        }
+        const next = Number((rows[0] as any).v);
         if (!Number.isSafeInteger(next)) {
             throw new DuckDbToolError(DUCKDB_ERROR_CODES.limitExceeded, 'graph_revision 超出安全整数范围。');
         }
-        await con.run(
-            `INSERT INTO kg_meta (key, value) VALUES ('graph_revision', ?)
-             ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
-            [String(next)],
-        );
         return next;
     }
 
@@ -1461,36 +1551,64 @@ export class DuckDbWorkerCore {
             unionSql = 'SELECT id, depth FROM walk_in';
         }
 
+        const cachedWalk = this.graphCache
+            && !nodeFilterPredicates.length && !edgeFilterPredicates.length
+            && !this.graphCache.hasOrphanEdges
+            ? this.computeCachedWalk(this.graphCache, startIds, depth, direction, edgeTypes)
+            : null;
         try {
-            await con.run(
-                `CREATE OR REPLACE TEMP TABLE kg_walk AS
-                 ${cteSql}
-                 SELECT id, MIN(depth) AS depth FROM (${unionSql}) w GROUP BY id`,
-                params,
-            );
-
-            let viewSql = 'SELECT id, depth FROM kg_walk';
-            if (nodeTypes.length) {
-                viewSql = `SELECT w.id, w.depth FROM kg_walk w
-                           JOIN kg_nodes n ON n.id = w.id
-                           WHERE n.type IN (SELECT json_extract_string(value, '$') FROM json_each(?::JSON))`;
+            if (cachedWalk) {
+                await con.run('CREATE OR REPLACE TEMP TABLE kg_walk (id VARCHAR, depth INTEGER)');
+                if (cachedWalk.length) {
+                    await con.run(
+                        `INSERT INTO kg_walk
+                         SELECT json_extract_string(value, '$.id'),
+                                CAST(json_extract_string(value, '$.depth') AS INTEGER)
+                         FROM json_each(?::JSON)`,
+                        [JSON.stringify(cachedWalk)],
+                    );
+                }
+            } else {
+                await con.run(
+                    `CREATE OR REPLACE TEMP TABLE kg_walk AS
+                     ${cteSql}
+                     SELECT id, MIN(depth) AS depth FROM (${unionSql}) w GROUP BY id`,
+                    params,
+                );
             }
-            await con.run(
-                `CREATE OR REPLACE TEMP TABLE kg_walk_view AS ${viewSql}`,
-                nodeTypes.length ? [jsonListParam(nodeTypes)] : [],
-            );
 
-            const totalNodes = Number(await this.scalar('SELECT count(*)::BIGINT AS c FROM kg_walk') || 0);
-            const viewNodes = Number(await this.scalar('SELECT count(*)::BIGINT AS c FROM kg_walk_view') || 0);
+            let viewName = 'kg_walk';
+            if (nodeTypes.length) {
+                await con.run(
+                    `CREATE OR REPLACE TEMP TABLE kg_walk_view AS
+                     SELECT w.id, w.depth FROM kg_walk w
+                     JOIN kg_nodes n ON n.id = w.id
+                     WHERE n.type IN (SELECT json_extract_string(value, '$') FROM json_each(?::JSON))`,
+                    [jsonListParam(nodeTypes)],
+                );
+                viewName = 'kg_walk_view';
+            }
 
+            // 用窗口计数随分页结果一次取回总数：无 nodeTypes 时连 kg_walk_view
+            // 临时表和两次 count(*) 全扫都省掉。
+            const walkNodes = nodeTypes.length
+                ? Number(await this.scalar('SELECT count(*)::BIGINT AS c FROM kg_walk') || 0)
+                : null;
             const nodePropsExpr = this.buildPropsProjection('n', nodePropKeys);
-            const nodeRows = this.parsePropsRows(await this.rows(
-                `SELECT n.id, n.type, n.name${nodePropsExpr}, v.depth
-                 FROM kg_walk_view v JOIN kg_nodes n ON n.id = v.id
-                 ORDER BY v.depth, n.id
+            const nodeResult = await this.rows(
+                `SELECT n.id, n.type, n.name${nodePropsExpr}, w.depth,
+                        count(*) OVER () AS __kg_total
+                 FROM ${viewName} w JOIN kg_nodes n ON n.id = w.id
+                 ORDER BY w.depth, n.id
                  LIMIT ?`,
                 [maxNodes],
-            ));
+            );
+            const viewNodes = nodeResult.length > 0
+                ? Number((nodeResult[0] as any).__kg_total ?? 0)
+                : 0;
+            for (const row of nodeResult) delete (row as Record<string, unknown>).__kg_total;
+            const nodeRows = this.parsePropsRows(nodeResult);
+            const totalNodes = walkNodes ?? viewNodes;
 
             const edgeResultParams: SqlParam[] = [];
             let edgeResultFilter = '';
@@ -1501,24 +1619,23 @@ export class DuckDbWorkerCore {
             const edgeAttrSql = buildAttrPredicateSql(edgeFilterPredicates, 'e', edgeResultParams);
             if (edgeAttrSql) edgeResultFilter += ` AND (${edgeAttrSql})`;
 
-            const totalEdges = Number(await this.scalar(
-                `SELECT count(*)::BIGINT AS c FROM kg_edges e
-                 JOIN kg_walk_view s ON s.id = e.src
-                 JOIN kg_walk_view t ON t.id = e.dst
-                 WHERE 1 = 1${edgeResultFilter}`,
-                edgeResultParams,
-            ) || 0);
             const edgePropsExpr = this.buildPropsProjection('e', edgePropKeys);
-            const edgeRows = this.parsePropsRows(await this.rows(
-                `SELECT e.src, e.dst, e.type, e.weight${edgePropsExpr}
+            const edgeResult = await this.rows(
+                `SELECT e.src, e.dst, e.type, e.weight${edgePropsExpr},
+                        count(*) OVER () AS __kg_total
                  FROM kg_edges e
-                 JOIN kg_walk_view s ON s.id = e.src
-                 JOIN kg_walk_view t ON t.id = e.dst
+                 JOIN ${viewName} s ON s.id = e.src
+                 JOIN ${viewName} t ON t.id = e.dst
                  WHERE 1 = 1${edgeResultFilter}
                  ORDER BY e.src, e.dst, e.type
                  LIMIT ?`,
                 [...edgeResultParams, maxEdges],
-            ));
+            );
+            const totalEdges = edgeResult.length > 0
+                ? Number((edgeResult[0] as any).__kg_total ?? 0)
+                : 0;
+            for (const row of edgeResult) delete (row as Record<string, unknown>).__kg_total;
+            const edgeRows = this.parsePropsRows(edgeResult);
 
             return {
                 startIds,
@@ -1536,6 +1653,72 @@ export class DuckDbWorkerCore {
             await con.run('DROP TABLE IF EXISTS kg_walk').catch(() => undefined);
             await con.run('DROP TABLE IF EXISTS kg_walk_view').catch(() => undefined);
         }
+    }
+
+    private computeCachedWalk(
+        cache: CachedGraph,
+        startIds: string[],
+        depth: number,
+        direction: 'out' | 'in' | 'both',
+        edgeTypes: string[],
+    ): { id: string; depth: number }[] | null {
+        const startIndices: number[] = [];
+        for (const id of startIds) {
+            const index = cache.idToIndex.get(id);
+            if (index === undefined) return null;
+            startIndices.push(index);
+        }
+        let allowedTypes: Uint8Array | null = null;
+        if (edgeTypes.length) {
+            allowedTypes = new Uint8Array(cache.typeNames.length);
+            for (const type of edgeTypes) {
+                const code = cache.typeCode.get(type);
+                if (code !== undefined) allowedTypes[code] = 1;
+            }
+        }
+        const n = cache.ids.length;
+        const visitedDepth = new Int32Array(n);
+        visitedDepth.fill(-1);
+        const result: { id: string; depth: number }[] = [];
+        let frontier: number[] = [];
+        for (const index of startIndices) {
+            if (visitedDepth[index] === -1) {
+                visitedDepth[index] = 0;
+                result.push({ id: cache.ids[index], depth: 0 });
+                frontier.push(index);
+            }
+        }
+        for (let layer = 1; layer <= depth && frontier.length; layer++) {
+            const next: number[] = [];
+            for (const node of frontier) {
+                if (direction !== 'in') {
+                    const start = cache.outStart[node];
+                    const end = cache.outStart[node + 1];
+                    for (let p = start; p < end; p++) {
+                        if (allowedTypes && !allowedTypes[cache.outType[p]]) continue;
+                        const nb = cache.outTarget[p];
+                        if (visitedDepth[nb] !== -1) continue;
+                        visitedDepth[nb] = layer;
+                        result.push({ id: cache.ids[nb], depth: layer });
+                        next.push(nb);
+                    }
+                }
+                if (direction !== 'out') {
+                    const start = cache.inStart[node];
+                    const end = cache.inStart[node + 1];
+                    for (let p = start; p < end; p++) {
+                        if (allowedTypes && !allowedTypes[cache.inType[p]]) continue;
+                        const nb = cache.inTarget[p];
+                        if (visitedDepth[nb] !== -1) continue;
+                        visitedDepth[nb] = layer;
+                        result.push({ id: cache.ids[nb], depth: layer });
+                        next.push(nb);
+                    }
+                }
+            }
+            frontier = next;
+        }
+        return result;
     }
 
     private buildPropsProjection(alias: string, keys: string[]): string {
@@ -1593,6 +1776,15 @@ export class DuckDbWorkerCore {
             };
         }
 
+        if (this.graphCache && !hopFilters.length && !globalNodeFilter.length && !globalEdgeFilter.length
+            && !this.graphCache.hasOrphanEdges) {
+            const cached = await this.findPathsCached(
+                this.graphCache, from, to, maxDepth, maxPaths, direction,
+                edgeTypes, nodePropKeys, edgePropKeys, started,
+            );
+            if (cached) return cached;
+        }
+
         try {
             await con.run(
                 `CREATE OR REPLACE TEMP TABLE kg_path_visited (
@@ -1606,6 +1798,8 @@ export class DuckDbWorkerCore {
                 [from],
             );
 
+            let frontierTable = 'kg_path_frontier';
+            let nextTable = 'kg_path_next';
             let foundDepth = -1;
             for (let depth = 1; depth <= maxDepth; depth++) {
                 const hop = hopFilters[depth - 1];
@@ -1622,7 +1816,7 @@ export class DuckDbWorkerCore {
                     const inFilters = this.buildEdgeFilterClause(edgeTypes, edgePredicates, 'e', params);
                     nextExpr = 'nb.next_id';
                     viaSelect = 'nb.via_src AS via_src, nb.via_dst AS via_dst, nb.via_type AS via_type';
-                    fromSql = `kg_path_frontier f, LATERAL (
+                    fromSql = `${frontierTable} f, LATERAL (
                         SELECT e.dst AS next_id, e.src AS via_src, e.dst AS via_dst, e.type AS via_type
                         FROM kg_edges e WHERE e.src = f.id${outFilters}
                         UNION ALL
@@ -1637,7 +1831,7 @@ export class DuckDbWorkerCore {
                     const outward = direction === 'out';
                     nextExpr = outward ? 'e.dst' : 'e.src';
                     viaSelect = 'e.src AS via_src, e.dst AS via_dst, e.type AS via_type';
-                    fromSql = `kg_path_frontier f JOIN kg_edges e ON ${outward ? 'e.src' : 'e.dst'} = f.id`;
+                    fromSql = `${frontierTable} f JOIN kg_edges e ON ${outward ? 'e.src' : 'e.dst'} = f.id`;
                     if (nodePredicates.length) {
                         fromSql += ` JOIN kg_nodes nn ON nn.id = ${nextExpr}`;
                     }
@@ -1645,8 +1839,8 @@ export class DuckDbWorkerCore {
                     filters += this.buildNodeFilterClause(nodePredicates, 'nn', params);
                 }
 
-                await con.run(
-                    `CREATE OR REPLACE TEMP TABLE kg_path_next AS
+                const createResult = await con.run(
+                    `CREATE OR REPLACE TEMP TABLE ${nextTable} AS
                      SELECT DISTINCT ${nextExpr} AS id, f.id AS parent, ${viaSelect}
                      FROM ${fromSql}
                      WHERE ${nextExpr} IS NOT NULL${filters}
@@ -1655,25 +1849,24 @@ export class DuckDbWorkerCore {
                        )`,
                     params,
                 );
-                const added = Number(await this.scalar(
-                    'SELECT count(*)::BIGINT AS c FROM kg_path_next',
-                ) || 0);
+                // CREATE TABLE AS 的 rowsChanged 即新增节点数，省掉一次 count(*) 扫描。
+                const added = Number(createResult.rowsChanged || 0);
                 if (added === 0) break;
                 await con.run(
                     `INSERT INTO kg_path_visited
-                     SELECT id, ${depth}, parent, via_src, via_dst, via_type FROM kg_path_next`,
+                     SELECT id, ${depth}, parent, via_src, via_dst, via_type FROM ${nextTable}`,
                 );
-                const hit = Number(await this.scalar(
-                    'SELECT count(*)::BIGINT AS c FROM kg_path_next WHERE id = ?',
+                const hit = await this.rows(
+                    `SELECT 1 AS hit FROM ${nextTable} WHERE id = ? LIMIT 1`,
                     [to],
-                ) || 0);
-                if (hit > 0) {
+                );
+                if (hit.length > 0) {
                     foundDepth = depth;
                     break;
                 }
-                await con.run(
-                    'CREATE OR REPLACE TEMP TABLE kg_path_frontier AS SELECT DISTINCT id FROM kg_path_next',
-                );
+                const swap = frontierTable;
+                frontierTable = nextTable;
+                nextTable = swap;
             }
 
             if (foundDepth < 0) {
@@ -1747,6 +1940,130 @@ export class DuckDbWorkerCore {
             await con.run('DROP TABLE IF EXISTS kg_path_frontier').catch(() => undefined);
             await con.run('DROP TABLE IF EXISTS kg_path_next').catch(() => undefined);
         }
+    }
+
+    private async findPathsCached(
+        cache: CachedGraph,
+        from: string,
+        to: string,
+        maxDepth: number,
+        maxPaths: number,
+        direction: 'out' | 'in' | 'both',
+        edgeTypes: string[],
+        nodePropKeys: string[],
+        edgePropKeys: string[],
+        started: number,
+    ): Promise<Record<string, unknown> | null> {
+        const fromIdx = cache.idToIndex.get(from);
+        const toIdx = cache.idToIndex.get(to);
+        if (fromIdx === undefined || toIdx === undefined) return null;
+        const n = cache.ids.length;
+        let allowedTypes: Uint8Array | null = null;
+        if (edgeTypes.length) {
+            allowedTypes = new Uint8Array(cache.typeNames.length);
+            for (const type of edgeTypes) {
+                const code = cache.typeCode.get(type);
+                if (code !== undefined) allowedTypes[code] = 1;
+            }
+        }
+        const depth = new Int32Array(n);
+        depth.fill(-1);
+        depth[fromIdx] = 0;
+        type ParentStep = { parent: number; src: number; dst: number; type: number };
+        const parents: (ParentStep[] | undefined)[] = new Array(n);
+        let frontier: number[] = [fromIdx];
+        let foundDepth = -1;
+        const visit = (
+            node: number,
+            layer: number,
+            next: number[],
+            nb: number,
+            src: number,
+            dst: number,
+            type: number,
+        ): void => {
+            if (allowedTypes && !allowedTypes[type]) return;
+            if (depth[nb] === -1) {
+                depth[nb] = layer;
+                parents[nb] = [{ parent: node, src, dst, type }];
+                next.push(nb);
+            } else if (depth[nb] === layer) {
+                parents[nb]!.push({ parent: node, src, dst, type });
+            }
+        };
+        for (let layer = 1; layer <= maxDepth && frontier.length; layer++) {
+            const next: number[] = [];
+            for (const node of frontier) {
+                if (direction !== 'in') {
+                    const start = cache.outStart[node];
+                    const end = cache.outStart[node + 1];
+                    for (let p = start; p < end; p++) {
+                        visit(node, layer, next, cache.outTarget[p], node, cache.outTarget[p], cache.outType[p]);
+                    }
+                }
+                if (direction !== 'out') {
+                    const start = cache.inStart[node];
+                    const end = cache.inStart[node + 1];
+                    for (let p = start; p < end; p++) {
+                        const src = cache.inTarget[p];
+                        if (direction === 'both' && src === node) continue;
+                        visit(node, layer, next, src, src, node, cache.inType[p]);
+                    }
+                }
+            }
+            if (!next.length) break;
+            if (depth[toIdx] === layer) {
+                foundDepth = layer;
+                break;
+            }
+            frontier = next;
+        }
+        if (foundDepth < 0) {
+            return {
+                from, to, direction, maxDepth,
+                paths: [], nodes: [], edges: [],
+                truncated: false,
+                elapsedMs: Date.now() - started,
+            };
+        }
+        const paths: { nodes: string[]; edges: { src: string; dst: string; type: string }[]; length: number }[] = [];
+        const reconstruct = (
+            nodeIdx: number,
+            layer: number,
+            nodesSuffix: string[],
+            edgesSuffix: { src: string; dst: string; type: string }[],
+        ): void => {
+            if (paths.length >= maxPaths) return;
+            if (layer === 0) {
+                paths.push({ nodes: [cache.ids[nodeIdx], ...nodesSuffix], edges: edgesSuffix, length: foundDepth });
+                return;
+            }
+            const candidates = parents[nodeIdx] || [];
+            for (const step of candidates) {
+                reconstruct(
+                    step.parent,
+                    layer - 1,
+                    [cache.ids[nodeIdx], ...nodesSuffix],
+                    [{
+                        src: cache.ids[step.src],
+                        dst: cache.ids[step.dst],
+                        type: cache.typeNames[step.type],
+                    }, ...edgesSuffix],
+                );
+                if (paths.length >= maxPaths) return;
+            }
+        };
+        reconstruct(toIdx, foundDepth, [], []);
+        const ids = Array.from(new Set(paths.flatMap((item) => item.nodes)));
+        const allEdges = paths.flatMap((item) => item.edges);
+        return {
+            from, to, direction, maxDepth,
+            paths,
+            nodes: await this.nodeDetails(ids, nodePropKeys),
+            edges: await this.edgeDetails(allEdges, edgePropKeys),
+            truncated: paths.length >= maxPaths,
+            elapsedMs: Date.now() - started,
+        };
     }
 
     private normalizeHopFilters(
@@ -1896,6 +2213,142 @@ export class DuckDbWorkerCore {
         return { algorithm: 'degree', top: rows, persisted: persist, elapsedMs: Date.now() - started };
     }
 
+    private invalidateGraphCache(): void {
+        this.graphCache = null;
+        this.graphCacheOversized = false;
+        this.validationChecksCache = null;
+    }
+
+    private invalidateMetadataCaches(): void {
+        this.attrDefsCache = null;
+        this.vocabDefsCache = null;
+        this.semanticRulesCache = null;
+        this.validationChecksCache = null;
+    }
+
+    /**
+     * 分析算法（连通分量 / 社区 / PageRank）在 20k 节点 / 100k 边上反复做全表 join，
+     * 字符串 ID 的哈希与排序成本远高于紧凑数组。这里按需构建一次 CSR 邻接缓存，
+     * 让后续多轮迭代在 JS 紧凑整数数组上完成；写入图谱时失效。
+     */
+    private async ensureGraphCache(): Promise<CachedGraph | null> {
+        if (this.graphCache) return this.graphCache;
+        if (this.graphCacheOversized) return null;
+        this.requireConnection();
+        const counts = await this.rows(
+            `SELECT (SELECT count(*)::BIGINT FROM kg_nodes) AS nodes,
+                    (SELECT count(*)::BIGINT FROM kg_edges) AS edges`,
+        );
+        const nodeCount = Number(counts[0]?.nodes ?? 0);
+        const edgeCount = Number(counts[0]?.edges ?? 0);
+        if (nodeCount > 200_000 || edgeCount > 2_000_000) {
+            this.graphCacheOversized = true;
+            return null;
+        }
+        try {
+            const idRows = await this.rows(
+                `SELECT to_json(list(id)) AS j FROM (SELECT id FROM kg_nodes ORDER BY id) t`,
+            );
+            const rawIds = idRows[0]?.j;
+            const parsedIds = typeof rawIds === 'string' && rawIds ? JSON.parse(rawIds) : [];
+            const ids: string[] = Array.isArray(parsedIds) ? parsedIds.map((value: unknown) => String(value)) : [];
+            const n = ids.length;
+            const idToIndex = new Map<string, number>();
+            for (let i = 0; i < n; i++) idToIndex.set(ids[i], i);
+
+            const adjRows = await this.rows(
+                `WITH ids AS (
+                    SELECT id, (row_number() OVER (ORDER BY id) - 1)::INTEGER AS nid FROM kg_nodes
+                 )
+                 SELECT to_json(list(x)) AS j FROM (
+                    SELECT a.nid AS s, list(b.nid) AS d, list(e.type) AS t
+                    FROM kg_edges e
+                    JOIN ids a ON a.id = e.src
+                    JOIN ids b ON b.id = e.dst
+                    GROUP BY a.nid
+                 ) x`,
+            );
+            const rawAdj = adjRows[0]?.j;
+            const parsedAdj = typeof rawAdj === 'string' && rawAdj ? JSON.parse(rawAdj) : [];
+            const adj: { s: number; d: number[]; t: string[] }[] = Array.isArray(parsedAdj) ? parsedAdj : [];
+
+            const outCount = new Int32Array(n);
+            const inCount = new Int32Array(n);
+            let validEdges = 0;
+            for (const row of adj) {
+                const deg = Array.isArray(row.d) ? row.d.length : 0;
+                outCount[row.s] += deg;
+                for (let i = 0; i < deg; i++) inCount[row.d[i]]++;
+                validEdges += deg;
+            }
+            const outStart = new Int32Array(n + 1);
+            const inStart = new Int32Array(n + 1);
+            for (let i = 0; i < n; i++) {
+                outStart[i + 1] = outStart[i] + outCount[i];
+                inStart[i + 1] = inStart[i] + inCount[i];
+            }
+            const outTarget = new Int32Array(validEdges);
+            const outType = new Int32Array(validEdges);
+            const inTarget = new Int32Array(validEdges);
+            const inType = new Int32Array(validEdges);
+            const outPos = outStart.slice(0, n);
+            const inPos = inStart.slice(0, n);
+            const typeCode = new Map<string, number>();
+            for (const row of adj) {
+                const src = row.s;
+                const dArr = row.d || [];
+                const tArr = row.t || [];
+                for (let i = 0; i < dArr.length; i++) {
+                    const dst = dArr[i];
+                    const type = String(tArr[i] ?? '');
+                    let code = typeCode.get(type);
+                    if (code === undefined) {
+                        code = typeCode.size;
+                        typeCode.set(type, code);
+                    }
+                    const op = outPos[src]++;
+                    outTarget[op] = dst;
+                    outType[op] = code;
+                    const ip = inPos[dst]++;
+                    inTarget[ip] = src;
+                    inType[ip] = code;
+                }
+            }
+            const undirStart = new Int32Array(n + 1);
+            for (let i = 0; i < n; i++) undirStart[i + 1] = undirStart[i] + outCount[i] + inCount[i];
+            const undirTarget = new Int32Array(validEdges * 2);
+            const undirPos = undirStart.slice(0, n);
+            for (let s = 0; s < n; s++) {
+                for (let p = outStart[s]; p < outStart[s + 1]; p++) undirTarget[undirPos[s]++] = outTarget[p];
+                for (let p = inStart[s]; p < inStart[s + 1]; p++) undirTarget[undirPos[s]++] = inTarget[p];
+            }
+            const typeNames = Array.from(typeCode.entries())
+                .sort((a, b) => a[1] - b[1])
+                .map(([name]) => name);
+            const cache: CachedGraph = {
+                ids,
+                idToIndex,
+                typeCode,
+                typeNames,
+                outStart,
+                outTarget,
+                outType,
+                inStart,
+                inTarget,
+                inType,
+                undirStart,
+                undirTarget,
+                edgeCount: validEdges,
+                hasOrphanEdges: validEdges !== edgeCount,
+            };
+            this.graphCache = cache;
+            return cache;
+        } catch (error) {
+            this.log('warn', `build graph cache failed, falling back to SQL: ${(error as Error).message}`);
+            return null;
+        }
+    }
+
     private async analyzePageRank(
         topN: number,
         iterations: number,
@@ -1906,62 +2359,70 @@ export class DuckDbWorkerCore {
         const damping = Math.min(0.99, Math.max(0.1, Number(payload.damping) || 0.85));
         const tolerance = Math.min(1, Math.max(1e-12, Number(payload.tolerance) || 1e-6));
         const started = Date.now();
+        if (this.graphCache && !this.graphCache.hasOrphanEdges) {
+            return await this.analyzePageRankCached(
+                this.graphCache, topN, iterations, persist, damping, tolerance, started,
+            );
+        }
         const nodeCount = Number(await this.scalar('SELECT count(*)::BIGINT AS c FROM kg_nodes') || 0);
         if (nodeCount === 0) {
             return { algorithm: 'pagerank', top: [], iterations: 0, converged: true, elapsedMs: 0 };
         }
 
+        // 出度全程不变：直接作为列放进当前迭代表，省掉每轮与出度表的一次 join。
         await con.run(
             `CREATE OR REPLACE TEMP TABLE kg_pr AS
-             SELECT id, 1.0::DOUBLE / ${nodeCount} AS value FROM kg_nodes`,
+             SELECT n.id, 1.0::DOUBLE / ${nodeCount} AS value, COALESCE(d.c, 0)::DOUBLE AS deg
+             FROM kg_nodes n
+             LEFT JOIN (SELECT src AS id, count(*)::DOUBLE AS c FROM kg_edges GROUP BY src) d
+               ON d.id = n.id`,
         );
 
         let completed = 0;
         let converged = false;
         let maxDelta = Number.POSITIVE_INFINITY;
+        let current = 'kg_pr';
+        let next = 'kg_pr_next';
         try {
             for (let i = 0; i < iterations; i++) {
                 await con.run(
-                    `CREATE OR REPLACE TEMP TABLE kg_pr_next AS
-                     WITH od AS (
-                        SELECT src AS id, count(*)::DOUBLE AS c FROM kg_edges GROUP BY src
-                     ),
-                     dangling AS (
-                        SELECT COALESCE(sum(p.value), 0)::DOUBLE AS s
-                        FROM kg_pr p LEFT JOIN od ON od.id = p.id WHERE od.id IS NULL
+                    `CREATE OR REPLACE TEMP TABLE ${next} AS
+                     WITH dangling AS (
+                        SELECT COALESCE(sum(value), 0)::DOUBLE AS s
+                        FROM ${current} WHERE deg = 0
                      ),
                      contrib AS (
-                        SELECT e.dst AS id, sum(p.value / od.c)::DOUBLE AS s
+                        SELECT e.dst AS id, sum(p.value / p.deg)::DOUBLE AS s
                         FROM kg_edges e
-                        JOIN kg_pr p ON p.id = e.src
-                        JOIN od ON od.id = e.src
+                        JOIN ${current} p ON p.id = e.src
+                        WHERE p.deg > 0
                         GROUP BY e.dst
+                     ),
+                     vals AS (
+                        SELECT p.id, p.deg, p.value AS old_value,
+                               (1.0 - ${damping}) / ${nodeCount}
+                               + ${damping} * (COALESCE(c.s, 0) + (SELECT s FROM dangling) / ${nodeCount}) AS value
+                        FROM ${current} p LEFT JOIN contrib c ON c.id = p.id
                      )
-                     SELECT n.id,
-                            (1.0 - ${damping}) / ${nodeCount}
-                            + ${damping} * (COALESCE(c.s, 0) + (SELECT s FROM dangling) / ${nodeCount}) AS value
-                     FROM kg_nodes n LEFT JOIN contrib c ON c.id = n.id`,
+                     SELECT id, value, deg, abs(value - old_value) AS delta FROM vals`,
                 );
                 maxDelta = Number(await this.scalar(
-                    `SELECT COALESCE(max(abs(next.value - cur.value)), 0)::DOUBLE AS d
-                     FROM kg_pr_next next JOIN kg_pr cur ON cur.id = next.id`,
+                    `SELECT COALESCE(max(delta), 0)::DOUBLE AS d FROM ${next}`,
                 ) || 0);
-                await con.run('CREATE OR REPLACE TEMP TABLE kg_pr AS SELECT * FROM kg_pr_next');
                 completed = i + 1;
-                if (maxDelta <= tolerance) {
-                    converged = true;
-                    break;
-                }
+                if (maxDelta <= tolerance) converged = true;
+                [current, next] = [next, current];
+                if (converged) break;
             }
 
             const top = await this.rows(
                 `SELECT p.id, n.type, n.name, round(p.value, 10) AS score
-                 FROM kg_pr p LEFT JOIN kg_nodes n ON n.id = p.id
+                 FROM ${current} p LEFT JOIN kg_nodes n ON n.id = p.id
                  ORDER BY p.value DESC, p.id LIMIT ?`,
                 [topN],
             );
             if (persist) {
-                const all = await this.rows('SELECT id, value FROM kg_pr');
+                const all = await this.rows(`SELECT id, value FROM ${current}`);
                 await this.persistMetric(
                     'pagerank',
                     all.map((row: any) => ({ id: String(row.id), value: Number(row.value) || 0 })),
@@ -1983,6 +2444,87 @@ export class DuckDbWorkerCore {
         }
     }
 
+    private async analyzePageRankCached(
+        cache: CachedGraph,
+        topN: number,
+        iterations: number,
+        persist: boolean,
+        damping: number,
+        tolerance: number,
+        started: number,
+    ): Promise<Record<string, unknown>> {
+        const n = cache.ids.length;
+        if (n === 0) {
+            return { algorithm: 'pagerank', top: [], iterations: 0, converged: true, elapsedMs: 0 };
+        }
+        let rank = new Float64Array(n);
+        let next = new Float64Array(n);
+        const initial = 1 / n;
+        for (let i = 0; i < n; i++) rank[i] = initial;
+        const base = (1 - damping) / n;
+        let completed = 0;
+        let converged = false;
+        let maxDelta = Number.POSITIVE_INFINITY;
+        for (let round = 0; round < iterations; round++) {
+            let dangling = 0;
+            for (let node = 0; node < n; node++) {
+                if (cache.outStart[node] === cache.outStart[node + 1]) dangling += rank[node];
+            }
+            next.fill(base + damping * dangling / n);
+            for (let node = 0; node < n; node++) {
+                const start = cache.outStart[node];
+                const end = cache.outStart[node + 1];
+                const deg = end - start;
+                if (deg === 0) continue;
+                const share = damping * rank[node] / deg;
+                for (let p = start; p < end; p++) next[cache.outTarget[p]] += share;
+            }
+            maxDelta = 0;
+            for (let i = 0; i < n; i++) {
+                const delta = Math.abs(next[i] - rank[i]);
+                if (delta > maxDelta) maxDelta = delta;
+            }
+            const swap = rank;
+            rank = next;
+            next = swap;
+            completed = round + 1;
+            if (maxDelta <= tolerance) {
+                converged = true;
+                break;
+            }
+        }
+        const order = Array.from({ length: n }, (_, index) => index);
+        order.sort((a, b) => (rank[b] - rank[a]) || (a - b));
+        const topIndices = order.slice(0, topN);
+        const detailRows = await this.nodeDetails(topIndices.map((index) => cache.ids[index]), []);
+        const detailById = new Map(detailRows.map((row: any) => [String(row.id), row]));
+        const top = topIndices.map((index) => {
+            const id = cache.ids[index];
+            const detail: any = detailById.get(id) || {};
+            return {
+                id,
+                type: detail.type ?? null,
+                name: detail.name ?? null,
+                score: Math.round(rank[index] * 1e10) / 1e10,
+            };
+        });
+        if (persist) {
+            const entries = new Array<{ id: string; value: number }>(n);
+            for (let i = 0; i < n; i++) entries[i] = { id: cache.ids[i], value: rank[i] };
+            await this.persistMetric('pagerank', entries);
+        }
+        return {
+            algorithm: 'pagerank',
+            top,
+            iterations: completed,
+            converged,
+            maxDelta,
+            damping,
+            persisted: persist,
+            elapsedMs: Date.now() - started,
+        };
+    }
+
     private async analyzeComponents(
         topN: number,
         iterations: number,
@@ -1990,6 +2532,10 @@ export class DuckDbWorkerCore {
     ): Promise<Record<string, unknown>> {
         const con = this.requireConnection();
         const started = Date.now();
+        const cache = await this.ensureGraphCache();
+        if (cache) {
+            return await this.analyzeComponentsCached(cache, topN, iterations, persist, started);
+        }
         const nodeCount = Number(await this.scalar('SELECT count(*)::BIGINT AS c FROM kg_nodes') || 0);
         if (nodeCount === 0) {
             return { algorithm: 'components', components: 0, top: [], iterations: 0, elapsedMs: 0 };
@@ -2001,24 +2547,23 @@ export class DuckDbWorkerCore {
         let changed = 0;
         try {
             for (let i = 0; i < iterations; i++) {
-                await con.run(
-                    `CREATE OR REPLACE TEMP TABLE kg_comp_next AS
-                     WITH nb AS (
-                        SELECT e.src AS id, c.label AS label
-                        FROM kg_edges e JOIN kg_comp c ON c.id = e.dst
-                        UNION ALL
-                        SELECT e.dst AS id, c.label AS label
-                        FROM kg_edges e JOIN kg_comp c ON c.id = e.src
-                     ),
-                     m AS (SELECT id, min(label) AS label FROM nb GROUP BY id)
-                     SELECT c.id, least(c.label, COALESCE(m.label, c.label)) AS label
-                     FROM kg_comp c LEFT JOIN m ON m.id = c.id`,
+                // 同步一轮标签传播：直接 UPDATE 临时表（子查询按语句前快照计算），
+                // rowsChanged 就是收敛计数，省掉旧实现的「建 next 表 + 计数 + 整表复制」三重开销。
+                const update = await con.run(
+                    `UPDATE kg_comp c SET label = m.label
+                     FROM (
+                        WITH nb AS (
+                            SELECT e.src AS id, c2.label AS label
+                            FROM kg_edges e JOIN kg_comp c2 ON c2.id = e.dst
+                            UNION ALL
+                            SELECT e.dst AS id, c2.label AS label
+                            FROM kg_edges e JOIN kg_comp c2 ON c2.id = e.src
+                        )
+                        SELECT id, min(label) AS label FROM nb GROUP BY id
+                     ) m
+                     WHERE c.id = m.id AND m.label < c.label`,
                 );
-                changed = Number(await this.scalar(
-                    `SELECT count(*)::BIGINT AS c FROM kg_comp_next n
-                     JOIN kg_comp c ON c.id = n.id WHERE n.label <> c.label`,
-                ) || 0);
-                await con.run('CREATE OR REPLACE TEMP TABLE kg_comp AS SELECT * FROM kg_comp_next');
+                changed = Number(update.rowsChanged || 0);
                 completed = i + 1;
                 if (changed === 0) break;
             }
@@ -2048,7 +2593,6 @@ export class DuckDbWorkerCore {
             };
         } finally {
             await con.run('DROP TABLE IF EXISTS kg_comp').catch(() => undefined);
-            await con.run('DROP TABLE IF EXISTS kg_comp_next').catch(() => undefined);
         }
     }
 
@@ -2059,6 +2603,10 @@ export class DuckDbWorkerCore {
     ): Promise<Record<string, unknown>> {
         const con = this.requireConnection();
         const started = Date.now();
+        const cache = await this.ensureGraphCache();
+        if (cache) {
+            return await this.analyzeCommunitiesCached(cache, topN, iterations, persist, started);
+        }
         const nodeCount = Number(await this.scalar('SELECT count(*)::BIGINT AS c FROM kg_nodes') || 0);
         if (nodeCount === 0) {
             return { algorithm: 'communities', communities: 0, top: [], iterations: 0, elapsedMs: 0 };
@@ -2070,28 +2618,26 @@ export class DuckDbWorkerCore {
         let changed = 0;
         try {
             for (let i = 0; i < iterations; i++) {
-                await con.run(
-                    `CREATE OR REPLACE TEMP TABLE kg_comm_next AS
-                     WITH nb AS (
-                        SELECT e.src AS id, c.label AS label
-                        FROM kg_edges e JOIN kg_comm c ON c.id = e.dst
-                        UNION ALL
-                        SELECT e.dst AS id, c.label AS label
-                        FROM kg_edges e JOIN kg_comm c ON c.id = e.src
-                     ),
-                     cnt AS (
-                        SELECT id, label, count(*)::BIGINT AS weight,
-                               row_number() OVER (PARTITION BY id ORDER BY count(*) DESC, label) AS rn
-                        FROM nb GROUP BY id, label
-                     )
-                     SELECT c.id, COALESCE(cnt.label, c.label) AS label
-                     FROM kg_comm c LEFT JOIN cnt ON cnt.id = c.id AND cnt.rn = 1`,
+                const update = await con.run(
+                    `UPDATE kg_comm c SET label = m.label
+                     FROM (
+                        WITH nb AS (
+                            SELECT e.src AS id, c2.label AS label
+                            FROM kg_edges e JOIN kg_comm c2 ON c2.id = e.dst
+                            UNION ALL
+                            SELECT e.dst AS id, c2.label AS label
+                            FROM kg_edges e JOIN kg_comm c2 ON c2.id = e.src
+                        ),
+                        cnt AS (
+                            SELECT id, label, count(*)::BIGINT AS weight,
+                                   row_number() OVER (PARTITION BY id ORDER BY count(*) DESC, label) AS rn
+                            FROM nb GROUP BY id, label
+                        )
+                        SELECT id, label FROM cnt WHERE rn = 1
+                     ) m
+                     WHERE c.id = m.id AND m.label <> c.label`,
                 );
-                changed = Number(await this.scalar(
-                    `SELECT count(*)::BIGINT AS c FROM kg_comm_next n
-                     JOIN kg_comm c ON c.id = n.id WHERE n.label <> c.label`,
-                ) || 0);
-                await con.run('CREATE OR REPLACE TEMP TABLE kg_comm AS SELECT * FROM kg_comm_next');
+                changed = Number(update.rowsChanged || 0);
                 completed = i + 1;
                 if (changed === 0) break;
             }
@@ -2121,8 +2667,164 @@ export class DuckDbWorkerCore {
             };
         } finally {
             await con.run('DROP TABLE IF EXISTS kg_comm').catch(() => undefined);
-            await con.run('DROP TABLE IF EXISTS kg_comm_next').catch(() => undefined);
         }
+    }
+
+    private async analyzeComponentsCached(
+        cache: CachedGraph,
+        topN: number,
+        iterations: number,
+        persist: boolean,
+        started: number,
+    ): Promise<Record<string, unknown>> {
+        const n = cache.ids.length;
+        if (n === 0) {
+            return { algorithm: 'components', components: 0, top: [], iterations: 0, elapsedMs: 0 };
+        }
+        let labels = new Int32Array(n);
+        for (let i = 0; i < n; i++) labels[i] = i;
+        let next = new Int32Array(n);
+        let completed = 0;
+        let changed = 0;
+        for (let round = 0; round < iterations; round++) {
+            completed = round + 1;
+            next.set(labels);
+            changed = 0;
+            for (let node = 0; node < n; node++) {
+                let best = labels[node];
+                const end = cache.undirStart[node + 1];
+                for (let p = cache.undirStart[node]; p < end; p++) {
+                    const candidate = labels[cache.undirTarget[p]];
+                    if (candidate < best) best = candidate;
+                }
+                if (best !== labels[node]) {
+                    next[node] = best;
+                    changed++;
+                }
+            }
+            const swap = labels;
+            labels = next;
+            next = swap;
+            if (changed === 0) break;
+        }
+        const sizes = new Int32Array(n);
+        let componentCount = 0;
+        for (let i = 0; i < n; i++) {
+            const label = labels[i];
+            if (sizes[label] === 0) componentCount++;
+            sizes[label]++;
+        }
+        const ranked: { label: number; size: number }[] = [];
+        for (let label = 0; label < n; label++) {
+            if (sizes[label] > 0) ranked.push({ label, size: sizes[label] });
+        }
+        ranked.sort((a, b) => (b.size - a.size) || (a.label - b.label));
+        const top = ranked.slice(0, topN).map((item) => ({
+            component_id: cache.ids[item.label],
+            size: String(item.size),
+        }));
+        if (persist) {
+            const entries = new Array<{ id: string; label: string }>(n);
+            for (let i = 0; i < n; i++) {
+                entries[i] = { id: cache.ids[i], label: cache.ids[labels[i]] };
+            }
+            await this.persistMetric('component', entries);
+        }
+        return {
+            algorithm: 'components',
+            components: componentCount,
+            top,
+            iterations: completed,
+            converged: changed === 0,
+            persisted: persist,
+            elapsedMs: Date.now() - started,
+        };
+    }
+
+    private async analyzeCommunitiesCached(
+        cache: CachedGraph,
+        topN: number,
+        iterations: number,
+        persist: boolean,
+        started: number,
+    ): Promise<Record<string, unknown>> {
+        const n = cache.ids.length;
+        if (n === 0) {
+            return { algorithm: 'communities', communities: 0, top: [], iterations: 0, elapsedMs: 0 };
+        }
+        let labels = new Int32Array(n);
+        for (let i = 0; i < n; i++) labels[i] = i;
+        let next = new Int32Array(n);
+        const stamp = new Int32Array(n);
+        const counts = new Int32Array(n);
+        let completed = 0;
+        let changed = 0;
+        for (let round = 0; round < iterations; round++) {
+            completed = round + 1;
+            next.set(labels);
+            changed = 0;
+            for (let node = 0; node < n; node++) {
+                const mark = node + 1;
+                let bestLabel = -1;
+                let bestCount = 0;
+                const end = cache.undirStart[node + 1];
+                for (let p = cache.undirStart[node]; p < end; p++) {
+                    const label = labels[cache.undirTarget[p]];
+                    let count: number;
+                    if (stamp[label] !== mark) {
+                        stamp[label] = mark;
+                        counts[label] = 1;
+                        count = 1;
+                    } else {
+                        count = ++counts[label];
+                    }
+                    if (count > bestCount || (count === bestCount && (bestLabel < 0 || label < bestLabel))) {
+                        bestCount = count;
+                        bestLabel = label;
+                    }
+                }
+                if (bestLabel >= 0 && bestLabel !== labels[node]) {
+                    next[node] = bestLabel;
+                    changed++;
+                }
+            }
+            const swap = labels;
+            labels = next;
+            next = swap;
+            if (changed === 0) break;
+        }
+        const sizes = new Int32Array(n);
+        let communityCount = 0;
+        for (let i = 0; i < n; i++) {
+            const label = labels[i];
+            if (sizes[label] === 0) communityCount++;
+            sizes[label]++;
+        }
+        const ranked: { label: number; size: number }[] = [];
+        for (let label = 0; label < n; label++) {
+            if (sizes[label] > 0) ranked.push({ label, size: sizes[label] });
+        }
+        ranked.sort((a, b) => (b.size - a.size) || (a.label - b.label));
+        const top = ranked.slice(0, topN).map((item) => ({
+            community_id: cache.ids[item.label],
+            size: String(item.size),
+        }));
+        if (persist) {
+            const entries = new Array<{ id: string; label: string }>(n);
+            for (let i = 0; i < n; i++) {
+                entries[i] = { id: cache.ids[i], label: cache.ids[labels[i]] };
+            }
+            await this.persistMetric('community', entries);
+        }
+        return {
+            algorithm: 'communities',
+            communities: communityCount,
+            top,
+            iterations: completed,
+            converged: changed === 0,
+            persisted: persist,
+            elapsedMs: Date.now() - started,
+        };
     }
 
     private async persistMetric(
@@ -2154,33 +2856,33 @@ export class DuckDbWorkerCore {
     // ─── 属性规范与索引 ────────────────────────────────────
 
     private async loadAttrDefs(scope?: AttrScope): Promise<AttributeDefinition[]> {
-        const columns = 'scope, key, value_type, description, required, indexed, enum_values, domain, unique_value, identity';
-        const rows = scope
-            ? await this.rows(
-                `SELECT ${columns} FROM kg_attr_defs WHERE scope = ? ORDER BY key`,
-                [scope],
-            )
-            : await this.rows(
+        if (!this.attrDefsCache) {
+            const columns = 'scope, key, value_type, description, required, indexed, enum_values, domain, unique_value, identity';
+            const rows = await this.rows(
                 `SELECT ${columns} FROM kg_attr_defs ORDER BY scope, key`,
             );
-        return rows.map((row: any) => ({
-            scope: String(row.scope) as AttrScope,
-            key: String(row.key),
-            value_type: String(row.value_type) as AttrType,
-            description: row.description == null ? null : String(row.description),
-            required: Boolean(row.required),
-            indexed: Boolean(row.indexed),
-            unique_value: Boolean(row.unique_value),
-            identity: Boolean(row.identity),
-            domain: row.domain == null
-                ? null
-                : (typeof row.domain === 'string' ? JSON.parse(row.domain) : row.domain) as string[],
-            enum_values: row.enum_values == null
-                ? null
-                : (typeof row.enum_values === 'string'
-                    ? JSON.parse(row.enum_values)
-                    : row.enum_values) as string[],
-        }));
+            this.attrDefsCache = rows.map((row: any) => ({
+                scope: String(row.scope) as AttrScope,
+                key: String(row.key),
+                value_type: String(row.value_type) as AttrType,
+                description: row.description == null ? null : String(row.description),
+                required: Boolean(row.required),
+                indexed: Boolean(row.indexed),
+                unique_value: Boolean(row.unique_value),
+                identity: Boolean(row.identity),
+                domain: row.domain == null
+                    ? null
+                    : (typeof row.domain === 'string' ? JSON.parse(row.domain) : row.domain) as string[],
+                enum_values: row.enum_values == null
+                    ? null
+                    : (typeof row.enum_values === 'string'
+                        ? JSON.parse(row.enum_values)
+                        : row.enum_values) as string[],
+            }));
+        }
+        return scope
+            ? this.attrDefsCache.filter((def) => def.scope === scope)
+            : this.attrDefsCache;
     }
 
     private attrIndexExpressions(def: AttributeDefinition): { text: string; num: string; present: string } {
@@ -2349,6 +3051,7 @@ export class DuckDbWorkerCore {
                 ],
             );
             await con.run('COMMIT');
+            this.invalidateMetadataCaches();
             const needIndexRebuild = !existing
                 || Boolean(existing.indexed) !== indexed
                 || existing.value_type !== valueType;
@@ -2453,6 +3156,7 @@ export class DuckDbWorkerCore {
             [key],
         ) || 0);
         await con.run('DELETE FROM kg_attr_defs WHERE scope = ? AND key = ?', [scope, key]);
+        this.invalidateMetadataCaches();
         const indexedRows = await this.rebuildScopeIndex(scope);
         return {
             scope,
@@ -2465,6 +3169,7 @@ export class DuckDbWorkerCore {
     }
 
     public async rebuildAttributeIndexes(): Promise<Record<string, unknown>> {
+        this.validationChecksCache = null;
         const started = Date.now();
         const defs = (await this.loadAttrDefs()).filter((def) => def.indexed);
         let indexedRows = 0;
@@ -2486,22 +3191,25 @@ export class DuckDbWorkerCore {
     // ─── 语义层：词表 / 身份键 / 编译检查 / 合并 ──────────────
 
     private async loadVocabDefs(kind?: VocabKind): Promise<VocabDefinition[]> {
-        const rows = kind
-            ? await this.rows('SELECT * FROM kg_vocab_defs WHERE kind = ? ORDER BY name', [kind])
-            : await this.rows('SELECT * FROM kg_vocab_defs ORDER BY kind, name');
-        const parseList = (value: unknown): string[] | null => (value == null
-            ? null
-            : (typeof value === 'string' ? JSON.parse(value) : value) as string[]);
-        return rows.map((row: any) => ({
-            kind: String(row.kind) as VocabKind,
-            name: String(row.name),
-            parent: row.parent == null ? null : String(row.parent),
-            domain: parseList(row.domain_types),
-            range: parseList(row.range_types),
-            symmetric: Boolean(row.is_symmetric),
-            transitive: Boolean(row.is_transitive),
-            description: row.description == null ? null : String(row.description),
-        }));
+        if (!this.vocabDefsCache) {
+            const rows = await this.rows('SELECT * FROM kg_vocab_defs ORDER BY kind, name');
+            const parseList = (value: unknown): string[] | null => (value == null
+                ? null
+                : (typeof value === 'string' ? JSON.parse(value) : value) as string[]);
+            this.vocabDefsCache = rows.map((row: any) => ({
+                kind: String(row.kind) as VocabKind,
+                name: String(row.name),
+                parent: row.parent == null ? null : String(row.parent),
+                domain: parseList(row.domain_types),
+                range: parseList(row.range_types),
+                symmetric: Boolean(row.is_symmetric),
+                transitive: Boolean(row.is_transitive),
+                description: row.description == null ? null : String(row.description),
+            }));
+        }
+        return kind
+            ? this.vocabDefsCache.filter((def) => def.kind === kind)
+            : this.vocabDefsCache;
     }
 
     private async loadSemanticRules(): Promise<{
@@ -2511,11 +3219,19 @@ export class DuckDbWorkerCore {
         rules: Map<string, EffectivePropertyRule>;
         attrDefs: AttributeDefinition[];
     }> {
+        if (this.semanticRulesCache) return this.semanticRulesCache;
         const vocab = await this.loadVocabDefs();
         const classes = buildTypeClosure(vocab, 'class');
         const properties = buildTypeClosure(vocab, 'property');
         const rules = buildEffectivePropertyRules(vocab, classes.descendants);
-        return { vocab, classes, properties, rules, attrDefs: await this.loadAttrDefs() };
+        this.semanticRulesCache = {
+            vocab,
+            classes,
+            properties,
+            rules,
+            attrDefs: await this.loadAttrDefs(),
+        };
+        return this.semanticRulesCache;
     }
 
     /** 把 domain 中的类型展开成「自身 + 子类」，语义与 RDFS domain 一致。 */
@@ -2596,6 +3312,7 @@ export class DuckDbWorkerCore {
                 symmetric, transitive, description,
             ],
         );
+        this.invalidateMetadataCaches();
         const rules = await this.loadSemanticRules();
         return {
             kind, name, parent, domain, range, symmetric, transitive,
@@ -2659,6 +3376,7 @@ export class DuckDbWorkerCore {
         const name = assertVocabName(payload.name);
         const existing = (await this.loadVocabDefs(kind)).some((def) => def.name === name);
         await con.run('DELETE FROM kg_vocab_defs WHERE kind = ? AND name = ?', [kind, name]);
+        this.invalidateMetadataCaches();
         const usage = kind === 'class'
             ? Number(await this.scalar('SELECT count(*)::BIGINT AS c FROM kg_nodes WHERE type = ?', [name]) || 0)
             : Number(await this.scalar('SELECT count(*)::BIGINT AS c FROM kg_edges WHERE type = ?', [name]) || 0);
@@ -2685,13 +3403,16 @@ export class DuckDbWorkerCore {
      * 若不做 domain 收敛，`identity_incomplete` 会把所有其他类型都算成缺键。
      * 返回 null 表示未声明 domain，适用于全部节点。
      */
-    private async identityScope(defs: AttributeDefinition[]): Promise<Set<string> | null> {
+    private async identityScope(
+        defs: AttributeDefinition[],
+        classDescendants?: Map<string, Set<string>>,
+    ): Promise<Set<string> | null> {
         const constrained = defs.filter((def) => def.domain?.length);
         if (!constrained.length) return null;
-        const { classes } = await this.loadSemanticRules();
+        const classes = classDescendants ?? (await this.loadSemanticRules()).classes.descendants;
         let allowed: Set<string> | null = null;
         for (const def of constrained) {
-            const expanded = this.expandTypes(def.domain as string[], classes.descendants);
+            const expanded = this.expandTypes(def.domain as string[], classes);
             allowed = allowed
                 ? new Set(Array.from<string>(allowed).filter((type) => expanded.has(type)))
                 : expanded;
@@ -2708,10 +3429,13 @@ export class DuckDbWorkerCore {
     }
 
     /** 属性的 domain 作用域（展开子类）；null 表示不限类型。 */
-    private async attrDomainScope(def: AttributeDefinition): Promise<Set<string> | null> {
+    private async attrDomainScope(
+        def: AttributeDefinition,
+        classDescendants?: Map<string, Set<string>>,
+    ): Promise<Set<string> | null> {
         if (!def.domain?.length) return null;
-        const { classes } = await this.loadSemanticRules();
-        return this.expandTypes(def.domain as string[], classes.descendants);
+        const classes = classDescendants ?? (await this.loadSemanticRules()).classes.descendants;
+        return this.expandTypes(def.domain as string[], classes);
     }
 
     /** props 可能是 null / 'null' / 对象 / JSON 文本，统一成普通对象。 */
@@ -2782,9 +3506,12 @@ export class DuckDbWorkerCore {
     }
 
     /** 写入后维护身份键索引（删除旧行 → 重新计算本批节点）。 */
-    private async syncIdentityIndex(ids: string[]): Promise<number> {
+    private async syncIdentityIndex(ids: string[], nodeDefs?: AttributeDefinition[]): Promise<number> {
         if (!ids.length) return 0;
-        const defs = await this.identityDefs();
+        const defs = (nodeDefs || await this.identityDefs())
+            .filter((def) => def.identity && def.value_type !== 'json')
+            .sort((a, b) => a.key.localeCompare(b.key));
+        if (!defs.length && nodeDefs) return 0;
         const con = this.requireConnection();
         const idJson = jsonListParam(ids);
         await con.run(
@@ -2824,8 +3551,11 @@ export class DuckDbWorkerCore {
             const defs = attrDefs.filter((def) => def.scope === scope && def.unique_value);
             if (!defs.length) continue;
             const propsList = items.map((item) => this.parsePropsObject(item.props));
+            const classDescendants = defs.some((def) => def.domain?.length)
+                ? (await this.loadSemanticRules()).classes.descendants
+                : undefined;
             for (const def of defs) {
-                const domainScope = await this.attrDomainScope(def);
+                const domainScope = await this.attrDomainScope(def, classDescendants);
                 if (domainScope && !domainScope.size) continue;
                 const allowedList = domainScope
                     ? Array.from(domainScope).map((type) => `'${this.escapeLiteral(type)}'`).join(', ')
@@ -3034,6 +3764,30 @@ export class DuckDbWorkerCore {
 
     // ─── 编译式语义检查（kg_lint） ──────────────────────────
 
+    /**
+     * 一次扫描同时取违规总数与样例：窗口函数在 LIMIT 前统计完整结果集。
+     * 旧 lint 对每条约束先 count(*) 再跑一次 LIMIT 样例查询（有违规时双倍扫描）。
+     */
+    private async countWithSample(
+        baseSql: string,
+        params: SqlParam[],
+        sampleLimit: number,
+        orderBy = '',
+    ): Promise<{ count: number; rows: Record<string, unknown>[] }> {
+        const limit = Math.max(sampleLimit, 1);
+        const rows = await this.rows(
+            `SELECT q.*, count(*) OVER () AS __kg_total
+             FROM (${baseSql}) q
+             ${orderBy ? `ORDER BY ${orderBy}` : ''}
+             LIMIT ?`,
+            [...params, limit],
+        );
+        if (!rows.length) return { count: 0, rows: [] };
+        const count = Number((rows[0] as any).__kg_total ?? 0);
+        for (const row of rows) delete (row as Record<string, unknown>).__kg_total;
+        return { count, rows };
+    }
+
     public async lint(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
         const started = Date.now();
         const strict = payload.strict === true;
@@ -3110,123 +3864,86 @@ export class DuckDbWorkerCore {
         for (const rule of rules.rules.values()) {
             if (rule.domain) {
                 const allowed = sqlList(Array.from(rule.domain));
-                const count = Number(await this.scalar(
-                    `SELECT count(*)::BIGINT AS c
+                const merged = await this.countWithSample(
+                    `SELECT e.src, n.type AS src_type, e.type
                      FROM kg_edges e JOIN kg_nodes n ON n.id = e.src
                      WHERE e.type = ? AND n.type NOT IN (${allowed})`,
                     [rule.name],
-                ) || 0);
-                if (count) {
-                    const sample = sampleLimit
-                        ? await this.rows(
-                            `SELECT e.src, n.type AS src_type, e.type FROM kg_edges e
-                             JOIN kg_nodes n ON n.id = e.src
-                             WHERE e.type = ? AND n.type NOT IN (${allowed}) LIMIT ?`,
-                            [rule.name, sampleLimit],
-                        )
-                        : undefined;
+                    sampleLimit,
+                );
+                if (merged.count) {
                     push({
                         code: 'edge_domain_violation',
                         severity: 'error',
-                        count,
+                        count: merged.count,
                         message: `关系 ${rule.name} 的起点类型超出 rdfs:domain`,
                         hint: `允许：${Array.from(rule.domain).join(', ')}。修正数据或调整 kg_vocab 声明。`,
-                        sample,
+                        sample: sampleLimit ? merged.rows : undefined,
                     });
                 }
             }
             if (rule.range) {
                 const allowed = sqlList(Array.from(rule.range));
-                const count = Number(await this.scalar(
-                    `SELECT count(*)::BIGINT AS c
+                const merged = await this.countWithSample(
+                    `SELECT e.src, e.dst, n.type AS dst_type, e.type
                      FROM kg_edges e JOIN kg_nodes n ON n.id = e.dst
                      WHERE e.type = ? AND n.type NOT IN (${allowed})`,
                     [rule.name],
-                ) || 0);
-                if (count) {
-                    const sample = sampleLimit
-                        ? await this.rows(
-                            `SELECT e.src, e.dst, n.type AS dst_type, e.type FROM kg_edges e
-                             JOIN kg_nodes n ON n.id = e.dst
-                             WHERE e.type = ? AND n.type NOT IN (${allowed}) LIMIT ?`,
-                            [rule.name, sampleLimit],
-                        )
-                        : undefined;
+                    sampleLimit,
+                );
+                if (merged.count) {
                     push({
                         code: 'edge_range_violation',
                         severity: 'error',
-                        count,
+                        count: merged.count,
                         message: `关系 ${rule.name} 的终点类型超出 rdfs:range`,
                         hint: `允许：${Array.from(rule.range).join(', ')}。`,
-                        sample,
+                        sample: sampleLimit ? merged.rows : undefined,
                     });
                 }
             }
             if (rule.symmetric && sampleLimit >= 0) {
-                const count = Number(await this.scalar(
-                    `SELECT count(*)::BIGINT AS c FROM kg_edges e
+                const merged = await this.countWithSample(
+                    `SELECT e.src, e.dst, e.type FROM kg_edges e
                      WHERE e.type = ? AND NOT EXISTS (
                         SELECT 1 FROM kg_edges r
                         WHERE r.src = e.dst AND r.dst = e.src AND r.type = e.type
                      )`,
                     [rule.name],
-                ) || 0);
-                if (count) {
-                    const sample = sampleLimit
-                        ? await this.rows(
-                            `SELECT e.src, e.dst, e.type FROM kg_edges e
-                             WHERE e.type = ? AND NOT EXISTS (
-                                SELECT 1 FROM kg_edges r
-                                WHERE r.src = e.dst AND r.dst = e.src AND r.type = e.type
-                             ) LIMIT ?`,
-                            [rule.name, sampleLimit],
-                        )
-                        : undefined;
+                    sampleLimit,
+                );
+                if (merged.count) {
                     push({
                         code: 'symmetric_missing_inverse',
                         severity: 'warning',
-                        count,
+                        count: merged.count,
                         message: `对称关系 ${rule.name} 存在缺少反向边的情况`,
                         hint: `补齐反向边，或用 kg_vocab define symmetric:false 取消对称声明。`,
-                        sample,
+                        sample: sampleLimit ? merged.rows : undefined,
                     });
                 }
             }
             if (deep && rule.transitive) {
-                const count = Number(await this.scalar(
-                    `SELECT count(*)::BIGINT AS c FROM (
-                        SELECT DISTINCT e1.src, e2.dst
-                        FROM kg_edges e1
-                        JOIN kg_edges e2 ON e2.src = e1.dst AND e2.type = e1.type
-                        WHERE e1.type = ? AND e1.src <> e2.dst
-                          AND NOT EXISTS (
-                            SELECT 1 FROM kg_edges s
-                            WHERE s.src = e1.src AND s.dst = e2.dst AND s.type = e1.type
-                          )
-                     )`,
+                const merged = await this.countWithSample(
+                    `SELECT DISTINCT e1.src, e2.dst, e1.type
+                     FROM kg_edges e1
+                     JOIN kg_edges e2 ON e2.src = e1.dst AND e2.type = e1.type
+                     WHERE e1.type = ? AND e1.src <> e2.dst
+                       AND NOT EXISTS (
+                         SELECT 1 FROM kg_edges s
+                         WHERE s.src = e1.src AND s.dst = e2.dst AND s.type = e1.type
+                       )`,
                     [rule.name],
-                ) || 0);
-                if (count) {
-                    const sample = sampleLimit
-                        ? await this.rows(
-                            `SELECT DISTINCT e1.src, e2.dst, e1.type
-                             FROM kg_edges e1
-                             JOIN kg_edges e2 ON e2.src = e1.dst AND e2.type = e1.type
-                             WHERE e1.type = ? AND e1.src <> e2.dst
-                               AND NOT EXISTS (
-                                 SELECT 1 FROM kg_edges s
-                                 WHERE s.src = e1.src AND s.dst = e2.dst AND s.type = e1.type
-                               ) LIMIT ?`,
-                            [rule.name, sampleLimit],
-                        )
-                        : undefined;
+                    sampleLimit,
+                );
+                if (merged.count) {
                     push({
                         code: 'transitive_missing_shortcut',
                         severity: 'warning',
-                        count,
+                        count: merged.count,
                         message: `传递关系 ${rule.name} 缺少传递闭包捷径边`,
                         hint: '补齐捷径边，或用 kg_vocab define transitive:false 取消传递声明。',
-                        sample,
+                        sample: sampleLimit ? merged.rows : undefined,
                     });
                 }
             }
@@ -3237,25 +3954,20 @@ export class DuckDbWorkerCore {
             const allowed = sqlList(Array.from(this.expandTypes(def.domain, rules.classes.descendants)));
             const table = def.scope === 'node' ? 'kg_nodes' : 'kg_edges';
             const present = `json_extract_string(props, '$."${def.key}"') IS NOT NULL`;
-            const count = Number(await this.scalar(
-                `SELECT count(*)::BIGINT AS c FROM ${table}
+            const merged = await this.countWithSample(
+                `SELECT ${def.scope === 'node' ? 'id' : 'src, dst'}, type FROM ${table}
                  WHERE ${present} AND type NOT IN (${allowed})`,
-            ) || 0);
-            if (count) {
-                const sample = sampleLimit
-                    ? await this.rows(
-                        `SELECT ${def.scope === 'node' ? 'id' : 'src, dst'}, type FROM ${table}
-                         WHERE ${present} AND type NOT IN (${allowed}) LIMIT ?`,
-                        [sampleLimit],
-                    )
-                    : undefined;
+                [],
+                sampleLimit,
+            );
+            if (merged.count) {
                 push({
                     code: 'attr_domain_violation',
                     severity: 'error',
-                    count,
+                    count: merged.count,
                     message: `属性 ${def.key} 出现在未授权类型上（rdfs:domain）`,
                     hint: `允许类型：${def.domain.join(', ')}。`,
-                    sample,
+                    sample: sampleLimit ? merged.rows : undefined,
                 });
             }
         }
@@ -3263,7 +3975,7 @@ export class DuckDbWorkerCore {
         for (const def of rules.attrDefs.filter((item) => item.unique_value)) {
             const indexTable = this.attrIndexTable(def.scope);
             const valueColumn = def.value_type === 'number' ? 'val_num' : 'val_text';
-            const domainScope = await this.attrDomainScope(def);
+            const domainScope = await this.attrDomainScope(def, rules.classes.descendants);
             if (domainScope && !domainScope.size) continue;
             const allowed = domainScope
                 ? Array.from(domainScope).map((type) => `'${this.escapeLiteral(type)}'`).join(', ')
@@ -3274,29 +3986,23 @@ export class DuckDbWorkerCore {
             const domainWhere = allowed
                 ? ` AND ${def.scope === 'node' ? 'dn.type' : 'p.type'} IN (${allowed})`
                 : '';
-            const duplicates = await this.rows(
+            const merged = await this.countWithSample(
                 `SELECT p.${valueColumn} AS value, count(*)::BIGINT AS c
                  FROM ${indexTable} p${domainJoin}
                  WHERE p.key = ? AND p.${valueColumn} IS NOT NULL${domainWhere}
-                 GROUP BY 1 HAVING count(*) > 1 ORDER BY c DESC LIMIT ?`,
-                [def.key, Math.max(sampleLimit, 1)],
+                 GROUP BY 1 HAVING count(*) > 1`,
+                [def.key],
+                Math.max(sampleLimit, 1),
+                'c DESC',
             );
-            if (duplicates.length) {
-                const total = Number(await this.scalar(
-                    `SELECT count(*)::BIGINT AS c FROM (
-                        SELECT p.${valueColumn} FROM ${indexTable} p${domainJoin}
-                        WHERE p.key = ? AND p.${valueColumn} IS NOT NULL${domainWhere}
-                        GROUP BY 1 HAVING count(*) > 1
-                     )`,
-                    [def.key],
-                ) || 0);
+            if (merged.count) {
                 push({
                     code: 'attr_unique_duplicate',
                     severity: 'error',
-                    count: total,
+                    count: merged.count,
                     message: `唯一属性 ${def.key} 存在重复值${allowed ? '（按 domain 统计）' : ''}`,
                     hint: '用 kg_merge 合并实体，或修正重复值后 kg_admin reindex。',
-                    sample: duplicates,
+                    sample: merged.rows,
                 });
             }
         }
@@ -3306,29 +4012,24 @@ export class DuckDbWorkerCore {
             .sort((a, b) => a.key.localeCompare(b.key));
         if (identityDefs.length) {
             const exprs = this.identitySqlExprs(identityDefs);
-            const scope = await this.identityScope(identityDefs);
+            const scope = await this.identityScope(identityDefs, rules.classes.descendants);
             const scopeFilter = this.identityTypeFilter(scope);
             const scoped = (predicate: string) => (scopeFilter ? `${predicate} AND ${scopeFilter}` : predicate);
-            const grouped = await this.rows(
+            const merged = await this.countWithSample(
                 `WITH t AS (SELECT ${exprs.aliased} FROM kg_nodes WHERE ${scoped(exprs.present)})
-                 SELECT *, count(*)::BIGINT AS c FROM t GROUP BY ALL HAVING count(*) > 1
-                 ORDER BY c DESC LIMIT ?`,
-                [Math.max(sampleLimit, 1)],
+                 SELECT *, count(*)::BIGINT AS c FROM t GROUP BY ALL HAVING count(*) > 1`,
+                [],
+                Math.max(sampleLimit, 1),
+                'c DESC',
             );
-            if (grouped.length) {
-                const total = Number(await this.scalar(
-                    `WITH t AS (SELECT ${exprs.aliased} FROM kg_nodes WHERE ${scoped(exprs.present)})
-                     SELECT count(*)::BIGINT AS c FROM (
-                        SELECT * FROM t GROUP BY ALL HAVING count(*) > 1
-                     )`,
-                ) || 0);
+            if (merged.count) {
                 push({
                     code: 'identity_duplicate',
                     severity: 'error',
-                    count: total,
+                    count: merged.count,
                     message: `实体身份键（${identityDefs.map((def) => def.key).join(' + ')}）存在重复`,
                     hint: '同一实体请用 kg_merge 合并；合并后 kg_lint 应归零。',
-                    sample: grouped,
+                    sample: merged.rows,
                 });
             }
             const incomplete = Number(await this.scalar(
@@ -3425,6 +4126,7 @@ export class DuckDbWorkerCore {
     // ─── 实体合并（owl:sameAs 归一） ─────────────────────────
 
     public async mergeEntities(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
+        this.invalidateGraphCache();
         const con = this.requireConnection();
         const source = this.requireString(payload.source, 'source');
         const target = this.requireString(payload.target, 'target');
@@ -3604,28 +4306,49 @@ export class DuckDbWorkerCore {
         }
     }
 
-    private async syncNodeAttrIndex(ids: string[], defs: AttributeDefinition[]): Promise<void> {
+    private async syncNodeAttrIndex(
+        ids: string[],
+        defs: AttributeDefinition[],
+        sourceNodesJson?: string,
+    ): Promise<void> {
         const indexed = defs.filter((def) => def.indexed && def.value_type !== 'json');
         if (!indexed.length || !ids.length) return;
         const con = this.requireConnection();
         const idJson = jsonListParam(ids);
-        for (const def of indexed) {
+        const keyJson = JSON.stringify(indexed.map((def) => def.key));
+        await con.run(
+            `DELETE FROM kg_node_props
+             WHERE key IN (SELECT json_extract_string(value, '$') FROM json_each(?::JSON))
+               AND node_id IN (SELECT json_extract_string(value, '$') FROM json_each(?::JSON))`,
+            [keyJson, idJson],
+        );
+        const selects = indexed.map((def) => {
             const expressions = this.attrIndexExpressions(def);
-            await con.run(
-                `DELETE FROM kg_node_props WHERE key = ? AND node_id IN (
-                    SELECT json_extract_string(value, '$') FROM json_each(?::JSON)
-                 )`,
-                [def.key, idJson],
-            );
-            await con.run(
-                `INSERT INTO kg_node_props (node_id, key, val_text, val_num)
-                 SELECT id, ?, ${expressions.text}, ${expressions.num}
-                 FROM kg_nodes
-                 WHERE id IN (SELECT json_extract_string(value, '$') FROM json_each(?::JSON))
-                   AND ${expressions.present}`,
-                [def.key, idJson],
-            );
-        }
+            const keyLiteral = `'${this.escapeLiteral(def.key)}'`;
+            return `SELECT id AS node_id, ${keyLiteral} AS key, ${expressions.text} AS val_text,
+                           ${expressions.num} AS val_num
+                    FROM updated WHERE ${expressions.present}`;
+        });
+        // 按 scope 批量写入：一次重建全部索引属性，避免 N 个属性 N 次扫描。
+        // 若本批节点都显式带了 props，直接复用写入载荷，省掉再扫一次 kg_nodes。
+        const sourceCte = sourceNodesJson !== undefined
+            ? `updated AS MATERIALIZED (
+                    SELECT json_extract_string(j.value, '$.id') AS id,
+                           CAST(json_extract_string(j.value, '$.props') AS JSON) AS props
+                    FROM json_each(?::JSON) j
+                )`
+            : `updated AS MATERIALIZED (
+                    SELECT id, props FROM kg_nodes
+                    WHERE id IN (SELECT json_extract_string(value, '$') FROM json_each(?::JSON))
+                )`;
+        await con.run(
+            `INSERT INTO kg_node_props (node_id, key, val_text, val_num)
+             SELECT * FROM (
+                WITH ${sourceCte}
+                ${selects.join(' UNION ALL ')}
+             ) q`,
+            [sourceNodesJson !== undefined ? sourceNodesJson : idJson],
+        );
     }
 
     private async syncEdgeAttrIndex(
@@ -3636,35 +4359,48 @@ export class DuckDbWorkerCore {
         if (!indexed.length || !edgeKeys.length) return;
         const con = this.requireConnection();
         const keyJson = JSON.stringify(edgeKeys);
+        const indexKeysJson = JSON.stringify(indexed.map((def) => def.key));
         const matchedKeys = `SELECT json_extract_string(value, '$.src') AS src,
                                     json_extract_string(value, '$.dst') AS dst,
                                     json_extract_string(value, '$.type') AS type
                              FROM json_each(?::JSON)`;
-        for (const def of indexed) {
-            const expressions = this.attrIndexExpressions(def);
-            await con.run(
-                `DELETE FROM kg_edge_props p WHERE p.key = ? AND EXISTS (
+        await con.run(
+            `DELETE FROM kg_edge_props p
+             WHERE p.key IN (SELECT json_extract_string(value, '$') FROM json_each(?::JSON))
+               AND EXISTS (
                     SELECT 1 FROM (${matchedKeys}) k
                     WHERE p.src = k.src AND p.dst = k.dst AND p.type = k.type
-                 )`,
-                [def.key, keyJson],
-            );
-            await con.run(
-                `INSERT INTO kg_edge_props (src, dst, type, key, val_text, val_num)
-                 SELECT e.src, e.dst, e.type, ?, ${expressions.text}, ${expressions.num}
-                 FROM kg_edges e
-                 WHERE EXISTS (
-                    SELECT 1 FROM (${matchedKeys}) k
-                    WHERE e.src = k.src AND e.dst = k.dst AND e.type = k.type
-                 ) AND ${expressions.present}`,
-                [def.key, keyJson],
-            );
-        }
+               )`,
+            [indexKeysJson, keyJson],
+        );
+        const selects = indexed.map((def) => {
+            const expressions = this.attrIndexExpressions(def);
+            const keyLiteral = `'${this.escapeLiteral(def.key)}'`;
+            return `SELECT src, dst, type, ${keyLiteral} AS key, ${expressions.text} AS val_text,
+                           ${expressions.num} AS val_num
+                    FROM matched WHERE ${expressions.present}`;
+        });
+        await con.run(
+            `INSERT INTO kg_edge_props (src, dst, type, key, val_text, val_num)
+             SELECT * FROM (
+                WITH matched AS MATERIALIZED (
+                    SELECT e.src, e.dst, e.type, e.props
+                    FROM kg_edges e
+                    WHERE EXISTS (
+                        SELECT 1 FROM (${matchedKeys}) k
+                        WHERE e.src = k.src AND e.dst = k.dst AND e.type = k.type
+                    )
+                )
+                ${selects.join(' UNION ALL ')}
+             ) q`,
+            [keyJson],
+        );
     }
 
     // ─── 批量导入 ──────────────────────────────────────────
 
     public async importData(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
+        this.invalidateGraphCache();
         const con = this.requireConnection();
         const target = String(payload.target || '').trim().toLowerCase();
         if (target !== 'nodes' && target !== 'edges') {
@@ -3858,14 +4594,18 @@ export class DuckDbWorkerCore {
         const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
         const order = isNode ? 'n.id' : 'e.src, e.dst, e.type';
 
-        const total = Number(await this.scalar(
-            `SELECT count(*)::BIGINT AS c FROM ${table} ${whereSql}`,
-            params,
-        ) || 0);
-        const items = this.parsePropsRows(await this.rows(
-            `SELECT ${columns}${propsExpr} FROM ${table} ${whereSql} ORDER BY ${order} LIMIT ?`,
+        // 单次扫描同时拿到分页行与过滤后总数（窗口函数在 LIMIT 前计算），
+        // 旧实现 count(*) + SELECT 各扫一遍 WHERE（属性过滤时是双倍开销）。
+        const resultRows = await this.rows(
+            `SELECT ${columns}${propsExpr}, count(*) OVER () AS __kg_total
+             FROM ${table} ${whereSql} ORDER BY ${order} LIMIT ?`,
             [...params, limit],
-        ));
+        );
+        const total = resultRows.length > 0 ? Number((resultRows[0] as any).__kg_total ?? 0) : 0;
+        if (resultRows.length > 0) {
+            for (const row of resultRows) delete (row as Record<string, unknown>).__kg_total;
+        }
+        const items = this.parsePropsRows(resultRows);
         return {
             scope: scopeParam,
             items,

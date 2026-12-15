@@ -794,11 +794,18 @@ export class KnowledgeGraphService {
     private formatTable(columns: string[], rows: Record<string, unknown>[]): string {
         if (!columns.length) return '(无列)';
         if (!rows.length) return '(0 行)';
-        const header = columns.join(' | ');
-        const lines = rows.map((row) => columns
-            .map((column) => formatCell(row?.[column]))
-            .join(' | '));
-        return [header, ...lines].join('\n');
+        const columnCount = columns.length;
+        let out = columns.join(' | ');
+        for (let rowIndex = 0; rowIndex < rows.length; rowIndex += 1) {
+            const row = rows[rowIndex];
+            let line = '';
+            for (let columnIndex = 0; columnIndex < columnCount; columnIndex += 1) {
+                if (columnIndex > 0) line += ' | ';
+                line += formatCell(row?.[columns[columnIndex]]);
+            }
+            out += `\n${line}`;
+        }
+        return out;
     }
 
     private formatStats(stats: unknown, context?: KnowledgeGraphToolContext): string {
@@ -816,12 +823,12 @@ export class KnowledgeGraphService {
 
     /** 超限结果落盘，返回预览 + 文件指针，保证不撑爆模型上下文。 */
     private async finalize(toolName: string, text: string, payload: unknown, context?: KnowledgeGraphToolContext): Promise<string> {
-        if (Buffer.byteLength(text, 'utf8') <= DEFAULT_MAX_BYTES) return text;
-const dir = path.join(requireAgentScope(context).sessionDir, EXPORT_DIR);
+        const byteLength = Buffer.byteLength(text, 'utf8');
+        if (byteLength <= DEFAULT_MAX_BYTES) return text;
+        const dir = path.join(requireAgentScope(context).sessionDir, EXPORT_DIR);
         const stamp = new Date().toISOString().replace(/[:.]/g, '-');
         const filePath = path.join(dir, `${toolName}-${stamp}.json`);
         const preview = text.slice(0, 6000);
-        const byteLength = Buffer.byteLength(text, 'utf8');
         try {
             await fs.mkdir(dir, { recursive: true });
             await fs.writeFile(filePath, JSON.stringify(payload, null, 2), 'utf8');
@@ -919,7 +926,11 @@ function formatCell(value: unknown): string {
     if (text.length > MAX_CELL_CHARS) {
         text = `${text.slice(0, MAX_CELL_CHARS)}…`;
     }
-    return text.replace(/\|/g, '\\|').replace(/\r?\n/g, '\\n');
+    if (text.indexOf('|') !== -1) text = text.replace(/\|/g, '\\|');
+    if (text.indexOf('\n') !== -1 || text.indexOf('\r') !== -1) {
+        text = text.replace(/\r?\n/g, '\\n');
+    }
+    return text;
 }
 
 function formatBytes(bytes: number): string {

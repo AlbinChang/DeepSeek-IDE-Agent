@@ -383,6 +383,98 @@ describe('DuckDbWorkerCore', () => {
         expect(communities.communities).toBeGreaterThanOrEqual(1);
     });
 
+    it('keeps cached analysis/traversal/path results consistent and invalidates on writes', async () => {
+        const isolated = await createIsolatedCore('kg-cache-');
+        try {
+            const c = isolated.core;
+            await c.upsert({
+                nodes: ['a', 'b', 'c', 'd'].map((id) => ({ id, type: 't', name: id })),
+                edges: [
+                    { src: 'a', dst: 'b', type: 'knows' },
+                    { src: 'a', dst: 'b', type: 'knows2' },
+                    { src: 'b', dst: 'c', type: 'knows' },
+                    { src: 'a', dst: 'a', type: 'loop' },
+                ],
+            });
+            // 先走 SQL 路径作为基线，再调用分析构建 CSR 缓存后重跑同一批查询。
+            const traverseBefore = await c.traverse({
+                startIds: ['a'], depth: 2, direction: 'both', edgeTypes: ['knows', 'knows2'],
+                maxNodes: 50, maxEdges: 50,
+            }) as any;
+            const pathBefore = await c.findPaths({
+                from: 'a', to: 'c', maxDepth: 2, direction: 'out', maxPaths: 10,
+            }) as any;
+            const filteredPathBefore = await c.findPaths({
+                from: 'a', to: 'b', maxDepth: 1, direction: 'out', maxPaths: 10,
+                edgeTypes: ['knows'],
+            }) as any;
+            const prBefore = await c.analyze({ algorithm: 'pagerank', topN: 10, iterations: 5 }) as any;
+
+            const components = await c.analyze({ algorithm: 'components', iterations: 10 }) as any;
+            expect(components.components).toBe(2);
+            expect(components.top.map((row: any) => [row.component_id, Number(row.size)]))
+                .toEqual([['a', 3], ['d', 1]]);
+
+            const traverseAfter = await c.traverse({
+                startIds: ['a'], depth: 2, direction: 'both', edgeTypes: ['knows', 'knows2'],
+                maxNodes: 50, maxEdges: 50,
+            }) as any;
+            expect(traverseAfter.nodes.map((row: any) => [row.id, row.depth]))
+                .toEqual(traverseBefore.nodes.map((row: any) => [row.id, row.depth]));
+            expect(traverseAfter.edges).toEqual(traverseBefore.edges);
+            expect([traverseAfter.totalNodes, traverseAfter.walkNodes, traverseAfter.totalEdges])
+                .toEqual([traverseBefore.totalNodes, traverseBefore.walkNodes, traverseBefore.totalEdges]);
+
+            const pathAfter = await c.findPaths({
+                from: 'a', to: 'c', maxDepth: 2, direction: 'out', maxPaths: 10,
+            }) as any;
+            expect(pathAfter.paths).toEqual(pathBefore.paths);
+            expect(pathAfter.paths).toHaveLength(2);
+            const filteredPathAfter = await c.findPaths({
+                from: 'a', to: 'b', maxDepth: 1, direction: 'out', maxPaths: 10,
+                edgeTypes: ['knows'],
+            }) as any;
+            expect(filteredPathAfter.paths).toEqual(filteredPathBefore.paths);
+            expect(filteredPathAfter.paths).toHaveLength(1);
+
+            const prAfter = await c.analyze({ algorithm: 'pagerank', topN: 10, iterations: 5 }) as any;
+            expect(prAfter.top.map((row: any) => row.id)).toEqual(prBefore.top.map((row: any) => row.id));
+            prAfter.top.forEach((row: any, index: number) => {
+                expect(Number(row.score)).toBeCloseTo(Number(prBefore.top[index].score), 8);
+            });
+
+            const communities = await c.analyze({ algorithm: 'communities', iterations: 10 }) as any;
+            expect(communities.top.reduce((sum: number, row: any) => sum + Number(row.size), 0)).toBe(4);
+            const persisted = await c.analyze({ algorithm: 'components', iterations: 10, persist: true }) as any;
+            expect(persisted.persisted).toBe(true);
+            const metricRows = await c.query({
+                sql: "SELECT count(*)::INTEGER AS c FROM kg_metrics WHERE metric = 'component'",
+            }) as any;
+            expect(Number(metricRows.rows[0].c)).toBe(4);
+
+            // 写入后缓存必须失效：把孤立节点 d 接入主分量。
+            await c.upsert({ edges: [{ src: 'd', dst: 'a', type: 'knows' }] });
+            const merged = await c.analyze({ algorithm: 'components', iterations: 10 }) as any;
+            expect(merged.components).toBe(1);
+            expect(merged.top.map((row: any) => [row.component_id, Number(row.size)]))
+                .toEqual([['a', 4]]);
+            const traverseAfterWrite = await c.traverse({
+                startIds: ['d'], depth: 1, direction: 'out', maxNodes: 10, maxEdges: 10,
+            }) as any;
+            expect(traverseAfterWrite.nodes.map((row: any) => row.id).sort()).toEqual(['a', 'd']);
+
+            const validationBefore = await c.validate() as any;
+            expect(validationBefore.ok).toBe(true);
+            await c.upsert({ edges: [{ src: 'missing', dst: 'a', type: 'knows' }] });
+            const validationAfter = await c.validate() as any;
+            expect(validationAfter.ok).toBe(false);
+            expect(validationAfter.issues).toContain('orphan_edges_src');
+        } finally {
+            await isolated.core.close();
+            await fs.rm(isolated.dir, { recursive: true, force: true });
+        }
+    });
+
     it('imports ndjson and exports a parquet file', async () => {
         const importPath = path.join(workspaceRoot, 'nodes.ndjson');
         await fs.writeFile(importPath, [

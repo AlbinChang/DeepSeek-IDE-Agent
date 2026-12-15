@@ -9,10 +9,14 @@ import { KnowledgeGraphService } from '@/services/KnowledgeGraphService.js';
  * - 结果默认压缩成表格文本；超出上下文预算自动落盘到 .duckdb/exports/。
  */
 export class KnowledgeGraphTools {
-    constructor(private readonly workspaceRoot: string) {}
+    private readonly kgService: KnowledgeGraphService;
+
+    constructor(private readonly workspaceRoot: string) {
+        this.kgService = new KnowledgeGraphService(workspaceRoot);
+    }
 
     private service(): KnowledgeGraphService {
-        return new KnowledgeGraphService(this.workspaceRoot);
+        return this.kgService;
     }
 
     async admin(params: any, context?: any) {
