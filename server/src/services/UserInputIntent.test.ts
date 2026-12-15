@@ -23,6 +23,16 @@ describe('requiresUserInputOrDecision — 交付类回复不得误判', () => { 
     it('围栏代码块内的请求词不算等待用户输入', () => { const reply = ['示例命令：', '```', '请提供 --token 参数', '```', '以上已全部执行完毕。'].join('\n');
         expect(requiresUserInputOrDecision(reply)).toBe(false);
     });
+    it('交付末尾的「如需要删除请告知」属于可选售后语，不得跳过评估Agent', () => {
+        const reply = ['## 结论', '行业 TOP3 周报已按新口径生成并发布。', '',
+            '**未删除**：`docs/industry-top3/A股行业TOP3周报-2026-12-14.*` 保留为 v1.x 年度口径留存稿（README 已注明），如需要删除请告知。',].join('\n');
+        expect(requiresUserInputOrDecision(reply)).toBe(false);
+    });
+    it('其他可选售后追问同样不阻塞评估', () => {
+        expect(requiresUserInputOrDecision('报告已生成。如需进一步调整，请随时告诉我。')).toBe(false);
+        expect(requiresUserInputOrDecision('产物已发布，需要修改的话请告知我。')).toBe(false);
+        expect(requiresUserInputOrDecision('已完成全部改造，有需要随时联系我。')).toBe(false);
+    });
 });
 describe('requiresUserInputOrDecision — 真实诉求仍需识别', () => { it('同一句内的追问判定为是', () => {
         expect(requiresUserInputOrDecision('请问你希望封面用哪种配色，确认后我再继续渲染。')).toBe(true);
@@ -35,5 +45,11 @@ describe('requiresUserInputOrDecision — 真实诉求仍需识别', () => { it(
         expect(requiresUserInputOrDecision('Please provide the API key so I can continue.')).toBe(true);
     });
     it('含否定词时判定为否', () => { expect(requiresUserInputOrDecision('无需你提供任何素材，全部产物已生成。')).toBe(false);
+    });
+    it('可选售后语后面跟随真实阻塞请求时仍判定为是', () => {
+        expect(requiresUserInputOrDecision('如需要删除请告知；另外请提供 API Key 后才能继续。')).toBe(true);
+    });
+    it('「请告知是否需要继续」这类真实询问仍判定为是', () => {
+        expect(requiresUserInputOrDecision('请告知是否需要删除旧报告后再继续发布。')).toBe(true);
     });
 });
