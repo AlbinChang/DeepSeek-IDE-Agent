@@ -8,6 +8,7 @@ import type { ToolManager } from '@/services/ToolManager.js';
 import { WorkflowRunner } from '@/workflow/WorkflowRunner.js';
 import { WorkflowRunSession } from '@/workflow/WorkflowRunSession.js';
 import { WorkflowRunStore } from '@/workflow/WorkflowRunStore.js';
+import { KNOWLEDGE_GRAPH_GROUP_ID } from '@/tools/LazyToolGroups.js';
 import { DefaultWorkflowStepExecutor } from '@/workflow/WorkflowStepExecutor.js';
 import type { WorkflowDefinition, WorkflowRunInfo } from '@/workflow/types.js';
 const iri = (name: string): string => `https://example.org/workflow/${name}`;
@@ -43,6 +44,8 @@ describe('KG ontology workflow integration', () => { let root: string;
         return { runner, snapshot };
     };
     ontologyIt('flows modelId and buildId through model, compile and reason', async () => {
+        await tools.executeTool('kg-ontology-workflow-test', 'activate_tool_group', { group: KNOWLEDGE_GRAPH_GROUP_ID },
+            'trace-kg-ontology-activate', { workspaceRoot: root });
         await tools.executeTool('kg-ontology-workflow-test', 'kg_upsert', {
             nodes: [{ id: 'company-1', type: iri('Company') }], }, 'trace-kg-ontology-seed', { workspaceRoot: root });
         // kg_upsert 的历史返回契约是文本；新库第一次图写入后的 revision 为 1。

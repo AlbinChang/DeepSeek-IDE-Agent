@@ -4,6 +4,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AgentService } from '@/services/AgentService.js';
 import { BrowserMcpAdapter } from '@/services/BrowserMcpAdapter.js';
+import { KNOWLEDGE_GRAPH_GROUP_ID, LAZY_TOOL_GROUPS } from '@/tools/LazyToolGroups.js';
 import type { MainToWorkerMessage, PlaywrightWorkerHandle, PlaywrightWorkerSpawner, PlaywrightWorkerSpawnRequest, WorkerToMainMessage, } from '@/services/playwrightWorkerProtocol.js';
 import { PLAYWRIGHT_WORKER_PROTOCOL_VERSION } from '@/services/playwrightWorkerProtocol.js';
 const USER = 'r53-user';
@@ -108,6 +109,25 @@ describe('AgentService 桥接工具下线口径（第 53 轮）', () => { let se
         (AgentService as any).instance = undefined;
         vi.unstubAllEnvs();
         await rm(workspaceRoot, { recursive: true, force: true });
+    });
+    it('知识图谱工具默认不注册，activate_tool_group 按需激活且重复激活幂等', async () => {
+        const group = LAZY_TOOL_GROUPS[KNOWLEDGE_GRAPH_GROUP_ID];
+        expect(group.toolNames.length).toBeGreaterThan(0);
+        for (const toolName of group.toolNames) {
+            expect(service.toolManager.getTool(toolName)).toBeUndefined();
+        }
+        expect(service.isLazyGroupActivated(KNOWLEDGE_GRAPH_GROUP_ID)).toBe(false);
+        const activate = service.toolManager.getTool('activate_tool_group');
+        expect(activate).toBeDefined();
+        const help = await activate!.execute({ group: KNOWLEDGE_GRAPH_GROUP_ID }, { workspaceRoot });
+        expect(String(help)).toContain('kg_query');
+        for (const toolName of group.toolNames) {
+            expect(service.toolManager.getTool(toolName)).toBeDefined();
+        }
+        expect(service.isLazyGroupActivated(KNOWLEDGE_GRAPH_GROUP_ID)).toBe(true);
+        overwriteLines.length = 0;
+        await activate!.execute({ group: KNOWLEDGE_GRAPH_GROUP_ID }, { workspaceRoot });
+        expect(overwriteLines).toEqual([]);
     });
     it('clearPlaywrightTools 真正把工具从 ToolManager 下线（只清 Set 会被本例否决）', () => { service.toolManager.registerTool({
             name: 'playwright__browser_navigate', description: 'd',

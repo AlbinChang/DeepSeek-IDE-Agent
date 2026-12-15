@@ -226,6 +226,45 @@ describe("AgentTurnEngine request recovery", () => { let root: string;
         expect(executeTool).not.toHaveBeenCalled();
         expect(result.finalAssistantContent).toBe("done");
     });
+    it("refreshes tool schema after activate_tool_group succeeds", async () => {
+        vi.spyOn(TodoService, "getTodos").mockResolvedValue([]);
+        const payloads: Record<string, any>[] = [];
+        const activateTool = { type: "function", function: { name: "activate_tool_group", parameters: {} } };
+        const kgTool = { type: "function", function: { name: "kg_query", parameters: {} } };
+        let activated = false;
+        const executeTool = vi.fn(async (_userId: string, toolName: string) => {
+            if (toolName === "activate_tool_group") {
+                activated = true;
+                return "knowledge graph enabled";
+            }
+            return "tool result";
+        });
+        const create = vi.fn(async (payload: Record<string, any>) => {
+            payloads.push(payload);
+            if (payloads.length === 1) {
+                return (async function* () { yield { choices: [{ delta: { tool_calls: [{ index: 0, id: "call-activate",
+                                    type: "function", function: { name: "activate_tool_group",
+                                        arguments: JSON.stringify({ group: "knowledge_graph" }), }, }], }, }], };
+                })();
+            }
+            return (async function* () { yield { choices: [{ delta: { content: "done" } }] };
+            })();
+        });
+        const agentService = { toolManager: { executeTool },
+            getSharedToolsMetadata: () => (activated ? [activateTool, kgTool] : [activateTool]),
+            updateSessionHistory: vi.fn(), } as unknown as AgentService;
+        const result = await AgentTurnEngine.runTurns({ client: { chat: { completions: { create } } },
+            finalModelId: "test-model", activeHistory: [], toolsMetadata: [activateTool], thinkingOptions: {},
+            agentService, root, userId: "lazy-user", currentTraceId: "trace-lazy-tools", optimizedMessages: [],
+            lastUserMsgRecord: { role: "user", content: "查询知识图谱" },
+            prepareMessages: async (messages) => messages, emit: vi.fn(), startTimeStamp: Date.now(),
+            skipJournal: true, skipPersist: true, skipTelemetry: true, });
+        expect(executeTool).toHaveBeenCalledWith("lazy-user", "activate_tool_group", { group: "knowledge_graph" },
+            "trace-lazy-tools", expect.objectContaining({ workspaceRoot: root }));
+        expect(payloads[0].tools.map((tool: any) => tool.function.name)).toEqual(["activate_tool_group"]);
+        expect(payloads[1].tools.map((tool: any) => tool.function.name)).toEqual(["activate_tool_group", "kg_query"]);
+        expect(result.finalAssistantContent).toBe("done");
+    });
     it("requests a final answer after reaching maxTurns", async () => {
         vi.spyOn(TodoService, "getTodos").mockResolvedValue([]);
         const executeTool = vi.fn().mockResolvedValue("tool result");

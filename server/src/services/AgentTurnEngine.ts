@@ -40,7 +40,7 @@ import { extractReasoningText } from "../utils/ReasoningUtils.js";
 import { buildCorruptionMessage, detectRepeatedControlToken, findControlToken, isModelMismatch, ModelOutputCorruptionError, ModelSubstitutionError, probeLeadingContent, type ControlTokenHit, type CorruptionPhase, type ModelOutputDiagnostics, } from "@/services/ModelOutputGuard.js";
 import { detectNaturalLanguageRepetition, ModelOutputQualityError, ModelOutputTruncatedToolCallError, } from "@/services/ModelOutputQuality.js";
 import { buildClaimCorrectionDirective, buildClaimDisclosure, evaluateCompletionClaims, toToolEvidence, type ToolEvidence, } from "@/services/CompletionClaimGuard.js";
-import { VISION_IMAGE_BATCH_MARKER, type ViewImageToolBatchResult, type VisionTurnState } from "@/services/AgentVisionService.js";
+import { selectVisionToolsMetadata, VISION_IMAGE_BATCH_MARKER, type ViewImageToolBatchResult, type VisionTurnState } from "@/services/AgentVisionService.js";
 const getTS = () => getBeijingLogTimePrefix();
 /** 首段正文至少攒够这么多字符再判定是否泄漏控制标记，避免把控制标记拆包后漏检。 */
 const PREFIX_PROBE_CHARS = 32;
@@ -221,6 +221,7 @@ function streamTruncationNotice(label: string, totalChars: number) {
  */
 export interface AgentTurnHost {
     toolManager: Pick<ToolManager, "executeTool">;
+    getSharedToolsMetadata?(names?: Iterable<string>): any[];
     updateSessionHistory?(userId: string, history: any[], workspaceRoot?: string): void | Promise<void>;
 }
 export interface PrepareMessagesOptions {
@@ -640,11 +641,18 @@ export class AgentTurnEngine {
         const maxTurnLimit = typeof maxTurns === "number" && Number.isFinite(maxTurns) && maxTurns > 0
             ? Math.floor(maxTurns)
             : undefined;
-        const effectiveToolsMetadata = allowedToolNames
-            ? toolsMetadata.filter((tool) => { const name = tool?.function?.name;
+        const filterAllowedTools = (list: any[]) => allowedToolNames
+            ? list.filter((tool) => { const name = tool?.function?.name;
                 return typeof name === "string" && allowedToolNames.has(name);
             })
-            : toolsMetadata;
+            : list;
+        let effectiveToolsMetadata = filterAllowedTools(toolsMetadata);
+        const refreshToolsMetadata = () => {
+            const allTools = options.agentService.getSharedToolsMetadata?.();
+            if (!allTools)
+                return;
+            effectiveToolsMetadata = filterAllowedTools(selectVisionToolsMetadata(allTools, Boolean(options.visionState)));
+        };
         const toolExecutionContext: ToolExecutionContext = { workspaceRoot: root,
             ...(options.sessionId ? { sessionId: options.sessionId } : {}),
             ...(options.sessionDir ? { sessionDir: options.sessionDir } : {}), abortSignal, emit,
@@ -825,7 +833,7 @@ export class AgentTurnEngine {
                 // 通过 tool_choice:"none" 禁止继续调用工具。
                 const toolsForRequest = forceFinalAnswer
                     ? (effectiveToolsMetadata.length > 0 ? effectiveToolsMetadata : undefined)
-                    : (allowedToolNames ? effectiveToolsMetadata : toolsMetadata);
+                    : effectiveToolsMetadata;
                 // 恢复请求只在压缩前的首轮重放原始 payload；一旦因限流压缩过上下文，
                 // resumeReplayPayload 会被清空，后续请求改用重建后的 activeHistory。
                 const replayPayload = turns === 1 ? resumeReplayPayload : undefined;
@@ -1401,6 +1409,8 @@ export class AgentTurnEngine {
                             console.log(`${getTS()} [AgentTurnEngine] [DEBUG] Executing tool: ${tc.function.name} with args:`, JSON.stringify(clientSafeParams.args));
                         }
                         const result = await agentService.toolManager.executeTool(userId, tc.function.name, parsedArgs, currentTraceId, toolExecutionContext);
+                        if (tc.function.name === "activate_tool_group")
+                            refreshToolsMetadata();
                         if (process.env.DEBUG_LOG === "true") {
                             console.log(`${getTS()} [AgentTurnEngine] [DEBUG] Tool ${tc.function.name} result success.`);
                         }

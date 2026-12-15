@@ -312,7 +312,6 @@ export class AgentChatComponent {
                 : // 历史按原序保留（上一轮 assistant 回复已并入本轮 user 指令），
                     // buildMessages 会把本轮指令追加到历史之后，保证请求以 user 收尾。
                     await prepareMessages(requestContext.history);
-            const toolsMetadata = selectVisionToolsMetadata(agentService.getSharedToolsMetadata(), visionEnabled);
             const client = AIProviderFactory.getClient(resolvedProvider);
             const thinkingOptions = AIProviderFactory.buildThinkingOptions(resolvedProvider, effectiveReasoningEffort, 'main-agent', root);
             let totalSteps = 0;
@@ -418,6 +417,8 @@ export class AgentChatComponent {
                 // 执行 Agent 轮次引擎（AI 流式调用 → 工具执行 → 循环，直到无工具调用为止）
                 const initialResumeRequest = pendingResumeRequest;
                 pendingResumeRequest = undefined;
+                // 每轮外层迭代重新读取 ToolManager：按需工具组可能在内层循环被激活，新工具需进入后续 schema。
+                const toolsMetadata = selectVisionToolsMetadata(agentService.getSharedToolsMetadata(), visionEnabled);
                 const turnResult = await AgentTurnEngine.runTurns({ client, finalModelId, activeHistory, toolsMetadata,
                     thinkingOptions, agentService, root, userId, sessionId: sessionScope?.sessionId,
                     sessionDir: sessionScope?.sessionDir, currentTraceId, optimizedMessages, lastUserMsgRecord,

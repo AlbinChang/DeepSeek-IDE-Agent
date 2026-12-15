@@ -1,7 +1,7 @@
 /**
  * 按需（lazy）工具组注册表。
  *
- * 背景：3D / Blender 这类"低频、schema 大"的能力若默认注册，每个会话的 system prompt 都要
+ * 背景：3D / Blender / 知识图谱这类"低频、schema 大"的能力若默认注册，每个会话的 system prompt 都要
  * 多背几个工具，而绝大多数会话根本用不到。这里改成：
  * - 默认只注册一个极小的入口 `activate_tool_group`（约 60 token）；
  * - 模型判断用户确实要用时才激活，激活后本轮之后就能看到并使用真实工具；
@@ -25,6 +25,7 @@ export interface LazyToolGroupMeta {
 }
 export const SCENE3D_GROUP_ID = 'scene3d';
 export const BLENDER_GROUP_ID = 'blender';
+export const KNOWLEDGE_GRAPH_GROUP_ID = 'knowledge_graph';
 export const LAZY_TOOL_GROUPS: Record<string, LazyToolGroupMeta> = { [SCENE3D_GROUP_ID]: { id: SCENE3D_GROUP_ID,
         title: '3D 场景与渲染（scene3d）', hints: '用户要做 3D 场景、算法可视化、空间示意、GLSL 自定义着色器、3D 展示动画/预览时使用', toolNames: [
             'create_3d_scene', 'create_3d_shader', 'render_3d_preview', 'render_3d_animation', 'render_3d_keyframes',
@@ -44,7 +45,15 @@ export const LAZY_TOOL_GROUPS: Record<string, LazyToolGroupMeta> = { [SCENE3D_GR
             '生产环境无 GPU：不要尝试 WebGPU/GPU 路径。', '',
             '先 get_blender_info 查 bpy 是否可用（默认静态探测）。不可用时四个 bpy 工具返回 BLENDER_UNAVAILABLE；',
             'raster 渲染与纯 JS GLB 导出（export_blender_glb 传 scene）不受影响。', '若要用 blender 渲染 scene3d 场景，两个组都要激活。',
-        ].join('\n'), }, };
+        ].join('\n'), }, [KNOWLEDGE_GRAPH_GROUP_ID]: { id: KNOWLEDGE_GRAPH_GROUP_ID,
+        title: '知识图谱（DuckDB kg_*）', hints: '用户要做实体关系建模、图谱查询/遍历/最短路径、社区发现/PageRank、批量导入或本体推理时使用',
+        toolNames: ['kg_admin', 'kg_query', 'kg_upsert', 'kg_delete', 'kg_traverse', 'kg_path', 'kg_analyze',
+            'kg_import', 'kg_define_attr', 'kg_list_attrs', 'kg_delete_attr', 'kg_find', 'kg_vocab', 'kg_lint',
+            'kg_merge', 'kg_model', 'kg_compile', 'kg_reason'],
+        help: ['知识图谱工具已启用：kg_admin / kg_query / kg_upsert / kg_delete / kg_traverse / kg_path / kg_analyze / kg_import / kg_define_attr / kg_list_attrs / kg_delete_attr / kg_find / kg_vocab / kg_lint / kg_merge / kg_model / kg_compile / kg_reason。', '',
+            '先 `read_skill("knowledge-graph")` 取完整建模/校验/推理规范；只经 kg_* 读写工作区 `.duckdb`，禁止直接读写 `.duckdb`/`.wal` 文件。',
+            '常用流程：kg_admin status/schema 查看 → kg_vocab 声明类型与关系 → kg_define_attr 声明属性 → kg_upsert/kg_import 写入 → kg_lint {strict:true} 校验；大结果用 outputPath 导出，遍历 depth≤3。',
+            '模型推理：kg_model → kg_compile → kg_reason（仅使用 ok:true 的 buildId）。'].join('\n'), }, };
 /**
  * 构造按需激活入口工具。
  * @param activate 由 AgentService 注入：执行真正的注册动作并返回 help 文本

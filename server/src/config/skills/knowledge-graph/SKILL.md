@@ -18,6 +18,8 @@ triggers:
 
 ## 0. 一句话原则
 
+首次使用本技能前先调用 `activate_tool_group({group:"knowledge_graph"})` 启用 `kg_*` 工具组（默认不加载以节省上下文，同一会话激活后持续可用）。
+
 实体/关系数据只经 `kg_*` 工具写入工作区 `.duckdb/kg.duckdb`；**禁止**用 `read_file`/`write_file`/`run_powershell_command` 直接操作 `.duckdb` 或 `.wal` 文件。
 
 ## 1. 选工具
@@ -107,7 +109,7 @@ kg_identity(key_hash PK, node_id, keys_json)：identity 组合键的 md5 索引
 6. OWL 子集不含不相交、类表达式、否定、datatype/annotation property；这些会报 `UNSUPPORTED_CONSTRUCT`，不是完整 OWL DL。`owl:sameAs` 参与传播，但自反边 `sameAs(x,x)` 不物化；图中使用完整 sameAs IRI。
 7. 原始 `kg_nodes/kg_edges` 不被推理修改，派生事实在 `kg_reason_types/kg_reason_triples` 按 `build_id` 隔离；需要原图与派生事实时用 reason 的 asserted/inferred 开关，不要把派生结果回写原图。
 
-最小 Workflow 数据流：`kg_model` 后用 `${ .steps.model.output.modelId }` 调 `kg_compile`，再用 `${ .steps.compile.output.buildId }` 调 `kg_reason`；后续 set 可直接引用 `${ .steps.reason.output.stats.derivedTypes }` 与 `${ .steps.reason.output.types }`。完整 YAML 和返回契约见详细文档。
+最小 Workflow 数据流：`kg_model` 后用 `${ .steps.model.output.modelId }` 调 `kg_compile`，再用 `${ .steps.compile.output.buildId }` 调 `kg_reason`；后续 set 可直接引用 `${ .steps.reason.output.stats.derivedTypes }` 与 `${ .steps.reason.output.types }`。Workflow 中的 `kg_*` 步骤复用当前会话 ToolManager，运行前需已激活 `knowledge_graph` 工具组。完整 YAML 和返回契约见详细文档。
 
 ## 3. 写入流程
 

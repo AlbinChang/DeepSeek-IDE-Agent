@@ -11,7 +11,7 @@
 | --- | --- |
 | 只用 DuckDB，轻量、无独立服务 | 嵌入式 DuckDB 文件库 + 单进程 Worker |
 | 数据文件固定在工作区 `.duckdb/` | Worker `open` 时强制校验目录与扩展名 |
-| Agent 只能通过 tool 交互 | 只注册 `kg_*` 工具；工具内不暴露连接 |
+| Agent 只能通过 tool 交互 | 默认不加载 `kg_*`，按需 `activate_tool_group({group:"knowledge_graph"})` 激活后只注册 `kg_*` 工具；工具内不暴露连接 |
 | 禁止直接操作数据文件 | 工具层拒绝 `.duckdb` / `.wal` 路径；SQL 层拦截 `ATTACH/COPY/read_*` |
 | 属性先声明后使用 | `kg_define_attr` 声明类型/必填/枚举/索引；写入强校验；`kg_lint` 核验 |
 | 语义唯一性可强约束 | `kg_vocab` + `kg_define_attr(unique/identity)` 写入即拒绝冲突；`kg_lint` 编译式复检 |

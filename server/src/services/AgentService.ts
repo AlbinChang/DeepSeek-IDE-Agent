@@ -17,7 +17,7 @@ import { Scene3dTools } from '@/tools/Scene3dTools.js';
 import { BlenderTools } from '@/tools/BlenderTools.js';
 import { LikeC4Tools } from '@/tools/LikeC4Tools.js';
 import { OfficeTools, buildOfficeSystemPrompt } from '@/tools/OfficeTools.js';
-import { buildActivateToolGroupDefinition, BLENDER_GROUP_ID, LAZY_TOOL_GROUPS, SCENE3D_GROUP_ID } from '@/tools/LazyToolGroups.js';
+import { buildActivateToolGroupDefinition, BLENDER_GROUP_ID, KNOWLEDGE_GRAPH_GROUP_ID, LAZY_TOOL_GROUPS, SCENE3D_GROUP_ID } from '@/tools/LazyToolGroups.js';
 import { OfficeProcessClient } from '@/office/OfficeProcessClient.js';
 import type { OfficeToolName } from '@/office/officeProtocol.js';
 import { DocumentMarkdownTool } from '@/tools/DocumentMarkdownTool.js';
@@ -191,40 +191,8 @@ export class AgentService extends EventEmitter {
                 }
             });
         }
-        console.log('[AgentService] Registering KnowledgeGraphTools (atomic)...');
-        // 注册 DuckDB 知识图谱原子工具集 (kg_admin / kg_query / kg_upsert / kg_delete /
-        // kg_traverse / kg_path / kg_analyze / kg_import / kg_define_attr / kg_list_attrs /
-        // kg_delete_attr / kg_find / kg_vocab / kg_lint / kg_merge / kg_model / kg_compile / kg_reason)；
-        // 全部经独立 Worker 进程访问 .duckdb。
-        for (const def of KnowledgeGraphTools.getDefinitions()) { const toolName = def.name;
-            this.toolManager.registerTool({ ...def, execute: async (params, context) => {
-                    const root = this.resolveWorkspaceRootFromContext(context);
-                    if (!root)
-                        throw new Error('Workspace not initialized');
-                    const tools = new KnowledgeGraphTools(root);
-                    switch (toolName) { case 'kg_admin': return await tools.admin(params, context);
-                        case 'kg_query': return await tools.query(params, context);
-                        case 'kg_upsert': return await tools.upsert(params, context);
-                        case 'kg_delete': return await tools.delete(params, context);
-                        case 'kg_traverse': return await tools.traverse(params, context);
-                        case 'kg_path': return await tools.path(params, context);
-                        case 'kg_analyze': return await tools.analyze(params, context);
-                        case 'kg_import': return await tools.importData(params, context);
-                        case 'kg_define_attr': return await tools.attrDefine(params, context);
-                        case 'kg_list_attrs': return await tools.attrList(params, context);
-                        case 'kg_delete_attr': return await tools.attrDelete(params, context);
-                        case 'kg_find': return await tools.find(params, context);
-                        case 'kg_vocab': return await tools.vocab(params, context);
-                        case 'kg_lint': return await tools.lint(params, context);
-                        case 'kg_merge': return await tools.merge(params, context);
-                        case 'kg_model': return await tools.model(params, context);
-                        case 'kg_compile': return await tools.compile(params, context);
-                        case 'kg_reason': return await tools.reason(params, context);
-                        default: throw new Error(`Unknown knowledge-graph tool: ${toolName}`);
-                    }
-                }
-            });
-        }
+        // DuckDB 知识图谱工具（18 个 kg_*）改为按需加载：默认不注册，避免每个会话都携带大量工具 schema。
+        // 需要图谱能力时由模型调用 activate_tool_group('knowledge_graph') 再注册。
         console.log('[AgentService] Registering PgTools (atomic)...');
         // 注册 PostgreSQL 只读原子工具集 (pg_list_connections / pg_open_session / pg_list_sessions /
         // pg_close_session / pg_query / pg_export_csv / pg_inspect / pg_list_indexes)；
@@ -833,7 +801,8 @@ export class AgentService extends EventEmitter {
             throw new Error(`未知工具组：${group}`);
         if (!this.lazyGroupsActivated.has(group)) { const registrars: Record<string, () => void> = {
                 [SCENE3D_GROUP_ID]: () => this.registerScene3dTools(),
-                [BLENDER_GROUP_ID]: () => this.registerBlenderTools(), };
+                [BLENDER_GROUP_ID]: () => this.registerBlenderTools(),
+                [KNOWLEDGE_GRAPH_GROUP_ID]: () => this.registerKnowledgeGraphTools(), };
             const register = registrars[group];
             if (!register)
                 throw new Error(`工具组 ${group} 缺少注册器（注册表与实现不一致）`);
@@ -867,6 +836,36 @@ export class AgentService extends EventEmitter {
     private registerBlenderTools(): void { for (const def of BlenderTools.getDefinitions()) {
             this.toolManager.registerTool({ ...def, execute: async (params, context) => def.execute(params, {
                     ...context, workspaceRoot: this.resolveWorkspaceRootFromContext(context), }), });
+        }
+    }
+    private registerKnowledgeGraphTools(): void { for (const def of KnowledgeGraphTools.getDefinitions()) { const toolName = def.name;
+            this.toolManager.registerTool({ ...def, execute: async (params, context) => {
+                    const root = this.resolveWorkspaceRootFromContext(context);
+                    if (!root)
+                        throw new Error('Workspace not initialized');
+                    const tools = new KnowledgeGraphTools(root);
+                    switch (toolName) { case 'kg_admin': return await tools.admin(params, context);
+                        case 'kg_query': return await tools.query(params, context);
+                        case 'kg_upsert': return await tools.upsert(params, context);
+                        case 'kg_delete': return await tools.delete(params, context);
+                        case 'kg_traverse': return await tools.traverse(params, context);
+                        case 'kg_path': return await tools.path(params, context);
+                        case 'kg_analyze': return await tools.analyze(params, context);
+                        case 'kg_import': return await tools.importData(params, context);
+                        case 'kg_define_attr': return await tools.attrDefine(params, context);
+                        case 'kg_list_attrs': return await tools.attrList(params, context);
+                        case 'kg_delete_attr': return await tools.attrDelete(params, context);
+                        case 'kg_find': return await tools.find(params, context);
+                        case 'kg_vocab': return await tools.vocab(params, context);
+                        case 'kg_lint': return await tools.lint(params, context);
+                        case 'kg_merge': return await tools.merge(params, context);
+                        case 'kg_model': return await tools.model(params, context);
+                        case 'kg_compile': return await tools.compile(params, context);
+                        case 'kg_reason': return await tools.reason(params, context);
+                        default: throw new Error(`Unknown knowledge-graph tool: ${toolName}`);
+                    }
+                }
+            });
         }
     }
     public isLazyGroupActivated(group: string): boolean { return this.lazyGroupsActivated.has(group);
@@ -1351,7 +1350,7 @@ export class AgentService extends EventEmitter {
             '### 核心能力', capabilities,
             // 2.1 按需能力组：只说明"存在"，不把 schema 背进提示词
             toolsAvailable ? '### 按需能力组' : '',
-            toolsAvailable ? '低频/重型工具默认不加载以节省上下文，需要时先 `activate_tool_group({group})` 取回工具与用法再执行。可用组：scene3d（3D 场景与渲染）、blender（bpy 渲染与 GLB 导出）。' : '',
+            toolsAvailable ? '低频/重型工具默认不加载以节省上下文，需要时先 `activate_tool_group({group})` 取回工具与用法再执行。可用组：scene3d（3D 场景与渲染）、blender（bpy 渲染与 GLB 导出）、knowledge_graph（知识图谱建模/查询/分析）。' : '',
             '### 操作准则', guidelines, '### 运行建议', tips,
             // 2.5 编码设计与数值计算仅适用于具备实际工具能力的 Agent
             toolsAvailable ? '### 编码设计规范：先画流程图，后写代码' : '', toolsAvailable ? [
