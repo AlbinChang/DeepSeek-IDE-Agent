@@ -1,6 +1,6 @@
 ---
 name: 3d-asset
-description: 3D 场景、算法可视化动画与资产全流程：scene3d 场景 JSON、bars/graph/text 数据基元、keyframe 时间轴、相机运镜与后期处理（辉光/景深/调色/颗粒/雾/HDRI/粒子/光束）、多镜头 shots 与字幕、音效 cue 与音频导出（WAV/MP3，MP4/WebM 带 AAC/Opus 音轨）、GLSL 自定义着色器材质（material.shader / create_3d_shader，uTime/uResolution，云/水/能量/全息/卡通等运行时着色）、glb/gltf 模型、Three.js 预览与无头渲染、逐帧动画导出（PNG/APNG/MP4）、关键帧质检、.3d 资产治理、Blender 导出规范。
+description: 3D 场景、算法可视化动画与资产全流程：scene3d 场景 JSON、bars/graph/text 数据基元、keyframe 时间轴、相机运镜与后期处理（辉光/景深/调色/颗粒/雾/HDRI/程序化 IBL/物理天空/粒子/光束）、写实 PBR 多通道贴图与物理材质（清漆/玻璃/织物）、多镜头 shots 与字幕、音效 cue 与音频导出（WAV/MP3，MP4/WebM 带 AAC/Opus 音轨）、GLSL 自定义着色器材质（material.shader / create_3d_shader，uTime/uResolution，云/水/能量/全息/卡通等运行时着色）、glb/gltf 模型、Three.js 预览与无头渲染、PNG/APNG/WebCodecs 快速视频导出、关键帧质检、.3d 资产治理、Blender 导出规范。
 triggers:
   - 3d
   - three.js
@@ -105,8 +105,8 @@ triggers:
 
 - 对象类型：`box`(size) `sphere`(radius,widthSegments,heightSegments) `cylinder`(radiusTop,radiusBottom,height,radialSegments,openEnded) `cone`(radius,height,radialSegments) `torus`(radius,tube,radialSegments,tubularSegments,arc) `torusKnot`(radius,tube,tubularSegments,radialSegments,p,q) `plane`(width,height,widthSegments,heightSegments) `ring`(innerRadius,outerRadius,thetaSegments) `capsule`(radius,length,capSegments,radialSegments) `text` `line` `bars` `graph` `model`(src) `group`(children) `particles` `beam`（后两个见 3.4）。
 - 通用字段：`name position rotation scale material castShadow receiveShadow animate`。
-- 材质：`color metalness roughness emissive emissiveIntensity opacity transparent wireframe flatShading side(front|back|double) map`；GLSL 自定义着色器见 3.5：`material.shader = { vertex, fragment, uniforms, blending, depthWrite, transparent }`。
-- 灯光：`ambient directional point spot`，`color intensity position target castShadow distance angle penumbra`；全场景最多 16 盏。
+- 材质：`color metalness roughness emissive emissiveIntensity opacity transparent wireframe flatShading side(front|back|double)`；PBR 贴图通道 `map normalMap roughnessMap metalnessMap aoMap emissiveMap alphaMap bumpMap`（`bumpScale normalScale aoMapIntensity envMapIntensity textureAnisotropy`）；UV 变换 `mapRepeat [u,v] mapOffset [u,v] mapRotation`；物理材质扩展 `clearcoat clearcoatRoughness transmission thickness ior specularIntensity iridescence iridescenceIOR sheen sheenRoughness sheenColor attenuationColor attenuationDistance`（出现任一物理字段时自动切换 `MeshPhysicalMaterial`）。GLSL 自定义着色器见 3.5：`material.shader = { vertex, fragment, uniforms, blending, depthWrite, transparent }`。
+- 灯光：`ambient directional point spot hemisphere`，`color skyColor groundColor intensity position target castShadow distance decay angle penumbra`，阴影质量可逐灯覆盖 `shadowMapSize shadowBias shadowNormalBias shadowRadius shadowCameraSize`；全场景最多 16 盏。
 - 相机：不给 `position` 时自动取景；`autoFrame: true` 强制自动取景；`motion` 运镜预设见 3.4。
 - 引用模型/贴图用**相对场景文件**的路径：`../models/x.glb`、`../textures/floor.png`。
 
@@ -245,6 +245,9 @@ triggers:
 - `dof.focus` 缺省自动对焦到相机 target；`aa`：`none | fxaa | smaa`（默认 smaa）。
 - 颗粒按 `round(t*fps)` 播种，逐帧可复现；`fog` 给了 `near/far` 用线性雾，否则用指数雾（`density`）。
 - **HDRI**：`"environment": "hdr"` + `"hdr": { "src": "../textures/studio.hdr", "intensity": 1, "background": false }`（`.hdr`/`.exr`，路径相对场景文件；复用渲染页的本地静态服务，不产生外网请求）。
+- **程序化 IBL 预设**（写实首选，零外部资源）：`"environment": "city | day | dawn | golden | night | overcast | studio | none"`，配 `environmentIntensity` 控制环境光强度；`environmentBackground: true` 让预设天空直接作为背景。金属/镜面/玻璃务必用非 `none` 环境。
+- **物理天空与色调映射**：`"sky": { "sunPosition": [-0.4, 0.28, -1], "turbidity": 4, "rayleigh": 1.4, "mieCoefficient": 0.01, "mieDirectionalG": 0.8 }` 生成大气散射日照；`"toneMapping": "agx | aces | reinhard | cineon | linear | none"`，`"shadowType": "pcfsoft | pcf | basic | vsm"`。写实推荐 `toneMapping: "agx"` + `shadowType: "pcfsoft"`。
+- **写实画风配方**：PBR 材质按真实物理取值（金属 `metalness: 0.9–1` + `roughness: 0.08–0.25`，混凝土/石材 `metalness: 0` + `roughness: 0.6–0.9`）；玻璃用 `transmission: 0.7–0.95` + `ior: 1.5` + `thickness` + `roughness: 0.02–0.08`；车漆/抛光金属加 `clearcoat: 1` + `clearcoatRoughness: 0.03–0.1`；贴图用 `normalMap/roughnessMap/aoMap` 加细节并配 `mapRepeat`。灯光用 `hemisphere` 补天空/地面反射 + 暖色主光 + 冷色轮廓光，开启 `shadows` 并配 `shadowNormalBias: 0.02` 防条纹。相机 `fov: 35–50` 更接近电影镜头，避免广角畸变。
 
 **氛围对象**
 
@@ -324,7 +327,7 @@ Blender 负责复杂几何/UV/烘焙并导出 `.glb`；需要程序化表面、�
 4. 逐步补 `tracks`：状态切换用 `ease:"step"`，位移用 `inOut`；步骤文案走 `text` 轨道的字符串关键帧
 5. 配 `audio`：关键的步骤切换/交换/完成各放一个 cue（`tick`/`pop`/`whoosh`/`success`），时间点与关键帧对齐；需要省事就写 `"audio": { "auto": true }` 让工具按时间轴推导
 6. `render_3d_audio path=…`：先单独出 WAV 检查 `cues / peak / rms / clip`（不渲染画面，秒级）；`clip>0` 调低 `gain/master`
-7. `render_3d_animation path=… width=960 height=540`：导出 PNG 序列 + APNG + 带音轨的 MP4/WebM（返回 `audio:` 行与 `含音轨`）
+7. `render_3d_animation path=… width=960 height=540`：导出 PNG 序列 + APNG + 带音轨的 MP4/WebM（返回 `audio:` 行与 `含音轨`）。**只要 MP4 时**传 `frames:false, apng:false` 走 WebCodecs 快速视频通道（浏览器内 H.264 分段并行编码 + ffmpeg 无损封装，跳过 PNG 落盘；4K 长片约 10 倍提速，返回 `WebCodecs H.264` / `encoders=` / `encode=…ms`）
 8. 读返回的 `coverage min/mean/max`：`max < 0.5%` 说明整段都空；`min` 突然变 0 说明中途主体跑出视野
 9. 改完覆盖同一场景文件，重新导出到同一目录（同名覆盖）
 

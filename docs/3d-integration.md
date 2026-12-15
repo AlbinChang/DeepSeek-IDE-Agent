@@ -86,7 +86,7 @@
 - 单位米、Y 轴向上、`rotation` 为**角度制**。
 - 对象类型：`box` `sphere` `cylinder` `cone` `torus` `torusKnot` `plane` `ring` `capsule` `text` `line` `bars` `graph` `model` `group`。
 - 数据基元（算法可视化主力，详见 3.1.1）：`bars`（数组柱状）、`graph`（节点-连线）、`text`（billboard 文字）、`line`（折线/管道）。
-- 材质按 PBR：`color metalness roughness emissive emissiveIntensity opacity transparent wireframe flatShading side map`；或用 `material.shader` 挂 GLSL 自定义着色器（详见 3.1.4）。
+- 材质按 PBR：`color metalness roughness emissive emissiveIntensity opacity transparent wireframe flatShading side`；多通道贴图 `map normalMap roughnessMap metalnessMap aoMap emissiveMap alphaMap bumpMap`（UV 变换 `mapRepeat/mapOffset/mapRotation`）；物理材质扩展 `clearcoat transmission thickness ior iridescence sheen attenuation* specularIntensity`；或用 `material.shader` 挂 GLSL 自定义着色器（详见 3.1.4）。灯光支持 `ambient directional point spot hemisphere` 与逐灯阴影参数。
 - 未给 `camera.position` 时按包围盒自动取景；`autoFrame: true` 强制。
 - 顶层字段：`schema` `name` `description` `background` `camera` `render` `lights` `objects` `animation` `audio`。
 - 相对引用以**场景文件所在目录**为基准（`../models/x.glb`、`../shaders/x.frag.glsl`）。
@@ -200,8 +200,10 @@ Blender 产出复杂几何/UV/烘焙 `.glb` 后，运行时特效（全息、扫
 `createPreview(canvas, spec, options)` 返回句柄：
 `resize / renderOnce / resetView / setWireframe / setGrid / setAutoRotate / snapshot / stats / pixelStats / setTime / play / pause / isPlaying / time / duration / setLoop / animation / dispose`。
 
-- 渲染设置：sRGB 输出、ACES Filmic、PCFSoft 阴影、`preserveDrawingBuffer`。
-- 默认三点光 + `RoomEnvironment` 环境反射（`render.environment: "none"` 关闭）。
+- 渲染设置：sRGB 输出、可配置色调映射（`render.toneMapping`: `aces | agx | reinhard | cineon | linear | none`，默认 ACES）、可配置阴影过滤（`render.shadowType`）、`preserveDrawingBuffer`。
+- 环境：默认 `studio`（`RoomEnvironment`）或 `none`；支持 `hdr`（`.hdr/.exr`）与零外部资源的程序化 IBL 预设 `city | day | dawn | golden | night | overcast`（可配 `environmentIntensity` / `environmentBackground`）。
+- 写实能力：`MeshPhysicalMaterial`（清漆/透射/厚度/IOR/虹彩/织物/衰减）、多通道 PBR 贴图与 UV 变换、`render.sky` 物理天空（three.js Sky）、`hemisphere` 光源、阴影相机按网格尺寸中位数剔除天空球/超大地面离群值，避免 4K 场景阴影分辨率被拉爆。
+- 默认三点光（主光 + 补光 + 半球光）；显式 `lights[]` 时按配置构建，阴影参数可逐灯覆盖（mapSize/bias/normalBias/radius/cameraSize）。
 - `material.shader` 编译为 `THREE.ShaderMaterial`：按需 `fetch` `.glsl`、加载 `sampler2D` 贴图、按声明类型初始化 uniform；`frameUpdaters` 每帧写入 `uTime`/`uResolution`/`uAspect`；`stats` 增加 `shaders` 与 `shaderErrors`。
 - 无头模式 `renderPreview()`：加载完成后按 `options.time` 求值并渲染一帧，读回帧缓冲计算覆盖率与亮度。
 - 通过 `options.resolveUrl` 解耦资源加载：客户端走 IPC → blob URL；无头端走临时 HTTP（`.glsl` 以 `text/plain` 提供）。
@@ -218,14 +220,15 @@ Blender 产出复杂几何/UV/烘焙 `.glb` 后，运行时特效（全息、扫
 
 ### 3.4 无头预渲染
 
-1. 生成随机 token，启动 `127.0.0.1:0` 临时 HTTP 服务（所有路由都必须带 token）：
-   - `/s/<token>/` 内联 HTML（场景 JSON + baseDir）
-   - `/s/<token>/runtime.js` 预构建 IIFE
-   - `/s/<token>/<path>` 工作区文件（禁止目录穿越）
-2. Playwright Chromium（SwiftShader WebGL）打开页面，等待 `window.__scene3d.ready`。
-3. `page.screenshot()` → PNG；读取页面回报的 `stats` / `pixelStats`。
-4. 动画：页面暴露 `setTime(t)` / `capture()` / `pixelStatsAt(t)`，Node 侧逐帧调用 `setTime+toDataURL` 取 PNG，再在本地封 APNG；覆盖率按 9 个采样点返回 `min/mean/max`。
-5. 关闭浏览器与服务；渲染任务串行化，避免并发拉起多个 Chromium。
+1. 启动 `127.0.0.1:0` 进程内 HTTP 服务：
+   - `/` 或 `/preview.html` 预览 HTML；`/runtime.js` 预构建 IIFE
+   - `/s/<token>/<path>` 工作区文件（每次渲染随机 token，禁止目录穿越）
+   - `POST /__scene3d/video?token=<token>&segment=N` 接收浏览器 WebCodecs 编码的 H.264 分段（校验 token/段号，单请求上限 512MB）
+2. Playwright 优先完整 Chromium（GPU 硬件加速，带 `--force_high_performance_gpu` 优先独显、禁用后台节流），缺失时回退系统 Chrome/Edge；页面只加载一次并跨渲染复用。
+3. `render_3d_preview`：`page.screenshot()` → PNG；读取页面回报的 `stats` / `pixelStats`。
+4. `render_3d_animation` 默认旧路径：页面暴露 `setTime(t)` / `capture()` / `pixelStatsAt(t)`，逐帧 `setTime+toDataURL` 取 PNG，Node 本地封 APNG，再由 ffmpeg 编码 MP4/WebM。
+5. **WebCodecs 快速视频通道**（`frames:false, apng:false, video:true`）：页面把帧区间切成 1–4 个连续段，各段独立 `VideoEncoder`（H.264 Annex B，4K 自动选 Level 5.1），按段并行渲染+编码并 POST 分片；Node 拼接裸流后用 ffmpeg `-c:v copy` 无损封装 MP4（可选 AAC 混音），跳过 PNG/base64/磁盘中转与二次 H.264 编码。
+6. 关闭浏览器与服务；渲染任务串行化，避免并发拉起多个 Chromium。
 6. 工作区文件只在该次渲染的生命周期内可读（随机端口 + token + 进程内服务）；页面通过 Playwright 路由拦截，只允许访问本次服务与 `data:`/`blob:` 资源，防止模型内嵌 URL 发起外部请求。
 
 ### 3.5 Agent 工具
@@ -236,7 +239,7 @@ Blender 产出复杂几何/UV/烘焙 `.glb` 后，运行时特效（全息、扫
 | `create_3d_shader` | 校验并写入 `.3d/shaders/<slug>.vert.glsl` + `.frag.glsl`，登记 manifest，返回可粘贴的 `material` 片段 | `name` `vertexSource` `fragmentSource` `vertex` `fragment` `uniforms` `description` `tags` |
 | `check_3d_asset` | 静态编译检查（不渲染）：规范/引用/缓冲/索引/节点环/动画/蒙皮/贴图/GLSL 源码与 uniform/manifest；支持目录体检与写入前 content 预检（scene3d/gltf/obj/glsl） | `path` `content` `format` `stage` `deep` `strict` `maxIssues` |
 | `render_3d_preview` | 场景/模型 → PNG，返回几何与像素统计；`time` 可定格动画任意时刻 | `path` `width` `height` `output` `background` `time` |
-| `render_3d_animation` | 场景时间轴 → 逐帧 PNG + APNG + 音轨；MP4/WebM 混 AAC/Opus，返回覆盖率区间与音轨统计 | `path` `width` `height` `fps` `from` `to` `frames` `apng` `video` `audio` `sampleRate` `format` `output` |
+| `render_3d_animation` | 场景时间轴 → 逐帧 PNG + APNG + 音轨；`frames:false` 走 WebCodecs 快速视频通道直出 MP4 + AAC；WebM/旧路径走 ffmpeg，返回覆盖率区间、编码耗时与音轨统计 | `path` `width` `height` `fps` `from` `to` `frames` `apng` `video` `audio` `sampleRate` `bitrate` `encoders` `format` `output` |
 | `render_3d_keyframes` | 抽取关键帧缩略图供 `view_image` 质检；有 `shots[]` 时每个镜头取中点并套用镜头相机 | `path` `count` `width` `height` `output` |
 | `render_3d_audio` | 场景 `audio` 配置 → WAV（`format=mp3` 需 ffmpeg），返回 cue 数/峰值/RMS/削波 | `path` `output` `format` `from` `to` `auto` `sampleRate` |
 | `inspect_3d_asset` | glb/gltf 节点、三角面、材质、动画、世界包围盒；obj/stl 统计；scene3d 校验；glsl 阶段/uniform/varying/静态问题 | `path` |
@@ -342,7 +345,9 @@ pnpm --filter deepseek-ide-agent-server exec vitest run src/scene3d/previewRende
 - 背景 bed 会持续占满整段，长视频建议 `gain ≤ 0.08`，否则压缩后仍有明显底噪。
 - 模型导入建议：单文件 ≤20MB、三角面 ≤30 万（超出告警）；Web 首屏预算 10 万三角面。
 - GLB 容器解析只读 JSON chunk，不加载 BIN；大文件仍会整体读入内存（≤50MB 由 IPC/工具侧约束）。
-- 无头渲染串行执行；单次冷启动约 1–3s，场景渲染约 1–4s（SwiftShader）；逐帧导出按 960×540 约 30–80ms/帧。
+- 无头渲染串行执行；GPU 可用时启用完整 Chromium 硬件加速（实测 RTX 3080 Laptop 下 4K WebGL 渲染约 1.4–3.9ms/帧），无 GPU 回退 SwiftShader。
+- 4K 视频导出实测（3840×2160 / 24fps / 725 帧）：旧 PNG 逐帧路径约 165–223s；WebCodecs 4 段并行快速通道约 16s（含冷启动、覆盖率采样、WAV 合成与 MP4 混流，约 10–14 倍提速，编码约 10.5s）。
+- `bitrate` 默认按 `width×height×fps×0.065` 估算并 clamp 2–40Mbps；`encoders` 默认长片（≥96 帧）4 段、短片 2 段，单场景有效帧率上限 60fps、时长上限 60s。
 - 不支持 Draco / Meshopt / BasisU；`inspect_3d_asset` 会明确提示。
 
 ## 8. 技术债与取舍

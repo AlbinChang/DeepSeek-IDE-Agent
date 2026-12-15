@@ -21,7 +21,10 @@ export const SCENE3D_MAX_DURATION = 600;
 export const SCENE3D_OBJECT_TYPES = ['box', 'sphere', 'cylinder', 'cone', 'torus', 'torusKnot',
     'plane', 'ring', 'capsule', 'text', 'line', 'bars', 'graph', 'model', 'group', 'particles', 'beam',] as const;
 export const SCENE3D_MAX_PARTICLES = 20000;
-export const SCENE3D_LIGHT_TYPES = ['ambient', 'directional', 'point', 'spot'] as const;
+export const SCENE3D_LIGHT_TYPES = ['ambient', 'directional', 'point', 'spot', 'hemisphere'] as const;
+export const SCENE3D_ENVIRONMENTS = ['studio', 'none', 'hdr', 'city', 'day', 'dawn', 'golden', 'night', 'overcast'] as const;
+export const SCENE3D_TONE_MAPPINGS = ['aces', 'agx', 'reinhard', 'cineon', 'linear', 'none'] as const;
+export const SCENE3D_SHADOW_TYPES = ['basic', 'pcf', 'pcfsoft', 'vsm'] as const;
 /** 时间轴可动画的属性；`position.x` 这类分量写法由 parseTrackProperty 解析 */
 export const SCENE3D_TRACK_PROPERTIES = [
     'position', 'rotation', 'scale', 'color', 'opacity', 'emissive', 'emissiveIntensity', 'text', ] as const;
@@ -62,7 +65,12 @@ const OBJECT_KEYS = new Set([
     'values', 'barWidth', 'gap', 'maxHeight', 'axis', 'highlight', 'highlightColor', 'labels',
     'labelSize', 'labelColor', 'nodes', 'edges', 'edgeColor', 'edgeWidth', 'nodeColor', ]);
 const MATERIAL_KEYS = new Set(['color', 'metalness', 'roughness', 'emissive', 'emissiveIntensity', 'opacity',
-    'transparent', 'wireframe', 'flatShading', 'side', 'map', 'shader',]);
+    'transparent', 'wireframe', 'flatShading', 'side', 'map', 'shader',
+    'normalMap', 'roughnessMap', 'metalnessMap', 'aoMap', 'emissiveMap', 'alphaMap', 'bumpMap', 'bumpScale',
+    'mapRepeat', 'mapOffset', 'mapRotation', 'textureAnisotropy', 'normalScale', 'aoMapIntensity', 'envMapIntensity',
+    'clearcoat', 'clearcoatRoughness', 'transmission', 'thickness', 'ior', 'specularIntensity',
+    'iridescence', 'iridescenceIOR', 'sheen', 'sheenRoughness', 'sheenColor', 'attenuationColor', 'attenuationDistance',]);
+const MATERIAL_TEXTURE_KEYS = ['map', 'normalMap', 'roughnessMap', 'metalnessMap', 'aoMap', 'emissiveMap', 'alphaMap', 'bumpMap'] as const;
 const SHADER_KEYS = new Set(['vertex', 'fragment', 'vertexSource', 'fragmentSource', 'uniforms',
     'blending', 'depthWrite', 'depthTest', 'transparent', 'wireframe', 'opacity',]);
 const SHADER_BLENDING = ['normal', 'additive', 'subtractive', 'multiply'] as const;
@@ -76,7 +84,9 @@ export const SCENE3D_CAMERA_TRACK_PROPERTIES = ['position', 'target', 'fov'] as 
 export const SCENE3D_CAMERA_MOTION_TYPES = ['orbit', 'dolly', 'crane', 'handheld'] as const;
 export const SCENE3D_POST_AA = ['none', 'fxaa', 'smaa'] as const;
 const LIGHT_KEYS = new Set([
-    'type', 'color', 'intensity', 'position', 'target', 'castShadow', 'distance', 'angle', 'penumbra', ]);
+    'type', 'color', 'intensity', 'position', 'target', 'castShadow', 'distance', 'angle', 'penumbra',
+    'decay', 'skyColor', 'groundColor', 'shadowMapSize', 'shadowBias', 'shadowNormalBias', 'shadowRadius',
+    'shadowCameraSize', ]);
 const TOP_LEVEL_KEYS = new Set([
     'schema', 'name', 'description', 'background', 'camera', 'render', 'lights', 'objects', 'animation', 'audio',
     'shots', 'subtitles', ]);
@@ -132,6 +142,12 @@ function checkVec3(errors: Scene3dIssue[], path: string, value: unknown, max = 1
     value.forEach((entry, index) => { if (Math.abs(entry) > max)
             pushIssue(errors, 'error', `${path}[${index}]`, `绝对值不能超过 ${max}`);
     });
+}
+function checkVec2(errors: Scene3dIssue[], path: string, value: unknown) { if (value === undefined)
+        return;
+    if (!Array.isArray(value) || value.length !== 2 || !value.every(isFiniteNumber)) {
+        pushIssue(errors, 'error', path, '应为 [x, y] 二元数值数组');
+    }
 }
 function checkColor(errors: Scene3dIssue[], path: string, value: unknown) { if (value === undefined)
         return;
@@ -335,8 +351,30 @@ function validateMaterial(errors: Scene3dIssue[], warnings: Scene3dIssue[], path
     if (material.side !== undefined && !['front', 'back', 'double'].includes(material.side)) {
         pushIssue(errors, 'error', `${path}.side`, '应为 front | back | double');
     }
-    if (material.map !== undefined)
-        checkString(errors, `${path}.map`, material.map);
+    for (const key of MATERIAL_TEXTURE_KEYS) { if (material[key] !== undefined)
+            checkString(errors, `${path}.${key}`, material[key]);
+    }
+    checkVec2(errors, `${path}.mapRepeat`, material.mapRepeat);
+    checkVec2(errors, `${path}.mapOffset`, material.mapOffset);
+    checkNumber(errors, `${path}.mapRotation`, material.mapRotation, { min: -720, max: 720, optional: true });
+    checkNumber(errors, `${path}.textureAnisotropy`, material.textureAnisotropy, { min: 1, max: 16, integer: true, optional: true });
+    checkNumber(errors, `${path}.normalScale`, material.normalScale, { min: 0, max: 10, optional: true });
+    checkNumber(errors, `${path}.aoMapIntensity`, material.aoMapIntensity, { min: 0, max: 10, optional: true });
+    checkNumber(errors, `${path}.envMapIntensity`, material.envMapIntensity, { min: 0, max: 20, optional: true });
+    checkNumber(errors, `${path}.bumpScale`, material.bumpScale, { min: 0, max: 10, optional: true });
+    checkNumber(errors, `${path}.clearcoat`, material.clearcoat, { min: 0, max: 1, optional: true });
+    checkNumber(errors, `${path}.clearcoatRoughness`, material.clearcoatRoughness, { min: 0, max: 1, optional: true });
+    checkNumber(errors, `${path}.transmission`, material.transmission, { min: 0, max: 1, optional: true });
+    checkNumber(errors, `${path}.thickness`, material.thickness, { min: 0, max: 1000, optional: true });
+    checkNumber(errors, `${path}.ior`, material.ior, { min: 1, max: 2.5, optional: true });
+    checkNumber(errors, `${path}.specularIntensity`, material.specularIntensity, { min: 0, max: 2, optional: true });
+    checkNumber(errors, `${path}.iridescence`, material.iridescence, { min: 0, max: 1, optional: true });
+    checkNumber(errors, `${path}.iridescenceIOR`, material.iridescenceIOR, { min: 1, max: 2.5, optional: true });
+    checkNumber(errors, `${path}.sheen`, material.sheen, { min: 0, max: 1, optional: true });
+    checkNumber(errors, `${path}.sheenRoughness`, material.sheenRoughness, { min: 0, max: 1, optional: true });
+    checkNumber(errors, `${path}.attenuationDistance`, material.attenuationDistance, { min: 0, max: 1e6, optional: true });
+    checkColor(errors, `${path}.sheenColor`, material.sheenColor);
+    checkColor(errors, `${path}.attenuationColor`, material.attenuationColor);
     if (material.shader !== undefined)
         validateShaderConfig(errors, warnings, `${path}.shader`, material.shader);
 }
@@ -690,6 +728,22 @@ function validateRenderHdr(errors: Scene3dIssue[], path: string, hdr: unknown) {
         pushIssue(errors, 'error', `${path}.background`, '应为布尔值');
     }
 }
+function validateRenderSky(errors: Scene3dIssue[], path: string, sky: unknown) { if (sky === undefined)
+        return;
+    if (!isRecord(sky)) { pushIssue(errors, 'error', path, '应为对象');
+        return;
+    }
+    if (sky.sunPosition !== undefined)
+        checkVec3(errors, `${path}.sunPosition`, sky.sunPosition);
+    if (sky.turbidity !== undefined)
+        checkNumber(errors, `${path}.turbidity`, sky.turbidity, { min: 0, max: 20, optional: true });
+    if (sky.rayleigh !== undefined)
+        checkNumber(errors, `${path}.rayleigh`, sky.rayleigh, { min: 0, max: 4, optional: true });
+    if (sky.mieCoefficient !== undefined)
+        checkNumber(errors, `${path}.mieCoefficient`, sky.mieCoefficient, { min: 0, max: 0.1, optional: true });
+    if (sky.mieDirectionalG !== undefined)
+        checkNumber(errors, `${path}.mieDirectionalG`, sky.mieDirectionalG, { min: 0, max: 1, optional: true });
+}
 function validateLight(errors: Scene3dIssue[], warnings: Scene3dIssue[], path: string, light: unknown) {
     if (!isRecord(light)) { pushIssue(errors, 'error', path, '应为对象');
         return;
@@ -701,6 +755,8 @@ function validateLight(errors: Scene3dIssue[], warnings: Scene3dIssue[], path: s
             pushIssue(warnings, 'warning', `${path}.${key}`, '未知字段（渲染时会被忽略）');
     }
     checkColor(errors, `${path}.color`, light.color);
+    checkColor(errors, `${path}.skyColor`, light.skyColor);
+    checkColor(errors, `${path}.groundColor`, light.groundColor);
     checkNumber(errors, `${path}.intensity`, light.intensity, { min: 0, max: 100, optional: true });
     if (light.position !== undefined)
         checkVec3(errors, `${path}.position`, light.position);
@@ -710,6 +766,22 @@ function validateLight(errors: Scene3dIssue[], warnings: Scene3dIssue[], path: s
         checkNumber(errors, `${path}.angle`, light.angle, { min: 1, max: 89, optional: true });
     if (light.penumbra !== undefined)
         checkNumber(errors, `${path}.penumbra`, light.penumbra, { min: 0, max: 1, optional: true });
+    if (light.distance !== undefined)
+        checkNumber(errors, `${path}.distance`, light.distance, { min: 0, max: 1e6, optional: true });
+    if (light.decay !== undefined)
+        checkNumber(errors, `${path}.decay`, light.decay, { min: 0, max: 4, optional: true });
+    if (light.castShadow !== undefined && typeof light.castShadow !== 'boolean')
+        pushIssue(errors, 'error', `${path}.castShadow`, '应为布尔值');
+    if (light.shadowMapSize !== undefined)
+        checkNumber(errors, `${path}.shadowMapSize`, light.shadowMapSize, { min: 256, max: 4096, integer: true, optional: true });
+    if (light.shadowBias !== undefined)
+        checkNumber(errors, `${path}.shadowBias`, light.shadowBias, { min: -0.05, max: 0.05, optional: true });
+    if (light.shadowNormalBias !== undefined)
+        checkNumber(errors, `${path}.shadowNormalBias`, light.shadowNormalBias, { min: 0, max: 1, optional: true });
+    if (light.shadowRadius !== undefined)
+        checkNumber(errors, `${path}.shadowRadius`, light.shadowRadius, { min: 0, max: 20, optional: true });
+    if (light.shadowCameraSize !== undefined)
+        checkNumber(errors, `${path}.shadowCameraSize`, light.shadowCameraSize, { min: 0.1, max: 1e6, optional: true });
 }
 /** 深度遍历收集场景引用的相对资源（模型 / 贴图），用于存在性检查与无头端 URL 映射 */
 export function collectScene3dRefs(spec: Record<string, any>): string[] { const refs = new Set<string>();
@@ -717,8 +789,11 @@ export function collectScene3dRefs(spec: Record<string, any>): string[] { const 
             return;
         if (object.type === 'model' && typeof object.src === 'string' && object.src.trim())
             refs.add(object.src.trim());
-        if (isRecord(object.material) && typeof object.material.map === 'string' && object.material.map.trim()) {
-            refs.add(object.material.map.trim());
+        if (isRecord(object.material)) { for (const key of MATERIAL_TEXTURE_KEYS) {
+                const src = object.material[key];
+                if (typeof src === 'string' && src.trim())
+                    refs.add(src.trim());
+            }
         }
         if (Array.isArray(object.children))
             object.children.forEach(walk);
@@ -1195,12 +1270,30 @@ export function validateScene3dSpec(input: unknown, options: { clone?: boolean;
     }
     if (spec.render !== undefined) { if (!isRecord(spec.render)) { pushIssue(errors, 'error', 'render', '应为对象');
         } else {
-            if (spec.render.environment !== undefined && !['studio', 'none', 'hdr'].includes(spec.render.environment)) {
-                pushIssue(errors, 'error', 'render.environment', '应为 studio | none | hdr');
+            if (spec.render.environment !== undefined
+                && !(SCENE3D_ENVIRONMENTS as readonly string[]).includes(String(spec.render.environment))) {
+                pushIssue(errors, 'error', 'render.environment', `应为 ${SCENE3D_ENVIRONMENTS.join(' | ')}`);
             }
+            if (spec.render.toneMapping !== undefined
+                && !(SCENE3D_TONE_MAPPINGS as readonly string[]).includes(String(spec.render.toneMapping))) {
+                pushIssue(errors, 'error', 'render.toneMapping', `应为 ${SCENE3D_TONE_MAPPINGS.join(' | ')}`);
+            }
+            if (spec.render.shadowType !== undefined
+                && !(SCENE3D_SHADOW_TYPES as readonly string[]).includes(String(spec.render.shadowType))) {
+                pushIssue(errors, 'error', 'render.shadowType', `应为 ${SCENE3D_SHADOW_TYPES.join(' | ')}`);
+            }
+            checkNumber(errors, 'render.exposure', spec.render.exposure, { min: 0.05, max: 8, optional: true });
+            checkNumber(errors, 'render.environmentIntensity', spec.render.environmentIntensity, { min: 0, max: 20, optional: true });
+            if (spec.render.environmentBackground !== undefined && typeof spec.render.environmentBackground !== 'boolean')
+                pushIssue(errors, 'error', 'render.environmentBackground', '应为布尔值');
+            if (spec.render.shadows !== undefined && typeof spec.render.shadows !== 'boolean')
+                pushIssue(errors, 'error', 'render.shadows', '应为布尔值');
+            if (spec.render.antialias !== undefined && typeof spec.render.antialias !== 'boolean')
+                pushIssue(errors, 'error', 'render.antialias', '应为布尔值');
             validateRenderPost(errors, warnings, 'render.post', spec.render.post);
             validateRenderFog(errors, 'render.fog', spec.render.fog);
             validateRenderHdr(errors, 'render.hdr', spec.render.hdr);
+            validateRenderSky(errors, 'render.sky', spec.render.sky);
             if (spec.render.environment === 'hdr'
                 && !(isRecord(spec.render.hdr) && typeof spec.render.hdr.src === 'string' && spec.render.hdr.src.trim())) {
                 pushIssue(errors, 'error', 'render.hdr.src', 'environment="hdr" 需要 render.hdr.src 指向 .hdr / .exr 文件');

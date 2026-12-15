@@ -86,6 +86,13 @@ const SOFTWARE_ALLOW_ARGS = ['--enable-unsafe-swiftshader'];
 /** 强软件渲染时的 ANGLE 后端选择 */
 const SOFTWARE_FORCE_ARGS = ['--use-angle=swiftshader'];
 /**
+ * 双显卡笔记本默认会把 WebGL/WebCodecs 分配给核显；显式要求高性能 GPU 后
+ * Chromium 走独显（实测 4K 读回/视频编码约 2-3 倍提速），单显卡机器无副作用。
+ * 同时关闭后台节流，避免无头页在长动画导出时被浏览器降频。
+ */
+const HARDWARE_ARGS = ['--force_high_performance_gpu', '--disable-background-timer-throttling',
+    '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding',];
+/**
  * 选择启动计划。
  *
  * - `software` 偏好：保持历史上的软件路径（headless shell + 强制 ANGLE SwiftShader），用于排查与兜底。
@@ -108,9 +115,9 @@ export function planScene3dLaunch(options: { preference?: Scene3dGpuPreference;
     const probedNote = probed
         ? `上次探测：${probed.backend}（${probed.reason}）`
         : '尚未探测';
-    return { channel: configuredChannel ?? 'chromium', args: [...BASE_ARGS, ...SOFTWARE_ALLOW_ARGS], preference,
-        attemptHardware: true,
-        note: `使用完整 Chromium（new headless，含 GPU 栈）；未强制软件渲染。${probedNote}`,
+    return { channel: configuredChannel ?? 'chromium',
+        args: [...BASE_ARGS, ...HARDWARE_ARGS, ...SOFTWARE_ALLOW_ARGS], preference, attemptHardware: true,
+        note: `使用完整 Chromium（new headless，含 GPU 栈，优先独显）；未强制软件渲染。${probedNote}`,
     };
 }
 /**

@@ -333,4 +333,55 @@ void main() { vec4 col = vec4(vUv, 1.0); }
         expect(refs).toContain('../textures/noise.png');
         expect(refs).not.toContain('#ffffff');
     });
+    it('接受写实 PBR 材质、物理材质扩展与多通道贴图', () => { const result = validateScene3dSpec({
+            objects: [{ type: 'box', material: { color: '#ffffff', metalness: 1, roughness: 0.25,
+                    map: '../textures/albedo.png', normalMap: '../textures/normal.png', roughnessMap: '../textures/rough.png',
+                    metalnessMap: '../textures/metal.png', aoMap: '../textures/ao.png', emissiveMap: '../textures/emissive.png',
+                    alphaMap: '../textures/alpha.png', bumpMap: '../textures/bump.png', bumpScale: 0.4,
+                    mapRepeat: [4, 2], mapOffset: [0.1, -0.2], mapRotation: 45, textureAnisotropy: 8,
+                    normalScale: 1.4, aoMapIntensity: 0.8, envMapIntensity: 1.5,
+                    clearcoat: 0.8, clearcoatRoughness: 0.1, transmission: 0.2, thickness: 0.5, ior: 1.5,
+                    specularIntensity: 1.1, iridescence: 0.3, iridescenceIOR: 1.3, sheen: 0.2,
+                    sheenRoughness: 0.5, sheenColor: '#ffddaa', attenuationColor: '#88bbff',
+                    attenuationDistance: 2.5, }, }], });
+        expect(result.ok).toBe(true);
+        expect(result.warnings.some((issue) => issue.path.includes('material'))).toBe(false);
+        const refs = collectScene3dRefs(result.spec!);
+        for (const name of ['albedo', 'normal', 'rough', 'metal', 'ao', 'emissive', 'alpha', 'bump'])
+            expect(refs).toContain(`../textures/${name}.png`);
+    });
+    it('拒绝越界的写实材质参数与非法的贴图通道类型', () => { const result = validateScene3dSpec({
+            objects: [{ type: 'box', material: { normalMap: 42, mapRepeat: [2], transmission: 2,
+                    clearcoat: -0.5, ior: 4, textureAnisotropy: 32, normalScale: -1, sheenColor: 'not a color!',
+                    attenuationDistance: -3, }, }], });
+        expect(result.ok).toBe(false);
+        const paths = result.errors.map((issue) => issue.path);
+        for (const field of ['normalMap', 'mapRepeat', 'transmission', 'clearcoat', 'ior', 'textureAnisotropy',
+            'normalScale', 'sheenColor', 'attenuationDistance'])
+            expect(paths).toContain(`objects[0].material.${field}`);
+    });
+    it('校验程序化 IBL 环境预设、物理天空、色调映射与半球光', () => { const result = validateScene3dSpec({
+            render: { environment: 'night', environmentIntensity: 0.8, environmentBackground: true,
+                toneMapping: 'agx', shadowType: 'vsm',
+                sky: { sunPosition: [-0.4, 0.25, -1], turbidity: 4, rayleigh: 1.5, mieCoefficient: 0.01, mieDirectionalG: 0.75 }, },
+            lights: [{ type: 'hemisphere', skyColor: '#88aaff', groundColor: '#332211', intensity: 0.9 },
+                { type: 'directional', position: [5, 8, 4], intensity: 2, shadowMapSize: 4096,
+                    shadowBias: -0.0002, shadowNormalBias: 0.03, shadowRadius: 2, shadowCameraSize: 30 }],
+            objects: [{ type: 'box' }], });
+        expect(result.ok).toBe(true);
+        expect(result.errors).toHaveLength(0);
+        expect(result.warnings.some((issue) => issue.path.startsWith('render.') || issue.path.startsWith('lights'))).toBe(false);
+    });
+    it('拒绝非法环境预设、色调映射、天空参数与灯光类型', () => { const result = validateScene3dSpec({
+            render: { environment: 'mars', toneMapping: 'filmic', shadowType: 'box', environmentIntensity: 30,
+                sky: { sunPosition: [0, 'high', 1], turbidity: 100, rayleigh: 9, mieCoefficient: 2, mieDirectionalG: 2 } },
+            lights: [{ type: 'laser', intensity: 1, decay: 9, shadowMapSize: 100 }, { type: 'hemisphere', skyColor: 'bad color' }],
+            objects: [{ type: 'box' }], });
+        expect(result.ok).toBe(false);
+        const paths = result.errors.map((issue) => issue.path);
+        for (const field of ['render.environment', 'render.toneMapping', 'render.shadowType', 'render.environmentIntensity',
+            'render.sky.sunPosition', 'render.sky.turbidity', 'render.sky.rayleigh', 'render.sky.mieCoefficient',
+            'render.sky.mieDirectionalG', 'lights[0].type', 'lights[0].decay', 'lights[0].shadowMapSize', 'lights[1].skyColor'])
+            expect(paths).toContain(field);
+    });
 });

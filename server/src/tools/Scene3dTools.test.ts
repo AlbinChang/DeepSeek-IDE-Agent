@@ -459,4 +459,44 @@ describe('3D 工具集', () => { let workspaceRoot = '';
         const second = await readFile(path.join(workspaceRoot, '.3d', 'renders', 'time-2.png'));
         expect(first.equals(second)).toBe(false);
     }, 180000);
+    it('render_3d_animation 需要 frames=true 或 video=true 至少一项', async () => { await tools.createScene({
+            name: 'fast-video-invalid', render: false, spec: { objects: [{ type: 'box', name: 'mover', size: [1, 1, 1] }],
+                animation: { duration: 1, tracks: [{ target: 'mover', property: 'position.x', keys: [[0, 0], [1, 1]] }] }, }, });
+        await expect(tools.renderAnimation({ path: '.3d/scenes/fast-video-invalid.scene3d.json',
+                frames: false, apng: false, video: false, })).rejects.toThrow(/frames=true 或 video=true/);
+    });
+    it.skipIf(!RUN_RENDER)('render_3d_animation 纯视频走 WebCodecs 快速通道并混入音轨', async () => { await tools.createScene({
+            name: 'fast-video', render: false, spec: { background: '#0b0d12',
+                render: { grid: false, environment: 'none', shadows: false },
+                lights: [{ type: 'ambient', intensity: 3 }],
+                camera: { position: [0, 1.6, 7], target: [0, 1, 0], fov: 45 },
+                objects: [{ type: 'box', name: 'mover', size: [1, 1, 1], position: [0, 1, 0],
+                    material: { color: '#4f9cff', metalness: 0, roughness: 1 } }],
+                animation: { duration: 1, fps: 5,
+                    tracks: [{ target: 'mover', property: 'position.x', keys: [[0, -1.5], [1, 1.5]] }] },
+                audio: { cues: [{ at: 0.2, sound: 'pop', gain: 0.8 }] }, }, });
+        const result = await tools.renderAnimation({ path: '.3d/scenes/fast-video.scene3d.json', width: 160, height: 120,
+            fps: 5, frames: false, apng: false, video: true, output: '.3d/renders/fast-video', });
+        expect(result).toContain('WebCodecs H.264');
+        expect(result).toContain('audio: .3d/renders/fast-video/animation.wav');
+        expect(result).toContain('video: .3d/renders/fast-video/animation.');
+        const wav = await readFile(path.join(workspaceRoot, '.3d', 'renders', 'fast-video', 'animation.wav'));
+        expect(wav.toString('ascii', 0, 4)).toBe('RIFF');
+        const manifest = await readScene3dManifest(workspaceRoot);
+        const entry = manifest.assets.find((asset) => asset.path === '.3d/scenes/fast-video.scene3d.json');
+        expect(entry?.meta?.lastAnimation?.mode).toBe('webcodecs');
+        expect(entry?.meta?.lastAnimation?.videoFrames).toBe(5);
+        expect(String(entry?.meta?.lastAnimation?.video ?? '')).toMatch(/animation\.(mp4|h264)$/);
+        const videoPath = path.join(workspaceRoot, String(entry?.meta?.lastAnimation?.video));
+        const video = await readFile(videoPath);
+        if (videoPath.endsWith('.mp4'))
+            expect(video.toString('ascii', 4, 8)).toBe('ftyp');
+        else
+            expect(video.includes(Buffer.from([0, 0, 0, 1]))).toBe(true);
+        const silent = await tools.renderAnimation({ path: '.3d/scenes/fast-video.scene3d.json', width: 160,
+            height: 120, fps: 5, frames: false, apng: false, video: true, audio: false,
+            output: '.3d/renders/fast-video-silent', });
+        expect(silent).toContain('WebCodecs H.264');
+        expect(silent).toMatch(/video: \.3d\/renders\/fast-video-silent\/animation\.(mp4|h264)/);
+    }, 180000);
 });

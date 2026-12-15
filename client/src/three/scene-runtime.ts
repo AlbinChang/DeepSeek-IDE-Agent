@@ -19,6 +19,7 @@ import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { OBJLoader } from 'three/addons/loaders/OBJLoader.js';
 import { STLLoader } from 'three/addons/loaders/STLLoader.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { Sky } from 'three/addons/objects/Sky.js';
 import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
@@ -60,6 +61,37 @@ export interface Scene3dMaterial {
     flatShading?: boolean;
     side?: 'front' | 'back' | 'double';
     map?: string;
+    /** PBR 贴图通道：法线/粗糙度/金属度/环境光遮蔽/自发光/透明度/凹凸 */
+    normalMap?: string;
+    roughnessMap?: string;
+    metalnessMap?: string;
+    aoMap?: string;
+    emissiveMap?: string;
+    alphaMap?: string;
+    bumpMap?: string;
+    bumpScale?: number;
+    /** 贴图 UV 变换（所有通道共用） */
+    mapRepeat?: [number, number];
+    mapOffset?: [number, number];
+    mapRotation?: number;
+    textureAnisotropy?: number;
+    normalScale?: number;
+    aoMapIntensity?: number;
+    envMapIntensity?: number;
+    /** MeshPhysicalMaterial 扩展（存在时启用物理材质：清漆/玻璃/织物/虹彩） */
+    clearcoat?: number;
+    clearcoatRoughness?: number;
+    transmission?: number;
+    thickness?: number;
+    ior?: number;
+    specularIntensity?: number;
+    iridescence?: number;
+    iridescenceIOR?: number;
+    sheen?: number;
+    sheenRoughness?: number;
+    sheenColor?: string;
+    attenuationColor?: string;
+    attenuationDistance?: number;
     /** 自定义 GLSL 着色器材质（存在时忽略 PBR 字段，使用 ShaderMaterial） */
     shader?: Scene3dShaderSpec;
 }
@@ -184,7 +216,7 @@ export interface Scene3dAnimationInfo {
     presets: number;
 }
 export interface Scene3dLight {
-    type: 'ambient' | 'directional' | 'point' | 'spot';
+    type: 'ambient' | 'directional' | 'point' | 'spot' | 'hemisphere';
     color?: string;
     intensity?: number;
     position?: Vec3;
@@ -194,6 +226,17 @@ export interface Scene3dLight {
     /** 角度制 */
     angle?: number;
     penumbra?: number;
+    /** 点光/聚光衰减（2=物理平方反比） */
+    decay?: number;
+    /** hemisphere：天空/地面颜色；其它灯可用 color */
+    skyColor?: string;
+    groundColor?: string;
+    /** 阴影质量与偏移（可选，覆盖全局默认） */
+    shadowMapSize?: number;
+    shadowBias?: number;
+    shadowNormalBias?: number;
+    shadowRadius?: number;
+    shadowCameraSize?: number;
 }
 export interface Scene3dPostSpec {
     bloom?: { strength?: number;
@@ -237,9 +280,24 @@ export interface Scene3dSpec {
     render?: { shadows?: boolean;
         grid?: boolean;
         axes?: boolean;
-        environment?: 'studio' | 'none' | 'hdr';
+        /** studio=室内灯箱；hdr=外部 HDR/EXR；city/day/dawn/golden/night/overcast=程序化 IBL 环境预设 */
+        environment?: 'studio' | 'none' | 'hdr' | 'city' | 'day' | 'dawn' | 'golden' | 'night' | 'overcast';
+        environmentIntensity?: number;
+        /** 是否把环境贴图作为背景（程序化预设与 hdr 均可用） */
+        environmentBackground?: boolean;
+        /** 色调映射：默认 aces；写实可配 agx */
+        toneMapping?: 'aces' | 'agx' | 'reinhard' | 'cineon' | 'linear' | 'none';
+        /** 阴影贴图过滤类型，默认 pcfsoft */
+        shadowType?: 'basic' | 'pcf' | 'pcfsoft' | 'vsm';
         exposure?: number;
         antialias?: boolean;
+        /** 物理天空（three.js Sky），按太阳方向生成大气散射与日照；需与灯光/环境配合 */
+        sky?: { sunPosition?: Vec3;
+            turbidity?: number;
+            rayleigh?: number;
+            mieCoefficient?: number;
+            mieDirectionalG?: number;
+        };
         /** 后期处理链：配置后走 EffectComposer，预览与无头导出同源 */
         post?: Scene3dPostSpec;
         fog?: { color?: string;
@@ -562,36 +620,97 @@ async function buildShaderMaterial(shaderSpec: Scene3dShaderSpec, materialSpec: 
     runtime.materials.push({ material, label });
     return material;
 }
+const MATERIAL_TEXTURE_CHANNELS: Array<{ specKey: keyof Scene3dMaterial;
+    materialKey: 'map' | 'normalMap' | 'roughnessMap' | 'metalnessMap' | 'aoMap' | 'emissiveMap' | 'alphaMap' | 'bumpMap';
+    colorSpace: 'srgb' | 'linear';
+}> = [
+    { specKey: 'map', materialKey: 'map', colorSpace: 'srgb' },
+    { specKey: 'normalMap', materialKey: 'normalMap', colorSpace: 'linear' },
+    { specKey: 'roughnessMap', materialKey: 'roughnessMap', colorSpace: 'linear' },
+    { specKey: 'metalnessMap', materialKey: 'metalnessMap', colorSpace: 'linear' },
+    { specKey: 'aoMap', materialKey: 'aoMap', colorSpace: 'linear' },
+    { specKey: 'emissiveMap', materialKey: 'emissiveMap', colorSpace: 'srgb' },
+    { specKey: 'alphaMap', materialKey: 'alphaMap', colorSpace: 'linear' },
+    { specKey: 'bumpMap', materialKey: 'bumpMap', colorSpace: 'linear' },
+];
+const PHYSICAL_MATERIAL_KEYS = ['clearcoat', 'clearcoatRoughness', 'transmission', 'thickness', 'ior',
+    'specularIntensity', 'iridescence', 'iridescenceIOR', 'sheen', 'sheenRoughness', 'sheenColor',
+    'attenuationColor', 'attenuationDistance',] as const;
+async function loadMaterialTexture(src: string, colorSpace: 'srgb' | 'linear', spec: Scene3dMaterial, textureCache: Map<string, THREE.Texture>, resolveUrl: (src: string) => string | Promise<string>): Promise<THREE.Texture> {
+    const repeat = Array.isArray(spec.mapRepeat) && spec.mapRepeat.length === 2 ? spec.mapRepeat : [1, 1];
+    const offset = Array.isArray(spec.mapOffset) && spec.mapOffset.length === 2 ? spec.mapOffset : [0, 0];
+    const rotation = num(spec.mapRotation, 0, -720, 720);
+    const anisotropy = Math.round(num(spec.textureAnisotropy, 4, 1, 16));
+    const key = `material:${colorSpace}:${src}:${repeat[0]}x${repeat[1]}:${offset[0]}x${offset[1]}:${rotation}:${anisotropy}`;
+    const existing = textureCache.get(key);
+    if (existing)
+        return existing;
+    const url = await resolveUrl(src);
+    const texture = await new THREE.TextureLoader().loadAsync(url);
+    texture.colorSpace = colorSpace === 'srgb' ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+    texture.wrapS = THREE.RepeatWrapping;
+    texture.wrapT = THREE.RepeatWrapping;
+    texture.repeat.set(repeat[0], repeat[1]);
+    texture.offset.set(offset[0], offset[1]);
+    texture.rotation = rotation * DEG2RAD;
+    texture.anisotropy = anisotropy;
+    texture.needsUpdate = true;
+    textureCache.set(key, texture);
+    return texture;
+}
 async function materialFrom(spec: Scene3dMaterial | undefined, textureCache: Map<string, THREE.Texture>, resolveUrl: (src: string) => string | Promise<string>, shaderRuntime?: Scene3dShaderRuntime, label?: string): Promise<THREE.Material> {
     if (spec?.shader && shaderRuntime) {
         return buildShaderMaterial(spec.shader, spec, textureCache, resolveUrl, shaderRuntime, label || 'shader');
     }
-    const material = new THREE.MeshStandardMaterial({ color: color(spec?.color, '#c9d1d9'),
+    const opacity = num(spec?.opacity, 1, 0, 1);
+    const hasMap = typeof spec?.map === 'string' && Boolean(spec.map.trim());
+    const hasPhysical = PHYSICAL_MATERIAL_KEYS.some((key) => spec?.[key] !== undefined);
+    const options: THREE.MeshStandardMaterialParameters & Record<string, unknown> = {
+        color: color(spec?.color, hasMap ? '#ffffff' : '#c9d1d9'),
         metalness: num(spec?.metalness, 0.05, 0, 1), roughness: num(spec?.roughness, 0.55, 0, 1),
-        emissive: color(spec?.emissive, '#000000'), emissiveIntensity: num(spec?.emissiveIntensity, 1, 0, 10),
-        opacity: num(spec?.opacity, 1, 0, 1),
-        transparent: spec?.transparent === true || num(spec?.opacity, 1, 0, 1) < 1, wireframe: spec?.wireframe === true,
-        flatShading: spec?.flatShading === true,
-        side: spec?.side === 'back' ? THREE.BackSide : spec?.side === 'double' ? THREE.DoubleSide : THREE.FrontSide, });
-    if (spec?.map) { const key = spec.map;
-        const existing = textureCache.get(key);
-        if (existing) { material.map = existing;
-            material.needsUpdate = true;
-        } else {
-            // 首帧前完成贴图加载，保证交互预览与无头截图一致
-            try { const url = await resolveUrl(key);
-                const texture = await new THREE.TextureLoader().loadAsync(url);
-                texture.colorSpace = THREE.SRGBColorSpace;
-                texture.anisotropy = 4;
-                textureCache.set(key, texture);
-                material.map = texture;
-                material.needsUpdate = true;
-            } catch {
-                // 贴图缺失时保留纯色材质
-            }
+        emissive: color(spec?.emissive ?? (spec?.emissiveMap ? '#ffffff' : undefined), '#000000'),
+        emissiveIntensity: num(spec?.emissiveIntensity, 1, 0, 10), opacity,
+        transparent: spec?.transparent === true || opacity < 1 || typeof spec?.alphaMap === 'string',
+        wireframe: spec?.wireframe === true, flatShading: spec?.flatShading === true,
+        side: spec?.side === 'back' ? THREE.BackSide : spec?.side === 'double' ? THREE.DoubleSide : THREE.FrontSide,
+        envMapIntensity: num(spec?.envMapIntensity, 1, 0, 20),
+    };
+    if (hasPhysical) Object.assign(options, {
+        clearcoat: num(spec?.clearcoat, 0, 0, 1), clearcoatRoughness: num(spec?.clearcoatRoughness, 0.1, 0, 1),
+        transmission: num(spec?.transmission, 0, 0, 1), thickness: num(spec?.thickness, 0, 0, 1000),
+        ior: num(spec?.ior, 1.5, 1, 2.5), specularIntensity: num(spec?.specularIntensity, 1, 0, 2),
+        iridescence: num(spec?.iridescence, 0, 0, 1), iridescenceIOR: num(spec?.iridescenceIOR, 1.3, 1, 2.5),
+        sheen: num(spec?.sheen, 0, 0, 1), sheenRoughness: num(spec?.sheenRoughness, 0.5, 0, 1),
+        sheenColor: color(spec?.sheenColor, '#ffffff'),
+        attenuationColor: color(spec?.attenuationColor, '#ffffff'),
+        attenuationDistance: num(spec?.attenuationDistance, Number.POSITIVE_INFINITY, 0, 1e6),
+    });
+    const material = hasPhysical
+        ? new THREE.MeshPhysicalMaterial(options as THREE.MeshPhysicalMaterialParameters)
+        : new THREE.MeshStandardMaterial(options);
+    for (const channel of MATERIAL_TEXTURE_CHANNELS) {
+        const src = spec?.[channel.specKey];
+        if (typeof src !== 'string' || !src.trim())
+            continue;
+        try {
+            // 贴图缺失时保留纯色材质；加载与 UV 变换在首帧前完成，保证预览与无头一致
+            (material as unknown as Record<string, unknown>)[channel.materialKey] =
+                await loadMaterialTexture(src.trim(), channel.colorSpace, spec!, textureCache, resolveUrl);
+        } catch {
+            // ignore missing texture
         }
     }
+    if (spec?.normalScale !== undefined && material.normalScale)
+        material.normalScale.set(num(spec.normalScale, 1, 0, 10), num(spec.normalScale, 1, 0, 10));
+    if (spec?.bumpScale !== undefined && material.bumpScale !== undefined)
+        material.bumpScale = num(spec.bumpScale, 1, 0, 10);
+    if (spec?.aoMapIntensity !== undefined)
+        material.aoMapIntensity = num(spec.aoMapIntensity, 1, 0, 10);
+    material.needsUpdate = true;
     return material;
+}
+function ensureUv1(geometry: THREE.BufferGeometry): void { if (geometry.attributes.uv && !geometry.attributes.uv1)
+        geometry.setAttribute('uv1', geometry.attributes.uv);
 }
 function geometryFrom(object: Scene3dObject): THREE.BufferGeometry {
     const segments = (value: unknown, fallback: number) => Math.round(num(value, fallback, 1, 256));
@@ -1427,6 +1546,170 @@ function isSoftwareRenderer(renderer: THREE.WebGLRenderer): boolean { try { cons
     } catch { return false;
     }
 }
+interface Scene3dEnvironmentPreset {
+    zenith: string;
+    upper: string;
+    horizon: string;
+    lower: string;
+    ground: string;
+    sun: { azimuth: number;
+        elevation: number;
+        color: string;
+        radius: number;
+        intensity: number;
+    };
+    skyline?: { color: string;
+        haze: string;
+        windows?: string;
+    };
+    intensity: number;
+}
+const SCENE3D_ENVIRONMENT_PRESETS: Record<string, Scene3dEnvironmentPreset> = {
+    city: { zenith: '#20344f', upper: '#5c7896', horizon: '#d7b58d', lower: '#5a5f68', ground: '#222830',
+        sun: { azimuth: 205, elevation: 24, color: '#ffe0b0', radius: 0.34, intensity: 0.95 },
+        skyline: { color: '#202a38', haze: '#b9a58f', windows: '#ffd58a' }, intensity: 0.9 },
+    day: { zenith: '#1c5ca8', upper: '#5ea0d8', horizon: '#d8ebfb', lower: '#9fb4c9', ground: '#5c6672',
+        sun: { azimuth: 140, elevation: 58, color: '#fff8e8', radius: 0.3, intensity: 1.1 }, intensity: 1.0 },
+    dawn: { zenith: '#1b1d45', upper: '#6b4e83', horizon: '#ff9d6b', lower: '#c27068', ground: '#2b2630',
+        sun: { azimuth: 95, elevation: 6, color: '#ffb070', radius: 0.42, intensity: 1.2 }, intensity: 0.85 },
+    golden: { zenith: '#263b61', upper: '#8f7f92', horizon: '#ffc27a', lower: '#d58a58', ground: '#3a3030',
+        sun: { azimuth: 250, elevation: 12, color: '#ffd28a', radius: 0.4, intensity: 1.15 }, intensity: 0.92 },
+    night: { zenith: '#050916', upper: '#101d3a', horizon: '#39486e', lower: '#192238', ground: '#080b12',
+        sun: { azimuth: 310, elevation: 28, color: '#cfd9ff', radius: 0.22, intensity: 0.8 },
+        skyline: { color: '#0d1422', haze: '#33415f', windows: '#ffd27a' }, intensity: 0.65 },
+    overcast: { zenith: '#6f7a87', upper: '#9aa5b0', horizon: '#d3d9de', lower: '#9aa0a6', ground: '#555b61',
+        sun: { azimuth: 180, elevation: 40, color: '#ffffff', radius: 0.6, intensity: 0.45 }, intensity: 0.8 },
+};
+function createEnvironmentPresetTexture(preset: string): THREE.CanvasTexture | null {
+    const config = SCENE3D_ENVIRONMENT_PRESETS[preset];
+    if (!config)
+        return null;
+    const width = 1024;
+    const height = 512;
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const context = canvas.getContext('2d');
+    if (!context)
+        return null;
+    const gradient = context.createLinearGradient(0, 0, 0, height);
+    gradient.addColorStop(0, config.zenith);
+    gradient.addColorStop(0.34, config.upper);
+    gradient.addColorStop(0.49, config.horizon);
+    gradient.addColorStop(0.53, config.lower);
+    gradient.addColorStop(1, config.ground);
+    context.fillStyle = gradient;
+    context.fillRect(0, 0, width, height);
+    if (config.skyline) {
+        const band = config.skyline;
+        const horizonY = height * 0.515;
+        const haze = context.createLinearGradient(0, horizonY - 50, 0, horizonY + 18);
+        haze.addColorStop(0, 'rgba(0,0,0,0)');
+        haze.addColorStop(1, band.haze);
+        context.fillStyle = haze;
+        context.fillRect(0, horizonY - 50, width, 68);
+        let seed = 0x9e3779b1;
+        const random = () => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+            return seed / 4294967296;
+        };
+        const drawSkyline = (color: string, minH: number, maxH: number, step: number) => { context.fillStyle = color;
+            for (let x = 0; x < width; x += step) { const buildingHeight = minH + random() * (maxH - minH);
+                const buildingWidth = step * (0.55 + random() * 0.4);
+                context.fillRect(x, horizonY - buildingHeight, buildingWidth, buildingHeight + 2);
+                if (band.windows && random() > 0.35) { context.fillStyle = band.windows;
+                    context.fillRect(x + buildingWidth * 0.3, horizonY - buildingHeight * 0.7, Math.max(1, buildingWidth * 0.28), Math.max(1, buildingHeight * 0.08));
+                    context.fillStyle = color;
+                }
+            }
+        };
+        drawSkyline(band.haze, 8, 34, 22);
+        drawSkyline(band.color, 5, 54, 14);
+    }
+    const sunX = ((config.sun.azimuth % 360) / 360) * width;
+    const sunY = height * (0.5 - Math.min(1, Math.max(0, config.sun.elevation / 90)) * 0.46);
+    const sunRadius = height * config.sun.radius;
+    const sun = context.createRadialGradient(sunX, sunY, 0, sunX, sunY, sunRadius);
+    sun.addColorStop(0, config.sun.color);
+    sun.addColorStop(0.18, `${config.sun.color}cc`);
+    sun.addColorStop(0.45, `${config.sun.color}55`);
+    sun.addColorStop(1, `${config.sun.color}00`);
+    context.globalCompositeOperation = 'lighter';
+    context.globalAlpha = Math.min(1, config.sun.intensity);
+    context.fillStyle = sun;
+    context.fillRect(sunX - sunRadius, sunY - sunRadius, sunRadius * 2, sunRadius * 2);
+    context.globalAlpha = 1;
+    context.globalCompositeOperation = 'source-over';
+    const texture = new THREE.CanvasTexture(canvas);
+    texture.mapping = THREE.EquirectangularReflectionMapping;
+    texture.colorSpace = THREE.SRGBColorSpace;
+    texture.needsUpdate = true;
+    return texture;
+}
+function resolveToneMapping(name: string | undefined): THREE.ToneMapping { switch (name) {
+        case 'none': return THREE.NoToneMapping;
+        case 'linear': return THREE.LinearToneMapping;
+        case 'reinhard': return THREE.ReinhardToneMapping;
+        case 'cineon': return THREE.CineonToneMapping;
+        case 'agx': return (THREE as unknown as { AgXToneMapping?: THREE.ToneMapping;
+            }).AgXToneMapping ?? THREE.ACESFilmicToneMapping;
+        case 'aces':
+        default: return THREE.ACESFilmicToneMapping;
+    }
+}
+function resolveShadowType(name: string | undefined): THREE.ShadowMapType { switch (name) {
+        case 'basic': return THREE.BasicShadowMap;
+        case 'pcf': return THREE.PCFShadowMap;
+        case 'vsm': return THREE.VSMShadowMap;
+        case 'pcfsoft':
+        default: return THREE.PCFSoftShadowMap;
+    }
+}
+/**
+ * 阴影相机包围盒：排除天空球、超大地面等尺寸离群网格，
+ * 否则默认光源的阴影相机 frustum 会被拉伸到场景尺度之外，阴影分辨率骤降。
+ */
+function computeShadowBounds(root: THREE.Object3D, fallback: Scene3dBounds): Scene3dBounds {
+    root.updateMatrixWorld(true);
+    const entries: Array<{ box: THREE.Box3;
+        diagonal: number;
+    }> = [];
+    const size = new THREE.Vector3();
+    root.traverse((child) => { const mesh = child as THREE.Mesh;
+        if (!mesh.isMesh || !mesh.geometry || mesh.castShadow === false)
+            return;
+        const materials = Array.isArray(mesh.material) ? mesh.material : mesh.material ? [mesh.material] : [];
+        if (materials.length > 0 && materials.every((material) => material.transparent))
+            return;
+        if (!mesh.geometry.boundingBox)
+            mesh.geometry.computeBoundingBox();
+        if (!mesh.geometry.boundingBox)
+            return;
+        const box = mesh.geometry.boundingBox.clone().applyMatrix4(mesh.matrixWorld);
+        if (box.isEmpty())
+            return;
+        box.getSize(size);
+        const diagonal = size.length();
+        if (Number.isFinite(diagonal) && diagonal > 1e-6)
+            entries.push({ box, diagonal });
+    });
+    if (entries.length === 0)
+        return fallback;
+    entries.sort((a, b) => a.diagonal - b.diagonal);
+    const median = entries[Math.floor(entries.length / 2)].diagonal;
+    const limit = Math.max(median * 12, 1e-3);
+    const merged = new THREE.Box3();
+    for (const entry of entries) { if (entry.diagonal <= limit)
+            merged.union(entry.box);
+    }
+    if (merged.isEmpty())
+        return fallback;
+    const mergedSize = merged.getSize(new THREE.Vector3());
+    const mergedCenter = merged.getCenter(new THREE.Vector3());
+    return { min: [merged.min.x, merged.min.y, merged.min.z], max: [merged.max.x, merged.max.y, merged.max.z],
+        size: [mergedSize.x, mergedSize.y, mergedSize.z],
+        center: [mergedCenter.x, mergedCenter.y, mergedCenter.z],
+        radius: Math.max(mergedSize.length() / 2, 0.5), };
+}
 export async function createPreview(canvas: HTMLCanvasElement, spec: Scene3dSpec, options: Scene3dPreviewOptions = {}): Promise<Scene3dPreviewHandle> {
     const interactive = options.interactive !== false;
     const resolveUrl = options.resolveUrl ?? ((src: string) => src);
@@ -1440,10 +1723,10 @@ export async function createPreview(canvas: HTMLCanvasElement, spec: Scene3dSpec
     const softwareRendering = isSoftwareRenderer(renderer);
     const maxPixelRatio = options.maxPixelRatio ?? (softwareRendering ? 1 : interactive ? 2 : 1);
     renderer.outputColorSpace = THREE.SRGBColorSpace;
-    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMapping = resolveToneMapping(renderSpec.toneMapping);
     renderer.toneMappingExposure = num(renderSpec.exposure, 1, 0.05, 8);
     renderer.shadowMap.enabled = renderSpec.shadows !== false;
-    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    renderer.shadowMap.type = resolveShadowType(renderSpec.shadowType);
     renderer.setClearColor(color(spec?.background, DEFAULT_BACKGROUND), 1);
     const scene = new THREE.Scene();
     scene.background = color(spec?.background, DEFAULT_BACKGROUND);
@@ -1480,6 +1763,8 @@ export async function createPreview(canvas: HTMLCanvasElement, spec: Scene3dSpec
     let axes: THREE.AxesHelper | null = null;
     let controls: OrbitControls | null = null;
     let environment: THREE.Texture | null = null;
+    let environmentSource: THREE.Texture | null = null;
+    let skyObject: Sky | null = null;
     let disposed = false;
     const clock = new THREE.Clock();
     const buildContext: SceneBuildContext = { textureCache, resolveUrl, shaderRuntime, billboards: [], motions: [],
@@ -1519,8 +1804,10 @@ export async function createPreview(canvas: HTMLCanvasElement, spec: Scene3dSpec
                 if (object.material) {
                     const override = await materialFrom(object.material, textureCache, resolveUrl, shaderRuntime, materialLabel);
                     modelRoot.traverse((child) => { const mesh = child as THREE.Mesh;
-                        if (mesh.isMesh)
-                            mesh.material = override;
+                        if (mesh.isMesh) { mesh.material = override;
+                            if (mesh.geometry)
+                                ensureUv1(mesh.geometry);
+                        }
                     });
                 }
             } else if (format === 'stl') { const buffer = await (await fetch(loadedUrl)).arrayBuffer();
@@ -1537,8 +1824,10 @@ export async function createPreview(canvas: HTMLCanvasElement, spec: Scene3dSpec
                 if (object.material) {
                     const override = await materialFrom(object.material, textureCache, resolveUrl, shaderRuntime, materialLabel);
                     modelRoot.traverse((child) => { const mesh = child as THREE.Mesh;
-                        if (mesh.isMesh)
-                            mesh.material = override;
+                        if (mesh.isMesh) { mesh.material = override;
+                            if (mesh.geometry)
+                                ensureUv1(mesh.geometry);
+                        }
                     });
                 }
             }
@@ -1568,6 +1857,7 @@ export async function createPreview(canvas: HTMLCanvasElement, spec: Scene3dSpec
         } else if (object.type === 'graph') { built = buildGraphObject(object, buildContext);
         } else {
             built = new THREE.Mesh(geometryFrom(object), await materialFrom(object.material, textureCache, resolveUrl, shaderRuntime, object.name || object.type));
+            ensureUv1((built as THREE.Mesh).geometry);
             applyTransform(built, object);
             built.castShadow = object.castShadow !== false;
             built.receiveShadow = object.receiveShadow !== false;
@@ -1651,36 +1941,65 @@ export async function createPreview(canvas: HTMLCanvasElement, spec: Scene3dSpec
     const bounds = boundsOf(root);
     const center = new THREE.Vector3(bounds.center[0], bounds.center[1], bounds.center[2]);
     const maxDim = Math.max(bounds.size[0], bounds.size[1], bounds.size[2], 1);
-    const configureShadowCamera = (light: THREE.DirectionalLight) => { light.shadow.mapSize.set(2048, 2048);
-        light.shadow.bias = -0.0005;
-        const shadowCamera = light.shadow.camera;
-        const extent = bounds.radius * 1.8;
-        shadowCamera.left = -extent;
-        shadowCamera.right = extent;
-        shadowCamera.top = extent;
-        shadowCamera.bottom = -extent;
-        shadowCamera.near = 0.05;
-        shadowCamera.far = Math.max(bounds.radius * 12, 20);
-        shadowCamera.updateProjectionMatrix();
+    const shadowBounds = computeShadowBounds(root, bounds);
+    const shadowCenter = new THREE.Vector3(shadowBounds.center[0], shadowBounds.center[1], shadowBounds.center[2]);
+    const configureShadow = (light: THREE.Light, options: { directional?: boolean;
+        mapSize?: number;
+        bias?: number;
+        normalBias?: number;
+        radius?: number;
+        cameraSize?: number;
+    } = {}) => {
+        const shadow = (light as THREE.DirectionalLight).shadow as THREE.LightShadow | undefined;
+        if (!shadow)
+            return;
+        const mapSize = Math.round(num(options.mapSize, options.directional ? 2048 : 1024, 256, 4096));
+        shadow.mapSize.set(mapSize, mapSize);
+        shadow.bias = num(options.bias, -0.0005, -0.05, 0.05);
+        shadow.normalBias = num(options.normalBias, 0.02, 0, 1);
+        shadow.radius = num(options.radius, 1, 0, 20);
+        if (options.directional && (light as THREE.DirectionalLight).isDirectionalLight) {
+            const directional = light as THREE.DirectionalLight;
+            const shadowCamera = directional.shadow.camera;
+            const extent = Math.max(num(options.cameraSize, shadowBounds.radius * 1.35, 0.1, 1e6), 0.1);
+            shadowCamera.left = -extent;
+            shadowCamera.right = extent;
+            shadowCamera.top = extent;
+            shadowCamera.bottom = -extent;
+            const sourceDistance = directional.position.distanceTo(directional.target.position);
+            const depthRadius = Math.max(shadowBounds.radius, extent);
+            shadowCamera.near = Math.max(0.05, sourceDistance - depthRadius * 2.2);
+            shadowCamera.far = Math.max(shadowCamera.near + 1, sourceDistance + depthRadius * 3);
+            shadowCamera.updateProjectionMatrix();
+        }
     };
     const buildLight = (lightSpec: Scene3dLight): THREE.Light => {
         const intensity = num(lightSpec.intensity, 1, 0, 100);
         const lightColor = color(lightSpec.color, '#ffffff');
         const position = vec3(lightSpec.position, [0, 0, 0]);
+        const shadowOptions = { mapSize: lightSpec.shadowMapSize, bias: lightSpec.shadowBias,
+            normalBias: lightSpec.shadowNormalBias, radius: lightSpec.shadowRadius,
+            cameraSize: lightSpec.shadowCameraSize, };
         let light: THREE.Light;
         if (lightSpec.type === 'ambient') { light = new THREE.AmbientLight(lightColor, intensity);
+        } else if (lightSpec.type === 'hemisphere') { light = new THREE.HemisphereLight(color(lightSpec.skyColor ?? lightSpec.color, '#e8f0ff'),
+                color(lightSpec.groundColor, '#1a1d23'), intensity);
         } else if (lightSpec.type === 'point') {
-            light = new THREE.PointLight(lightColor, intensity, num(lightSpec.distance, 0, 0));
-            light.position.copy(position);
+            const point = new THREE.PointLight(lightColor, intensity, num(lightSpec.distance, 0, 0), num(lightSpec.decay, 2, 0, 4));
+            point.position.copy(position);
+            point.castShadow = lightSpec.castShadow === true;
+            if (point.castShadow)
+                configureShadow(point, { ...shadowOptions, mapSize: lightSpec.shadowMapSize ?? 1024 });
+            light = point;
         } else if (lightSpec.type === 'spot') {
-            const spot = new THREE.SpotLight(lightColor, intensity, num(lightSpec.distance, 0, 0), num(lightSpec.angle, 45, 1, 89) * DEG2RAD, num(lightSpec.penumbra, 0.2, 0, 1));
+            const spot = new THREE.SpotLight(lightColor, intensity, num(lightSpec.distance, 0, 0), num(lightSpec.angle, 45, 1, 89) * DEG2RAD,
+                num(lightSpec.penumbra, 0.2, 0, 1), num(lightSpec.decay, 2, 0, 4));
             spot.position.copy(position);
             spot.target.position.copy(vec3(lightSpec.target, [0, 0, 0]));
             scene.add(spot.target);
-            if (lightSpec.castShadow) { spot.shadow.mapSize.set(1024, 1024);
-                spot.shadow.bias = -0.0005;
-            }
             spot.castShadow = lightSpec.castShadow === true;
+            if (spot.castShadow)
+                configureShadow(spot, { ...shadowOptions, mapSize: lightSpec.shadowMapSize ?? 1024 });
             light = spot;
         } else { const directional = new THREE.DirectionalLight(lightColor, intensity);
             directional.position.copy(position);
@@ -1688,7 +2007,7 @@ export async function createPreview(canvas: HTMLCanvasElement, spec: Scene3dSpec
             scene.add(directional.target);
             directional.castShadow = lightSpec.castShadow !== false;
             if (directional.castShadow)
-                configureShadowCamera(directional);
+                configureShadow(directional, { ...shadowOptions, directional: true });
             light = directional;
         }
         return light;
@@ -1699,35 +2018,71 @@ export async function createPreview(canvas: HTMLCanvasElement, spec: Scene3dSpec
             scene.add(buildLight(lightSpec));
         }
     } else { const key = new THREE.DirectionalLight(color('#ffffff', '#ffffff'), 2.4);
-        key.position.copy(center).add(new THREE.Vector3(1, 1.6, 1).multiplyScalar(maxDim * 1.4));
-        key.target.position.copy(center);
+        const keyDistance = Math.max(shadowBounds.radius * 3.5, 5);
+        key.position.copy(shadowCenter).add(new THREE.Vector3(1, 1.6, 1).normalize().multiplyScalar(keyDistance));
+        key.target.position.copy(shadowCenter);
         key.castShadow = renderer.shadowMap.enabled;
-        configureShadowCamera(key);
+        configureShadow(key, { directional: true });
         scene.add(key, key.target);
         const fill = new THREE.DirectionalLight(color('#9bb8ff', '#9bb8ff'), 0.7);
-        fill.position.copy(center).add(new THREE.Vector3(-1.2, 0.8, -1).multiplyScalar(maxDim * 1.6));
+        fill.position.copy(shadowCenter).add(new THREE.Vector3(-1.2, 0.8, -1).normalize().multiplyScalar(keyDistance * 1.2));
         scene.add(fill);
         scene.add(new THREE.HemisphereLight(color('#e8f0ff', '#e8f0ff'), color('#1a1d23', '#1a1d23'), 0.6));
     }
-    if (renderSpec.environment === 'hdr' && renderSpec.hdr?.src) { try { const src = String(renderSpec.hdr.src).trim();
+    const environmentName = renderSpec.environment ?? 'studio';
+    if (environmentName === 'hdr' && renderSpec.hdr?.src) { try { const src = String(renderSpec.hdr.src).trim();
             const url = await resolveUrl(src);
             const loader = /\.exr$/i.test(src) ? new EXRLoader() : new HDRLoader();
             const hdrTexture = await loader.loadAsync(url);
             hdrTexture.mapping = THREE.EquirectangularReflectionMapping;
             environment = hdrTexture;
+            environmentSource = hdrTexture;
             scene.environment = hdrTexture;
-            scene.environmentIntensity = num(renderSpec.hdr.intensity, 1, 0, 20);
-            if (renderSpec.hdr.background === true) { scene.background = hdrTexture;
+            scene.environmentIntensity = num(renderSpec.environmentIntensity ?? renderSpec.hdr.intensity, 1, 0, 20);
+            if (renderSpec.hdr.background === true || renderSpec.environmentBackground === true) { scene.background = hdrTexture;
                 scene.backgroundBlurriness = 0.03;
             }
         } catch { environment = null;
+            environmentSource = null;
         }
-    } else if (renderSpec.environment !== 'none') { try { const pmrem = new THREE.PMREMGenerator(renderer);
-            environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
-            scene.environment = environment;
-            scene.environmentIntensity = 0.55;
+    } else if (environmentName !== 'none') { try { const pmrem = new THREE.PMREMGenerator(renderer);
+            const preset = SCENE3D_ENVIRONMENT_PRESETS[environmentName];
+            if (preset) { const envTexture = createEnvironmentPresetTexture(environmentName);
+                if (envTexture) { environmentSource = envTexture;
+                    environment = pmrem.fromEquirectangular(envTexture).texture;
+                    scene.environment = environment;
+                    scene.environmentIntensity = num(renderSpec.environmentIntensity, preset.intensity, 0, 20);
+                    if (renderSpec.environmentBackground === true) { scene.background = envTexture;
+                        scene.backgroundBlurriness = 0.02;
+                    }
+                }
+            } else { environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+                scene.environment = environment;
+                scene.environmentIntensity = num(renderSpec.environmentIntensity, 0.55, 0, 20);
+            }
             pmrem.dispose();
         } catch { environment = null;
+            environmentSource = null;
+        }
+    }
+    if (renderSpec.sky) { try { const sky = new Sky();
+            sky.scale.setScalar(450000);
+            sky.renderOrder = -1;
+            const uniforms = sky.material.uniforms;
+            if (uniforms.turbidity)
+                uniforms.turbidity.value = num(renderSpec.sky.turbidity, 2, 0, 20);
+            if (uniforms.rayleigh)
+                uniforms.rayleigh.value = num(renderSpec.sky.rayleigh, 1, 0, 4);
+            if (uniforms.mieCoefficient)
+                uniforms.mieCoefficient.value = num(renderSpec.sky.mieCoefficient, 0.005, 0, 0.1);
+            if (uniforms.mieDirectionalG)
+                uniforms.mieDirectionalG.value = num(renderSpec.sky.mieDirectionalG, 0.8, 0, 1);
+            if (uniforms.sunPosition) { const sunDirection = vec3(renderSpec.sky.sunPosition, [0, 0.35, -1]).normalize();
+                uniforms.sunPosition.value.copy(sunDirection);
+            }
+            skyObject = sky;
+            scene.add(sky);
+        } catch { skyObject = null;
         }
     }
     if (renderSpec.fog) { const fogColor = color(renderSpec.fog.color, spec?.background ?? DEFAULT_BACKGROUND);
@@ -1907,6 +2262,8 @@ export async function createPreview(canvas: HTMLCanvasElement, spec: Scene3dSpec
     applySize(options.width, options.height);
     const renderFrame = () => { if (disposed)
             return;
+        if (skyObject)
+            skyObject.position.copy(camera.position);
         updateBillboards();
         for (const update of frameUpdaters)
             update(currentTime);
@@ -2062,6 +2419,12 @@ export async function createPreview(canvas: HTMLCanvasElement, spec: Scene3dSpec
                 texture.dispose();
             textureCache.clear();
             environment?.dispose();
+            if (environmentSource && environmentSource !== environment)
+                environmentSource.dispose();
+            if (skyObject) { skyObject.geometry.dispose();
+                (skyObject.material as THREE.Material).dispose();
+                skyObject = null;
+            }
             if (composer) { for (const pass of composer.passes) { const disposable = pass as unknown as {
                         dispose?: () => void;
                     };

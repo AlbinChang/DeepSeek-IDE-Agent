@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { inflateSync } from 'node:zlib';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { renderScene3dAnimation, renderScene3dPreview } from './previewRenderer.js';
+import { renderScene3dAnimation, renderScene3dPreview, renderScene3dVideo, resolveH264CodecCandidates, resolveScene3dVideoBitrate } from './previewRenderer.js';
 const RUN_RENDER = process.env.RUN_3D_RENDER_TEST === '1';
 /** 解码 8-bit 非隔行 RGB/RGBA PNG，用于比较截图像素而不是 PNG 编码字节（预览走 page.screenshot 是 RGB，动画走 toDataURL 是 RGBA）。 */
 function decodePng(png: Buffer): { width: number;
@@ -98,6 +98,7 @@ function buildTriangleGlb(): Buffer { const positions = new Float32Array([-1, -1
 describe('3D 无头渲染', () => { let workspaceRoot = '';
     beforeAll(async () => { workspaceRoot = await mkdtemp(path.join(tmpdir(), 'scene3d-render-'));
         await writeFile(path.join(workspaceRoot, 'triangle.glb'), buildTriangleGlb());
+        await writeFile(path.join(workspaceRoot, 'red.png'), Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64'));
     });
     afterAll(async () => { if (workspaceRoot)
             await rm(workspaceRoot, { recursive: true, force: true });
@@ -201,4 +202,67 @@ describe('3D 无头渲染', () => { let workspaceRoot = '';
         expect(result.coverage?.mean ?? 0).toBeGreaterThan(0.01);
         expect(result.animation?.tracks).toBe(2);
     }, 240000);
+    it.skipIf(!RUN_RENDER)('写实渲染：程序化 IBL + 物理天空 + PBR/物理材质 + 半球光阴影', async () => {
+        const spec = { schema: 'scene3d/v1', background: '#0a1018',
+            camera: { position: [0, 1.7, 6.5], target: [0, 0.6, 0], fov: 45 },
+            render: { grid: false, shadows: true, shadowType: 'pcfsoft', environment: 'city',
+                environmentIntensity: 1.1, environmentBackground: true, toneMapping: 'agx',
+                sky: { sunPosition: [-0.4, 0.28, -1], turbidity: 4, rayleigh: 1.4, mieCoefficient: 0.01, mieDirectionalG: 0.8 },
+                post: { aa: 'fxaa' }, },
+            lights: [{ type: 'hemisphere', skyColor: '#bcd4ff', groundColor: '#2a2118', intensity: 0.6 },
+                { type: 'directional', position: [6, 10, 5], intensity: 2.2, castShadow: true, shadowMapSize: 1024,
+                    shadowNormalBias: 0.02 },
+                { type: 'point', position: [-3, 2, 2], color: '#ffb070', intensity: 12, distance: 12, decay: 2 }],
+            objects: [
+                { type: 'box', name: 'floor', size: [5, 0.2, 5], position: [0, -0.1, 0],
+                    material: { color: '#8899aa', metalness: 0.1, roughness: 0.35, map: 'red.png', normalMap: 'red.png',
+                        aoMap: 'red.png', mapRepeat: [3, 3], mapRotation: 30, textureAnisotropy: 8, aoMapIntensity: 0.8,
+                        envMapIntensity: 1.2, }, },
+                { type: 'sphere', name: 'chrome', radius: 0.8, position: [-1.2, 0.8, 0],
+                    material: { color: '#ffffff', metalness: 1, roughness: 0.06, clearcoat: 1, clearcoatRoughness: 0.03,
+                        sheen: 0.2, sheenColor: '#ffddaa', }, },
+                { type: 'box', name: 'glass', size: [1.2, 1.6, 0.6], position: [1.3, 0.8, 0],
+                    material: { color: '#dfefff', metalness: 0, roughness: 0.05, transmission: 0.75, thickness: 0.4,
+                        ior: 1.5, attenuationColor: '#88bbff', attenuationDistance: 2, }, },
+            ], };
+        const result = await renderScene3dPreview({ workspaceRoot, spec, width: 320, height: 200 });
+        expect(result.png.subarray(0, 8).toString('hex')).toBe('89504e470d0a1a0a');
+        expect(result.stats.shaderErrors ?? []).toHaveLength(0);
+        expect(result.pixelStats?.coverage ?? 0).toBeGreaterThan(0.03);
+        expect(result.pixelStats?.meanLuma ?? 0).toBeGreaterThan(0.03);
+    }, 180000);
+    it.skipIf(!RUN_RENDER)('WebCodecs 快速视频通道：浏览器直出 H.264 Annex B', async () => {
+        const spec = { schema: 'scene3d/v1', background: '#0b0d12',
+            render: { grid: false, environment: 'none', shadows: false }, lights: [{ type: 'ambient', intensity: 3 }],
+            camera: { position: [0, 1.6, 7], target: [0, 1, 0], fov: 45 },
+            objects: [{ type: 'box', name: 'mover', size: [1, 1, 1], position: [0, 1, 0],
+                    material: { color: '#4f9cff', metalness: 0, roughness: 1 } }],
+            animation: { duration: 1, fps: 10,
+                tracks: [{ target: 'mover', property: 'position.x', keys: [[0, -1.5], [1, 1.5]] }] }, };
+        const result = await renderScene3dVideo({ workspaceRoot, spec, width: 160, height: 120, fps: 10, from: 0, to: 1,
+            bitrate: 1_000_000, encoders: 2 });
+        expect(result.frameCount).toBe(10);
+        expect(result.encoderCount).toBe(2);
+        expect(result.codec).toMatch(/^avc1\./);
+        expect(result.h264.length).toBeGreaterThan(200);
+        let starts = 0;
+        for (let i = 0; i + 4 <= result.h264.length; i += 1) { if (result.h264[i] === 0 && result.h264[i + 1] === 0 && result.h264[i + 2] === 0 && result.h264[i + 3] === 1)
+                starts += 1;
+        }
+        expect(starts).toBeGreaterThan(2);
+        expect(result.coverage?.mean ?? 0).toBeGreaterThan(0.005);
+    }, 180000);
+});
+describe('3D 视频导出参数', () => { it('按分辨率与帧率自动估算码率，并支持显式覆盖', () => {
+        const auto4k = resolveScene3dVideoBitrate(undefined, 3840, 2160, 24);
+        expect(auto4k).toBeGreaterThan(10_000_000);
+        expect(auto4k).toBeLessThan(16_000_000);
+        expect(resolveScene3dVideoBitrate(20_000_000, 3840, 2160, 24)).toBe(20_000_000);
+        expect(resolveScene3dVideoBitrate(1, 1280, 720, 30)).toBe(500_000);
+    });
+    it('H.264 Level 随 4K/1080p 选择，且每个 level 给出 high/main/baseline 候选', () => {
+        expect(resolveH264CodecCandidates(3840, 2160, 24)[0]).toBe('avc1.640033');
+        expect(resolveH264CodecCandidates(1920, 1080, 24)).toContain('avc1.640028');
+        expect(resolveH264CodecCandidates(1920, 1080, 24)).toHaveLength(3);
+    });
 });

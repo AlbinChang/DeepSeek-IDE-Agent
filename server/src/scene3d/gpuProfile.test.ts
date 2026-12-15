@@ -72,6 +72,9 @@ describe('planScene3dLaunch 启动策略', () => { it('默认 auto 使用完整 
         expect(plan.args).toContain('--enable-unsafe-swiftshader');
         // 颜色配置必须固定，避免两次渲染截图色差
         expect(plan.args).toContain('--force-color-profile=srgb');
+        // 双显卡机器优先独显，并避免后台页限频拖慢长动画导出
+        expect(plan.args).toContain('--force_high_performance_gpu');
+        expect(plan.args).toContain('--disable-background-timer-throttling');
     });
     it('software 偏好保留历史软件路径（强制 ANGLE SwiftShader）', () => { const plan = planScene3dLaunch({ preference: 'software' });
         expect(plan.attemptHardware).toBe(false);

@@ -107,6 +107,38 @@ export interface Scene3dAnimationRenderResult {
     /** 本次渲染实际使用的后端（GPU 加速 / CPU 软渲染）；探测失败时为 null */
     gpu?: Scene3dGpuReport | null;
 }
+/** 浏览器侧 WebCodecs H.264 直出：跳过逐帧 PNG 编码、CDP base64 与磁盘中转。 */
+export interface Scene3dVideoRenderRequest extends Scene3dRenderRequest {
+    fps?: number;
+    from?: number;
+    to?: number;
+    /** 目标码率（bps）；缺省按分辨率/帧率估算 */
+    bitrate?: number;
+    /** 并行 H.264 编码段数（每段独立 GOP，拼接后交由 ffmpeg 无重编码封装） */
+    encoders?: number;
+}
+export interface Scene3dVideoRenderResult {
+    width: number;
+    height: number;
+    fps: number;
+    from: number;
+    to: number;
+    frameCount: number;
+    /** H.264 Annex B 裸流（可按段拼接，ffmpeg -c:v copy 封装 MP4） */
+    h264: Buffer;
+    codec: string;
+    coverage: { min: number;
+        max: number;
+        mean: number;
+        samples: number;
+    } | null;
+    animation: Scene3dRenderAnimationInfo | null;
+    durationMs: number;
+    encodeMs: number;
+    encoderCount: number;
+    warnings: string[];
+    gpu?: Scene3dGpuReport | null;
+}
 const MIME_BY_EXT: Record<string, string> = { '.glb': 'model/gltf-binary', '.gltf': 'model/gltf+json',
     '.obj': 'text/plain; charset=utf-8', '.stl': 'model/stl', '.bin': 'application/octet-stream', '.png': 'image/png',
     '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.ktx2': 'image/ktx2',
@@ -415,6 +447,114 @@ const PREVIEW_HTML = `<!doctype html>
       return { ok: false, error: message };
     }
   };
+  window.__scene3dEncodeVideo = async function (config) {
+    try {
+      if (typeof VideoEncoder === 'undefined' || typeof VideoFrame === 'undefined') {
+        return { ok: false, unsupported: true, error: 'WebCodecs VideoEncoder unavailable' };
+      }
+      var handle = window.__scene3dHandle;
+      var canvas = document.getElementById('scene');
+      if (!handle || !canvas) return { ok: false, error: 'scene not ready for video encode' };
+      var width = canvas.width;
+      var height = canvas.height;
+      var codecs = Array.isArray(config.codecs) ? config.codecs : [];
+      var chosen = null;
+      for (var ci = 0; ci < codecs.length; ci++) {
+        var candidate = { codec: codecs[ci], width: width, height: height, bitrate: config.bitrate,
+          framerate: config.fps, latencyMode: 'realtime', avc: { format: 'annexb' } };
+        try {
+          var support = await VideoEncoder.isConfigSupported(candidate);
+          if (support && support.supported) { chosen = candidate; break; }
+        } catch (supportError) {}
+      }
+      if (!chosen) return { ok: false, unsupported: true, error: 'no supported H.264 WebCodecs encoder' };
+      var frameCount = Math.max(1, Math.floor(config.frameCount));
+      var from = Number(config.from) || 0;
+      var to = Number(config.to) || from;
+      var fps = Math.max(1, Number(config.fps) || 24);
+      var step = frameCount > 1 ? (to - from) / (frameCount - 1) : 0;
+      var segCount = Math.max(1, Math.min(4, frameCount, Math.floor(config.encoders) || 2));
+      var baseCount = Math.floor(frameCount / segCount);
+      var remainder = frameCount % segCount;
+      var segFrames = [];
+      var cursor = 0;
+      for (var s = 0; s < segCount; s++) {
+        var count = baseCount + (s < remainder ? 1 : 0);
+        segFrames.push({ start: cursor, count: count });
+        cursor += count;
+      }
+      var segments = [];
+      var encoders = [];
+      var encoderErrors = [];
+      var keyInterval = Math.max(1, Math.round(fps * 2));
+      for (var e = 0; e < segCount; e++) {
+        (function (index) {
+          var chunks = [];
+          segments.push({ chunks: chunks });
+          var encoder = new VideoEncoder({
+            output: function (chunk) {
+              var data = new Uint8Array(chunk.byteLength);
+              chunk.copyTo(data);
+              chunks.push({ type: chunk.type, timestamp: chunk.timestamp, data: data });
+            },
+            error: function (error) { encoderErrors.push(String((error && error.message) || error)); },
+          });
+          encoder.configure(chosen);
+          encoders.push(encoder);
+        })(e);
+      }
+      var encodeStarted = performance.now();
+      var maxSegmentFrames = 0;
+      for (var m = 0; m < segCount; m++) {
+        if (segFrames[m].count > maxSegmentFrames) maxSegmentFrames = segFrames[m].count;
+      }
+      for (var local = 0; local < maxSegmentFrames; local++) {
+        for (var j = 0; j < segCount; j++) {
+          if (local >= segFrames[j].count) continue;
+          var frameIndex = segFrames[j].start + local;
+          handle.setTime(from + step * frameIndex);
+          var videoFrame = new VideoFrame(canvas, {
+            timestamp: Math.round((frameIndex / fps) * 1000000),
+            duration: Math.round(1000000 / fps),
+          });
+          encoders[j].encode(videoFrame, { keyFrame: local % keyInterval === 0 });
+          videoFrame.close();
+          while (encoders[j].encodeQueueSize > 2) {
+            await new Promise(function (resolve) { setTimeout(resolve, 1); });
+          }
+        }
+      }
+      await Promise.all(encoders.map(function (encoder) { return encoder.flush(); }));
+      for (var c = 0; c < encoders.length; c++) {
+        try { encoders[c].close(); } catch (closeError) {}
+      }
+      if (encoderErrors.length > 0) return { ok: false, error: encoderErrors[0] };
+      var totalBytes = 0;
+      for (var t = 0; t < segCount; t++) {
+        var list = segments[t].chunks;
+        if (!list.length) return { ok: false, error: 'video encoder produced no chunks for segment ' + t };
+        var total = 0;
+        for (var k = 0; k < list.length; k++) total += list[k].data.length;
+        var merged = new Uint8Array(total);
+        var offset = 0;
+        for (var k2 = 0; k2 < list.length; k2++) {
+          merged.set(list[k2].data, offset);
+          offset += list[k2].data.length;
+        }
+        totalBytes += total;
+        var uploaded = await fetch('/__scene3d/video?token=' + encodeURIComponent(config.token) + '&segment=' + t, {
+          method: 'POST',
+          body: merged,
+        });
+        if (!uploaded.ok) return { ok: false, error: 'video chunk upload failed: HTTP ' + uploaded.status };
+      }
+      handle.setTime(from);
+      return { ok: true, codec: chosen.codec, width: width, height: height, frameCount: frameCount,
+        encoderCount: segCount, bytes: totalBytes, encodeMs: Math.round(performance.now() - encodeStarted) };
+    } catch (error) {
+      return { ok: false, error: String((error && error.message) || error) };
+    }
+  };
 })();
 </script>
 </body>
@@ -426,10 +566,26 @@ interface StaticServerHandle {
     active: { token: string;
         workspaceRoot: string;
     } | null;
+    /** 当前视频导出的分段 H.264 上传缓冲（按 token 隔离）。 */
+    video: { token: string;
+        segments: Map<number, Buffer[]>;
+    } | null;
+}
+const MAX_VIDEO_UPLOAD_BYTES = 512 * 1024 * 1024;
+async function readRequestBody(req: any): Promise<Buffer> { const chunks: Buffer[] = [];
+    let total = 0;
+    for await (const chunk of req) { const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        total += buffer.length;
+        if (total > MAX_VIDEO_UPLOAD_BYTES)
+            throw new Error('video segment exceeds upload limit');
+        chunks.push(buffer);
+    }
+    return Buffer.concat(chunks);
 }
 async function startStaticServer(runtimePath: string): Promise<StaticServerHandle> {
     const runtimeBytes = await fs.readFile(runtimePath);
-    const handle: StaticServerHandle = { server: null as unknown as Server, origin: '', runtimePath, active: null, };
+    const handle: StaticServerHandle = { server: null as unknown as Server, origin: '', runtimePath, active: null,
+        video: null, };
     const server = createServer(async (req, res) => { try {
             const requestUrl = new URL(req.url || '/', 'http://127.0.0.1');
             let pathname: string;
@@ -449,6 +605,23 @@ async function startStaticServer(runtimePath: string): Promise<StaticServerHandl
                 return;
             }
             const active = handle.active;
+            if (req.method === 'POST' && pathname === '/__scene3d/video') {
+                const token = requestUrl.searchParams.get('token') || '';
+                const segment = Number(requestUrl.searchParams.get('segment'));
+                if (!active || token !== active.token || !handle.video || handle.video.token !== token
+                    || !Number.isInteger(segment) || segment < 0 || segment > 7) {
+                    res.writeHead(403);
+                    res.end('forbidden');
+                    return;
+                }
+                const body = await readRequestBody(req);
+                const list = handle.video.segments.get(segment) || [];
+                list.push(body);
+                handle.video.segments.set(segment, list);
+                res.writeHead(204);
+                res.end();
+                return;
+            }
             const prefix = active ? `/s/${active.token}/` : '';
             if (!active || !pathname.startsWith(prefix)) { res.writeHead(404);
                 res.end('not found');
@@ -500,6 +673,7 @@ interface PreviewSession {
     origin: string;
     state: any;
     gpu: Scene3dGpuReport | null;
+    server: StaticServerHandle;
     close: () => Promise<void>;
 }
 function previewPlanKey(plan: Scene3dLaunchPlan): string {
@@ -583,6 +757,7 @@ async function openPreviewSession(request: { workspaceRoot: string;
     const session = pooled;
     const token = crypto.randomUUID();
     session.server.active = { token, workspaceRoot: path.resolve(request.workspaceRoot) };
+    session.server.video = { token, segments: new Map() };
     session.consoleErrors.length = 0;
     session.lastUsedAt = Date.now();
     try { await session.page.setViewportSize({ width: request.width, height: request.height });
@@ -601,8 +776,8 @@ async function openPreviewSession(request: { workspaceRoot: string;
             session.gpuProbed = true;
         }
         const state = loaded.state;
-        return { page: session.page, origin: session.server.origin, state, gpu: session.gpu, close: async () => {
-                schedulePreviewIdleClose();
+        return { page: session.page, origin: session.server.origin, state, gpu: session.gpu,
+            server: session.server, close: async () => { schedulePreviewIdleClose();
             }, };
     } catch (error) { if (session.page?.isClosed?.() || session.browser?.isConnected?.() === false) {
             await shutdownScene3dPreview();
@@ -692,9 +867,108 @@ async function renderAnimationInternal(request: Scene3dAnimationRenderRequest): 
     } finally { await session.close();
     }
 }
+export function resolveScene3dVideoBitrate(explicit: unknown, width: number, height: number, fps: number): number {
+    const configured = Number(explicit);
+    if (Number.isFinite(configured) && configured > 0)
+        return Math.round(Math.max(500_000, Math.min(80_000_000, configured)));
+    const pixelRate = Math.max(1, width) * Math.max(1, height) * Math.max(1, fps);
+    return Math.round(Math.max(2_000_000, Math.min(40_000_000, pixelRate * 0.065)));
+}
+/** H.264 Level 选择：4K24 需 Level 5.1（否则部分编码器/解码器拒绝 3840×2160）。 */
+export function resolveH264CodecCandidates(width: number, height: number, fps: number): string[] {
+    const frameMbs = Math.ceil(width / 16) * Math.ceil(height / 16);
+    const mbps = frameMbs * fps;
+    let level = '34';
+    if (frameMbs <= 8192 && mbps <= 245760)
+        level = '28';
+    else if (frameMbs <= 8704 && mbps <= 522240)
+        level = '2a';
+    else if (frameMbs <= 36864 && mbps <= 983040)
+        level = '33';
+    return Array.from(new Set([`avc1.6400${level}`, `avc1.4D40${level}`, `avc1.42E0${level}`]));
+}
+async function renderVideoInternal(request: Scene3dVideoRenderRequest): Promise<Scene3dVideoRenderResult> {
+    const startedAt = Date.now();
+    const width = clampViewport(request.width, 960);
+    const height = clampViewport(request.height, 540);
+    const warnings: string[] = [];
+    const session = await openPreviewSession({ ...request, width, height, time: 0 });
+    try {
+        const shaderErrors = Array.isArray(session.state.stats?.shaderErrors)
+            ? (session.state.stats.shaderErrors as string[])
+            : [];
+        if (shaderErrors.length > 0)
+            warnings.push(`着色器编译/链接失败：${shaderErrors.slice(0, 2).join(' | ')}`);
+        const animation: Scene3dRenderAnimationInfo | null = session.state.animation ?? null;
+        const fps = Math.max(1, Math.min(60, Math.round(request.fps ?? animation?.fps ?? 30)));
+        const duration = animation?.duration ?? 0;
+        const from = Math.max(0, Math.min(duration || MAX_ANIMATION_SECONDS, Number.isFinite(request.from) ? Number(request.from) : 0));
+        let to = Math.min(duration || MAX_ANIMATION_SECONDS, Number.isFinite(request.to) ? Number(request.to) : (duration || Math.min(MAX_ANIMATION_SECONDS, 6)));
+        if (!(to > from))
+            to = Math.min(from + 1, duration || from + 1);
+        if (to - from > MAX_ANIMATION_SECONDS) {
+            warnings.push(`时长 ${(to - from).toFixed(1)}s 超过 ${MAX_ANIMATION_SECONDS}s 上限，已裁剪`);
+            to = from + MAX_ANIMATION_SECONDS;
+        }
+        let frameCount = Math.max(1, Math.round((to - from) * fps));
+        if (frameCount > MAX_FRAMES) {
+            warnings.push(`帧数 ${frameCount} 超过 ${MAX_FRAMES} 上限，已按 ${MAX_FRAMES} 帧导出（有效帧率 ${(MAX_FRAMES / (to - from)).toFixed(1)}fps）`);
+            frameCount = MAX_FRAMES;
+        }
+        if (!animation)
+            warnings.push('场景没有 animation 时间轴，导出的是同一静态画面的重复帧');
+        const samples = Math.min(9, frameCount);
+        let coverage: Scene3dVideoRenderResult['coverage'] = null;
+        if (samples > 0) { const values: number[] = [];
+            for (let index = 0; index < samples; index += 1) {
+                const time = frameCount > 1 ? from + ((to - from) * index) / (samples - 1) : from;
+                const stats = await withPageTimeout(session.page.evaluate(`(function(){var s=window.__scene3d.pixelStatsAt(${Number(time)});return s?s.coverage:null;})()`), 'pixelStatsAt');
+                if (typeof stats === 'number')
+                    values.push(stats);
+            }
+            if (values.length > 0) { coverage = { min: Math.min(...values), max: Math.max(...values),
+                    mean: values.reduce((sum, value) => sum + value, 0) / values.length, samples: values.length, };
+            }
+        }
+        const bitrate = resolveScene3dVideoBitrate(request.bitrate, width, height, fps);
+        const configuredEncoders = Number(process.env.SCENE3D_VIDEO_ENCODERS) || Number(request.encoders);
+        const defaultEncoders = frameCount >= 96 ? 4 : frameCount >= 16 ? 2 : 1;
+        const encoders = Math.max(1, Math.min(4, Number.isFinite(configuredEncoders) && configuredEncoders > 0
+            ? Math.floor(configuredEncoders) : defaultEncoders));
+        const token = session.server.active?.token ?? '';
+        const config = { token, fps, from, to, frameCount, bitrate, encoders,
+            codecs: resolveH264CodecCandidates(width, height, fps), };
+        const encodeTimeout = Math.max(PAGE_EVALUATE_TIMEOUT_MS, Math.min(MAX_RENDER_WALL_MS, frameCount * 4000));
+        const encoded: any = await withPageTimeout(session.page.evaluate(`window.__scene3dEncodeVideo(${JSON.stringify(config)})`), 'videoEncode', encodeTimeout);
+        if (!encoded?.ok) {
+            throw new Error(encoded?.unsupported
+                ? `WebCodecs H.264 不可用（${String(encoded?.error || '浏览器不支持')}）：请改用 frames=true 走 PNG+ffmpeg 导出路径`
+                : `WebCodecs 视频编码失败：${String(encoded?.error || '未知错误')}`);
+        }
+        const collected = session.server.video;
+        if (!collected || collected.token !== token)
+            throw new Error('视频分片收集器已失效');
+        const segmentBuffers: Buffer[] = [];
+        for (let index = 0; index < Number(encoded.encoderCount); index += 1) {
+            const list = collected.segments.get(index);
+            if (!list || list.length === 0)
+                throw new Error(`视频分片 ${index} 为空`);
+            segmentBuffers.push(Buffer.concat(list));
+        }
+        return { width, height, fps, from, to, frameCount, h264: Buffer.concat(segmentBuffers),
+            codec: String(encoded.codec || resolveH264CodecCandidates(width, height, fps)[0]),
+            coverage, animation, durationMs: Date.now() - startedAt,
+            encodeMs: Number(encoded.encodeMs) || 0, encoderCount: segmentBuffers.length, warnings,
+            gpu: session.gpu ?? null, };
+    } finally { await session.close();
+    }
+}
 export function renderScene3dPreview(request: Scene3dRenderRequest): Promise<Scene3dRenderResult> {
     return runExclusive(() => renderInternal(request));
 }
 export function renderScene3dAnimation(request: Scene3dAnimationRenderRequest): Promise<Scene3dAnimationRenderResult> {
     return runExclusive(() => renderAnimationInternal(request));
+}
+export function renderScene3dVideo(request: Scene3dVideoRenderRequest): Promise<Scene3dVideoRenderResult> {
+    return runExclusive(() => renderVideoInternal(request));
 }
