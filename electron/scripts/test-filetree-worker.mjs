@@ -5,7 +5,6 @@ import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
-
 const require = createRequire(import.meta.url);
 const electronBinary = require('electron');
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -13,10 +12,9 @@ const electronRoot = path.resolve(__dirname, '..');
 const workerEntry = process.env.FILE_TREE_WORKER_ENTRY
     || path.join(electronRoot, 'dist', 'workers', 'fileTreeWorker.cjs');
 await fs.access(workerEntry);
-
 const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'filetree-worker-e2e-'));
 const mainEntry = path.join(tempDir, 'main.cjs');
-const mainSource = String.raw`
+const mainSource = String.raw `
 const { app, utilityProcess } = require('electron');
 const workerEntry = process.env.FILE_TREE_WORKER_ENTRY;
 let finished = false;
@@ -121,27 +119,25 @@ app.whenReady().then(() => {
 });
 `;
 await fs.writeFile(mainEntry, mainSource, 'utf8');
-
-try {
-    const child = spawn(electronBinary, [mainEntry], {
-        env: { ...process.env, FILE_TREE_WORKER_ENTRY: workerEntry },
-        stdio: ['ignore', 'pipe', 'pipe'],
-        windowsHide: true,
-    });
+try { const child = spawn(electronBinary, [mainEntry], { env: { ...process.env, FILE_TREE_WORKER_ENTRY: workerEntry },
+        stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, });
     let stdout = '';
     let stderr = '';
     child.stdout.setEncoding('utf8');
     child.stderr.setEncoding('utf8');
     child.stdout.on('data', chunk => { stdout += chunk; });
     child.stderr.on('data', chunk => { stderr += chunk; });
-    const timer = setTimeout(() => { try { child.kill(); } catch { /* ignore */ } }, 30_000);
+    const timer = setTimeout(() => { try { child.kill();
+        }
+        catch { /* ignore */ }
+    }, 30000);
     const code = await new Promise(resolve => child.once('exit', resolve));
     clearTimeout(timer);
     console.log(stdout.trim());
-    if (stderr.trim()) console.error(stderr.trim());
+    if (stderr.trim())
+        console.error(stderr.trim());
     if (code !== 0 || !stdout.includes('"ok":true') || !stdout.includes('FILE_TREE_E2E')) {
         throw new Error(`File tree worker E2E failed (code=${code})`);
     }
-} finally {
-    await fs.rm(tempDir, { recursive: true, force: true });
+} finally { await fs.rm(tempDir, { recursive: true, force: true });
 }

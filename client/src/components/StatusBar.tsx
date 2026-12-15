@@ -357,7 +357,7 @@ export const StatusBar: React.FC = () => {
                     <span className="font-black uppercase tracking-[0.1em] text-[8px] truncate max-w-[80px] text-white underline decoration-white/20 underline-offset-2">{status?.user?.name || USER_ID}</span>
                 </div>
 
-                <div 
+                <div
                     className="flex items-center gap-1.5 border-l border-white/10 pl-3 group h-[10px] cursor-help"
                     title={gitTooltip}
                 >
@@ -395,7 +395,7 @@ export const StatusBar: React.FC = () => {
 
             {/* 右侧：编辑器状态 (对齐 2026.03: 前端仅识别语言，不检查 LSP 状态) */}
             <div className="flex items-center gap-4 scale-95 origin-right h-full">
-                <div 
+                <div
                     className="flex items-center gap-2 px-2 hover:bg-white/5 rounded-sm transition-colors cursor-pointer group h-full"
                     title={hasActiveFile ? `当前语言: ${displayLang}` : '未选中文件'}
                 >
@@ -405,7 +405,7 @@ export const StatusBar: React.FC = () => {
                 </div>
 
                 {/* 实时光标坐标与选择 (Section 36.1) */}
-                <div 
+                <div
                     className="flex items-center gap-4 border-l border-white/10 pl-3 font-mono h-[10px] cursor-default"
                     title={hasCursorContext
                         ? `编辑器坐标与编码: ${cursor.line} 行, ${cursor.column} 列 | 编码: UTF-8`
@@ -423,7 +423,7 @@ export const StatusBar: React.FC = () => {
                             </span>
                         )}
                     </div>
-                    
+
                     <div className="flex items-center gap-1.5 text-white border-l border-white/10 pl-3" title={encodingTitle}>
                         <span className={`text-[7.5px] font-black opacity-100 ${hasActiveFile ? 'tracking-[0.2em]' : 'tracking-[0.1em]'}`}>{encodingLabel}</span>
                     </div>

@@ -30,22 +30,16 @@
  * 本文件只负责**入参归一、浏览器端脚本生成、结果口径归并、摘要文本**，不碰浏览器；
  * 编排与落盘在适配层（BrowserMcpAdapter），与第 55 轮 PlaywrightPagination.ts 同一分层。
  */
-
 /** 复用第 57 轮口径：下钻链分隔符每段相对上一层文档 */
 import { MAX_FRAME_DEPTH, parseFrameChain } from './PlaywrightPagination.js';
-
 export { MAX_FRAME_DEPTH, parseFrameChain };
-
 /** 下钻链层数上限的文案常量（宿主报错引用，避免多处硬编码同一个数字） */
 export const FRAME_CHAIN_DEPTH_LIMIT = MAX_FRAME_DEPTH;
-
 /** 一轮「点展开 → 等重绘」的等待上限；实测同级刷新在 150–305ms 内完成 */
-export const DEFAULT_TREE_ROUND_WAIT_MS = 3_000;
-export const MAX_TREE_ROUND_WAIT_MS = 10_000;
-
+export const DEFAULT_TREE_ROUND_WAIT_MS = 3000;
+export const MAX_TREE_ROUND_WAIT_MS = 10000;
 /** 展开轮次硬上限（每轮把当前所有「未点过且仍是折叠态」的箭头点一遍） */
 export const MAX_TREE_ROUNDS = 40;
-
 /**
  * 回灌给模型的清单条数上限（硬顶）。
  * 第 61 轮 C5 实测：`maxNodes` 允许 20000 且 inlineNodes 直接取 `slice(0, maxNodes)`，
@@ -53,56 +47,45 @@ export const MAX_TREE_ROUNDS = 40;
  * （`boundPlaywrightModelText` 只处理字符串），所以这里必须自带硬顶，超出部分由适配层落盘。
  */
 export const MAX_TREE_NODES_INLINE = 200;
-
 /** 节点总数硬上限（发现并记录的上限，防止把整棵行政区域树留在内存里） */
-export const MAX_TREE_NODES_HARD = 20_000;
-
+export const MAX_TREE_NODES_HARD = 20000;
 /**
  * 点击次数硬上限。第 61 轮 C4 实测无上限时 47430 次点击；即使已按「点过的不再点」去重，
  * 仍要给异常页面（点击又动态造出箭头的树）留一道闸。
  */
-export const DEFAULT_TREE_MAX_CLICKS = 3_000;
-export const MAX_TREE_CLICKS = 20_000;
-
+export const DEFAULT_TREE_MAX_CLICKS = 3000;
+export const MAX_TREE_CLICKS = 20000;
 /** 整体预算默认值 / 硬上限（见 `resolveTreeEvaluateTimeout`：必须小于传输层预算） */
-export const DEFAULT_TREE_DEADLINE_MS = 120_000;
-export const MAX_TREE_DEADLINE_MS = 240_000;
-
+export const DEFAULT_TREE_DEADLINE_MS = 120000;
+export const MAX_TREE_DEADLINE_MS = 240000;
 /**
  * 传输层在第 61 轮必须比脚本内部预算更长，否则会出现「宿主先把调用杀掉」：
  * `PlaywrightWorkerClient` 收到 `tool_timeout` 会置 `connected=false` 并 `scheduleRecovery`
  * （浏览器重启，丢标签页、未提交表单与会话型登录态）。
  * 旧实现 `Math.min(180_000, deadlineMs + 20_000)` 而 `deadlineMs` 上限 600_000 → 必然错配。
  */
-export const TREE_TRANSPORT_GRACE_MS = 30_000;
-
+export const TREE_TRANSPORT_GRACE_MS = 30000;
 /** 树脚本传输层超时 = 脚本预算 + 余量（绝不钳到预算之下） */
 export function resolveTreeEvaluateTimeout(deadlineMs: number): number {
     const budget = Number.isFinite(deadlineMs) && deadlineMs > 0 ? deadlineMs : DEFAULT_TREE_DEADLINE_MS;
     return budget + TREE_TRANSPORT_GRACE_MS;
 }
-
 /** 级联字段轮次上限 */
 export const DEFAULT_CASCADE_MAX_LEVELS = 8;
 export const MAX_CASCADE_MAX_LEVELS = 16;
-
 /** 级联预算默认值 / 硬上限 / 传输层余量（同 resolveTreeEvaluateTimeout 的教训） */
-export const DEFAULT_CASCADE_LEVEL_WAIT_MS = 5_000;
-export const MAX_CASCADE_LEVEL_WAIT_MS = 15_000;
-export const DEFAULT_CASCADE_DEADLINE_MS = 90_000;
-export const MAX_CASCADE_DEADLINE_MS = 180_000;
-
+export const DEFAULT_CASCADE_LEVEL_WAIT_MS = 5000;
+export const MAX_CASCADE_LEVEL_WAIT_MS = 15000;
+export const DEFAULT_CASCADE_DEADLINE_MS = 90000;
+export const MAX_CASCADE_DEADLINE_MS = 180000;
 export function resolveCascadeEvaluateTimeout(deadlineMs: number): number {
     const budget = Number.isFinite(deadlineMs) && deadlineMs > 0 ? deadlineMs : DEFAULT_CASCADE_DEADLINE_MS;
     return budget + TREE_TRANSPORT_GRACE_MS;
 }
-
 /** 勾选路径分段连接符（`总部/分部A/支行A1`） */
 export const TREE_PATH_SEP = '/';
-
 /** 节点状态枚举 */
 export type TreeNodeState = 'checked' | 'unchecked' | 'unknown';
-
 export interface TreeNode {
     /** 从根到该节点的路径文本（`TREE_PATH_SEP` 连接） */
     path: string;
@@ -113,7 +96,6 @@ export interface TreeNode {
     /** 祖先节点文本（不含自身），用于"选到某节点"时核对层级 */
     ancestors: string[];
 }
-
 export interface TreePlan {
     /** 树根 CSS 选择器；缺省自动探测（ul.tree / .ztree / .el-tree / 第一个 ul） */
     rootSelector?: string;
@@ -141,25 +123,23 @@ export interface TreePlan {
     maxRounds: number;
     deadlineMs: number;
 }
-
 const clampInt = (raw: unknown, fallback: number, min: number, max: number): number => {
     // 「没传」与「传了 0/空串」必须区分：`Number('')` 与 `Number(undefined→'')` 分别是 0 与 NaN，
     // 若只判 isFinite，未传参会被当成 0 钳到下界（实测把 maxNodes 缺省变成 1、预算变成下限）。
-    if (raw === undefined || raw === null) return fallback;
-    if (typeof raw === 'string' && !raw.trim()) return fallback;
+    if (raw === undefined || raw === null)
+        return fallback;
+    if (typeof raw === 'string' && !raw.trim())
+        return fallback;
     const num = typeof raw === 'number' ? raw : Number(raw);
-    if (!Number.isFinite(num)) return fallback;
+    if (!Number.isFinite(num))
+        return fallback;
     return Math.min(max, Math.max(min, Math.round(num)));
 };
-
-const optionalText = (raw: unknown): string | undefined => {
-    const value = typeof raw === 'string' ? raw.trim() : '';
+const optionalText = (raw: unknown): string | undefined => { const value = typeof raw === 'string' ? raw.trim() : '';
     return value || undefined;
 };
-
 /** JS 字面量编码：选择器/文本一律走 JSON，避免引号与反斜杠破坏脚本 */
 const lit = (value: string | number): string => JSON.stringify(String(value));
-
 /**
  * 归一 `browser_tree_expand` 入参。
  * 越界值一律钳到区间而不是报错，避免模型因一个数字被拒后反复瞎试；
@@ -167,13 +147,9 @@ const lit = (value: string | number): string => JSON.stringify(String(value));
  */
 export function normalizeTreePlan(params: Record<string, unknown>): TreePlan {
     const chain = parseFrameChain(optionalText(params.frameSelector ?? params.iframeSelector));
-    return {
-        rootSelector: optionalText(params.rootSelector),
-        nodeSelector: optionalText(params.nodeSelector),
-        toggleSelector: optionalText(params.toggleSelector),
-        targetText: optionalText(params.targetText ?? params.text),
-        frameSelector: optionalText(params.frameSelector ?? params.iframeSelector),
-        frameChain: chain ?? [],
+    return { rootSelector: optionalText(params.rootSelector), nodeSelector: optionalText(params.nodeSelector),
+        toggleSelector: optionalText(params.toggleSelector), targetText: optionalText(params.targetText ?? params.text),
+        frameSelector: optionalText(params.frameSelector ?? params.iframeSelector), frameChain: chain ?? [],
         frameChainError: chain === null,
         select: params.select === 'check' ? 'check' : (params.select === 'click' || params.select === true ? 'click' : 'none'),
         leafOnly: params.leafOnly === true,
@@ -181,13 +157,11 @@ export function normalizeTreePlan(params: Record<string, unknown>): TreePlan {
         maxClicks: clampInt(params.maxClicks, DEFAULT_TREE_MAX_CLICKS, 1, MAX_TREE_CLICKS),
         roundWaitMs: clampInt(params.roundWaitMs, DEFAULT_TREE_ROUND_WAIT_MS, 200, MAX_TREE_ROUND_WAIT_MS),
         maxRounds: clampInt(params.maxRounds, MAX_TREE_ROUNDS, 1, MAX_TREE_ROUNDS),
-        deadlineMs: clampInt(params.deadlineMs, DEFAULT_TREE_DEADLINE_MS, 1_000, MAX_TREE_DEADLINE_MS),
-    };
+        deadlineMs: clampInt(params.deadlineMs, DEFAULT_TREE_DEADLINE_MS, 1000, MAX_TREE_DEADLINE_MS), };
 }
-
 /** 「定位目标文档根」前置片段：口径同第 57 轮 frameRootPrelude，报错带层号 */
-function frameRootPrelude(chain: string[]): string {
-    if (!chain.length) return '    let rootDoc = document;\n    const frameDepth = 0;';
+function frameRootPrelude(chain: string[]): string { if (!chain.length)
+        return '    let rootDoc = document;\n    const frameDepth = 0;';
     const list = chain.map((segment) => lit(segment)).join(', ');
     return `    let rootDoc = document;
     const frameChain = [${list}];
@@ -201,7 +175,6 @@ function frameRootPrelude(chain: string[]): string {
     }
     const frameDepth = ${chain.length};`;
 }
-
 /**
  * 生成「展开整棵树并回传节点清单」的浏览器端脚本。
  * 返回 `{ ok, nodes, nodeCount, discovered, collapsedRemaining, deadlineReached, clicks, clicksCapped,
@@ -233,11 +206,9 @@ ${frameRootPrelude(plan.frameChain)}
     const ROUND_WAIT = ${plan.roundWaitMs};
     const MAX_ROUNDS = ${plan.maxRounds};
     const SEPARATOR = ${lit(TREE_PATH_SEP)};
-
     // 节点候选：既认原生 ul/li 树，也认 ElementUI / AntD / Angular / role=tree 的 div 型树。
     // 第 61 轮 C2 真实链路实测：只认 li 时 div 型树整棵采不到，却回 status:ok 且「节点 0 个」。
     const NODE_MATCH = ${nodeSel} || 'li, [role=treeitem], .el-tree-node, .ant-tree-treenode, .tree-node, .dynatree-node, .ztree li';
-
     let roots = [];
     const rootSel = ${rootSel};
     if (rootSel) {
@@ -256,14 +227,12 @@ ${frameRootPrelude(plan.frameChain)}
         }
         if (!roots.length) return { ok: false, reason: 'tree-root-not-found', frameDepth: frameDepth, rootSel: null };
     }
-
     const toggleSel = ${toggleSel};
     const targetText = ${target};
     const LEAF_ONLY = ${plan.leafOnly === true};
     // 'none' | 'click' | 'check'（实测点节点文本可让只读机构框回填；勾选则针对多选机构的 checkbox）
     const SELECT_MODE = ${lit(plan.select)};
     const SELECT_TARGET = SELECT_MODE !== 'none';
-
     // 展开箭头的通用形态（第 60 轮 E1 实测：不排除会把箭头字形 +/- 混进节点文本，
     // 路径变成「+ZongHang/+FenHang01/-ZhiXingA」，模型据此匹配的 targetText 全部落空）
     const TOGGLE_GUESS = '.tw, .switch, .toggle, .expand, .tree-ico, .fopen, .fclosed, '
@@ -361,7 +330,6 @@ ${frameRootPrelude(plan.frameChain)}
         return !!subOf(node) || node.getAttribute('aria-expanded') !== null
             || !!(node.querySelector && node.querySelector(TOGGLE_GUESS));
     };
-
     // 折叠箭头识别（第 61 轮 C2 重写）：显式选择器优先；否则按字形 / 折叠 class / aria-expanded 猜。
     // 关键放宽：**不再要求元素自带 onclick 或是 A/BUTTON** —— 企业系统的展开多走事件委托
     // （document 上挂 handler），旧口径下这类箭头永远不算「可点」，于是 clicks=0、整棵树没展开却报 ok。
@@ -387,7 +355,6 @@ ${frameRootPrelude(plan.frameChain)}
             return isMeasurable(el);
         });
     };
-
     // 发现集合与记录集合分离：轮询只查 size（不 clone、不读 innerText），
     // 记录条数撞上限也不再阻断展开（第 61 轮 C4：首趟撞 200 上限 → 一次都没展开就返回）。
     const discovered = new Set();
@@ -395,7 +362,6 @@ ${frameRootPrelude(plan.frameChain)}
     const records = [];
     const elements = [];
     let truncated = false;
-
     const refreshDiscovered = () => {
         for (const rootEl of roots) {
             if (rootEl.matches && rootEl.matches(NODE_MATCH)) discovered.add(rootEl);
@@ -404,7 +370,6 @@ ${frameRootPrelude(plan.frameChain)}
         }
         return discovered.size;
     };
-
     const ancestorsOf = (node) => {
         const chainTexts = [];
         let walk = node.parentElement;
@@ -419,7 +384,6 @@ ${frameRootPrelude(plan.frameChain)}
         }
         return chainTexts;
     };
-
     const collect = () => {
         for (const li of discovered) {
             if (recorded.has(li)) continue;
@@ -445,7 +409,6 @@ ${frameRootPrelude(plan.frameChain)}
             if (records.length >= MAX_NODES) { truncated = true; return; }
         }
     };
-
     // 子列表是否处于隐藏态（class/display 都看，实测上游快照与 class 无关，只看可见性）
     function findSubHidden(node) {
         const sub = subOf(node);
@@ -457,7 +420,6 @@ ${frameRootPrelude(plan.frameChain)}
         } catch (e) { /* 取不到样式按未折叠处理 */ }
         return false;
     }
-
     // 仍未展开的节点数（不管箭头能不能识别）—— 这是「清单是否完整」的诚实指标
     const countCollapsed = () => {
         let count = 0;
@@ -467,7 +429,6 @@ ${frameRootPrelude(plan.frameChain)}
         }
         return count;
     };
-
     if (!refreshDiscovered()) {
         const tags = [];
         for (const rootEl of roots.slice(0, 8)) {
@@ -478,14 +439,12 @@ ${frameRootPrelude(plan.frameChain)}
                  rootCount: roots.length, sampleNodes: tags.slice(0, 6) };
     }
     collect();
-
     let clicks = 0;
     let clicksCapped = false;
     let rounds = 0;
     let deadlineReached = false;
     let targetFound = targetText ? records.some((r) => r.text.indexOf(targetText) >= 0) : null;
     const clickedToggles = new WeakSet();
-
     while (rounds < MAX_ROUNDS) {
         // 命中目标即停（除非还要勾选取值）
         if (targetText && targetFound && !SELECT_TARGET) break;
@@ -514,11 +473,9 @@ ${frameRootPrelude(plan.frameChain)}
         if (!grew && !findToggles().some((el) => !clickedToggles.has(el))) break;
         if (clicksCapped || deadlineReached) break;
     }
-
     refreshDiscovered();
     collect();
     const collapsedRemaining = countCollapsed();
-
     let targetState = null;
     let targetPath = null;
     let selected = false;
@@ -575,12 +532,10 @@ ${frameRootPrelude(plan.frameChain)}
             }
         }
     }
-
     const leafCount = records.filter((r) => r.leaf).length;
     const checkedCount = records.filter((r) => r.state === 'checked').length;
     const returned = LEAF_ONLY ? records.filter((r) => r.leaf) : records;
     const discoveredTotal = discovered.size;
-
     return {
         ok: true,
         nodes: returned,
@@ -606,7 +561,6 @@ ${frameRootPrelude(plan.frameChain)}
     };
 }`;
 }
-
 export interface TreeProbeResult {
     ok?: boolean;
     reason?: string;
@@ -635,10 +589,7 @@ export interface TreeProbeResult {
     actionVerified?: unknown;
     url?: unknown;
 }
-
-const asState = (raw: unknown): TreeNodeState =>
-    (raw === 'checked' || raw === 'unchecked' ? raw : 'unknown');
-
+const asState = (raw: unknown): TreeNodeState => (raw === 'checked' || raw === 'unchecked' ? raw : 'unknown');
 /**
  * 把浏览器端结果归并成宿主口径。
  * 浏览器端偶尔会回 `state:'unknown'` 与 `leaf/hasChildren` 缺失，这里统一补齐，
@@ -651,18 +602,12 @@ export function normalizeTreeResult(payload: TreeProbeResult, plan: TreePlan) {
     const rawNodes = Array.isArray(payload.nodes) ? payload.nodes : [];
     const nodes: TreeNode[] = rawNodes
         .filter((node): node is Record<string, unknown> => !!node && typeof node === 'object')
-        .map((node) => ({
-            path: String(node.path ?? node.text ?? ''),
-            text: String(node.text ?? ''),
-            depth: Number.isFinite(Number(node.depth)) ? Number(node.depth) : 0,
-            state: asState(node.state),
-            ancestors: Array.isArray(node.ancestors) ? node.ancestors.map((a) => String(a)) : [],
-        }));
-
+        .map((node) => ({ path: String(node.path ?? node.text ?? ''), text: String(node.text ?? ''),
+        depth: Number.isFinite(Number(node.depth)) ? Number(node.depth) : 0, state: asState(node.state),
+        ancestors: Array.isArray(node.ancestors) ? node.ancestors.map((a) => String(a)) : [], }));
     const targetMatches = Number.isFinite(Number(payload.targetFound)) && Number(payload.targetFound) > 1
         ? Number(payload.targetFound)
         : (payload.targetPath ? 1 : 0);
-
     const inlineLimit = Math.max(1, Math.min(plan.maxNodes, MAX_TREE_NODES_INLINE));
     const inlineNodes = nodes.slice(0, inlineLimit);
     // 脏计数不得当成有效值，也不得把「有节点却报 0 个」留下（第 61 轮口径校准：
@@ -671,59 +616,43 @@ export function normalizeTreeResult(payload: TreeProbeResult, plan: TreePlan) {
     const finiteCount = (raw: unknown): number | null => {
         // 只认 number 与非空数字串：`Number([])` 是 0、`Number(true)` 是 1，
         // 不先卡类型就会把脏值当成「有效计数」（实测 `nodeCount: []` 直接归成 0）。
-        if (typeof raw !== 'number' && typeof raw !== 'string') return null;
-        if (typeof raw === 'string' && !raw.trim()) return null;
+        if (typeof raw !== 'number' && typeof raw !== 'string')
+            return null;
+        if (typeof raw === 'string' && !raw.trim())
+            return null;
         const num = Number(raw);
         return Number.isFinite(num) && num >= 0 ? num : null;
     };
     const discovered = finiteCount(payload.discovered) ?? finiteCount(payload.nodeCount) ?? nodes.length;
     const recorded = finiteCount(payload.recorded) ?? nodes.length;
-
-    return {
-        nodes,
-        nodeCount: discovered,
-        discovered,
-        recorded,
+    return { nodes, nodeCount: discovered, discovered, recorded,
         collapsedRemaining: Number(payload.collapsedRemaining ?? 0) || 0,
-        deadlineReached: payload.deadlineReached === true,
-        clicksCapped: payload.clicksCapped === true,
-        leafCount: Number(payload.leafCount ?? 0) || 0,
-        checkedCount: Number(payload.checkedCount ?? 0) || 0,
-        clicks: Number(payload.clicks ?? 0) || 0,
-        rounds: Number(payload.rounds ?? 0) || 0,
+        deadlineReached: payload.deadlineReached === true, clicksCapped: payload.clicksCapped === true,
+        leafCount: Number(payload.leafCount ?? 0) || 0, checkedCount: Number(payload.checkedCount ?? 0) || 0,
+        clicks: Number(payload.clicks ?? 0) || 0, rounds: Number(payload.rounds ?? 0) || 0,
         truncated: payload.truncated === true,
-        targetFound: Boolean(payload.targetPath) || Number(payload.targetFound ?? 0) > 0,
-        targetMatches,
+        targetFound: Boolean(payload.targetPath) || Number(payload.targetFound ?? 0) > 0, targetMatches,
         targetPath: payload.targetPath ? String(payload.targetPath) : null,
-        targetState: payload.targetState ? asState(payload.targetState) : null,
-        selected: payload.selected === true,
+        targetState: payload.targetState ? asState(payload.targetState) : null, selected: payload.selected === true,
         // 没回传该字段的旧脚本按「未验证」处理，绝不把「点了」当成「选中了」
-        actionVerified: payload.actionVerified === true,
-        frameDepth: Number(payload.frameDepth ?? 0) || 0,
-        url: String(payload.url ?? ''),
-        inlineLimit,
-        inlineNodes,
-        omittedFromInline: Math.max(0, nodes.length - inlineNodes.length),
-    };
+        actionVerified: payload.actionVerified === true, frameDepth: Number(payload.frameDepth ?? 0) || 0,
+        url: String(payload.url ?? ''), inlineLimit, inlineNodes,
+        omittedFromInline: Math.max(0, nodes.length - inlineNodes.length), };
 }
-
 /**
  * 摘要文本：只给统计 + 前若干节点，完整清单靠 `nodes` 字段（且已按硬顶截断）。
  * 沿用第 55 轮「不把整份数据灌回上下文」的口径。
  */
-export function formatTreeSummary(
-    result: ReturnType<typeof normalizeTreeResult>,
-    plan: TreePlan,
-    meta: { elapsedMs: number; nodesFile?: string } = { elapsedMs: 0 },
-): string {
-    const parts: string[] = [];
+export function formatTreeSummary(result: ReturnType<typeof normalizeTreeResult>, plan: TreePlan, meta: {
+    elapsedMs: number;
+    nodesFile?: string;
+} = { elapsedMs: 0 }): string { const parts: string[] = [];
     const discovered = result.discovered || result.nodeCount;
     // 「已回清单」必须是**实际回灌给模型的条数**（inlineNodes），不是记录总数：
     // 第 61 轮 C5 实测宿主只回 `inlineNodes`，摘要若写记录条数就是「摘要说 4662 条、正文只有 200 条」的自相矛盾。
     parts.push(`发现节点 ${discovered} 个（已回清单 ${result.inlineNodes.length} 条、叶子 ${result.leafCount}、已勾选 ${result.checkedCount}）`);
     parts.push(`展开点击 ${result.clicks} 次 / ${result.rounds} 轮，耗时 ${Math.round(meta.elapsedMs)}ms`);
-    if (plan.targetText) {
-        parts.push(result.targetFound
+    if (plan.targetText) { parts.push(result.targetFound
             ? `目标「${plan.targetText}」已找到${result.targetPath ? `：${result.targetPath}` : ''}`
                 + (result.targetState && result.targetState !== 'unknown' ? `（${result.targetState === 'checked' ? '已勾选' : '未勾选'}）` : '')
                 + (result.selected
@@ -737,19 +666,23 @@ export function formatTreeSummary(
         parts.push(`**仍有 ${result.collapsedRemaining} 个节点的子级处于折叠态未展开**：本工具没能识别它们的展开箭头，`
             + '清单不完整；请传 toggleSelector（如 ".el-tree-node__expand-icon"、"span.tw"）重试，或先手动展开一层再采');
     }
-    if (result.deadlineReached) parts.push(`展开未走完（已达 deadlineMs=${plan.deadlineMs}ms），清单不完整：可调大 deadlineMs 或加 rootSelector 缩小范围`);
-    if (result.clicksCapped) parts.push(`点击次数已达 maxClicks=${plan.maxClicks} 上限，未继续展开`);
+    if (result.deadlineReached)
+        parts.push(`展开未走完（已达 deadlineMs=${plan.deadlineMs}ms），清单不完整：可调大 deadlineMs 或加 rootSelector 缩小范围`);
+    if (result.clicksCapped)
+        parts.push(`点击次数已达 maxClicks=${plan.maxClicks} 上限，未继续展开`);
     if (result.truncated || result.omittedFromInline > 0) {
         parts.push(`清单已截断（maxNodes=${plan.maxNodes}、单次回灌上限 ${result.inlineLimit}）`
             + (meta.nodesFile ? `；完整清单已落盘 ${meta.nodesFile}，用 read_file 分段读` : '；需要更多节点请调大 maxNodes'));
     }
-    if (result.frameDepth > 0) parts.push(`在子帧第 ${result.frameDepth} 层取树`);
+    if (result.frameDepth > 0)
+        parts.push(`在子帧第 ${result.frameDepth} 层取树`);
     return parts.join('；');
 }
-
 /** 归一 `browser_cascade_select` 入参 */
 export interface CascadePlan {
-    frames: Array<{ selector: string; option: string }>;
+    frames: Array<{ selector: string;
+        option: string;
+    }>;
     frameChain: string[];
     frameChainError: boolean;
     maxLevels: number;
@@ -760,7 +693,6 @@ export interface CascadePlan {
     deadlineMs: number;
     reportOptions: boolean;
 }
-
 export function normalizeCascadePlan(params: Record<string, unknown>): CascadePlan {
     const raw = Array.isArray(params.frames) ? params.frames : [];
     const valid = raw
@@ -771,25 +703,19 @@ export function normalizeCascadePlan(params: Record<string, unknown>): CascadePl
     const chain = parseFrameChain(optionalText(params.frameSelector ?? params.iframeSelector));
     return {
         // maxLevels 必须真的生效：静默丢掉后面几级会让模型以为整条链都选完了
-        frames: valid.slice(0, maxLevels),
-        frameChain: chain ?? [],
-        frameChainError: chain === null,
-        maxLevels,
-        levelsTruncated: valid.length > maxLevels,
-        requestedLevels: valid.length,
+        frames: valid.slice(0, maxLevels), frameChain: chain ?? [], frameChainError: chain === null, maxLevels,
+        levelsTruncated: valid.length > maxLevels, requestedLevels: valid.length,
         levelWaitMs: clampInt(params.levelWaitMs, DEFAULT_CASCADE_LEVEL_WAIT_MS, 200, MAX_CASCADE_LEVEL_WAIT_MS),
-        deadlineMs: clampInt(params.deadlineMs, DEFAULT_CASCADE_DEADLINE_MS, 1_000, MAX_CASCADE_DEADLINE_MS),
-        reportOptions: params.reportOptions === true,
-    };
+        deadlineMs: clampInt(params.deadlineMs, DEFAULT_CASCADE_DEADLINE_MS, 1000, MAX_CASCADE_DEADLINE_MS),
+        reportOptions: params.reportOptions === true, };
 }
-
 /**
  * 生成「按依赖顺序逐级选择关联下拉」脚本：每一级 `赋 value + 派发 change` 后轮询下一级
  * **是否新增了选项**，新增即判定刷新完成（实测 150–175ms；旧路径每级要「选→快照→选」）。
  * 只走 value 赋值，不依赖快照 ref，因此不受第 50 轮陈旧 ref 守卫拦截。
  */
 export function buildCascadeScript(plan: CascadePlan): string {
-    const steps = plan.frames.map((step) => `{ sel: ${lit(step.selector)}, want: ${lit(step.option) }}`).join(', ');
+    const steps = plan.frames.map((step) => `{ sel: ${lit(step.selector)}, want: ${lit(step.option)}}`).join(', ');
     const withOptions = plan.reportOptions === true;
     return `async () => {
 ${frameRootPrelude(plan.frameChain)}
@@ -797,16 +723,13 @@ ${frameRootPrelude(plan.frameChain)}
     const LEVEL_WAIT = ${plan.levelWaitMs};
     const DEADLINE = Date.now() + ${plan.deadlineMs};
     if (!steps.length) return { ok: false, reason: 'no-frames' };
-
     const resolve = (sel) => {
         const el = rootDoc.querySelector(sel);
         if (!el) return null;
         return el.tagName === 'SELECT' ? el : null;
     };
-
     const applied = [];
     let waitedTotal = 0;
-
     for (let i = 0; i < steps.length; i += 1) {
         if (Date.now() >= DEADLINE) return { ok: false, reason: 'deadline', applied: applied, waited: waitedTotal };
         const el = resolve(steps[i].sel);
@@ -832,7 +755,6 @@ ${frameRootPrelude(plan.frameChain)}
         el.dispatchEvent(new win.Event('change', { bubbles: true }));
         el.dispatchEvent(new win.Event('input', { bubbles: true }));
         applied.push({ field: steps[i].sel, value: hit.value, text: String(hit.textContent || hit.value).trim() });
-
         const next = i + 1 < steps.length ? resolve(steps[i + 1].sel) : null;
         if (!next) continue;
         const before = next.options.length;
@@ -853,7 +775,6 @@ ${frameRootPrelude(plan.frameChain)}
                      hint: '选完本级后下一级选项没变化：可能该级无联动、或联动走 ajax 且比等待上限更慢' };
         }
     }
-
     const finalState = [];
     for (const step of steps) {
         const el = resolve(step.sel);
@@ -864,7 +785,6 @@ ${frameRootPrelude(plan.frameChain)}
     return { ok: true, applied: applied, finalState: finalState, waited: waitedTotal, url: String(rootDoc.URL || '') };
 }`;
 }
-
 export interface CascadeProbeResult {
     ok?: boolean;
     reason?: string;
@@ -880,43 +800,41 @@ export interface CascadeProbeResult {
     url?: unknown;
     frameLevel?: unknown;
 }
-
 /** 级联失败分类：把「字段找不到 / 选项未刷出 / 联动未生效」区分开，避免模型反复瞎试 */
-export function describeCascadeFailure(payload: CascadeProbeResult): { code: string; message: string } {
+export function describeCascadeFailure(payload: CascadeProbeResult): { code: string;
+    message: string;
+} {
     // frame 类失败由脚本回传 frameLevel（不是 level），两者都要认，否则报错丢掉层号
     const level = Number(payload.level ?? payload.frameLevel);
     const levelLabel = Number.isFinite(level) && level > 0 ? `第 ${level} 级` : '该级';
     const available = Array.isArray(payload.available) ? payload.available.slice(0, 12).map(String).join(', ') : '';
-    switch (payload.reason) {
-        case 'no-frames':
+    switch (payload.reason) { case 'no-frames':
             return { code: 'cascade_no_frames', message: 'frames 为空或每项缺 selectSelector/option：需要 [{ selectSelector, option }, …] 按依赖顺序排列' };
         case 'field-not-found':
             return { code: 'cascade_field_not_found', message: `${levelLabel}「${String(payload.field ?? '')}」在该层文档里不是原生 select`
-                + '（自研下拉/树形下拉需先点展开再点选项，或改用 browser_evaluate 调用页面自己的联动函数）' };
+                    + '（自研下拉/树形下拉需先点展开再点选项，或改用 browser_evaluate 调用页面自己的联动函数）' };
         case 'option-not-available':
             return { code: 'cascade_option_missing', message: `${levelLabel}「${String(payload.field ?? '')}」里没有选项「${String(payload.want ?? '')}」`
-                + (available ? `；当前可选：${available}` : '；当前无任何选项')
-                + '（依赖顺序必须从最上级开始，或该级需要更长的 levelWaitMs）' };
+                    + (available ? `；当前可选：${available}` : '；当前无任何选项')
+                    + '（依赖顺序必须从最上级开始，或该级需要更长的 levelWaitMs）' };
         case 'next-not-refreshed':
             return { code: 'cascade_next_not_refreshed', message: `选完${levelLabel}「${String(payload.field ?? '')}」后，下一级「${String(payload.nextField ?? '')}」的选项没有变化`
-                + (available ? `；下一级当前：${available}` : '')
-                + '：可能该级本就无联动（可只传需要设置的级），或联动走 ajax 慢于等待上限（调大 levelWaitMs）' };
+                    + (available ? `；下一级当前：${available}` : '')
+                    + '：可能该级本就无联动（可只传需要设置的级），或联动走 ajax 慢于等待上限（调大 levelWaitMs）' };
         case 'deadline':
             return { code: 'cascade_deadline', message: `级联选择在 ${String(payload.waited ?? 0)}ms 轮询后超过总预算未走完，已完成 ${Array.isArray(payload.applied) ? payload.applied.length : 0} 级` };
-        case 'frame-not-found':
-        case 'frame-unreachable':
+        case 'frame-not-found': case 'frame-unreachable':
             return { code: String(payload.reason), message: `frame 下钻失败${Number.isFinite(level) ? `（第 ${level} 层）` : ''}：请核对 frameSelector 每段是否相对上一层文档` };
         default:
             return { code: 'cascade_failed', message: `级联选择失败：${String(payload.reason ?? 'unparsable-result')}` };
     }
 }
-
 /** 级联成功摘要（含已生效值，模型可据此判断是否真的选上） */
-export function formatCascadeSummary(
-    payload: CascadeProbeResult,
-    meta: { elapsedMs: number; levelsTruncated?: boolean; maxLevels?: number; requestedLevels?: number } = { elapsedMs: 0 },
-): string {
-    const finalState = Array.isArray(payload.finalState) ? payload.finalState : [];
+export function formatCascadeSummary(payload: CascadeProbeResult, meta: { elapsedMs: number;
+    levelsTruncated?: boolean;
+    maxLevels?: number;
+    requestedLevels?: number;
+} = { elapsedMs: 0 }): string { const finalState = Array.isArray(payload.finalState) ? payload.finalState : [];
     const shown = finalState
         .filter((item): item is Record<string, unknown> => !!item && typeof item === 'object')
         .map((item) => `${String(item.text || item.value || '')}`).filter(Boolean);

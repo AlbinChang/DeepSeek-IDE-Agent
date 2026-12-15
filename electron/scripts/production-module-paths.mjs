@@ -16,7 +16,6 @@
  * （electron/dist/workers → electron/node_modules）两种布局。
  */
 export const PRODUCTION_MODULE_PATHS_MARKER = 'PRODUCTION_MODULE_PATHS_BOOTSTRAP';
-
 export function productionModulePathsBanner() {
     return `
 /* ${PRODUCTION_MODULE_PATHS_MARKER} */

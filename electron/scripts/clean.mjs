@@ -8,17 +8,10 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
-
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ELECTRON_ROOT = path.resolve(__dirname, '..');
 const PROJECT_ROOT = path.resolve(ELECTRON_ROOT, '..');
-
-const targets = [
-    path.join(ELECTRON_ROOT, 'dist'),
-    path.join(PROJECT_ROOT, 'client', 'dist'),
-];
-
-for (const target of targets) {
-    fs.rmSync(target, { recursive: true, force: true });
+const targets = [path.join(ELECTRON_ROOT, 'dist'), path.join(PROJECT_ROOT, 'client', 'dist'),];
+for (const target of targets) { fs.rmSync(target, { recursive: true, force: true });
     console.log(`[Clean] removed ${target}`);
 }

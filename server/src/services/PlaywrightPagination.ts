@@ -18,29 +18,22 @@
  *
  * 本文件不依赖 Electron / MCP，只做脚本拼装与数据整形，便于单测直接覆盖。
  */
-
 /** 单次采集最多翻多少页（防止死循环；模型可下调，不可越过硬上限） */
 export const MAX_COLLECT_PAGES_HARD = 200;
 export const DEFAULT_COLLECT_PAGES = 20;
-
 /** 最多保留多少行（贴现矩阵/大列表的兜底，避免内存与磁盘无界增长） */
-export const MAX_COLLECT_ROWS_HARD = 200_000;
-export const DEFAULT_COLLECT_ROWS = 50_000;
-
+export const MAX_COLLECT_ROWS_HARD = 200000;
+export const DEFAULT_COLLECT_ROWS = 50000;
 /** 落盘字节预算：超过即停止并标记截断，避免把用户磁盘写爆 */
 export const MAX_COLLECT_BYTES = 64 * 1024 * 1024;
-
 /** 整次采集的墙钟预算（默认 4 分钟；实测 1.4s/页 → 足够 100+ 页） */
-export const DEFAULT_COLLECT_DEADLINE_MS = 240_000;
-export const MAX_COLLECT_DEADLINE_MS = 900_000;
-
+export const DEFAULT_COLLECT_DEADLINE_MS = 240000;
+export const MAX_COLLECT_DEADLINE_MS = 900000;
 /** 每页等待重绘的上限（毫秒）。实测异步刷新 300ms 级，8s 足够覆盖慢查询页 */
-export const DEFAULT_PAGE_WAIT_MS = 8_000;
-export const MAX_PAGE_WAIT_MS = 25_000;
-
+export const DEFAULT_PAGE_WAIT_MS = 8000;
+export const MAX_PAGE_WAIT_MS = 25000;
 /** 连续多少页取不到新行就判定结束（应对按钮文字不规范的系统） */
 export const STALL_PAGES_TO_STOP = 2;
-
 export interface CollectPlan {
     /** 目标表格的 CSS 选择器；缺省取页面上第一个 table */
     tableSelector?: string;
@@ -79,44 +72,43 @@ export interface CollectPlan {
     /** 是否对 CSV 里的公式型单元格加前缀防护 */
     guardCsvFormula: boolean;
 }
-
 const DEFAULT_NEXT_TEXT = '下一页|下页|后一页|next|next page|>;>>|»';
-
 /** 只接受有限正数，越界钳顶；非数字回退默认值 —— 模型传参常有单位/量级错误 */
 function clampNumber(value: unknown, fallback: number, min: number, max: number): number {
     const n = typeof value === 'string' ? Number(value) : typeof value === 'number' ? value : NaN;
-    if (!Number.isFinite(n) || n <= 0) return fallback;
+    if (!Number.isFinite(n) || n <= 0)
+        return fallback;
     return Math.min(max, Math.max(min, Math.round(n)));
 }
-
-function cleanSelector(value: unknown): string | undefined {
-    if (typeof value !== 'string') return undefined;
+function cleanSelector(value: unknown): string | undefined { if (typeof value !== 'string')
+        return undefined;
     const trimmed = value.trim();
     // 只挡明显危险的入参（会把内容拼进模板串）：长度与换行
-    if (!trimmed || trimmed.length > 400 || /[\r\n]/.test(trimmed)) return undefined;
+    if (!trimmed || trimmed.length > 400 || /[\r\n]/.test(trimmed))
+        return undefined;
     return trimmed;
 }
-
-function cleanText(value: unknown): string | undefined {
-    if (typeof value !== 'string') return undefined;
+function cleanText(value: unknown): string | undefined { if (typeof value !== 'string')
+        return undefined;
     const trimmed = value.trim();
-    if (!trimmed || trimmed.length > 200 || /[\r\n]/.test(trimmed)) return undefined;
+    if (!trimmed || trimmed.length > 200 || /[\r\n]/.test(trimmed))
+        return undefined;
     return trimmed;
 }
-
 /** 主键列：表头名（不区分大小写）或列序号，都非法时退回第 0 列 */
 function resolveKeyColumn(value: unknown): string | number {
-    if (typeof value === 'number' && Number.isFinite(value) && value >= 0) return Math.floor(value);
-    if (typeof value === 'string') {
-        const trimmed = value.trim();
-        if (!trimmed || trimmed.length > 120) return 0;
+    if (typeof value === 'number' && Number.isFinite(value) && value >= 0)
+        return Math.floor(value);
+    if (typeof value === 'string') { const trimmed = value.trim();
+        if (!trimmed || trimmed.length > 120)
+            return 0;
         const asIndex = Number(trimmed);
-        if (Number.isInteger(asIndex) && asIndex >= 0) return asIndex;
+        if (Number.isInteger(asIndex) && asIndex >= 0)
+            return asIndex;
         return trimmed;
     }
     return 0;
 }
-
 /**
  * 把用户入参收敛成可执行计划。
  * 预算一律钳到硬上限内：模型可能传 maxPages: 100000，直接放过去就是跑不完的会话。
@@ -125,41 +117,25 @@ export function normalizeCollectPlan(params: Record<string, unknown>): CollectPl
     const maxPagesRaw = clampNumber(params.maxPages, DEFAULT_COLLECT_PAGES, 1, MAX_COLLECT_PAGES_HARD);
     const maxRowsRaw = clampNumber(params.maxRows, DEFAULT_COLLECT_ROWS, 1, MAX_COLLECT_ROWS_HARD);
     const pageWaitMs = clampNumber(params.pageWaitMs ?? params.waitMs, DEFAULT_PAGE_WAIT_MS, 500, MAX_PAGE_WAIT_MS);
-    const deadlineMs = clampNumber(
-        params.deadlineMs ?? params.timeoutMs,
-        DEFAULT_COLLECT_DEADLINE_MS,
-        5_000,
-        MAX_COLLECT_DEADLINE_MS,
-    );
+    const deadlineMs = clampNumber(params.deadlineMs ?? params.timeoutMs, DEFAULT_COLLECT_DEADLINE_MS, 5000, MAX_COLLECT_DEADLINE_MS);
     const frameSelector = cleanSelector(params.frameSelector ?? params.iframeSelector);
     const frameChain = parseFrameChain(frameSelector);
-    return {
-        tableSelector: cleanSelector(params.tableSelector ?? params.selector),
-        frameSelector,
+    return { tableSelector: cleanSelector(params.tableSelector ?? params.selector), frameSelector,
         // 越界时 chain 置空并标记错误：宁可不采，也不能停在浅层文档采错对象
-        frameChain: frameChain ?? [],
-        frameChainError: frameChain === null,
-        nextSelector: cleanSelector(params.nextSelector),
-        nextText: cleanText(params.nextText) || DEFAULT_NEXT_TEXT,
+        frameChain: frameChain ?? [], frameChainError: frameChain === null,
+        nextSelector: cleanSelector(params.nextSelector), nextText: cleanText(params.nextText) || DEFAULT_NEXT_TEXT,
         keyColumn: resolveKeyColumn(params.keyColumn),
         dedupe: String(params.dedupe ?? '').trim().toLowerCase() === 'key' ? 'key' : 'row',
         // 行数预算至少够一页常见容量，且不超过页数 × 单页上限的合理值
-        maxPages: maxPagesRaw,
-        maxRows: Math.min(maxRowsRaw, maxPagesRaw * 20_000),
-        pageWaitMs,
-        deadlineMs,
-        guardCsvFormula: params.guardCsvFormula !== false,
-    };
+        maxPages: maxPagesRaw, maxRows: Math.min(maxRowsRaw, maxPagesRaw * 20000), pageWaitMs, deadlineMs,
+        guardCsvFormula: params.guardCsvFormula !== false, };
 }
-
 /** 脚本内使用的安全字符串字面量（JSON.stringify 已覆盖引号/反斜杠/换行） */
 const lit = (value: string | number): string => JSON.stringify(String(value));
-
 /** 把主键列入参编成脚本常量：数字=列下标，字符串=表头名 */
 function keyColumnLiteral(keyColumn: string | number): string {
     return typeof keyColumn === 'number' ? String(keyColumn) : lit(keyColumn);
 }
-
 /**
  * 多层 frame 的下钻链分隔符：`>>` 每段相对**上一层文档**。
  *
@@ -169,19 +145,18 @@ function keyColumnLiteral(keyColumn: string | number): string {
 const FRAME_CHAIN_SEP = '>>';
 /** 下钻层数硬上限：真实系统极少超过 3 层，留足余量同时挡住病态入参 */
 export const MAX_FRAME_DEPTH = 8;
-
 /**
  * 把 frameSelector 拆成下钻链。
  * 层数越界时返回 `null` 而不是截断 —— 截断会静默停在错误的那一层，
  * 采到浅层同名表格（第 56 轮那类静默错数据），必须由调用方如实报错。
  */
-export function parseFrameChain(selector: string | undefined): string[] | null {
-    if (!selector) return [];
+export function parseFrameChain(selector: string | undefined): string[] | null { if (!selector)
+        return [];
     const chain = selector.split(FRAME_CHAIN_SEP).map((segment) => segment.trim()).filter(Boolean);
-    if (!chain.length) return [];
+    if (!chain.length)
+        return [];
     return chain.length > MAX_FRAME_DEPTH ? null : chain;
 }
-
 /**
  * 生成「定位目标文档根」的前置片段：默认主帧，给了 frameSelector 就逐层下钻到该 frame 的 document。
  *
@@ -196,9 +171,9 @@ export function parseFrameChain(selector: string | undefined): string[] | null {
  * 这里逐层 try/catch 并带出失败层号，让宿主能如实报「第几层没命中 / 第几层不可达」，
  * 而不是静默采错表或笼统报「选择器写错」。
  */
-function frameRootPrelude(plan: CollectPlan): string {
-    const chain = plan.frameChain;
-    if (!chain.length) return '    let rootDoc = document;\n    const frameDepth = 0;';
+function frameRootPrelude(plan: CollectPlan): string { const chain = plan.frameChain;
+    if (!chain.length)
+        return '    let rootDoc = document;\n    const frameDepth = 0;';
     const list = chain.map((segment) => lit(segment)).join(', ');
     return `    let rootDoc = document;
     const frameChain = [${list}];
@@ -212,7 +187,6 @@ function frameRootPrelude(plan: CollectPlan): string {
     }
     const frameDepth = ${chain.length};`;
 }
-
 /**
  * 目标文档里「还有子帧含表格」的个数 —— 只在有下钻链时注入。
  * 只作提示用（可能停在了浅一层），取不到时静默算 0，绝不影响主流程；
@@ -228,12 +202,10 @@ const CHILD_FRAME_TABLE_PROBE = `    let childFrameTables = 0;
             } catch (e) { /* 跨域子帧按不可见处理 */ }
         }
     } catch (e) { childFrameTables = 0; }`;
-
 /** 无下钻链时返回常量 0，保持主帧路径的脚本与第 56 轮一致（不多做 DOM 扫描） */
 function childFrameTablesProbe(plan: CollectPlan): string {
     return plan.frameChain.length ? CHILD_FRAME_TABLE_PROBE : '    const childFrameTables = 0;';
 }
-
 /**
  * 生成「取当前页表格」的 evaluate 脚本。
  * 返回 `{ ok, headers, rows, url }`；找不到表格/子帧不可达时返回 `{ ok:false, reason }`，
@@ -265,7 +237,6 @@ ${childFrameTablesProbe(plan)}
     };
 }`;
 }
-
 /**
  * 生成「点下一页 + 等重绘 + 返回该页数据」的单步脚本。
  *
@@ -342,7 +313,6 @@ ${frameRootPrelude(plan)}
     });
 }`;
 }
-
 /**
  * 整行指纹：用 `\u0001` 连接 —— 数据里几乎不会出现该控制符，比 JSON.stringify 便宜且不会因
  * 单元格内的引号/逗号产生歧义。
@@ -350,43 +320,35 @@ ${frameRootPrelude(plan)}
 export function rowFingerprint(row: readonly string[]): string {
     return `r:${row.join('\u0001')}`;
 }
-
 /**
  * 行主键：优先取主键列，取不到（越界/空值）退回整行指纹。
  */
 function findKeyColumnIndex(keyColumn: string, headers: readonly string[]): number {
     const lower = keyColumn.toLowerCase();
-    for (let index = 0; index < headers.length; index += 1) {
-        const header = headers[index] ?? '';
-        if (header.toLowerCase() === lower || header.includes(keyColumn)) return index;
+    for (let index = 0; index < headers.length; index += 1) { const header = headers[index] ?? '';
+        if (header.toLowerCase() === lower || header.includes(keyColumn))
+            return index;
     }
     return -1;
 }
-
-function rowKeyAt(
-    row: readonly string[],
-    keyColumn: string | number,
-    keyIndex: number,
-): string | null {
-    if (keyIndex < 0) return null;
+function rowKeyAt(row: readonly string[], keyColumn: string | number, keyIndex: number): string | null {
+    if (keyIndex < 0)
+        return null;
     const value = (row[keyIndex] ?? '').trim();
     return value ? `k:${keyColumn}=${value}` : null;
 }
-
 export function rowKey(row: readonly string[], keyColumn: string | number, headers: readonly string[]): string {
     const keyIndex = typeof keyColumn === 'string'
         ? findKeyColumnIndex(keyColumn, headers)
         : keyColumn;
     return rowKeyAt(row, keyColumn, keyIndex) ?? rowFingerprint(row);
 }
-
 export interface DedupeResult {
     fresh: string[][];
     duplicates: number;
     /** 主键相同但整行不同而被保留的行数（说明该列不是唯一标识，见下方口径说明） */
     keyConflicts: number;
 }
-
 /**
  * 跨页去重。
  *
@@ -402,13 +364,7 @@ export interface DedupeResult {
  *
  * `dedupe='key'`：恢复旧的按主键判重口径（同键只留首次出现），供用户明确确认主键唯一时使用。
  */
-export function dedupeRows(
-    rows: readonly (readonly string[])[],
-    headers: readonly string[],
-    keyColumn: string | number,
-    seen: Set<string>,
-    dedupe: 'row' | 'key' = 'row',
-): DedupeResult {
+export function dedupeRows(rows: readonly (readonly string[])[], headers: readonly string[], keyColumn: string | number, seen: Set<string>, dedupe: 'row' | 'key' = 'row'): DedupeResult {
     const fresh: string[][] = [];
     let duplicates = 0;
     let keyConflicts = 0;
@@ -416,12 +372,9 @@ export function dedupeRows(
     const keyIndex = typeof keyColumn === 'string'
         ? findKeyColumnIndex(keyColumn, headers)
         : keyColumn;
-
-    if (dedupe === 'key') {
-        for (const row of rows) {
+    if (dedupe === 'key') { for (const row of rows) {
             const key = rowKeyAt(row, keyColumn, keyIndex) ?? rowFingerprint(row);
-            if (seen.has(key)) {
-                duplicates += 1;
+            if (seen.has(key)) { duplicates += 1;
                 continue;
             }
             seen.add(key);
@@ -429,11 +382,8 @@ export function dedupeRows(
         }
         return { fresh, duplicates, keyConflicts };
     }
-
-    for (const row of rows) {
-        const fingerprint = rowFingerprint(row);
-        if (seen.has(fingerprint)) {
-            duplicates += 1;
+    for (const row of rows) { const fingerprint = rowFingerprint(row);
+        if (seen.has(fingerprint)) { duplicates += 1;
             continue;
         }
         seen.add(fingerprint);
@@ -442,14 +392,14 @@ export function dedupeRows(
         const key = rowKeyAt(row, keyColumn, keyIndex);
         if (key) {
             const marker = `\u0002key\u0002${key}`;
-            if (seen.has(marker)) keyConflicts += 1;
-            else seen.add(marker);
+            if (seen.has(marker))
+                keyConflicts += 1; else
+                seen.add(marker);
         }
         fresh.push([...row]);
     }
     return { fresh, duplicates, keyConflicts };
 }
-
 /**
  * 回灌给模型的预览单元格长度上限（第 62 轮）。
  *
@@ -461,41 +411,35 @@ export function dedupeRows(
  * 因此这里只压「回灌形态」，CSV/JSON 落盘文件保留原值。
  */
 export const MAX_PREVIEW_CELL_CHARS = 120;
-
 /** 预览单元格裁剪：空白压成单空格（否则一行预览被换行撑成多行，破坏表格形态） */
 export function clipPreviewCell(value: string, limit = MAX_PREVIEW_CELL_CHARS): string {
     const raw = String(value ?? '');
     const text = /\s/.test(raw) ? raw.replace(/\s+/g, ' ').trim() : raw;
-    if (text.length <= limit) return text;
+    if (text.length <= limit)
+        return text;
     return `${text.slice(0, limit)}…(+${text.length - limit}字)`;
 }
-
 /** 摘要里列名行的总长度上限：宽表（贴现利率矩阵上百列）整份列名回灌没有价值 */
 export const MAX_SUMMARY_HEADER_CHARS = 600;
-
 /** 列名摘要（第 62 轮）：给出全量列数，只回前若干列且总长度封顶 */
-export function formatHeaderSummary(headers: readonly string[]): string {
-    const shown: string[] = [];
+export function formatHeaderSummary(headers: readonly string[]): string { const shown: string[] = [];
     let used = 0;
-    for (const header of headers) {
-        const cell = clipPreviewCell(header, 60);
+    for (const header of headers) { const cell = clipPreviewCell(header, 60);
         const extra = (shown.length ? ' | ' : '') + cell;
-        if (used + extra.length > MAX_SUMMARY_HEADER_CHARS) break;
+        if (used + extra.length > MAX_SUMMARY_HEADER_CHARS)
+            break;
         shown.push(cell);
         used += extra.length;
     }
     const omitted = headers.length - shown.length;
     return `列（${headers.length}）：${shown.join(' | ')}` + (omitted > 0 ? ` …（另有 ${omitted} 列未列出）` : '');
 }
-
 /** RFC4180：含引号/逗号/换行时加引号并转义内部引号 */
-export function escapeCsvCell(value: string): string {
-    const raw = value ?? '';
+export function escapeCsvCell(value: string): string { const raw = value ?? '';
     const needsQuote = /[",\r\n]/.test(raw);
     const body = needsQuote ? raw.replace(/"/g, '""') : raw;
     return needsQuote ? `"${body}"` : body;
 }
-
 /**
  * CSV 公式注入防护（只挡真会被执行的形态，不破坏数据保真）。
  *
@@ -505,29 +449,29 @@ export function escapeCsvCell(value: string): string {
  *   加前缀会让 Excel 把撇号显示出来、等于改了用户的数，所以要求后文出现
  *   字母 / 括号 / 再运算符（如 `-SUM(A1)`、`-1+1`）才判定为公式载荷。
  */
-export function guardCsvFormulaCell(value: string): string {
-    const raw = value ?? '';
-    if (!raw) return raw;
+export function guardCsvFormulaCell(value: string): string { const raw = value ?? '';
+    if (!raw)
+        return raw;
     const first = raw.charCodeAt(0);
     // 绝大多数普通单元格首字符不是公式前缀，避免每个格子跑两条正则
     if (first !== 61 /* = */ && first !== 64 /* @ */ && first !== 9 /* \t */ && first !== 13 /* \r */
         && first !== 43 /* + */ && first !== 45 /* - */) {
         return raw;
     }
-    if (first === 61 || first === 64 || first === 9 || first === 13) return `'${raw}`;
+    if (first === 61 || first === 64 || first === 9 || first === 13)
+        return `'${raw}`;
     const rest = raw.slice(1);
     const looksLikeFormula = /[A-Za-z('"`]|[-+*/^&=]/.test(rest);
     return looksLikeFormula ? `'${raw}` : raw;
 }
-
-export function toCsv(rows: readonly (readonly string[])[], options: { guardFormula?: boolean } = {}): string {
-    const guardFormula = options.guardFormula !== false;
+export function toCsv(rows: readonly (readonly string[])[], options: { guardFormula?: boolean;
+} = {}): string { const guardFormula = options.guardFormula !== false;
     let out = '';
-    for (let rowIndex = 0; rowIndex < rows.length; rowIndex += 1) {
-        if (rowIndex > 0) out += '\r\n';
+    for (let rowIndex = 0; rowIndex < rows.length; rowIndex += 1) { if (rowIndex > 0)
+            out += '\r\n';
         const row = rows[rowIndex];
-        for (let cellIndex = 0; cellIndex < row.length; cellIndex += 1) {
-            if (cellIndex > 0) out += ',';
+        for (let cellIndex = 0; cellIndex < row.length; cellIndex += 1) { if (cellIndex > 0)
+                out += ',';
             const cell = row[cellIndex];
             const value = guardFormula ? guardCsvFormulaCell(cell) : cell;
             out += escapeCsvCell(value);
@@ -535,32 +479,28 @@ export function toCsv(rows: readonly (readonly string[])[], options: { guardForm
     }
     return out;
 }
-
 /** 追加写盘时只在文件为空/新建时补表头与 UTF-8 BOM（BOM 保证 Excel 正确识别中文） */
-export function buildCsvChunk(
-    rows: readonly (readonly string[])[],
-    headers: readonly string[],
-    isFirstChunk: boolean,
-    options: { guardFormula?: boolean } = {},
-): string {
-    let out = '';
-    if (isFirstChunk) {
-        out = '\ufeff';
-        if (headers.length) out += `\r\n${toCsv([headers], options)}`;
-        if (rows.length) out += `\r\n${toCsv(rows, options)}`;
+export function buildCsvChunk(rows: readonly (readonly string[])[], headers: readonly string[], isFirstChunk: boolean, options: {
+    guardFormula?: boolean;
+} = {}): string { let out = '';
+    if (isFirstChunk) { out = '\ufeff';
+        if (headers.length)
+            out += `\r\n${toCsv([headers], options)}`;
+        if (rows.length)
+            out += `\r\n${toCsv(rows, options)}`;
         return `${out}\r\n`;
     }
-    if (rows.length) return `${toCsv(rows, options)}\r\n`;
+    if (rows.length)
+        return `${toCsv(rows, options)}\r\n`;
     return '';
 }
-
 /** 表头变化提示（翻页后列数/列名不一致，说明选择器命中了多个表或页面结构变了） */
-export function headersChanged(prev: readonly string[] | null, next: readonly string[]): boolean {
-    if (!prev) return false;
-    if (prev.length !== next.length) return true;
+export function headersChanged(prev: readonly string[] | null, next: readonly string[]): boolean { if (!prev)
+        return false;
+    if (prev.length !== next.length)
+        return true;
     return prev.some((header, index) => header !== next[index]);
 }
-
 /**
  * 采集文件名前缀。
  *
@@ -568,26 +508,25 @@ export function headersChanged(prev: readonly string[] | null, next: readonly st
  * `unknown-host-<时间戳>.csv`，多份本地留证就无法区分。这里无主机时退回文件名，
  * 再不行才用兜底词。纯字符串处理，不碰 fs。
  */
-export function collectionLabel(url: string | undefined): string {
-    const raw = String(url || '').trim();
-    if (!raw) return 'page';
+export function collectionLabel(url: string | undefined): string { const raw = String(url || '').trim();
+    if (!raw)
+        return 'page';
     let host = '';
     let pathname = '';
-    try {
-        const parsed = new URL(raw);
+    try { const parsed = new URL(raw);
         host = parsed.host;
         pathname = decodeURIComponent(parsed.pathname || '');
     } catch {
         // 相对/畸形 URL：先去掉协议前缀再取最后一段，避免把 `http:` 这种残渣当名字
         pathname = raw.replace(/^[A-Za-z][A-Za-z0-9+.-]*:\/\//, '');
     }
-    if (host) return host;
+    if (host)
+        return host;
     const last = pathname.split('/').filter(Boolean).pop() || '';
     // 顺序要紧：先剥前导点再剥扩展名，否则 `.hidden` 会被当成扩展名整个吃掉
     const stem = last.replace(/^\.+/, '').replace(/\.[A-Za-z0-9]{1,8}$/, '');
     return stem || 'page';
 }
-
 export interface CollectSummaryInput {
     pages: number;
     rowsCollected: number;
@@ -603,22 +542,16 @@ export interface CollectSummaryInput {
     warnings: readonly string[];
     error?: string;
 }
-
 /** 预览每行最多列出的列数：200 列的贴现矩阵只回前 8 列，其余让模型读 CSV */
 export const MAX_PREVIEW_COLUMNS = 8;
 /** 预览单行字符硬顶：120 字/格 × 8 列仍可到 1000 字，再压一道整行上限 */
 export const MAX_PREVIEW_ROW_CHARS = 600;
-
 /**
  * 返回给模型的摘要。
  * 刻意**不包含数据本身**（第 49 轮输出预算口径）：只给计数、去重结果、落盘路径与前几行预览，
  * 10 页 × 500 行的表也不会把上下文撑爆。
  */
-export function formatCollectSummary(
-    input: CollectSummaryInput,
-    previewRows: readonly (readonly string[])[],
-    previewLimit = 5,
-): string {
+export function formatCollectSummary(input: CollectSummaryInput, previewRows: readonly (readonly string[])[], previewLimit = 5): string {
     const lines: string[] = [];
     lines.push(`分页采集结束：共读取 ${input.pages} 页，去重后保留 ${input.rowsCollected} 行`
         + (input.duplicates ? `（丢弃整行重复 ${input.duplicates} 行）` : '')
@@ -628,14 +561,18 @@ export function formatCollectSummary(
     if (input.keyConflicts) {
         lines.push(`其中 ${input.keyConflicts} 行与前面某页的主键相同但内容不同，已全部保留（默认按整行判重，未丢数据）。`);
     }
-    if (input.headers.length) lines.push(formatHeaderSummary(input.headers));
-    if (input.file) lines.push(`CSV 已落盘：${input.file}`);
-    if (input.jsonFile) lines.push(`JSON 已落盘：${input.jsonFile}`);
-    if (input.truncated) {
-        lines.push('⚠️ 已触及预算上限并提前停止（truncated=true）：请调大 maxPages/maxRows，或缩小采集范围后分批再采。');
+    if (input.headers.length)
+        lines.push(formatHeaderSummary(input.headers));
+    if (input.file)
+        lines.push(`CSV 已落盘：${input.file}`);
+    if (input.jsonFile)
+        lines.push(`JSON 已落盘：${input.jsonFile}`);
+    if (input.truncated) { lines.push('⚠️ 已触及预算上限并提前停止（truncated=true）：请调大 maxPages/maxRows，或缩小采集范围后分批再采。');
     }
-    for (const warning of input.warnings) lines.push(`注意：${warning}`);
-    if (input.error) lines.push(`错误：${input.error}`);
+    for (const warning of input.warnings)
+        lines.push(`注意：${warning}`);
+    if (input.error)
+        lines.push(`错误：${input.error}`);
     if (previewRows.length) {
         lines.push(`前 ${Math.min(previewLimit, previewRows.length)} 行预览：`);
         // 第 62 轮：预览**行数**有上限（5 行），但**单元格长度从来没有任何约束**——
@@ -648,13 +585,13 @@ export function formatCollectSummary(
         // 第 63 轮：单元格封顶之外还要封**列数与整行长度**——200 列 × 120 字/格 × 5 行
         // 实测仍有 132695 字符，等于绕过模型预算整份回灌；这里只列前 MAX_PREVIEW_COLUMNS 列，
         // 超过 MAX_PREVIEW_ROW_CHARS 立即停并如实标注还有多少列没列出。
-        for (const row of previewRows.slice(0, previewLimit)) {
-            const cells: string[] = [];
+        for (const row of previewRows.slice(0, previewLimit)) { const cells: string[] = [];
             let used = 0;
             for (let column = 0; column < row.length && column < MAX_PREVIEW_COLUMNS; column += 1) {
                 const cell = clipPreviewCell(row[column] ?? '');
                 const extra = (cells.length ? ' | ' : '') + cell;
-                if (used + extra.length > MAX_PREVIEW_ROW_CHARS) break;
+                if (used + extra.length > MAX_PREVIEW_ROW_CHARS)
+                    break;
                 cells.push(cell);
                 used += extra.length;
             }

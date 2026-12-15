@@ -1,6 +1,6 @@
 /**
  * Electron API 类型声明
- * 
+ *
  * 为渲染进程提供 window.electronAPI 的 TypeScript 类型。
  * 与 electron/src/main/preload.ts 中的 contextBridge 暴露的 API 保持一致。
  */

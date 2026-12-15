@@ -7,10 +7,8 @@
  *
  * 纯逻辑、无 React 依赖，便于单测。
  */
-
 /** 冻结期间最多记住多少个待刷新路径（超出后退化成只保证根目录，避免无限堆积） */
 export const DEFAULT_MAX_DEFERRED_PATHS = 8;
-
 export interface RefreshGate {
     /** 当前是否冻结 */
     isFrozen(): boolean;
@@ -23,40 +21,24 @@ export interface RefreshGate {
     /** 当前排队的路径数量（诊断/测试用） */
     pendingCount(): number;
 }
-
 export const createRefreshGate = (maxDeferred = DEFAULT_MAX_DEFERRED_PATHS): RefreshGate => {
     const limit = Number.isFinite(maxDeferred) && maxDeferred > 0
         ? Math.floor(maxDeferred)
         : DEFAULT_MAX_DEFERRED_PATHS;
-
     let frozen = false;
     const deferred = new Set<string>();
-
-    return {
-        isFrozen: () => frozen,
-
-        freeze() {
-            frozen = true;
-        },
-
-        defer(path: string) {
-            const key = typeof path === 'string' && path ? path : '.';
-            if (deferred.has(key)) return;
-            if (deferred.size < limit) {
-                deferred.add(key);
+    return { isFrozen: () => frozen, freeze() { frozen = true;
+        }, defer(path: string) { const key = typeof path === 'string' && path ? path : '.';
+            if (deferred.has(key))
+                return;
+            if (deferred.size < limit) { deferred.add(key);
                 return;
             }
             // 队列满：放弃记录具体目录，只保证根目录一定会补刷
             deferred.add('.');
-        },
-
-        release(): string[] {
-            frozen = false;
+        }, release(): string[] { frozen = false;
             const paths = Array.from(deferred);
             deferred.clear();
             return paths;
-        },
-
-        pendingCount: () => deferred.size,
-    };
+        }, pendingCount: () => deferred.size, };
 };

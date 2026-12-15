@@ -5,7 +5,6 @@ import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
-
 const require = createRequire(import.meta.url);
 const electronBinary = process.env.LIKEC4_ELECTRON_BINARY || require('electron');
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -13,7 +12,6 @@ const electronRoot = path.resolve(__dirname, '..');
 const workerEntry = process.env.LIKEC4_WORKER_ENTRY
     || path.join(electronRoot, 'dist', 'workers', 'likec4Worker.cjs');
 await fs.access(workerEntry);
-
 const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'likec4-worker-e2e-'));
 const modelDir = path.join(tempDir, '.c4');
 await fs.mkdir(modelDir, { recursive: true });
@@ -21,7 +19,7 @@ const modelPath = path.join(modelDir, 'system.c4');
 const source = (title) => `specification { element system }\nmodel {\n  system api "API"\n  system db "Database"\n  api -> db "SQL"\n}\nviews { view index { title "${title}" include * } }\n`;
 await fs.writeFile(modelPath, source('Initial'), 'utf8');
 const mainEntry = path.join(tempDir, 'main.cjs');
-const mainSource = String.raw`
+const mainSource = String.raw `
 const { app, utilityProcess } = require('electron');
 const workerEntry = process.env.LIKEC4_WORKER_ENTRY;
 const modelPath = process.env.LIKEC4_MODEL_PATH;
@@ -85,17 +83,9 @@ app.whenReady().then(() => {
 }).catch(error => finish(1, error && error.stack ? error.stack : String(error)));
 `;
 await fs.writeFile(mainEntry, mainSource, 'utf8');
-const child = spawn(electronBinary, [mainEntry], {
-    cwd: tempDir,
-    env: {
-        ...process.env,
-        LIKEC4_WORKER_ENTRY: workerEntry,
-        LIKEC4_MODEL_PATH: modelPath,
-        LIKEC4_ROOT: tempDir,
-        LIKEC4_UPDATED_SOURCE: source('Updated'),
-    },
-    stdio: 'inherit',
-});
+const child = spawn(electronBinary, [mainEntry], { cwd: tempDir, env: { ...process.env,
+        LIKEC4_WORKER_ENTRY: workerEntry, LIKEC4_MODEL_PATH: modelPath, LIKEC4_ROOT: tempDir,
+        LIKEC4_UPDATED_SOURCE: source('Updated'), }, stdio: 'inherit', });
 const code = await new Promise((resolve) => child.on('exit', resolve));
 await fs.rm(tempDir, { recursive: true, force: true });
 process.exitCode = code === 0 ? 0 : 1;

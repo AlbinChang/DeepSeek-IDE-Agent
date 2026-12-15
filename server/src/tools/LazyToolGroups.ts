@@ -11,7 +11,6 @@
  * 因此激活状态天然按会话隔离，不会污染其它会话。
  */
 import type { ToolDefinition } from '@/services/ToolManager.js';
-
 export interface LazyToolGroupMeta {
     /** 组 id，作为 activate_tool_group 的参数值 */
     id: string;
@@ -24,79 +23,44 @@ export interface LazyToolGroupMeta {
     /** 激活后返回的使用说明（含能力边界，避免常驻 system prompt） */
     help: string;
 }
-
 export const SCENE3D_GROUP_ID = 'scene3d';
 export const BLENDER_GROUP_ID = 'blender';
-
-export const LAZY_TOOL_GROUPS: Record<string, LazyToolGroupMeta> = {
-    [SCENE3D_GROUP_ID]: {
-        id: SCENE3D_GROUP_ID,
-        title: '3D 场景与渲染（scene3d）',
-        hints: '用户要做 3D 场景、算法可视化、空间示意、GLSL 自定义着色器、3D 展示动画/预览时使用',
-        toolNames: [
+export const LAZY_TOOL_GROUPS: Record<string, LazyToolGroupMeta> = { [SCENE3D_GROUP_ID]: { id: SCENE3D_GROUP_ID,
+        title: '3D 场景与渲染（scene3d）', hints: '用户要做 3D 场景、算法可视化、空间示意、GLSL 自定义着色器、3D 展示动画/预览时使用', toolNames: [
             'create_3d_scene', 'create_3d_shader', 'render_3d_preview', 'render_3d_animation', 'render_3d_keyframes',
-            'render_3d_audio', 'inspect_3d_asset', 'check_3d_asset', 'list_3d_assets', 'register_3d_asset',
-        ],
-        help: [
+            'render_3d_audio', 'inspect_3d_asset', 'check_3d_asset', 'list_3d_assets', 'register_3d_asset', ], help: [
             '3D 场景工具已启用：create_3d_scene / create_3d_shader / render_3d_preview / render_3d_animation / render_3d_keyframes / render_3d_audio / inspect_3d_asset / check_3d_asset / list_3d_assets / register_3d_asset。',
-            '',
-            '资产与产物：工作区 `.3d/`（scenes / models / textures / shaders / renders）。',
-            '写 spec 前先 `read_skill("3d-asset")` 取完整 scene3d/v1 schema 与排版规范，不要凭猜写字段。',
-            '',
+            '', '资产与产物：工作区 `.3d/`（scenes / models / textures / shaders / renders）。',
+            '写 spec 前先 `read_skill("3d-asset")` 取完整 scene3d/v1 schema 与排版规范，不要凭猜写字段。', '',
             'GLSL 运行时着色：create_3d_shader 写 `.3d/shaders/<slug>.vert.glsl` + `.frag.glsl`（写前静态校验）→ 在 objects[].material.shader 引用（vertex/fragment 路径或 vertexSource/fragmentSource 内联）→ render_3d_preview 验证（返回会报告编译错误）。',
             '内置 uniform：uTime/uResolution/uAspect；uniform 值可为 number/boolean/string/array 或 { type, value }；sampler2D 用相对贴图路径。',
-            '复杂模型由 Blender 建模导出 .glb，再用 GLSL 做运行时着色。',
-            '',
-            '节奏建议：先 create_3d_scene（默认渲预览）确认构图 → 再批量出帧/动画/音轨。',
+            '复杂模型由 Blender 建模导出 .glb，再用 GLSL 做运行时着色。', '', '节奏建议：先 create_3d_scene（默认渲预览）确认构图 → 再批量出帧/动画/音轨。',
             '硬约束：单段 ≤900 帧、全片 ≤60s；只有 baseColor（无 PBR 贴图）、无骨骼/蒙皮动画。',
-            '渲染是 CPU 软件光栅，无全局光照；要高质量定格图可再激活 blender 组用 cycles。',
-        ].join('\n'),
-    },
-    [BLENDER_GROUP_ID]: {
-        id: BLENDER_GROUP_ID,
-        title: 'Blender / bpy（CPU 渲染与 GLB 导出）',
-        hints: '用户要 bpy 建模脚本、Cycles/光栅渲染、导出 GLB 时使用',
-        toolNames: ['get_blender_info', 'run_blender_python', 'render_blender_scene', 'export_blender_glb'],
-        help: [
-            'Blender 工具已启用：get_blender_info / run_blender_python / render_blender_scene / export_blender_glb。',
-            '',
+            '渲染是 CPU 软件光栅，无全局光照；要高质量定格图可再激活 blender 组用 cycles。', ].join('\n'), }, [BLENDER_GROUP_ID]: {
+        id: BLENDER_GROUP_ID, title: 'Blender / bpy（CPU 渲染与 GLB 导出）', hints: '用户要 bpy 建模脚本、Cycles/光栅渲染、导出 GLB 时使用',
+        toolNames: ['get_blender_info', 'run_blender_python', 'render_blender_scene', 'export_blender_glb'], help: [
+            'Blender 工具已启用：get_blender_info / run_blender_python / render_blender_scene / export_blender_glb。', '',
             '引擎选择：engine=raster（软件光栅，快、无全局光照）给预览；engine=cycles（CPU 路径追踪，720p/32spp 约 3s/帧）只做定格。',
-            '生产环境无 GPU：不要尝试 WebGPU/GPU 路径。',
-            '',
+            '生产环境无 GPU：不要尝试 WebGPU/GPU 路径。', '',
             '先 get_blender_info 查 bpy 是否可用（默认静态探测）。不可用时四个 bpy 工具返回 BLENDER_UNAVAILABLE；',
-            'raster 渲染与纯 JS GLB 导出（export_blender_glb 传 scene）不受影响。',
-            '若要用 blender 渲染 scene3d 场景，两个组都要激活。',
-        ].join('\n'),
-    },
-};
-
+            'raster 渲染与纯 JS GLB 导出（export_blender_glb 传 scene）不受影响。', '若要用 blender 渲染 scene3d 场景，两个组都要激活。',
+        ].join('\n'), }, };
 /**
  * 构造按需激活入口工具。
  * @param activate 由 AgentService 注入：执行真正的注册动作并返回 help 文本
  */
 export function buildActivateToolGroupDefinition(activate: (group: string) => string): ToolDefinition {
     const groups = Object.keys(LAZY_TOOL_GROUPS);
-    return {
-        name: 'activate_tool_group',
+    return { name: 'activate_tool_group',
         description: `按需启用一组专用工具（默认不加载以节省上下文）。当前可用组：${groups.map((g) => `${g}（${LAZY_TOOL_GROUPS[g].hints}）`).join('；')}。激活后即可在后续步骤调用该组工具。`,
-        parameters: {
-            type: 'object',
-            properties: {
-                group: {
-                    type: 'string',
-                    enum: groups,
+        parameters: { type: 'object', properties: { group: { type: 'string', enum: groups,
                     description: groups.map((g) => `${g} = ${LAZY_TOOL_GROUPS[g].title}：${LAZY_TOOL_GROUPS[g].hints}`).join('；'),
-                },
-            },
-            required: ['group'],
-        },
-        execute: async (params: any) => {
+                }, }, required: ['group'], }, execute: async (params: any) => {
             const group = String(params?.group ?? '').trim();
             const meta = LAZY_TOOL_GROUPS[group];
             if (!meta) {
                 throw new Error(`未知工具组：${group}。可用：${groups.join('、')}`);
             }
             return activate(group);
-        },
-    };
+        }, };
 }

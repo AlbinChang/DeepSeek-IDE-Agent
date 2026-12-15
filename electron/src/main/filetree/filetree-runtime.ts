@@ -3,34 +3,25 @@ import { app } from 'electron';
 import { existsSync } from 'node:fs';
 import * as path from 'node:path';
 import { FileTreeWorkerClient } from './FileTreeWorkerClient.js';
-
 let client: FileTreeWorkerClient | undefined;
-
-export function resolveFileTreeWorkerEntry(): string | null {
-    const candidates = app.isPackaged
-        ? [
-            path.join(process.resourcesPath, 'workers', 'fileTreeWorker.cjs'),
+export function resolveFileTreeWorkerEntry(): string | null { const candidates = app.isPackaged
+        ? [path.join(process.resourcesPath, 'workers', 'fileTreeWorker.cjs'),
             path.join(process.resourcesPath, 'app.asar.unpacked', 'dist', 'workers', 'fileTreeWorker.cjs'),
-            path.join(app.getAppPath(), 'dist', 'workers', 'fileTreeWorker.cjs'),
-        ]
+            path.join(app.getAppPath(), 'dist', 'workers', 'fileTreeWorker.cjs'),]
         : [path.join(app.getAppPath(), 'dist', 'workers', 'fileTreeWorker.cjs')];
     return candidates.find(candidate => existsSync(candidate)) || null;
 }
-
-export function getFileTreeWorkerClient(): FileTreeWorkerClient {
-    if (client) return client;
+export function getFileTreeWorkerClient(): FileTreeWorkerClient { if (client)
+        return client;
     const entry = resolveFileTreeWorkerEntry();
-    if (!entry) throw new Error('fileTreeWorker.cjs not found; run `pnpm run build:filetree-worker`');
-    client = new FileTreeWorkerClient({
-        entry,
-        env: process.env,
-        onError: message => console.error('[FileTreeWorker]', message),
-    });
+    if (!entry)
+        throw new Error('fileTreeWorker.cjs not found; run `pnpm run build:filetree-worker`');
+    client = new FileTreeWorkerClient({ entry, env: process.env,
+        onError: message => console.error('[FileTreeWorker]', message), });
     return client;
 }
-
-export async function shutdownFileTreeWorker(): Promise<void> {
-    const current = client;
+export async function shutdownFileTreeWorker(): Promise<void> { const current = client;
     client = undefined;
-    if (current) await current.shutdown();
+    if (current)
+        await current.shutdown();
 }

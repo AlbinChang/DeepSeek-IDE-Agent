@@ -1,5 +1,4 @@
 import { MemoryService } from '@/services/MemoryService.js';
-
 /**
  * 防重复犯错记忆工具集
  * 将"不要做什么 / 应该做什么"沉淀到 .memory/never_mistake_again.json
@@ -12,114 +11,62 @@ import { MemoryService } from '@/services/MemoryService.js';
  * 字段名已统一为标准名称，不再接受旧别名（entry/dontDo/doInstead）。
  */
 export class NeverMistakeTools {
-    constructor(private workspaceRoot: string) {}
-
-    private guardBackgroundService(context: any) {
-        if (context?.isBackgroundService) {
+    constructor(private workspaceRoot: string) { }
+    private guardBackgroundService(context: any) { if (context?.isBackgroundService) {
             throw new Error('权限越界：后台服务不可直接操作防重复犯错记忆。');
         }
     }
-
-    private normalizeEntries(raw: any): any[] {
-        if (!raw) return [];
+    private normalizeEntries(raw: any): any[] { if (!raw)
+            return [];
         return Array.isArray(raw) ? raw : [raw];
     }
-
     // ─── 原子操作实现 ───────────────────────────────────────
-
-    async listRules(context: any) {
-        this.guardBackgroundService(context);
+    async listRules(context: any) { this.guardBackgroundService(context);
         return await MemoryService.getNeverMistakeRules(this.workspaceRoot);
     }
-
-    async appendRule(params: any, context: any) {
-        this.guardBackgroundService(context);
+    async appendRule(params: any, context: any) { this.guardBackgroundService(context);
         const normalizedEntries = this.normalizeEntries(params.entries);
-        if (normalizedEntries.length === 0) {
-            throw new Error('append_never_mistake_rule 需要提供 entries 数组');
+        if (normalizedEntries.length === 0) { throw new Error('append_never_mistake_rule 需要提供 entries 数组');
         }
-
         const prepared = normalizedEntries.map((entry: any, index: number) => {
             const shouldNot = String(entry?.shouldNot ?? '').trim();
             const shouldDo = String(entry?.shouldDo ?? '').trim();
-
             if (!shouldNot || !shouldDo) {
                 throw new Error(`entries[${index}] 缺少 shouldNot 或 shouldDo`);
             }
-
             return { shouldNot, shouldDo };
         });
-
         const records = await MemoryService.appendNeverMistakeRules(this.workspaceRoot, prepared);
-        return {
-            status: 'success',
-            total: records.length,
-            applied: prepared.length,
-            ids: records.slice(0, prepared.length).map((record) => record.id),
-        };
+        return { status: 'success', total: records.length, applied: prepared.length,
+            ids: records.slice(0, prepared.length).map((record) => record.id), };
     }
-
-    async deleteRule(params: any, context: any) {
-        this.guardBackgroundService(context);
+    async deleteRule(params: any, context: any) { this.guardBackgroundService(context);
         // 原子化：统一使用 ids 参数（接受字符串或数组），不再接受 id 单数形式
         const rawIds = params.ids;
         const ids: string[] = !rawIds ? [] : Array.isArray(rawIds) ? rawIds : [rawIds];
-        if (ids.length === 0) {
-            throw new Error('delete_never_mistake_rule 需要提供 ids（规则 ID 字符串或字符串数组）');
+        if (ids.length === 0) { throw new Error('delete_never_mistake_rule 需要提供 ids（规则 ID 字符串或字符串数组）');
         }
         return await MemoryService.deleteNeverMistakeRules(this.workspaceRoot, ids);
     }
-
     // ─── 原子工具定义 ───────────────────────────────────────
-
-    static getDefinitions() {
-        return [
-            {
-                name: 'list_never_mistake_rules',
-                description: '读取防重复犯错规则。',
-                parameters: {
-                    type: 'object',
-                    properties: {},
-                    required: []
+    static getDefinitions() { return [{ name: 'list_never_mistake_rules', description: '读取防重复犯错规则。', parameters: {
+                    type: 'object', properties: {}, required: []
                 }
-            },
-            {
-                name: 'append_never_mistake_rule',
-                description: '追加或更新防重复犯错规则。',
-                parameters: {
-                    type: 'object',
-                    properties: {
-                        entries: {
-                            type: 'array',
-                            description: '非空规则数组',
-                            items: {
-                                type: 'object',
-                                properties: {
-                                    shouldNot: { type: 'string', description: '应避免的做法' },
+            }, { name: 'append_never_mistake_rule', description: '追加或更新防重复犯错规则。', parameters: { type: 'object',
+                    properties: { entries: { type: 'array', description: '非空规则数组', items: { type: 'object',
+                                properties: { shouldNot: { type: 'string', description: '应避免的做法' },
                                     shouldDo: { type: 'string', description: '已验证的正确做法' }
-                                },
-                                required: ['shouldNot', 'shouldDo']
+                                }, required: ['shouldNot', 'shouldDo']
                             }
                         }
-                    },
-                    required: ['entries']
+                    }, required: ['entries']
                 }
-            },
-            {
-                name: 'delete_never_mistake_rule',
-                description: '删除指定规则。',
-                parameters: {
-                    type: 'object',
-                    properties: {
-                        ids: {
-                            description: '待删除的规则 ID。可以是单个 ID 字符串或 ID 字符串数组。',
-                            anyOf: [
-                                { type: 'string' },
+            }, { name: 'delete_never_mistake_rule', description: '删除指定规则。', parameters: { type: 'object', properties: {
+                        ids: { description: '待删除的规则 ID。可以是单个 ID 字符串或 ID 字符串数组。', anyOf: [{ type: 'string' },
                                 { type: 'array', items: { type: 'string' } }
                             ]
                         }
-                    },
-                    required: ['ids']
+                    }, required: ['ids']
                 }
             }
         ];

@@ -8,8 +8,8 @@ import type {
   FileTreeNode,
   FileTreeRow,
 } from '../../../server/src/filetree/fileTreeWorkerProtocol';
-import { 
-  File, Folder, ChevronRight, ChevronDown, 
+import {
+  File, Folder, ChevronRight, ChevronDown,
   Loader2, Lock, FolderPlus, Compass, Copy, Trash2, AlertTriangle, Pencil, Clock, X, FolderOpen, Box, FilePlus
 } from 'lucide-react';
 import { switchWorkspace } from '@/services/WorkspaceSwitchService';
@@ -713,13 +713,13 @@ export const FileTree: React.FC<FileTreeProps> = ({ onFileSelect, activeFile, is
         // 对齐 3.4 节：失败时回退至锁定状态，确保系统安全
         setWorkspaceRoot(null);
         setNodes([]);
-        
+
         let errorMsg = e?.message || '未知错误';
-        
+
         if (e.message === 'Network Error') {
           errorMsg = `工作区初始化失败：${e.message}。请确认工作区路径有效且可访问。`;
         }
-        
+
         setInitError(errorMsg);
     } finally {
       setIsSwitchingWorkspace(false);
@@ -869,7 +869,7 @@ export const FileTree: React.FC<FileTreeProps> = ({ onFileSelect, activeFile, is
             isDirectory: f.isDirectory || f.type === 'directory',
           }));
         }
-        
+
         applyTreeMutation(await runTreeCompute(currentNodes => ({
           type: 'set-children', nodes: currentNodes, nodePath: node.path, children: childData,
         })));
@@ -1197,7 +1197,7 @@ export const FileTree: React.FC<FileTreeProps> = ({ onFileSelect, activeFile, is
                       </div>
                     </div>
                     <div className="flex flex-col">
-                      <button 
+                      <button
                           onClick={() => {
                               setInitError(null);
                               setIsInitModalOpen(true);
@@ -1206,7 +1206,7 @@ export const FileTree: React.FC<FileTreeProps> = ({ onFileSelect, activeFile, is
                       >
                           重新输入路径
                       </button>
-                      <button 
+                      <button
                           onClick={() => setInitError(null)}
                           className="h-10 bg-[#0066FF] text-white text-[10px] font-black uppercase tracking-[0.2em] hover:bg-blue-700 transition-colors"
                       >
@@ -1226,9 +1226,9 @@ export const FileTree: React.FC<FileTreeProps> = ({ onFileSelect, activeFile, is
                     <div className="text-[10px] font-black text-white/40 uppercase tracking-[0.3em]">初始化工作区</div>
                     <div className="flex flex-col gap-1.5">
                       <label className="text-[9px] text-white/20 uppercase tracking-widest">物理路径 (例如 D:/my-project)</label>
-                      <input 
+                      <input
                         autoFocus
-                        type="text" 
+                        type="text"
                         value={initPathInput}
                         onChange={(e) => setInitPathInput(e.target.value)}
                         onKeyDown={(e) => {
@@ -1295,14 +1295,14 @@ export const FileTree: React.FC<FileTreeProps> = ({ onFileSelect, activeFile, is
                       </button>
                     )}
                     <div className="flex gap-2">
-                      <button 
+                      <button
                         onClick={() => setIsInitModalOpen(false)}
                         disabled={isSwitchingWorkspace}
                         className="flex-1 h-9 border border-white/10 text-white/40 text-[9px] font-black uppercase tracking-widest hover:bg-white/5 disabled:opacity-30 disabled:cursor-not-allowed"
                       >
                         取消
                       </button>
-                      <button 
+                      <button
                         onClick={() => initWorkspace(initPathInput)}
                         disabled={isSwitchingWorkspace}
                         className="flex-1 h-9 bg-[#10B981] text-black text-[9px] font-black uppercase tracking-widest hover:bg-emerald-400 disabled:opacity-40 disabled:cursor-not-allowed"
@@ -1322,9 +1322,9 @@ export const FileTree: React.FC<FileTreeProps> = ({ onFileSelect, activeFile, is
             <div className="text-[10px] font-black text-white/40 uppercase tracking-[0.3em]">工作区未激活 (LOCKED)</div>
             <div className="text-[8px] font-medium text-white/20 uppercase tracking-[0.1em] max-w-[180px]">请选择或创建一个本地目录以解锁 IDE Agent助手功能</div>
           </div>
-          
+
           <div className="w-full flex flex-col gap-2 pt-4">
-            <button 
+            <button
               onClick={() => {
                 if (isSwitchingWorkspace) return;
                 setInitPathInput('');
@@ -1337,7 +1337,7 @@ export const FileTree: React.FC<FileTreeProps> = ({ onFileSelect, activeFile, is
             >
               <Compass size={12} /> 初始化工作区
             </button>
-            
+
           </div>
         </div>
       ) : (

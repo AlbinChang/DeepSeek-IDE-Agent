@@ -164,15 +164,15 @@ export const Mermaid: React.FC<MermaidProps> = ({ chart }) => {
 
     useEffect(() => {
         let isCancelled = false;
-        
+
         // 关键点 1: 延迟执行，避开 React 初始渲染的高峰期，确保基础 DOM 环境稳定
         const timer = setTimeout(async () => {
             if (!chart || isCancelled) return;
-            
+
             try {
                 // 关键点 2: 严格的 ID 隔离
                 const uniqueId = `mermaid-svg-${Math.random().toString(36).substring(2, 11)}`;
-                
+
                 // 关键点 3: 对输入进行极端清洗（移除可能导致解析失败的多余空白或不可见字符）
                 const processedChart = chart.trim()
                     // securityLevel=loose 下 mermaid 会把标签里的 HTML 直接插进真实 DOM 再 draw，
@@ -186,14 +186,14 @@ export const Mermaid: React.FC<MermaidProps> = ({ chart }) => {
                 // 关键点 4: 使用 mermaid.render 的异步调用
                 const mermaid = await getMermaidRuntime();
                 const { svg: renderedSvg } = await mermaid.render(uniqueId, processedChart);
-                
+
                 if (!isCancelled) {
                     setSvg(renderedSvg);
                     setRenderError(null);
                 }
             } catch (err: any) {
                 console.error('[Mermaid-Fatal] Rendering failed:', err);
-                
+
                 // 尝试最后的补救措施：如果第一次失败，可能是内部状态污染，强制清理重试并不现实，直接显示错误
                 if (!isCancelled) {
                     setRenderError(err?.message || 'MERMAID_INTERNAL_TIMEOUT_OR_SYNTAX_ERROR');
@@ -224,7 +224,7 @@ export const Mermaid: React.FC<MermaidProps> = ({ chart }) => {
     const openInNewTab = () => {
         if (!svg) return;
         setContextMenu(null);
-        
+
         // 创建一个全屏查看、可缩放的 HTML 页面
         const htmlContent = `
             <!DOCTYPE html>
@@ -233,29 +233,29 @@ export const Mermaid: React.FC<MermaidProps> = ({ chart }) => {
                 <meta charset="UTF-8">
                 <title>Mermaid Diagram Viewer</title>
                 <style>
-                    body { 
-                        margin: 0; padding: 40px; 
-                        background: #000000; color: white; 
-                        display: block; 
+                    body {
+                        margin: 0; padding: 40px;
+                        background: #000000; color: white;
+                        display: block;
                         text-align: center; /* 使用 text-align 而非 flex，避免超出屏幕时左侧被截断无法滚动 */
                         min-height: 100vh; overflow: auto;
                         font-family: JetBrains Mono, Menlo, monospace;
                     }
-                    .container { 
-                        background: #050505; 
-                        border: 1px solid rgba(255,255,255,0.1); 
-                        padding: 40px; 
-                        border-radius: 8px; 
-                        box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.5); 
+                    .container {
+                        background: #050505;
+                        border: 1px solid rgba(255,255,255,0.1);
+                        padding: 40px;
+                        border-radius: 8px;
+                        box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.5);
                         display: inline-block;
                         text-align: left;
                         min-width: fit-content; /* 允许容器被内部 SVG 撑开 */
                     }
                     /* 放弃 width: 100%，使用 auto 恢复 SVG 原生基于 viewBox 的无限缩放渲染比例 */
-                    svg { 
-                        width: auto !important; 
-                        height: auto !important; 
-                        max-width: none !important; 
+                    svg {
+                        width: auto !important;
+                        height: auto !important;
+                        max-width: none !important;
                         min-width: 800px; /* 保证基础的可读初始宽度 */
                     }
                 </style>
@@ -286,15 +286,15 @@ export const Mermaid: React.FC<MermaidProps> = ({ chart }) => {
     }
 
     return (
-        <div 
+        <div
             className="my-6 p-6 border border-white/5 bg-[#050505] rounded-sm flex justify-center items-center overflow-x-auto min-h-[120px] shadow-2xl relative cursor-context-menu hover:border-white/10 transition-colors group"
             onContextMenu={handleContextMenu}
             title="右键点击查看大图"
         >
             {svg ? (
-                <div 
+                <div
                     className="mermaid-svg-container w-full flex justify-center [&>svg]:max-w-full [&>svg]:h-auto transition-opacity duration-500 ease-in opacity-100"
-                    dangerouslySetInnerHTML={{ __html: sanitizeMermaidSvgCached(svg) }} 
+                    dangerouslySetInnerHTML={{ __html: sanitizeMermaidSvgCached(svg) }}
                 />
             ) : (
                 <div className="flex flex-col items-center gap-3">
@@ -304,7 +304,7 @@ export const Mermaid: React.FC<MermaidProps> = ({ chart }) => {
                     </div>
                 </div>
             )}
-            
+
             {/* 上下文右键菜单 */}
             {contextMenu && (
                 <ContextMenu
@@ -323,7 +323,7 @@ export const Mermaid: React.FC<MermaidProps> = ({ chart }) => {
                     />
                 </ContextMenu>
             )}
-            
+
             {/* 顶角悬浮提示 */}
             <div className="absolute top-2 right-2 opacity-0 group-hover:opacity-100 transition-opacity text-[8px] text-white/20 select-none">
                 右键点击查看大图

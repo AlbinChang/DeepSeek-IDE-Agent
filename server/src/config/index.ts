@@ -3,13 +3,11 @@ import path from 'path';
 import fs from 'fs';
 import os from 'os';
 import { PROJECT_ROOT, SERVER_ROOT } from '@/utils/PathUtils.js';
-
 interface ServerConf {
     port?: number;
     portRetryLimit?: number;
     host?: string;
 }
-
 interface ClientConf {
     devPort?: number;
     staticPort?: number;
@@ -18,34 +16,32 @@ interface ClientConf {
     wsPort?: number;
     terminalPort?: number;
 }
-
 interface TerminalConf {
     port?: number;
     portRetryLimit?: number;
     host?: string;
 }
-
 function parsePositiveInt(raw: string | undefined, fallback: number, min: number = 0): number {
     const parsed = Number(raw);
-    if (!Number.isFinite(parsed)) return fallback;
+    if (!Number.isFinite(parsed))
+        return fallback;
     const normalized = Math.floor(parsed);
-    if (normalized < min) return fallback;
+    if (normalized < min)
+        return fallback;
     return normalized;
 }
-
-function parseBoolean(raw: string | undefined, fallback: boolean): boolean {
-    if (raw === undefined) return fallback;
+function parseBoolean(raw: string | undefined, fallback: boolean): boolean { if (raw === undefined)
+        return fallback;
     const normalized = raw.trim().toLowerCase();
-    if (['1', 'true', 'yes', 'on'].includes(normalized)) return true;
-    if (['0', 'false', 'no', 'off'].includes(normalized)) return false;
+    if (['1', 'true', 'yes', 'on'].includes(normalized))
+        return true;
+    if (['0', 'false', 'no', 'off'].includes(normalized))
+        return false;
     return fallback;
 }
-
-function defaultWorkflowMaxWorkers(): number {
-    const cpuCount = os.cpus()?.length || 1;
+function defaultWorkflowMaxWorkers(): number { const cpuCount = os.cpus()?.length || 1;
     return Math.max(1, Math.min(4, cpuCount - 1));
 }
-
 /**
  * OfficeCLI 二进制下载源（按顺序回退）。
  * d.officecli.ai 为官方 CDN（国内可直连），中间两个为 GitHub 加速代理，
@@ -57,53 +53,36 @@ const DEFAULT_OFFICECLI_MIRRORS = [
     'https://gh-proxy.com/https://github.com/iOfficeAI/OfficeCLI',
     'https://github.com/iOfficeAI/OfficeCLI',
 ].join(',');
-
-function loadServerConf(): ServerConf {
-    const confPath = path.join(SERVER_ROOT, 'server_conf.json');
-    try {
-        if (!fs.existsSync(confPath)) return {};
+function loadServerConf(): ServerConf { const confPath = path.join(SERVER_ROOT, 'server_conf.json');
+    try { if (!fs.existsSync(confPath))
+            return {};
         const raw = fs.readFileSync(confPath, 'utf-8');
         const parsed = JSON.parse(raw);
         return (parsed && typeof parsed === 'object') ? parsed : {};
-    } catch {
-        return {};
+    } catch { return {};
     }
 }
-
-function loadClientConf(): ClientConf {
-    const confPath = path.join(PROJECT_ROOT, 'client', 'server_conf.json');
-    try {
-        if (!fs.existsSync(confPath)) return {};
+function loadClientConf(): ClientConf { const confPath = path.join(PROJECT_ROOT, 'client', 'server_conf.json');
+    try { if (!fs.existsSync(confPath))
+            return {};
         const raw = fs.readFileSync(confPath, 'utf-8');
         const parsed = JSON.parse(raw);
         return (parsed && typeof parsed === 'object') ? parsed : {};
-    } catch {
-        return {};
+    } catch { return {};
     }
 }
-
-function loadTerminalConf(): TerminalConf {
-    return {
-        port: parsePositiveInt(process.env.TERMINAL_PORT, 3003, 1),
-    };
+function loadTerminalConf(): TerminalConf { return { port: parsePositiveInt(process.env.TERMINAL_PORT, 3003, 1), };
 }
-
 // 多环境适配：尝试加载不同位置的 .env
 const envPathRoot = path.join(PROJECT_ROOT, '.env');
 const envPathServer = path.join(SERVER_ROOT, '.env');
-
-if (fs.existsSync(envPathRoot)) {
-    dotenv.config({ path: envPathRoot });
-} else if (fs.existsSync(envPathServer)) {
-    dotenv.config({ path: envPathServer });
-} else {
-    dotenv.config();
+if (fs.existsSync(envPathRoot)) { dotenv.config({ path: envPathRoot });
+} else if (fs.existsSync(envPathServer)) { dotenv.config({ path: envPathServer });
+} else { dotenv.config();
 }
-
 const serverConf = loadServerConf();
 const clientConf = loadClientConf();
 const terminalConf = loadTerminalConf();
-
 /**
  * 全局配置对象
  * 对齐技术规范 第 3.2 节：环境感知与集中配置管理
@@ -112,34 +91,22 @@ export const config = {
     // 基础服务配置
     port: Number(serverConf.port) || Number(process.env.PORT) || 3001,
     portRetryLimit: Number(serverConf.portRetryLimit) || parsePositiveInt(process.env.PORT_RETRY_LIMIT, 20, 0),
-    host: String(serverConf.host || process.env.HOST || '0.0.0.0'),
-    servicePorts: {
+    host: String(serverConf.host || process.env.HOST || '0.0.0.0'), servicePorts: {
         clientDevPort: Number(clientConf.devPort) || Number(clientConf.staticPort) || 5174,
         serverPort: Number(serverConf.port) || Number(process.env.PORT) || 3001,
-        terminalPort: Number(terminalConf.port) || Number(clientConf.terminalPort) || 3003,
-    },
+        terminalPort: Number(terminalConf.port) || Number(clientConf.terminalPort) || 3003, },
     workspaceRoot: process.env.WORKSPACE_ROOT || '',
-    
     // 日志与调试
-    debug: {
-        log: process.env.DEBUG_LOG === 'true',
-        verbose: process.env.ENABLE_VERBOSE_LOGS === 'true',
-    },
-
+    debug: { log: process.env.DEBUG_LOG === 'true', verbose: process.env.ENABLE_VERBOSE_LOGS === 'true', },
     // AI 模型配置 (DeepSeek 优先)
-    ai: {
-        apiKey: process.env.DEEPSEEK_API_KEY || '',
+    ai: { apiKey: process.env.DEEPSEEK_API_KEY || '',
         baseUrl: process.env.DEEPSEEK_BASE_URL || 'https://api.deepseek.com',
-        model: process.env.DEEPSEEK_MODEL || 'deepseek-chat',
-    },
-
+        model: process.env.DEEPSEEK_MODEL || 'deepseek-chat', },
     // 用户指令记忆配置
     memory: {
         // user_instructs.json 最多保留的指令条数（默认 20；MemoryService 另有 20 条硬上限，只能调低）。
         // 主 Agent 回复记忆（user_instructs_reply.json）按同一批 dialogIndex 同步保留，无需单独配置。
-        maxStoredInstructions: parsePositiveInt(process.env.AGENT_MAX_STORED_INSTRUCTIONS, 20, 1),
-    },
-
+        maxStoredInstructions: parsePositiveInt(process.env.AGENT_MAX_STORED_INSTRUCTIONS, 20, 1), },
     // Agent 运行参数
     agent: {
         // 网络层错误重试次数（DNS/连接/流中断等）
@@ -169,23 +136,16 @@ export const config = {
         modelCorruptionRetries: parsePositiveInt(process.env.AGENT_MODEL_CORRUPTION_RETRIES, 3, 0),
         // 主 Agent 完整答复、TODO 推进和评估修复共同构成的外层循环硬上限。
         // 内层工具轮与单次语义响应重试有独立预算，不能用它们替代这里的终止条件。
-        maxOuterIterations: parsePositiveInt(process.env.AGENT_MAX_OUTER_ITERATIONS, 16, 1),
-    },
-
+        maxOuterIterations: parsePositiveInt(process.env.AGENT_MAX_OUTER_ITERATIONS, 16, 1), },
     // read_file 工具限制
     readFile: {
         // 单次最多读取的行数，硬上限 1000（环境变量只能下调，不能突破）
         maxLines: Math.min(parsePositiveInt(process.env.AGENT_READ_FILE_MAX_LINES, 1000, 1), 1000),
         maxFileSizeBytes: parsePositiveInt(process.env.AGENT_READ_FILE_MAX_FILE_SIZE_BYTES, 200 * 1024, 1),
         maxContentBytes: parsePositiveInt(process.env.AGENT_READ_FILE_MAX_CONTENT_BYTES, 200 * 1024, 1),
-        longLineThreshold: parsePositiveInt(process.env.AGENT_READ_FILE_LONG_LINE_THRESHOLD, 1000, 1),
-    },
-
+        longLineThreshold: parsePositiveInt(process.env.AGENT_READ_FILE_LONG_LINE_THRESHOLD, 1000, 1), },
     // Git 基础配置
-    git: {
-        historyLimit: parsePositiveInt(process.env.AGENT_GIT_HISTORY_LIMIT, 50, 1),
-    },
-
+    git: { historyLimit: parsePositiveInt(process.env.AGENT_GIT_HISTORY_LIMIT, 50, 1), },
     // Office 文档处理（docx / xlsx / pptx，OfficeCLI 内核）
     officeCli: {
         // 总开关；关闭后 office_* 工具不注册，提示词也不注入 Office 能力
@@ -206,26 +166,20 @@ export const config = {
         // npm 兜底安装使用的 registry（国内默认 npmmirror）
         npmRegistry: (process.env.OFFICECLI_NPM_REGISTRY || 'https://registry.npmmirror.com').trim(),
         // 普通命令超时
-        timeoutMs: parsePositiveInt(process.env.OFFICECLI_TIMEOUT_MS, 60_000, 1000),
+        timeoutMs: parsePositiveInt(process.env.OFFICECLI_TIMEOUT_MS, 60000, 1000),
         // 渲染（screenshot / html / pdf）超时
-        renderTimeoutMs: parsePositiveInt(process.env.OFFICECLI_RENDER_TIMEOUT_MS, 180_000, 1000),
+        renderTimeoutMs: parsePositiveInt(process.env.OFFICECLI_RENDER_TIMEOUT_MS, 180000, 1000),
         // 二进制下载 / npm 安装超时
-        installTimeoutMs: parsePositiveInt(process.env.OFFICECLI_INSTALL_TIMEOUT_MS, 300_000, 5000),
+        installTimeoutMs: parsePositiveInt(process.env.OFFICECLI_INSTALL_TIMEOUT_MS, 300000, 5000),
         // 单次工具返回给模型的最大字符数
-        maxOutputChars: parsePositiveInt(process.env.OFFICECLI_MAX_OUTPUT_CHARS, 40_000, 1000),
+        maxOutputChars: parsePositiveInt(process.env.OFFICECLI_MAX_OUTPUT_CHARS, 40000, 1000),
         // 指令命中 Office 关键词时后台预热安装，避免首次调用阻塞
-        prewarm: parseBoolean(process.env.OFFICECLI_PREWARM, true),
-    },
-
+        prewarm: parseBoolean(process.env.OFFICECLI_PREWARM, true), },
     // 工程级规范配置（按顺序探测，命中首个存在主文件的目录）
-    rules: {
-        maxMainRuleLength: 10000,
-        sources: [
+    rules: { maxMainRuleLength: 10000, sources: [
             { directory: '.rules', mainFileName: 'rule.md', discoverSiblingRules: false },
-            { directory: '.lingma/rules', mainFileName: 'project_rule.md', discoverSiblingRules: true },
-        ]
+            { directory: '.lingma/rules', mainFileName: 'project_rule.md', discoverSiblingRules: true }, ]
     },
-
     // 声明式 Workflow 编排（.workflow 目录）
     workflow: {
         // 总开关；关闭后 workflow:run/cancel/resume 直接拒绝，只读接口仍可用
@@ -271,6 +225,5 @@ export const config = {
         // HTTP 步骤：默认禁止内网地址，限制响应大小与超时
         httpAllowPrivate: parseBoolean(process.env.WORKFLOW_HTTP_ALLOW_PRIVATE, false),
         httpMaxResponseBytes: parsePositiveInt(process.env.WORKFLOW_HTTP_MAX_RESPONSE_BYTES, 1024 * 1024, 1024),
-        httpTimeoutMs: parsePositiveInt(process.env.WORKFLOW_HTTP_TIMEOUT_MS, 60_000, 1000),
-    }
+        httpTimeoutMs: parsePositiveInt(process.env.WORKFLOW_HTTP_TIMEOUT_MS, 60000, 1000), }
 };

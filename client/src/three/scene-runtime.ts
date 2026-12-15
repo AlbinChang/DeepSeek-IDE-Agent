@@ -13,7 +13,6 @@
  * 约束：不依赖 React；所有外部资源都通过 options.resolveUrl 注入，
  * 让客户端走 IPC、无头端走临时 HTTP，渲染逻辑本身保持与宿主环境无关。
  */
-
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
@@ -30,18 +29,10 @@ import { SMAAPass } from 'three/addons/postprocessing/SMAAPass.js';
 import { FXAAPass } from 'three/addons/postprocessing/FXAAPass.js';
 import { HDRLoader } from 'three/addons/loaders/HDRLoader.js';
 import { EXRLoader } from 'three/addons/loaders/EXRLoader.js';
-import {
-    evaluateCameraMotion,
-    grainSeed,
-    particleField,
-    type CameraMotionSpec,
-    type CameraPose,
-} from './cinematics';
-
+import { evaluateCameraMotion, grainSeed, particleField, type CameraMotionSpec, type CameraPose, } from './cinematics';
 export const SCENE3D_SCHEMA = 'scene3d/v1';
-
-export type Vec3 = [number, number, number];
-
+export type Vec3 = [ number, number, number
+];
 export interface Scene3dShaderSpec {
     /** 顶点/片元 .glsl 文件（相对场景文件）；与 vertexSource/fragmentSource 二选一 */
     vertex?: string;
@@ -57,7 +48,6 @@ export interface Scene3dShaderSpec {
     wireframe?: boolean;
     opacity?: number;
 }
-
 export interface Scene3dMaterial {
     color?: string;
     metalness?: number;
@@ -73,7 +63,6 @@ export interface Scene3dMaterial {
     /** 自定义 GLSL 着色器材质（存在时忽略 PBR 字段，使用 ShaderMaterial） */
     shader?: Scene3dShaderSpec;
 }
-
 export interface Scene3dObject {
     type: 'box' | 'sphere' | 'cylinder' | 'cone' | 'torus' | 'torusKnot' | 'plane' | 'ring' | 'capsule' | 'text' | 'line' | 'bars' | 'graph' | 'model' | 'group' | 'particles' | 'beam';
     name?: string;
@@ -108,7 +97,6 @@ export interface Scene3dObject {
     children?: Scene3dObject[];
     /** 对象级程序化动效（在时间轴轨道之后叠加） */
     animate?: Scene3dMotion;
-
     /** text：显示内容，支持 \n 换行 */
     text?: string;
     align?: 'left' | 'center' | 'right';
@@ -117,11 +105,9 @@ export interface Scene3dObject {
     padding?: number;
     color?: string;
     opacity?: number;
-
     /** line：折线点列；width>0 时渲染成管道 */
     points?: Vec3[];
     closed?: boolean;
-
     /** bars：数据数组可视化 */
     values?: number[];
     barWidth?: number;
@@ -133,25 +119,22 @@ export interface Scene3dObject {
     labels?: boolean;
     labelSize?: number;
     labelColor?: string;
-
     /** graph：节点-连线图 */
     nodes?: Scene3dGraphNode[];
-    edges?: Array<[number | string, number | string]>;
+    edges?: Array<[ number | string, number | string
+    ]>;
     edgeColor?: string;
     edgeWidth?: number;
     nodeColor?: string;
-
     /** particles：粒子数 / 种子 / 漂移速度 / 闪烁强度 / 分布半径 */
     count?: number;
     seed?: number;
     drift?: number;
     twinkle?: number;
     spread?: number;
-
     /** beam：光束锥角（度） */
     angle?: number;
 }
-
 export interface Scene3dGraphNode {
     id?: string;
     label?: string;
@@ -159,30 +142,33 @@ export interface Scene3dGraphNode {
     radius?: number;
     color?: string;
 }
-
 /** 对象级程序化动效：不必写关键帧就能让场景"活着" */
 export interface Scene3dMotion {
     /** 度/秒；数值 = 绕 Y 轴 */
-    spin?: number | { axis?: 'x' | 'y' | 'z'; speed: number };
-    bob?: { amplitude?: number; period?: number };
-    pulse?: { amplitude?: number; period?: number };
+    spin?: number | { axis?: 'x' | 'y' | 'z';
+        speed: number;
+    };
+    bob?: { amplitude?: number;
+        period?: number;
+    };
+    pulse?: { amplitude?: number;
+        period?: number;
+    };
 }
-
 export type Scene3dTrackEase = 'linear' | 'in' | 'out' | 'inOut' | 'step';
 export type Scene3dTrackMode = 'absolute' | 'offset';
 export type Scene3dTrackValue = number | Vec3 | string;
-
 export interface Scene3dAnimationTrack {
     /** 目标对象 name（含 bars[i] / node-<id> 这类生成名） */
     target: string;
     /** position | rotation | scale | color | opacity | emissive | emissiveIntensity | text（前三个支持 .x/.y/.z） */
     property: string;
-    keys: Array<[number, Scene3dTrackValue]>;
+    keys: Array<[ number, Scene3dTrackValue
+    ]>;
     ease?: Scene3dTrackEase;
     /** absolute=覆盖基准值；offset=在基准值上叠加 */
     mode?: Scene3dTrackMode;
 }
-
 export interface Scene3dAnimationSpec {
     duration: number;
     fps?: number;
@@ -190,7 +176,6 @@ export interface Scene3dAnimationSpec {
     autoplay?: boolean;
     tracks?: Scene3dAnimationTrack[];
 }
-
 export interface Scene3dAnimationInfo {
     duration: number;
     fps: number;
@@ -198,7 +183,6 @@ export interface Scene3dAnimationInfo {
     tracks: number;
     presets: number;
 }
-
 export interface Scene3dLight {
     type: 'ambient' | 'directional' | 'point' | 'spot';
     color?: string;
@@ -211,14 +195,18 @@ export interface Scene3dLight {
     angle?: number;
     penumbra?: number;
 }
-
 export interface Scene3dPostSpec {
-    bloom?: { strength?: number; radius?: number; threshold?: number };
-    dof?: { focus?: number; aperture?: number; maxBlur?: number };
+    bloom?: { strength?: number;
+        radius?: number;
+        threshold?: number;
+    };
+    dof?: { focus?: number;
+        aperture?: number;
+        maxBlur?: number;
+    };
     vignette?: number;
     grain?: number;
-    colorGrade?: {
-        exposure?: number;
+    colorGrade?: { exposure?: number;
         contrast?: number;
         saturation?: number;
         temperature?: number;
@@ -228,14 +216,12 @@ export interface Scene3dPostSpec {
     };
     aa?: 'none' | 'fxaa' | 'smaa';
 }
-
 export interface Scene3dSpec {
     schema?: string;
     name?: string;
     description?: string;
     background?: string;
-    camera?: {
-        position?: Vec3;
+    camera?: { position?: Vec3;
         target?: Vec3;
         fov?: number;
         near?: number;
@@ -248,8 +234,7 @@ export interface Scene3dSpec {
         /** 运镜结束秒，默认时间轴时长 */
         motionTo?: number;
     };
-    render?: {
-        shadows?: boolean;
+    render?: { shadows?: boolean;
         grid?: boolean;
         axes?: boolean;
         environment?: 'studio' | 'none' | 'hdr';
@@ -257,14 +242,20 @@ export interface Scene3dSpec {
         antialias?: boolean;
         /** 后期处理链：配置后走 EffectComposer，预览与无头导出同源 */
         post?: Scene3dPostSpec;
-        fog?: { color?: string; density?: number; near?: number; far?: number };
-        hdr?: { src: string; intensity?: number; background?: boolean };
+        fog?: { color?: string;
+            density?: number;
+            near?: number;
+            far?: number;
+        };
+        hdr?: { src: string;
+            intensity?: number;
+            background?: boolean;
+        };
     };
     lights?: Scene3dLight[];
     objects: Scene3dObject[];
     animation?: Scene3dAnimationSpec;
 }
-
 export interface Scene3dBounds {
     min: Vec3;
     max: Vec3;
@@ -272,7 +263,6 @@ export interface Scene3dBounds {
     center: Vec3;
     radius: number;
 }
-
 export interface Scene3dStats {
     objects: number;
     meshes: number;
@@ -289,15 +279,14 @@ export interface Scene3dStats {
     durationMs: number;
     animation: Scene3dAnimationInfo | null;
 }
-
 export interface Scene3dPixelStats {
     coverage: number;
     meanLuma: number;
     minLuma: number;
     maxLuma: number;
-    background: [number, number, number, number];
+    background: [ number, number, number, number
+    ];
 }
-
 export interface Scene3dPreviewOptions {
     /** 相对资源（模型/贴图）→ 可加载 URL；缺省按原样使用 */
     resolveUrl?: (src: string) => string | Promise<string>;
@@ -312,7 +301,6 @@ export interface Scene3dPreviewOptions {
     /** 初始时间点（秒）；无头渲染用它定位到指定帧 */
     time?: number;
 }
-
 export interface Scene3dPreviewHandle {
     resize(width?: number, height?: number): void;
     renderOnce(): void;
@@ -321,10 +309,12 @@ export interface Scene3dPreviewHandle {
     setGrid(enabled: boolean): void;
     setAutoRotate(enabled: boolean): void;
     snapshot(type?: string): string;
-stats(): Scene3dStats;
+    stats(): Scene3dStats;
     pixelStats(): Scene3dPixelStats | null;
     /** 实际渲染后端：software=true 表示 SwiftShader/软光栅（无 GPU 硬件加速） */
-    gpuInfo(): { software: boolean; pixelRatio: number };
+    gpuInfo(): { software: boolean;
+        pixelRatio: number;
+    };
     /** 跳到指定时间点并渲染（确定性；无动画时只重绘） */
     setTime(seconds: number): void;
     play(): void;
@@ -336,194 +326,163 @@ stats(): Scene3dStats;
     animation(): Scene3dAnimationInfo | null;
     dispose(): void;
 }
-
 const DEFAULT_BACKGROUND = '#0b0d12';
 const DEFAULT_FOV = 40;
 const MAX_OBJECTS = 400;
 const DEG2RAD = Math.PI / 180;
-
-function color(value: string | undefined, fallback: string): THREE.Color {
-    if (!value) return new THREE.Color(fallback);
-    try {
-        return new THREE.Color(value);
-    } catch {
+function color(value: string | undefined, fallback: string): THREE.Color { if (!value)
         return new THREE.Color(fallback);
+    try { return new THREE.Color(value);
+    } catch { return new THREE.Color(fallback);
     }
 }
-
 function num(value: unknown, fallback: number, min = -Infinity, max = Infinity): number {
     return typeof value === 'number' && Number.isFinite(value)
         ? Math.min(max, Math.max(min, value))
         : fallback;
 }
-
-function vec3(value: unknown, fallback: [number, number, number]): THREE.Vector3 {
-    if (isVec3(value)) return new THREE.Vector3(value[0], value[1], value[2]);
+function vec3(value: unknown, fallback: [ number, number, number
+]): THREE.Vector3 { if (isVec3(value))
+        return new THREE.Vector3(value[0], value[1], value[2]);
     return new THREE.Vector3(fallback[0], fallback[1], fallback[2]);
 }
-
 function isVec3(value: unknown): value is Vec3 {
     return Array.isArray(value) && value.length === 3 && value.every((v) => typeof v === 'number' && Number.isFinite(v));
 }
-
 export function fileFormatOf(src: string): 'glb' | 'gltf' | 'obj' | 'stl' | '' {
     const clean = String(src).split(/[?#]/)[0].toLowerCase();
-    if (clean.endsWith('.glb')) return 'glb';
-    if (clean.endsWith('.gltf')) return 'gltf';
-    if (clean.endsWith('.obj')) return 'obj';
-    if (clean.endsWith('.stl')) return 'stl';
+    if (clean.endsWith('.glb'))
+        return 'glb';
+    if (clean.endsWith('.gltf'))
+        return 'gltf';
+    if (clean.endsWith('.obj'))
+        return 'obj';
+    if (clean.endsWith('.stl'))
+        return 'stl';
     return '';
 }
-
 interface Scene3dShaderRuntime {
     sourceCache: Map<string, Promise<string>>;
-    materials: Array<{ material: THREE.ShaderMaterial; label: string }>;
+    materials: Array<{ material: THREE.ShaderMaterial;
+        label: string;
+    }>;
 }
-
 interface ParsedShaderUniform {
     name: string;
     type: string;
     arrayLength?: number;
 }
-
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
     return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
-
-function parseShaderUniformDeclarations(source: string): ParsedShaderUniform[] {
-    const code = String(source ?? '')
+function parseShaderUniformDeclarations(source: string): ParsedShaderUniform[] { const code = String(source ?? '')
         .replace(/\/\*[\s\S]*?\*\//g, ' ')
         .replace(/\/\/.*$/gm, ' ');
     const declarations: ParsedShaderUniform[] = [];
     const statement = /\buniform\s+(?:(?:highp|mediump|lowp)\s+)?(?:layout\s*\([^)]*\)\s*)?([A-Za-z_]\w*)\s+([^;{}]+);/g;
     let match: RegExpExecArray | null;
-    while ((match = statement.exec(code)) !== null) {
-        const type = match[1];
+    while ((match = statement.exec(code)) !== null) { const type = match[1];
         for (const rawDeclarator of match[2].split(',')) {
             const parsed = /^\s*([A-Za-z_]\w*)\s*(?:\[\s*(\d+)\s*\])?\s*$/.exec(rawDeclarator);
-            if (!parsed) continue;
-            declarations.push({
-                name: parsed[1],
-                type,
-                ...(parsed[2] ? { arrayLength: Number(parsed[2]) } : {}),
-            });
+            if (!parsed)
+                continue;
+            declarations.push({ name: parsed[1], type, ...(parsed[2] ? { arrayLength: Number(parsed[2]) } : {}), });
         }
     }
     return declarations;
 }
-
-function unwrapShaderUniform(raw: unknown): { type?: string; value: unknown; colorSpace: 'srgb' | 'linear' } {
-    if (isPlainRecord(raw) && Object.prototype.hasOwnProperty.call(raw, 'value')) {
-        return {
-            type: typeof raw.type === 'string' && raw.type.trim() ? raw.type.trim() : undefined,
-            value: raw.value,
-            colorSpace: raw.colorSpace === 'linear' ? 'linear' : 'srgb',
-        };
+function unwrapShaderUniform(raw: unknown): { type?: string;
+    value: unknown;
+    colorSpace: 'srgb' | 'linear';
+} { if (isPlainRecord(raw) && Object.prototype.hasOwnProperty.call(raw, 'value')) { return {
+            type: typeof raw.type === 'string' && raw.type.trim() ? raw.type.trim() : undefined, value: raw.value,
+            colorSpace: raw.colorSpace === 'linear' ? 'linear' : 'srgb', };
     }
     return { value: raw, colorSpace: 'srgb' };
 }
-
 function vectorUniform(size: 2 | 3 | 4, value: unknown, allowColor: boolean): THREE.Vector2 | THREE.Vector3 | THREE.Vector4 {
-    if (allowColor && typeof value === 'string') {
-        const parsed = color(value, '#ffffff');
-        if (size === 2) return new THREE.Vector2(parsed.r, parsed.g);
-        if (size === 3) return new THREE.Vector3(parsed.r, parsed.g, parsed.b);
+    if (allowColor && typeof value === 'string') { const parsed = color(value, '#ffffff');
+        if (size === 2)
+            return new THREE.Vector2(parsed.r, parsed.g);
+        if (size === 3)
+            return new THREE.Vector3(parsed.r, parsed.g, parsed.b);
         return new THREE.Vector4(parsed.r, parsed.g, parsed.b, 1);
     }
-    if (typeof value === 'number' && Number.isFinite(value)) {
-        if (size === 2) return new THREE.Vector2(value, value);
-        if (size === 3) return new THREE.Vector3(value, value, value);
+    if (typeof value === 'number' && Number.isFinite(value)) { if (size === 2)
+            return new THREE.Vector2(value, value);
+        if (size === 3)
+            return new THREE.Vector3(value, value, value);
         return new THREE.Vector4(value, value, value, value);
     }
     const array = Array.isArray(value) ? value : [];
     const at = (index: number): number => (typeof array[index] === 'number' && Number.isFinite(array[index]) ? array[index] : 0);
-    if (size === 2) return new THREE.Vector2(at(0), at(1));
-    if (size === 3) return new THREE.Vector3(at(0), at(1), at(2));
+    if (size === 2)
+        return new THREE.Vector2(at(0), at(1));
+    if (size === 3)
+        return new THREE.Vector3(at(0), at(1), at(2));
     return new THREE.Vector4(at(0), at(1), at(2), at(3));
 }
-
-function convertShaderUniformValue(type: string, value: unknown, arrayLength?: number): unknown {
-    let baseType = type;
+function convertShaderUniformValue(type: string, value: unknown, arrayLength?: number): unknown { let baseType = type;
     let length = arrayLength;
     const arrayMatch = /^([A-Za-z_]\w*)\s*\[\s*(\d+)\s*\]$/.exec(baseType);
-    if (arrayMatch) {
-        baseType = arrayMatch[1];
+    if (arrayMatch) { baseType = arrayMatch[1];
         length = length ?? Number(arrayMatch[2]);
     }
-    if (length !== undefined) {
-        const list = Array.isArray(value) ? value : [];
+    if (length !== undefined) { const list = Array.isArray(value) ? value : [];
         return Array.from({ length }, (_, index) => convertShaderUniformValue(baseType, list[index]));
     }
-    switch (baseType) {
-        case 'float': return typeof value === 'number' && Number.isFinite(value) ? value : 0;
+    switch (baseType) { case 'float': return typeof value === 'number' && Number.isFinite(value) ? value : 0;
         case 'int': return typeof value === 'number' && Number.isFinite(value) ? Math.trunc(value) : 0;
         case 'uint': return typeof value === 'number' && Number.isFinite(value) ? Math.max(0, Math.trunc(value)) : 0;
         case 'bool': return value === true;
         case 'vec2': return vectorUniform(2, value, false);
         case 'vec3': return vectorUniform(3, value, true);
         case 'vec4': return vectorUniform(4, value, true);
-        case 'ivec2':
-        case 'ivec3':
-        case 'ivec4': {
+        case 'ivec2': case 'ivec3': case 'ivec4': {
             const size = baseType === 'ivec2' ? 2 : baseType === 'ivec3' ? 3 : 4;
             const array = Array.isArray(value) ? value : [];
             return Array.from({ length: size }, (_, index) => (typeof array[index] === 'number' && Number.isFinite(array[index]) ? Math.trunc(array[index]) : 0));
         }
-        case 'bvec2':
-        case 'bvec3':
-        case 'bvec4': {
+        case 'bvec2': case 'bvec3': case 'bvec4': {
             const size = baseType === 'bvec2' ? 2 : baseType === 'bvec3' ? 3 : 4;
             const array = Array.isArray(value) ? value : [];
             return Array.from({ length: size }, (_, index) => array[index] === true);
         }
-        case 'mat2': {
-            const array = Array.isArray(value) ? value : [];
+        case 'mat2': { const array = Array.isArray(value) ? value : [];
             return Array.from({ length: 4 }, (_, index) => (typeof array[index] === 'number' && Number.isFinite(array[index]) ? array[index] : 0));
         }
-        case 'mat3': {
-            const array = Array.isArray(value) ? value : [];
+        case 'mat3': { const array = Array.isArray(value) ? value : [];
             return new THREE.Matrix3().fromArray(Array.from({ length: 9 }, (_, index) => (typeof array[index] === 'number' && Number.isFinite(array[index]) ? array[index] : 0)));
         }
-        case 'mat4': {
-            const array = Array.isArray(value) ? value : [];
+        case 'mat4': { const array = Array.isArray(value) ? value : [];
             return new THREE.Matrix4().fromArray(Array.from({ length: 16 }, (_, index) => (typeof array[index] === 'number' && Number.isFinite(array[index]) ? array[index] : 0)));
         }
         case 'sampler2D': return null;
         default: return value;
     }
 }
-
-async function loadShaderSource(
-    filePath: string | undefined,
-    inlineSource: string | undefined,
-    resolveUrl: (src: string) => string | Promise<string>,
-    cache: Map<string, Promise<string>>,
-): Promise<string> {
-    if (typeof inlineSource === 'string' && inlineSource.trim()) return inlineSource;
+async function loadShaderSource(filePath: string | undefined, inlineSource: string | undefined, resolveUrl: (src: string) => string | Promise<string>, cache: Map<string, Promise<string>>): Promise<string> {
+    if (typeof inlineSource === 'string' && inlineSource.trim())
+        return inlineSource;
     const src = String(filePath ?? '').trim();
-    if (!src) throw new Error('着色器缺少源码或文件路径');
+    if (!src)
+        throw new Error('着色器缺少源码或文件路径');
     let pending = cache.get(src);
-    if (!pending) {
-        pending = (async () => {
-            const url = await resolveUrl(src);
+    if (!pending) { pending = (async () => { const url = await resolveUrl(src);
             const response = await fetch(url);
-            if (!response.ok) throw new Error(`读取着色器失败：${src}（HTTP ${response.status}）`);
+            if (!response.ok)
+                throw new Error(`读取着色器失败：${src}（HTTP ${response.status}）`);
             return await response.text();
         })();
         cache.set(src, pending);
     }
     return await pending;
 }
-
-async function loadShaderTexture(
-    src: string,
-    colorSpace: 'srgb' | 'linear',
-    textureCache: Map<string, THREE.Texture>,
-    resolveUrl: (src: string) => string | Promise<string>,
-): Promise<THREE.Texture> {
+async function loadShaderTexture(src: string, colorSpace: 'srgb' | 'linear', textureCache: Map<string, THREE.Texture>, resolveUrl: (src: string) => string | Promise<string>): Promise<THREE.Texture> {
     const key = `shader:${colorSpace}:${src}`;
     const existing = textureCache.get(key);
-    if (existing) return existing;
+    if (existing)
+        return existing;
     const url = await resolveUrl(src);
     const texture = await new THREE.TextureLoader().loadAsync(url);
     texture.colorSpace = colorSpace === 'linear' ? THREE.NoColorSpace : THREE.SRGBColorSpace;
@@ -531,143 +490,96 @@ async function loadShaderTexture(
     textureCache.set(key, texture);
     return texture;
 }
-
-async function buildShaderMaterial(
-    shaderSpec: Scene3dShaderSpec,
-    materialSpec: Scene3dMaterial,
-    textureCache: Map<string, THREE.Texture>,
-    resolveUrl: (src: string) => string | Promise<string>,
-    runtime: Scene3dShaderRuntime,
-    label: string,
-): Promise<THREE.ShaderMaterial> {
+async function buildShaderMaterial(shaderSpec: Scene3dShaderSpec, materialSpec: Scene3dMaterial, textureCache: Map<string, THREE.Texture>, resolveUrl: (src: string) => string | Promise<string>, runtime: Scene3dShaderRuntime, label: string): Promise<THREE.ShaderMaterial> {
     const vertexShader = await loadShaderSource(shaderSpec.vertex, shaderSpec.vertexSource, resolveUrl, runtime.sourceCache);
     const fragmentShader = await loadShaderSource(shaderSpec.fragment, shaderSpec.fragmentSource, resolveUrl, runtime.sourceCache);
     const declarations = new Map<string, ParsedShaderUniform>();
-    for (const parsed of [
-        ...parseShaderUniformDeclarations(vertexShader),
-        ...parseShaderUniformDeclarations(fragmentShader),
-    ]) {
-        if (!declarations.has(parsed.name)) declarations.set(parsed.name, parsed);
+    for (const parsed of [...parseShaderUniformDeclarations(vertexShader),
+        ...parseShaderUniformDeclarations(fragmentShader),]) { if (!declarations.has(parsed.name))
+            declarations.set(parsed.name, parsed);
     }
-
     const opacity = num(shaderSpec.opacity ?? materialSpec.opacity, 1, 0, 1);
-    const uniforms: Record<string, THREE.IUniform> = {
-        uTime: { value: 0 },
-        uResolution: { value: new THREE.Vector2(1, 1) },
-        uAspect: { value: 1 },
-    };
+    const uniforms: Record<string, THREE.IUniform> = { uTime: { value: 0 },
+        uResolution: { value: new THREE.Vector2(1, 1) }, uAspect: { value: 1 }, };
     const provided = isPlainRecord(shaderSpec.uniforms) ? shaderSpec.uniforms : {};
     const textureLoads: Array<Promise<void>> = [];
     const handled = new Set<string>();
-
     for (const [name, raw] of Object.entries(provided)) {
-        if (name === 'uTime' || name === 'uResolution' || name === 'uAspect') continue;
+        if (name === 'uTime' || name === 'uResolution' || name === 'uAspect')
+            continue;
         handled.add(name);
         const descriptor = unwrapShaderUniform(raw);
         const declared = declarations.get(name);
         const effectiveType = descriptor.type ?? declared?.type;
-        if (effectiveType === 'sampler2D') {
-            if (typeof descriptor.value === 'string' && descriptor.value.trim()) {
+        if (effectiveType === 'sampler2D') { if (typeof descriptor.value === 'string' && descriptor.value.trim()) {
                 const src = descriptor.value.trim();
                 uniforms[name] = { value: null };
-                textureLoads.push((async () => {
-                    try {
+                textureLoads.push((async () => { try {
                         uniforms[name].value = await loadShaderTexture(src, descriptor.colorSpace, textureCache, resolveUrl);
-                    } catch (error) {
-                        const message = error instanceof Error ? error.message : String(error);
+                    } catch (error) { const message = error instanceof Error ? error.message : String(error);
                         throw new Error(`着色器贴图加载失败（${name}）：${src}（${message}）`);
                     }
                 })());
-            } else {
-                uniforms[name] = { value: null };
+            } else { uniforms[name] = { value: null };
             }
             continue;
         }
-        uniforms[name] = {
-            value: effectiveType
+        uniforms[name] = { value: effectiveType
                 ? convertShaderUniformValue(effectiveType, descriptor.value, declared?.arrayLength)
-                : descriptor.value,
-        };
+                : descriptor.value, };
     }
-
-    for (const declaration of declarations.values()) {
-        if (handled.has(declaration.name)) continue;
-        if (declaration.name === 'uTime' || declaration.name === 'uResolution' || declaration.name === 'uAspect') continue;
-        if (declaration.name === 'uOpacity') {
-            uniforms.uOpacity = { value: opacity };
+    for (const declaration of declarations.values()) { if (handled.has(declaration.name))
+            continue;
+        if (declaration.name === 'uTime' || declaration.name === 'uResolution' || declaration.name === 'uAspect')
+            continue;
+        if (declaration.name === 'uOpacity') { uniforms.uOpacity = { value: opacity };
             continue;
         }
-        if (declaration.type === 'sampler2D') {
-            uniforms[declaration.name] = { value: null };
+        if (declaration.type === 'sampler2D') { uniforms[declaration.name] = { value: null };
             continue;
         }
         uniforms[declaration.name] = {
-            value: convertShaderUniformValue(declaration.type, undefined, declaration.arrayLength),
-        };
+            value: convertShaderUniformValue(declaration.type, undefined, declaration.arrayLength), };
     }
-
-    if (textureLoads.length > 0) await Promise.all(textureLoads);
-
-    const material = new THREE.ShaderMaterial({
-        uniforms,
-        vertexShader,
-        fragmentShader,
-        transparent: shaderSpec.transparent ?? materialSpec.transparent ?? opacity < 1,
-        opacity,
-        depthWrite: shaderSpec.depthWrite !== false,
-        depthTest: shaderSpec.depthTest !== false,
+    if (textureLoads.length > 0)
+        await Promise.all(textureLoads);
+    const material = new THREE.ShaderMaterial({ uniforms, vertexShader, fragmentShader,
+        transparent: shaderSpec.transparent ?? materialSpec.transparent ?? opacity < 1, opacity,
+        depthWrite: shaderSpec.depthWrite !== false, depthTest: shaderSpec.depthTest !== false,
         side: materialSpec.side === 'back'
             ? THREE.BackSide
             : materialSpec.side === 'double'
                 ? THREE.DoubleSide
-                : THREE.FrontSide,
-        blending: shaderSpec.blending === 'additive'
+                : THREE.FrontSide, blending: shaderSpec.blending === 'additive'
             ? THREE.AdditiveBlending
             : shaderSpec.blending === 'subtractive'
                 ? THREE.SubtractiveBlending
                 : shaderSpec.blending === 'multiply'
                     ? THREE.MultiplyBlending
-                    : THREE.NormalBlending,
-        wireframe: shaderSpec.wireframe ?? materialSpec.wireframe === true,
-    });
+                    : THREE.NormalBlending, wireframe: shaderSpec.wireframe ?? materialSpec.wireframe === true, });
     material.name = label;
     material.userData.scene3dShader = true;
     runtime.materials.push({ material, label });
     return material;
 }
-
-async function materialFrom(
-    spec: Scene3dMaterial | undefined,
-    textureCache: Map<string, THREE.Texture>,
-    resolveUrl: (src: string) => string | Promise<string>,
-    shaderRuntime?: Scene3dShaderRuntime,
-    label?: string,
-): Promise<THREE.Material> {
+async function materialFrom(spec: Scene3dMaterial | undefined, textureCache: Map<string, THREE.Texture>, resolveUrl: (src: string) => string | Promise<string>, shaderRuntime?: Scene3dShaderRuntime, label?: string): Promise<THREE.Material> {
     if (spec?.shader && shaderRuntime) {
         return buildShaderMaterial(spec.shader, spec, textureCache, resolveUrl, shaderRuntime, label || 'shader');
     }
-    const material = new THREE.MeshStandardMaterial({
-        color: color(spec?.color, '#c9d1d9'),
-        metalness: num(spec?.metalness, 0.05, 0, 1),
-        roughness: num(spec?.roughness, 0.55, 0, 1),
-        emissive: color(spec?.emissive, '#000000'),
-        emissiveIntensity: num(spec?.emissiveIntensity, 1, 0, 10),
+    const material = new THREE.MeshStandardMaterial({ color: color(spec?.color, '#c9d1d9'),
+        metalness: num(spec?.metalness, 0.05, 0, 1), roughness: num(spec?.roughness, 0.55, 0, 1),
+        emissive: color(spec?.emissive, '#000000'), emissiveIntensity: num(spec?.emissiveIntensity, 1, 0, 10),
         opacity: num(spec?.opacity, 1, 0, 1),
-        transparent: spec?.transparent === true || num(spec?.opacity, 1, 0, 1) < 1,
-        wireframe: spec?.wireframe === true,
+        transparent: spec?.transparent === true || num(spec?.opacity, 1, 0, 1) < 1, wireframe: spec?.wireframe === true,
         flatShading: spec?.flatShading === true,
-        side: spec?.side === 'back' ? THREE.BackSide : spec?.side === 'double' ? THREE.DoubleSide : THREE.FrontSide,
-    });
-    if (spec?.map) {
-        const key = spec.map;
+        side: spec?.side === 'back' ? THREE.BackSide : spec?.side === 'double' ? THREE.DoubleSide : THREE.FrontSide, });
+    if (spec?.map) { const key = spec.map;
         const existing = textureCache.get(key);
-        if (existing) {
-            material.map = existing;
+        if (existing) { material.map = existing;
             material.needsUpdate = true;
         } else {
             // 首帧前完成贴图加载，保证交互预览与无头截图一致
-            try {
-                const url = await resolveUrl(key);
+            try { const url = await resolveUrl(key);
                 const texture = await new THREE.TextureLoader().loadAsync(url);
                 texture.colorSpace = THREE.SRGBColorSpace;
                 texture.anisotropy = 4;
@@ -681,132 +593,70 @@ async function materialFrom(
     }
     return material;
 }
-
 function geometryFrom(object: Scene3dObject): THREE.BufferGeometry {
     const segments = (value: unknown, fallback: number) => Math.round(num(value, fallback, 1, 256));
-    switch (object.type) {
-        case 'box': {
-            if (typeof object.size === 'number') return new THREE.BoxGeometry(object.size, object.size, object.size);
+    switch (object.type) { case 'box': { if (typeof object.size === 'number')
+                return new THREE.BoxGeometry(object.size, object.size, object.size);
             const size = isVec3(object.size) ? object.size : [1, 1, 1];
             return new THREE.BoxGeometry(size[0], size[1], size[2]);
         }
         case 'sphere':
-            return new THREE.SphereGeometry(
-                num(object.radius, 0.5, 0.001),
-                segments(object.widthSegments, 32),
-                segments(object.heightSegments, 24),
-            );
+            return new THREE.SphereGeometry(num(object.radius, 0.5, 0.001), segments(object.widthSegments, 32), segments(object.heightSegments, 24));
         case 'cylinder':
-            return new THREE.CylinderGeometry(
-                num(object.radiusTop, 0.5, 0),
-                num(object.radiusBottom, 0.5, 0),
-                num(object.height, 1, 0.001),
-                segments(object.radialSegments, 32),
-                1,
-                object.openEnded === true,
-            );
+            return new THREE.CylinderGeometry(num(object.radiusTop, 0.5, 0), num(object.radiusBottom, 0.5, 0), num(object.height, 1, 0.001), segments(object.radialSegments, 32), 1, object.openEnded === true);
         case 'cone':
-            return new THREE.ConeGeometry(
-                num(object.radius, 0.5, 0.001),
-                num(object.height, 1, 0.001),
-                segments(object.radialSegments, 32),
-                1,
-                object.openEnded === true,
-            );
+            return new THREE.ConeGeometry(num(object.radius, 0.5, 0.001), num(object.height, 1, 0.001), segments(object.radialSegments, 32), 1, object.openEnded === true);
         case 'torus':
-            return new THREE.TorusGeometry(
-                num(object.radius, 0.5, 0.001),
-                num(object.tube, 0.2, 0.0005),
-                segments(object.radialSegments, 16),
-                segments(object.tubularSegments, 64),
-                num(object.arc, Math.PI * 2, 0.0001, Math.PI * 2),
-            );
+            return new THREE.TorusGeometry(num(object.radius, 0.5, 0.001), num(object.tube, 0.2, 0.0005), segments(object.radialSegments, 16), segments(object.tubularSegments, 64), num(object.arc, Math.PI * 2, 0.0001, Math.PI * 2));
         case 'torusKnot':
-            return new THREE.TorusKnotGeometry(
-                num(object.radius, 0.5, 0.001),
-                num(object.tube, 0.15, 0.0005),
-                segments(object.tubularSegments, 128),
-                segments(object.radialSegments, 16),
-                Math.round(num(object.p, 2, 1, 16)),
-                Math.round(num(object.q, 3, 1, 16)),
-            );
+            return new THREE.TorusKnotGeometry(num(object.radius, 0.5, 0.001), num(object.tube, 0.15, 0.0005), segments(object.tubularSegments, 128), segments(object.radialSegments, 16), Math.round(num(object.p, 2, 1, 16)), Math.round(num(object.q, 3, 1, 16)));
         case 'plane':
-            return new THREE.PlaneGeometry(
-                num(object.width, 1, 0.001),
-                num(object.height, 1, 0.001),
-                segments(object.widthSegments, 1),
-                segments(object.heightSegments, 1),
-            );
+            return new THREE.PlaneGeometry(num(object.width, 1, 0.001), num(object.height, 1, 0.001), segments(object.widthSegments, 1), segments(object.heightSegments, 1));
         case 'ring':
-            return new THREE.RingGeometry(
-                num(object.innerRadius, 0.25, 0),
-                num(object.outerRadius, 0.5, 0.001),
-                segments(object.thetaSegments, 48),
-            );
+            return new THREE.RingGeometry(num(object.innerRadius, 0.25, 0), num(object.outerRadius, 0.5, 0.001), segments(object.thetaSegments, 48));
         case 'capsule':
-            return new THREE.CapsuleGeometry(
-                num(object.radius, 0.3, 0.001),
-                num(object.length, 0.6, 0.001),
-                segments(object.capSegments, 8),
-                segments(object.radialSegments, 20),
-            );
-        default:
-            return new THREE.BoxGeometry(1, 1, 1);
+            return new THREE.CapsuleGeometry(num(object.radius, 0.3, 0.001), num(object.length, 0.6, 0.001), segments(object.capSegments, 8), segments(object.radialSegments, 20));
+        default: return new THREE.BoxGeometry(1, 1, 1);
     }
 }
-
-function applyTransform(target: THREE.Object3D, object: Scene3dObject): void {
-    if (isVec3(object.position)) target.position.set(object.position[0], object.position[1], object.position[2]);
+function applyTransform(target: THREE.Object3D, object: Scene3dObject): void { if (isVec3(object.position))
+        target.position.set(object.position[0], object.position[1], object.position[2]);
     if (isVec3(object.rotation)) {
-        target.rotation.set(
-            object.rotation[0] * DEG2RAD,
-            object.rotation[1] * DEG2RAD,
-            object.rotation[2] * DEG2RAD,
-        );
+        target.rotation.set(object.rotation[0] * DEG2RAD, object.rotation[1] * DEG2RAD, object.rotation[2] * DEG2RAD);
     }
-    if (typeof object.scale === 'number') target.scale.setScalar(object.scale);
-    else if (isVec3(object.scale)) target.scale.set(object.scale[0], object.scale[1], object.scale[2]);
-    if (object.name) target.name = object.name;
+    if (typeof object.scale === 'number')
+        target.scale.setScalar(object.scale); else if (isVec3(object.scale))
+        target.scale.set(object.scale[0], object.scale[1], object.scale[2]);
+    if (object.name)
+        target.name = object.name;
 }
-
-function markShadows(object: THREE.Object3D, cast: boolean, receive: boolean): void {
-    object.traverse((child) => {
-        if ((child as THREE.Mesh).isMesh) {
-            child.castShadow = cast;
+function markShadows(object: THREE.Object3D, cast: boolean, receive: boolean): void { object.traverse((child) => {
+        if ((child as THREE.Mesh).isMesh) { child.castShadow = cast;
             child.receiveShadow = receive;
         }
     });
 }
-
-function boundsOf(root: THREE.Object3D): Scene3dBounds {
-    const box = new THREE.Box3().setFromObject(root);
-    if (box.isEmpty()) box.set(new THREE.Vector3(-1, -1, -1), new THREE.Vector3(1, 1, 1));
+function boundsOf(root: THREE.Object3D): Scene3dBounds { const box = new THREE.Box3().setFromObject(root);
+    if (box.isEmpty())
+        box.set(new THREE.Vector3(-1, -1, -1), new THREE.Vector3(1, 1, 1));
     const size = box.getSize(new THREE.Vector3());
     const center = box.getCenter(new THREE.Vector3());
-    return {
-        min: [box.min.x, box.min.y, box.min.z],
-        max: [box.max.x, box.max.y, box.max.z],
-        size: [size.x, size.y, size.z],
-        center: [center.x, center.y, center.z],
-        radius: Math.max(size.length() / 2, 0.5),
-    };
+    return { min: [box.min.x, box.min.y, box.min.z], max: [box.max.x, box.max.y, box.max.z],
+        size: [size.x, size.y, size.z], center: [center.x, center.y, center.z],
+        radius: Math.max(size.length() / 2, 0.5), };
 }
-
 // ═══════════════════════════════════════════════════════════════
 // 文字标签：canvas 纹理 + 世界尺寸平面（可选 billboard）
 // ═══════════════════════════════════════════════════════════════
-
 const LABEL_FONT_PX = 64;
 const LABEL_MAX_CANVAS = 2048;
 const LABEL_FONT_FAMILY = '"Segoe UI", "Microsoft YaHei", system-ui, -apple-system, sans-serif';
-
 export interface Scene3dLabelHandle {
     mesh: THREE.Mesh;
     text: string;
     setText(next: string): void;
     dispose(): void;
 }
-
 export interface Scene3dLabelOptions {
     text: string;
     size: number;
@@ -816,19 +666,13 @@ export interface Scene3dLabelOptions {
     padding?: number;
     opacity?: number;
 }
-
 export function createLabel(options: Scene3dLabelOptions): Scene3dLabelHandle {
     const canvas = document.createElement('canvas');
     const context = canvas.getContext('2d');
     const size = num(options.size, 0.35, 0.01);
     const padding = Math.round(num(options.padding, 14, 0, 64));
-    const material = new THREE.MeshBasicMaterial({
-        transparent: true,
-        depthWrite: false,
-        side: THREE.DoubleSide,
-        toneMapped: false,
-        opacity: num(options.opacity, 1, 0, 1),
-    });
+    const material = new THREE.MeshBasicMaterial({ transparent: true, depthWrite: false, side: THREE.DoubleSide,
+        toneMapped: false, opacity: num(options.opacity, 1, 0, 1), });
     const mesh = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), material);
     mesh.renderOrder = 10;
     let texture: THREE.CanvasTexture | null = null;
@@ -855,20 +699,18 @@ export function createLabel(options: Scene3dLabelOptions): Scene3dLabelHandle {
      */
     let geometryWidth = 0;
     let geometryHeight = 0;
-
-    const draw = (text: string) => {
-        const lines = String(text ?? '').split('\n').slice(0, 8);
+    const draw = (text: string) => { const lines = String(text ?? '').split('\n').slice(0, 8);
         if (context) {
             context.font = `600 ${LABEL_FONT_PX}px ${LABEL_FONT_FAMILY}`;
             let maxWidth = 16;
-            for (const line of lines) maxWidth = Math.max(maxWidth, context.measureText(line).width);
+            for (const line of lines)
+                maxWidth = Math.max(maxWidth, context.measureText(line).width);
             const lineHeight = LABEL_FONT_PX * 1.28;
             canvas.width = Math.min(LABEL_MAX_CANVAS, Math.max(16, Math.ceil(maxWidth + padding * 2)));
             canvas.height = Math.min(LABEL_MAX_CANVAS, Math.max(16, Math.ceil(lineHeight * lines.length + padding * 2)));
             // 重新设置尺寸会重置 2D 上下文状态，必须重设字体与对齐
             context.clearRect(0, 0, canvas.width, canvas.height);
-            if (options.background) {
-                const radius = Math.min(18, canvas.height * 0.25);
+            if (options.background) { const radius = Math.min(18, canvas.height * 0.25);
                 context.fillStyle = options.background;
                 context.beginPath();
                 context.moveTo(radius, 0);
@@ -904,41 +746,29 @@ export function createLabel(options: Scene3dLabelOptions): Scene3dLabelHandle {
             textureWidth = canvas.width;
             textureHeight = canvas.height;
             previous?.dispose();
-        } else {
-            texture.needsUpdate = true;
+        } else { texture.needsUpdate = true;
         }
-const planeWidth = size * (canvas.width / Math.max(1, canvas.height));
+        const planeWidth = size * (canvas.width / Math.max(1, canvas.height));
         const planeHeight = size;
-        if (planeWidth !== geometryWidth || planeHeight !== geometryHeight) {
-            mesh.geometry.dispose();
+        if (planeWidth !== geometryWidth || planeHeight !== geometryHeight) { mesh.geometry.dispose();
             mesh.geometry = new THREE.PlaneGeometry(planeWidth, planeHeight);
             geometryWidth = planeWidth;
             geometryHeight = planeHeight;
         }
         current = text;
     };
-
     draw(options.text);
-    return {
-        mesh,
-        get text() {
-            return current;
-        },
-        setText(next: string) {
-            if (next !== current) draw(next);
-        },
-        dispose() {
-            texture?.dispose();
+    return { mesh, get text() { return current;
+        }, setText(next: string) { if (next !== current)
+                draw(next);
+        }, dispose() { texture?.dispose();
             material.dispose();
             mesh.geometry.dispose();
-        },
-    };
+        }, };
 }
-
 // ═══════════════════════════════════════════════════════════════
 // 数据型基元：bars / graph / line / text
 // ═══════════════════════════════════════════════════════════════
-
 interface SceneBuildContext {
     textureCache: Map<string, THREE.Texture>;
     resolveUrl: (src: string) => string | Promise<string>;
@@ -946,62 +776,49 @@ interface SceneBuildContext {
     /** 每帧对齐相机的文字标签 */
     billboards: THREE.Mesh[];
     /** 对象级程序化动效 */
-    motions: Array<{ object: THREE.Object3D; motion: Scene3dMotion }>;
+    motions: Array<{ object: THREE.Object3D;
+        motion: Scene3dMotion;
+    }>;
     /** 支持 text 属性轨道的标签 */
     labels: Map<THREE.Object3D, Scene3dLabelHandle>;
 }
-
 function buildTextObject(object: Scene3dObject, context: SceneBuildContext): THREE.Object3D {
-    const label = createLabel({
-        text: String(object.text ?? ''),
-        size: num(object.size as number, 0.35, 0.01),
-        color: object.color ?? object.material?.color ?? '#e6edf3',
-        background: object.background,
-        align: object.align,
-        padding: object.padding,
-        opacity: object.opacity ?? object.material?.opacity,
-    });
+    const label = createLabel({ text: String(object.text ?? ''), size: num(object.size as number, 0.35, 0.01),
+        color: object.color ?? object.material?.color ?? '#e6edf3', background: object.background, align: object.align,
+        padding: object.padding, opacity: object.opacity ?? object.material?.opacity, });
     const mesh = label.mesh;
     applyTransform(mesh, object);
-    if (object.billboard !== false) context.billboards.push(mesh);
+    if (object.billboard !== false)
+        context.billboards.push(mesh);
     context.labels.set(mesh, label);
     return mesh;
 }
-
 function buildLineObject(object: Scene3dObject): THREE.Object3D {
     const points = (Array.isArray(object.points) ? object.points : [])
         .filter(isVec3)
         .map((point) => new THREE.Vector3(point[0], point[1], point[2]));
-    if (points.length < 2) return new THREE.Group();
+    if (points.length < 2)
+        return new THREE.Group();
     const strokeColor = color(object.material?.color, '#8b949e');
     const opacity = num(object.material?.opacity, 1, 0, 1);
     const stroke = num(object.width, 0, 0, 10);
     const closed = object.closed === true;
     let line: THREE.Object3D;
-    if (stroke > 0) {
-        const curve = new THREE.CatmullRomCurve3(points, closed, 'catmullrom', 0);
+    if (stroke > 0) { const curve = new THREE.CatmullRomCurve3(points, closed, 'catmullrom', 0);
         const geometry = new THREE.TubeGeometry(curve, Math.max(8, points.length * 8), stroke / 2, 8, closed);
-        line = new THREE.Mesh(geometry, new THREE.MeshStandardMaterial({
-            color: strokeColor,
-            roughness: 0.55,
-            metalness: 0.08,
-            transparent: opacity < 1,
-            opacity,
-        }));
-    } else {
-        const list = closed ? [...points, points[0]] : points;
+        line = new THREE.Mesh(geometry, new THREE.MeshStandardMaterial({ color: strokeColor, roughness: 0.55,
+            metalness: 0.08, transparent: opacity < 1, opacity, }));
+    } else { const list = closed ? [...points, points[0]] : points;
         const geometry = new THREE.BufferGeometry().setFromPoints(list);
         line = new THREE.Line(geometry, new THREE.LineBasicMaterial({ color: strokeColor, transparent: opacity < 1, opacity }));
     }
     applyTransform(line, object);
     return line;
 }
-
-function formatBarValue(value: number): string {
-    if (Number.isInteger(value)) return String(value);
+function formatBarValue(value: number): string { if (Number.isInteger(value))
+        return String(value);
     return String(Math.round(value * 100) / 100);
 }
-
 async function buildBarsObject(object: Scene3dObject, context: SceneBuildContext): Promise<THREE.Object3D> {
     const group = new THREE.Group();
     const name = object.name?.trim() || 'bars';
@@ -1021,33 +838,22 @@ async function buildBarsObject(object: Scene3dObject, context: SceneBuildContext
     const baseColor = object.material?.color ?? '#4f9cff';
     const highlightColor = object.highlightColor ?? '#ff6b6b';
     const baseSpec: Scene3dMaterial = { ...(object.material ?? {}), map: undefined };
-
-    for (let index = 0; index < values.length; index += 1) {
-        const value = values[index];
+    for (let index = 0; index < values.length; index += 1) { const value = values[index];
         const height = Math.max(Math.abs(value) * heightScale, 0.02);
-        const material = await materialFrom(
-            { ...baseSpec, color: highlight.has(index) ? highlightColor : baseColor },
-            context.textureCache,
-            context.resolveUrl,
-            context.shaderRuntime,
-            `${name}[${index}]`,
-        );
+        const material = await materialFrom({ ...baseSpec, color: highlight.has(index) ? highlightColor : baseColor }, context.textureCache, context.resolveUrl, context.shaderRuntime, `${name}[${index}]`);
         const mesh = new THREE.Mesh(new THREE.BoxGeometry(barWidth, height, barWidth), material);
         mesh.name = `${name}[${index}]`;
         const offset = start + index * step;
         const centerY = value >= 0 ? height / 2 : -height / 2;
-        if (axis === 'x') mesh.position.set(offset, centerY, 0);
-        else mesh.position.set(0, centerY, offset);
+        if (axis === 'x')
+            mesh.position.set(offset, centerY, 0); else
+            mesh.position.set(0, centerY, offset);
         mesh.castShadow = object.castShadow !== false;
         mesh.receiveShadow = object.receiveShadow !== false;
         if (object.labels === true) {
             const labelSize = num(object.labelSize, Math.min(barWidth * 0.8, maxHeight * 0.2), 0.01);
-            const label = createLabel({
-                text: formatBarValue(value),
-                size: labelSize,
-                color: object.labelColor ?? '#e6edf3',
-                padding: 6,
-            });
+            const label = createLabel({ text: formatBarValue(value), size: labelSize,
+                color: object.labelColor ?? '#e6edf3', padding: 6, });
             label.mesh.position.y = value >= 0 ? height / 2 + labelSize * 0.85 : -height / 2 - labelSize * 0.85;
             mesh.add(label.mesh);
             context.billboards.push(label.mesh);
@@ -1057,16 +863,15 @@ async function buildBarsObject(object: Scene3dObject, context: SceneBuildContext
     }
     return group;
 }
-
 function resolveGraphNodeIndex(endpoint: number | string, nodes: Scene3dGraphNode[], ids: string[]): number {
     if (typeof endpoint === 'number' && Number.isInteger(endpoint)) {
         return endpoint >= 0 && endpoint < nodes.length ? endpoint : -1;
     }
     const asNumber = Number(endpoint);
-    if (Number.isInteger(asNumber) && asNumber >= 0 && asNumber < nodes.length) return asNumber;
+    if (Number.isInteger(asNumber) && asNumber >= 0 && asNumber < nodes.length)
+        return asNumber;
     return ids.indexOf(String(endpoint));
 }
-
 function buildGraphObject(object: Scene3dObject, context: SceneBuildContext): THREE.Object3D {
     const group = new THREE.Group();
     applyTransform(group, object);
@@ -1074,27 +879,17 @@ function buildGraphObject(object: Scene3dObject, context: SceneBuildContext): TH
     const ids = nodes.map((node) => (typeof node.id === 'string' && node.id.trim() ? node.id.trim() : ''));
     const positions = nodes.map((node) => vec3(node.position, [0, 0, 0]));
     const defaultNodeColor = object.nodeColor ?? object.material?.color ?? '#4f9cff';
-
-    nodes.forEach((node, index) => {
-        const radius = num(node.radius, 0.22, 0.001);
-        const material = new THREE.MeshStandardMaterial({
-            color: color(node.color ?? defaultNodeColor, '#4f9cff'),
-            roughness: 0.42,
-            metalness: 0.15,
-        });
+    nodes.forEach((node, index) => { const radius = num(node.radius, 0.22, 0.001);
+        const material = new THREE.MeshStandardMaterial({ color: color(node.color ?? defaultNodeColor, '#4f9cff'),
+            roughness: 0.42, metalness: 0.15, });
         const mesh = new THREE.Mesh(new THREE.SphereGeometry(radius, 20, 14), material);
         mesh.name = `node-${ids[index] || index}`;
         mesh.position.copy(positions[index]);
         mesh.castShadow = object.castShadow !== false;
         mesh.receiveShadow = object.receiveShadow !== false;
-        if (object.labels !== false) {
-            const labelSize = num(object.labelSize, Math.max(radius * 0.9, 0.12), 0.01);
-            const label = createLabel({
-                text: node.label ?? (ids[index] || String(index)),
-                size: labelSize,
-                color: object.labelColor ?? '#e6edf3',
-                padding: 6,
-            });
+        if (object.labels !== false) { const labelSize = num(object.labelSize, Math.max(radius * 0.9, 0.12), 0.01);
+            const label = createLabel({ text: node.label ?? (ids[index] || String(index)), size: labelSize,
+                color: object.labelColor ?? '#e6edf3', padding: 6, });
             label.mesh.position.y = radius + labelSize * 0.8;
             mesh.add(label.mesh);
             context.billboards.push(label.mesh);
@@ -1102,47 +897,41 @@ function buildGraphObject(object: Scene3dObject, context: SceneBuildContext): TH
         }
         group.add(mesh);
     });
-
     const edgeWidth = num(object.edgeWidth, 0.03, 0, 10);
     const edgeColor = color(object.edgeColor ?? object.material?.color ?? '#6b7686', '#6b7686');
     const edgeMaterial = edgeWidth > 0
         ? new THREE.MeshStandardMaterial({ color: edgeColor, roughness: 0.6, metalness: 0.05 })
         : new THREE.LineBasicMaterial({ color: edgeColor });
     const edges = Array.isArray(object.edges) ? object.edges : [];
-    edges.forEach((edge, index) => {
-        if (!Array.isArray(edge) || edge.length !== 2) return;
+    edges.forEach((edge, index) => { if (!Array.isArray(edge) || edge.length !== 2)
+            return;
         const from = resolveGraphNodeIndex(edge[0], nodes, ids);
         const to = resolveGraphNodeIndex(edge[1], nodes, ids);
-        if (from < 0 || to < 0) return;
+        if (from < 0 || to < 0)
+            return;
         const a = positions[from];
         const b = positions[to];
         if (edgeWidth > 0) {
             const mesh = new THREE.Mesh(new THREE.TubeGeometry(new THREE.LineCurve3(a, b), 1, edgeWidth / 2, 6, false), edgeMaterial);
             mesh.name = `edge-${index}`;
             group.add(mesh);
-        } else {
-            const line = new THREE.Line(new THREE.BufferGeometry().setFromPoints([a, b]), edgeMaterial);
+        } else { const line = new THREE.Line(new THREE.BufferGeometry().setFromPoints([a, b]), edgeMaterial);
             line.name = `edge-${index}`;
             group.add(line);
         }
     });
     return group;
 }
-
 // ═══════════════════════════════════════════════════════════════
 // 时间轴：关键帧轨道 + 程序化动效
 // ═══════════════════════════════════════════════════════════════
-
 const TRACK_PROPERTIES = ['position', 'rotation', 'scale', 'color', 'opacity', 'emissive', 'emissiveIntensity', 'text'];
 const TRACK_AXES = ['x', 'y', 'z'];
-
 type Scene3dParsedValue = number | THREE.Vector3 | THREE.Color | string;
-
 interface Scene3dParsedKey {
     time: number;
     value: Scene3dParsedValue;
 }
-
 interface Scene3dParsedTrack {
     target: string;
     property: string;
@@ -1151,95 +940,92 @@ interface Scene3dParsedTrack {
     mode: Scene3dTrackMode;
     keys: Scene3dParsedKey[];
 }
-
 function parseTrackValue(property: string, axis: 0 | 1 | 2 | undefined, raw: unknown): Scene3dParsedValue | undefined {
-    if (property === 'color' || property === 'emissive') {
-        if (typeof raw !== 'string') return undefined;
-        try {
-            return new THREE.Color(raw);
-        } catch {
+    if (property === 'color' || property === 'emissive') { if (typeof raw !== 'string')
             return undefined;
+        try { return new THREE.Color(raw);
+        } catch { return undefined;
         }
     }
-    if (property === 'text') return typeof raw === 'string' ? raw : undefined;
+    if (property === 'text')
+        return typeof raw === 'string' ? raw : undefined;
     if (property === 'opacity' || property === 'emissiveIntensity' || axis !== undefined) {
         return typeof raw === 'number' && Number.isFinite(raw) ? raw : undefined;
     }
-    if (property === 'scale') {
-        if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) return raw;
-        if (isVec3(raw)) return new THREE.Vector3(raw[0], raw[1], raw[2]);
+    if (property === 'scale') { if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0)
+            return raw;
+        if (isVec3(raw))
+            return new THREE.Vector3(raw[0], raw[1], raw[2]);
         return undefined;
     }
-    if (isVec3(raw)) return new THREE.Vector3(raw[0], raw[1], raw[2]);
+    if (isVec3(raw))
+        return new THREE.Vector3(raw[0], raw[1], raw[2]);
     return undefined;
 }
-
-function parseTrack(raw: Scene3dAnimationTrack): Scene3dParsedTrack | null {
-    if (!raw || typeof raw !== 'object') return null;
+function parseTrack(raw: Scene3dAnimationTrack): Scene3dParsedTrack | null { if (!raw || typeof raw !== 'object')
+        return null;
     const target = typeof raw.target === 'string' ? raw.target.trim() : '';
-    if (!target) return null;
+    if (!target)
+        return null;
     const [property, axisName, ...rest] = String(raw.property ?? '').trim().split('.');
-    if (rest.length > 0 || !TRACK_PROPERTIES.includes(property)) return null;
+    if (rest.length > 0 || !TRACK_PROPERTIES.includes(property))
+        return null;
     let axis: 0 | 1 | 2 | undefined;
-    if (axisName !== undefined) {
-        if (!['position', 'rotation', 'scale'].includes(property)) return null;
+    if (axisName !== undefined) { if (!['position', 'rotation', 'scale'].includes(property))
+            return null;
         const index = TRACK_AXES.indexOf(axisName);
-        if (index < 0) return null;
+        if (index < 0)
+            return null;
         axis = index as 0 | 1 | 2;
     }
     const keys = (Array.isArray(raw.keys) ? raw.keys : [])
-        .filter((key): key is [number, Scene3dTrackValue] => Array.isArray(key) && key.length === 2 && typeof key[0] === 'number' && Number.isFinite(key[0]))
+        .filter((key): key is [ number, Scene3dTrackValue
+    ] => Array.isArray(key) && key.length === 2 && typeof key[0] === 'number' && Number.isFinite(key[0]))
         .map(([time, value]) => ({ time, value: parseTrackValue(property, axis, value) }))
         .filter((key): key is Scene3dParsedKey => key.value !== undefined)
         .sort((a, b) => a.time - b.time);
-    if (keys.length === 0) return null;
+    if (keys.length === 0)
+        return null;
     const ease: Scene3dTrackEase = ['linear', 'in', 'out', 'inOut', 'step'].includes(String(raw.ease))
         ? raw.ease as Scene3dTrackEase
         : 'linear';
-    return {
-        target,
-        property,
-        axis,
-        ease,
-        mode: raw.mode === 'offset' ? 'offset' : 'absolute',
-        keys,
-    };
+    return { target, property, axis, ease, mode: raw.mode === 'offset' ? 'offset' : 'absolute', keys, };
 }
-
-function easeProgress(ease: Scene3dTrackEase, u: number): number {
-    switch (ease) {
-        case 'in': return u * u;
+function easeProgress(ease: Scene3dTrackEase, u: number): number { switch (ease) { case 'in': return u * u;
         case 'out': return 1 - (1 - u) * (1 - u);
         case 'inOut': return u < 0.5 ? 2 * u * u : 1 - 2 * (1 - u) * (1 - u);
         case 'step': return u >= 1 ? 1 : 0;
         default: return u;
     }
 }
-
 function interpolateValue(from: Scene3dParsedValue, to: Scene3dParsedValue, u: number): Scene3dParsedValue {
-    if (typeof from === 'number' && typeof to === 'number') return from + (to - from) * u;
-    if (from instanceof THREE.Color && to instanceof THREE.Color) return from.clone().lerp(to, u);
-    if (from instanceof THREE.Vector3 && to instanceof THREE.Vector3) return from.clone().lerp(to, u);
+    if (typeof from === 'number' && typeof to === 'number')
+        return from + (to - from) * u;
+    if (from instanceof THREE.Color && to instanceof THREE.Color)
+        return from.clone().lerp(to, u);
+    if (from instanceof THREE.Vector3 && to instanceof THREE.Vector3)
+        return from.clone().lerp(to, u);
     // 文字等离散值：切到下一个关键帧
     return u >= 1 ? to : from;
 }
-
-function sampleTrack(track: Scene3dParsedTrack, time: number): Scene3dParsedValue | undefined {
-    const keys = track.keys;
+function sampleTrack(track: Scene3dParsedTrack, time: number): Scene3dParsedValue | undefined { const keys = track.keys;
     // 轨道生效前保持基准值：晚开始的位移/换色不会把对象"拽"到第一个关键帧
-    if (time < keys[0].time - 1e-9) return undefined;
+    if (time < keys[0].time - 1e-9)
+        return undefined;
     const last = keys[keys.length - 1];
-    if (time >= last.time) return last.value;
+    if (time >= last.time)
+        return last.value;
     let index = 0;
-    while (index < keys.length - 2 && keys[index + 1].time <= time) index += 1;
+    while (index < keys.length - 2 && keys[index + 1].time <= time)
+        index += 1;
     const from = keys[index];
     const to = keys[index + 1];
     const span = to.time - from.time;
-    if (span <= 1e-9) return to.value;
+    if (span <= 1e-9)
+        return to.value;
     const u = Math.min(1, Math.max(0, (time - from.time) / span));
     return interpolateValue(from.value, to.value, easeProgress(track.ease, u));
 }
-
 interface Scene3dMaterialSnapshot {
     material: THREE.Material;
     color?: THREE.Color;
@@ -1251,20 +1037,20 @@ interface Scene3dMaterialSnapshot {
     shaderEmissiveBase?: THREE.Color | THREE.Vector3 | THREE.Vector4;
     shaderOpacityBase?: number;
 }
-
 function cloneShaderColor(value: unknown): THREE.Color | THREE.Vector3 | THREE.Vector4 | null {
-    if (value instanceof THREE.Color) return value.clone();
-    if (value instanceof THREE.Vector3) return value.clone();
-    if (value instanceof THREE.Vector4) return value.clone();
+    if (value instanceof THREE.Color)
+        return value.clone();
+    if (value instanceof THREE.Vector3)
+        return value.clone();
+    if (value instanceof THREE.Vector4)
+        return value.clone();
     return null;
 }
-
-function applyShaderColor(value: unknown, next: THREE.Color): void {
-    if (value instanceof THREE.Color) value.copy(next);
-    else if (value instanceof THREE.Vector3) value.set(next.r, next.g, next.b);
-    else if (value instanceof THREE.Vector4) value.set(next.r, next.g, next.b, 1);
+function applyShaderColor(value: unknown, next: THREE.Color): void { if (value instanceof THREE.Color)
+        value.copy(next); else if (value instanceof THREE.Vector3)
+        value.set(next.r, next.g, next.b); else if (value instanceof THREE.Vector4)
+        value.set(next.r, next.g, next.b, 1);
 }
-
 interface Scene3dTrackBinding {
     object: THREE.Object3D;
     position: THREE.Vector3;
@@ -1275,32 +1061,31 @@ interface Scene3dTrackBinding {
     baseText: string;
     tracks: Scene3dParsedTrack[];
 }
-
 export interface Scene3dTextTrackLike {
     property: string;
-    keys: ReadonlyArray<{ time: number; value: unknown }>;
+    keys: ReadonlyArray<{ time: number;
+        value: unknown;
+    }>;
 }
-
 /** 轨道在任意时刻的最终文字：无生效文本轨道时必须回到场景基准文字，保证 setTime 可反复跳转。 */
 export function resolveBindingText(baseText: string, tracks: ReadonlyArray<Scene3dTextTrackLike>, time: number): string {
     let text = baseText;
-    for (const track of tracks) {
-        if (track.property !== 'text') continue;
-        for (const key of track.keys) {
-            if (key.time > time + 1e-9) break;
-            if (typeof key.value === 'string') text = key.value;
+    for (const track of tracks) { if (track.property !== 'text')
+            continue;
+        for (const key of track.keys) { if (key.time > time + 1e-9)
+                break;
+            if (typeof key.value === 'string')
+                text = key.value;
         }
     }
     return text;
 }
-
 function createTrackBinding(object: THREE.Object3D, labels: Map<THREE.Object3D, Scene3dLabelHandle>): Scene3dTrackBinding {
     const materials: Scene3dMaterialSnapshot[] = [];
-    object.traverse((child) => {
-        const mesh = child as THREE.Mesh;
+    object.traverse((child) => { const mesh = child as THREE.Mesh;
         const list = Array.isArray(mesh.material) ? mesh.material : mesh.material ? [mesh.material] : [];
-        for (const material of list) {
-            if (!material) continue;
+        for (const material of list) { if (!material)
+                continue;
             const standard = material as THREE.MeshStandardMaterial;
             const shader = material as THREE.ShaderMaterial;
             const shaderColorBase = shader.isShaderMaterial && shader.uniforms?.uColor
@@ -1312,147 +1097,134 @@ function createTrackBinding(object: THREE.Object3D, labels: Map<THREE.Object3D, 
             const shaderOpacityBase = shader.isShaderMaterial && typeof shader.uniforms?.uOpacity?.value === 'number'
                 ? shader.uniforms.uOpacity.value as number
                 : undefined;
-            materials.push({
-                material,
-                color: standard.color ? standard.color.clone() : undefined,
+            materials.push({ material, color: standard.color ? standard.color.clone() : undefined,
                 emissive: standard.emissive ? standard.emissive.clone() : undefined,
                 emissiveIntensity: typeof standard.emissiveIntensity === 'number' ? standard.emissiveIntensity : undefined,
-                opacity: material.opacity,
-                transparent: material.transparent,
-                ...(shaderColorBase ? { shaderColorBase } : {}),
-                ...(shaderEmissiveBase ? { shaderEmissiveBase } : {}),
-                ...(shaderOpacityBase !== undefined ? { shaderOpacityBase } : {}),
-            });
+                opacity: material.opacity, transparent: material.transparent,
+                ...(shaderColorBase ? { shaderColorBase } : {}), ...(shaderEmissiveBase ? { shaderEmissiveBase } : {}),
+                ...(shaderOpacityBase !== undefined ? { shaderOpacityBase } : {}), });
         }
     });
     const label = labels.get(object);
-    return {
-        object,
-        position: object.position.clone(),
-        rotation: object.rotation.clone(),
-        scale: object.scale.clone(),
-        materials,
-        label,
-        baseText: label?.text ?? '',
-        tracks: [],
-    };
+    return { object, position: object.position.clone(), rotation: object.rotation.clone(), scale: object.scale.clone(),
+        materials, label, baseText: label?.text ?? '', tracks: [], };
 }
-
 function applyBinding(binding: Scene3dTrackBinding, time: number): void {
     binding.object.position.copy(binding.position);
     binding.object.rotation.copy(binding.rotation);
     binding.object.scale.copy(binding.scale);
-    for (const entry of binding.materials) {
-        const material = entry.material as THREE.MeshStandardMaterial;
-        if (entry.color && material.color) material.color.copy(entry.color);
-        if (entry.emissive && material.emissive) material.emissive.copy(entry.emissive);
-        if (entry.emissiveIntensity !== undefined) material.emissiveIntensity = entry.emissiveIntensity;
+    for (const entry of binding.materials) { const material = entry.material as THREE.MeshStandardMaterial;
+        if (entry.color && material.color)
+            material.color.copy(entry.color);
+        if (entry.emissive && material.emissive)
+            material.emissive.copy(entry.emissive);
+        if (entry.emissiveIntensity !== undefined)
+            material.emissiveIntensity = entry.emissiveIntensity;
         material.opacity = entry.opacity;
-        if (material.transparent !== entry.transparent) {
-            material.transparent = entry.transparent;
+        if (material.transparent !== entry.transparent) { material.transparent = entry.transparent;
             material.needsUpdate = true;
         }
         const shader = entry.material as THREE.ShaderMaterial;
-        if (shader.isShaderMaterial) {
-            if (entry.shaderColorBase && shader.uniforms?.uColor) {
+        if (shader.isShaderMaterial) { if (entry.shaderColorBase && shader.uniforms?.uColor) {
                 const value = shader.uniforms.uColor.value;
-                if (value instanceof THREE.Color && entry.shaderColorBase instanceof THREE.Color) value.copy(entry.shaderColorBase);
-                else if (value instanceof THREE.Vector3 && entry.shaderColorBase instanceof THREE.Vector3) value.copy(entry.shaderColorBase);
-                else if (value instanceof THREE.Vector4 && entry.shaderColorBase instanceof THREE.Vector4) value.copy(entry.shaderColorBase);
+                if (value instanceof THREE.Color && entry.shaderColorBase instanceof THREE.Color)
+                    value.copy(entry.shaderColorBase);
+                else if (value instanceof THREE.Vector3 && entry.shaderColorBase instanceof THREE.Vector3)
+                    value.copy(entry.shaderColorBase);
+                else if (value instanceof THREE.Vector4 && entry.shaderColorBase instanceof THREE.Vector4)
+                    value.copy(entry.shaderColorBase);
             }
-            if (entry.shaderEmissiveBase && shader.uniforms?.uEmissive) {
-                const value = shader.uniforms.uEmissive.value;
-                if (value instanceof THREE.Color && entry.shaderEmissiveBase instanceof THREE.Color) value.copy(entry.shaderEmissiveBase);
-                else if (value instanceof THREE.Vector3 && entry.shaderEmissiveBase instanceof THREE.Vector3) value.copy(entry.shaderEmissiveBase);
-                else if (value instanceof THREE.Vector4 && entry.shaderEmissiveBase instanceof THREE.Vector4) value.copy(entry.shaderEmissiveBase);
+            if (entry.shaderEmissiveBase && shader.uniforms?.uEmissive) { const value = shader.uniforms.uEmissive.value;
+                if (value instanceof THREE.Color && entry.shaderEmissiveBase instanceof THREE.Color)
+                    value.copy(entry.shaderEmissiveBase);
+                else if (value instanceof THREE.Vector3 && entry.shaderEmissiveBase instanceof THREE.Vector3)
+                    value.copy(entry.shaderEmissiveBase);
+                else if (value instanceof THREE.Vector4 && entry.shaderEmissiveBase instanceof THREE.Vector4)
+                    value.copy(entry.shaderEmissiveBase);
             }
             if (entry.shaderOpacityBase !== undefined && shader.uniforms?.uOpacity) {
                 shader.uniforms.uOpacity.value = entry.shaderOpacityBase;
             }
         }
     }
-    if (binding.label) {
-        const text = resolveBindingText(binding.baseText, binding.tracks, time);
-        if (binding.label.text !== text) binding.label.setText(text);
+    if (binding.label) { const text = resolveBindingText(binding.baseText, binding.tracks, time);
+        if (binding.label.text !== text)
+            binding.label.setText(text);
     }
-    for (const track of binding.tracks) {
-        if (track.property === 'text') continue;
+    for (const track of binding.tracks) { if (track.property === 'text')
+            continue;
         applyTrack(binding, track, time);
     }
 }
-
 function applyTrack(binding: Scene3dTrackBinding, track: Scene3dParsedTrack, time: number): void {
     const value = sampleTrack(track, time);
-    if (value === undefined) return;
+    if (value === undefined)
+        return;
     const offset = track.mode === 'offset';
     if (track.property === 'position' || track.property === 'rotation' || track.property === 'scale') {
         const unit = track.property === 'rotation' ? DEG2RAD : 1;
         if (track.axis !== undefined && typeof value === 'number') {
             const key = TRACK_AXES[track.axis] as 'x' | 'y' | 'z';
-            if (track.property === 'position') binding.object.position[key] = (offset ? binding.position[key] : 0) + value;
-            else if (track.property === 'rotation') binding.object.rotation[key] = (offset ? binding.rotation[key] : 0) + value * unit;
-            else binding.object.scale[key] = (offset ? binding.scale[key] : 1) + value;
+            if (track.property === 'position')
+                binding.object.position[key] = (offset ? binding.position[key] : 0) + value;
+            else if (track.property === 'rotation')
+                binding.object.rotation[key] = (offset ? binding.rotation[key] : 0) + value * unit; else
+                binding.object.scale[key] = (offset ? binding.scale[key] : 1) + value;
             return;
         }
-        if (track.property === 'scale') {
-            if (typeof value === 'number') {
+        if (track.property === 'scale') { if (typeof value === 'number') {
                 binding.object.scale.setScalar(offset ? binding.scale.x + value : value);
                 return;
             }
-            if (value instanceof THREE.Vector3) {
-                if (offset) binding.object.scale.copy(binding.scale).add(value);
-                else binding.object.scale.copy(value);
+            if (value instanceof THREE.Vector3) { if (offset)
+                    binding.object.scale.copy(binding.scale).add(value); else
+                    binding.object.scale.copy(value);
             }
             return;
         }
-        if (!(value instanceof THREE.Vector3)) return;
-        if (track.property === 'position') {
-            if (offset) binding.object.position.copy(binding.position).add(value);
-            else binding.object.position.copy(value);
+        if (!(value instanceof THREE.Vector3))
+            return;
+        if (track.property === 'position') { if (offset)
+                binding.object.position.copy(binding.position).add(value); else
+                binding.object.position.copy(value);
         } else if (offset) {
-            binding.object.rotation.set(
-                binding.rotation.x + value.x * unit,
-                binding.rotation.y + value.y * unit,
-                binding.rotation.z + value.z * unit,
-            );
-        } else {
-            binding.object.rotation.set(value.x * unit, value.y * unit, value.z * unit);
+            binding.object.rotation.set(binding.rotation.x + value.x * unit, binding.rotation.y + value.y * unit, binding.rotation.z + value.z * unit);
+        } else { binding.object.rotation.set(value.x * unit, value.y * unit, value.z * unit);
         }
         return;
     }
-    if (track.property === 'color' || track.property === 'emissive') {
-        if (!(value instanceof THREE.Color)) return;
-        for (const entry of binding.materials) {
-            const material = entry.material as THREE.MeshStandardMaterial;
-            if (track.property === 'color' && material.color) material.color.copy(value);
-            if (track.property === 'emissive' && material.emissive) material.emissive.copy(value);
+    if (track.property === 'color' || track.property === 'emissive') { if (!(value instanceof THREE.Color))
+            return;
+        for (const entry of binding.materials) { const material = entry.material as THREE.MeshStandardMaterial;
+            if (track.property === 'color' && material.color)
+                material.color.copy(value);
+            if (track.property === 'emissive' && material.emissive)
+                material.emissive.copy(value);
             const shader = entry.material as THREE.ShaderMaterial;
             if (shader.isShaderMaterial) {
                 const uniform = track.property === 'color' ? shader.uniforms?.uColor : shader.uniforms?.uEmissive;
-                if (uniform) applyShaderColor(uniform.value, value);
+                if (uniform)
+                    applyShaderColor(uniform.value, value);
             }
         }
         return;
     }
-    if (track.property === 'opacity' && typeof value === 'number') {
-        for (const entry of binding.materials) {
+    if (track.property === 'opacity' && typeof value === 'number') { for (const entry of binding.materials) {
             entry.material.opacity = value;
             const shader = entry.material as THREE.ShaderMaterial;
-            if (shader.isShaderMaterial && shader.uniforms?.uOpacity) {
-                shader.uniforms.uOpacity.value = value;
+            if (shader.isShaderMaterial && shader.uniforms?.uOpacity) { shader.uniforms.uOpacity.value = value;
             }
             const transparent = value < 1 || entry.transparent;
-            if (entry.material.transparent !== transparent) {
-                entry.material.transparent = transparent;
+            if (entry.material.transparent !== transparent) { entry.material.transparent = transparent;
                 entry.material.needsUpdate = true;
             }
         }
         return;
     }
-    if (track.property === 'emissiveIntensity' && typeof value === 'number') {
-        for (const entry of binding.materials) {
+    if (track.property === 'emissiveIntensity' && typeof value === 'number') { for (const entry of binding.materials) {
             const material = entry.material as THREE.MeshStandardMaterial;
-            if (typeof material.emissiveIntensity === 'number') material.emissiveIntensity = value;
+            if (typeof material.emissiveIntensity === 'number')
+                material.emissiveIntensity = value;
             const shader = entry.material as THREE.ShaderMaterial;
             if (shader.isShaderMaterial && shader.uniforms?.uEmissiveIntensity) {
                 shader.uniforms.uEmissiveIntensity.value = value;
@@ -1460,25 +1232,25 @@ function applyTrack(binding: Scene3dTrackBinding, track: Scene3dParsedTrack, tim
         }
     }
 }
-
 interface Scene3dMotionBinding {
     object: THREE.Object3D;
-    spin: { axis: 'x' | 'y' | 'z'; speed: number } | null;
-    bob: { amplitude: number; period: number } | null;
-    pulse: { amplitude: number; period: number } | null;
+    spin: { axis: 'x' | 'y' | 'z';
+        speed: number;
+    } | null;
+    bob: { amplitude: number;
+        period: number;
+    } | null;
+    pulse: { amplitude: number;
+        period: number;
+    } | null;
 }
-
 function createMotionBinding(object: THREE.Object3D, motion: Scene3dMotion): Scene3dMotionBinding | null {
-    if (!motion || typeof motion !== 'object') return null;
+    if (!motion || typeof motion !== 'object')
+        return null;
     let spin: Scene3dMotionBinding['spin'] = null;
-    if (typeof motion.spin === 'number' && Number.isFinite(motion.spin)) {
-        spin = { axis: 'y', speed: motion.spin };
-    } else if (motion.spin && typeof motion.spin === 'object') {
-        const axis = motion.spin.axis;
-        spin = {
-            axis: axis === 'x' || axis === 'z' ? axis : 'y',
-            speed: num(motion.spin.speed, 0, -3600, 3600),
-        };
+    if (typeof motion.spin === 'number' && Number.isFinite(motion.spin)) { spin = { axis: 'y', speed: motion.spin };
+    } else if (motion.spin && typeof motion.spin === 'object') { const axis = motion.spin.axis;
+        spin = { axis: axis === 'x' || axis === 'z' ? axis : 'y', speed: num(motion.spin.speed, 0, -3600, 3600), };
     }
     const bob = motion.bob
         ? { amplitude: num(motion.bob.amplitude, 0.15, 0, 100), period: num(motion.bob.period, 2, 0.05, 600) }
@@ -1486,16 +1258,16 @@ function createMotionBinding(object: THREE.Object3D, motion: Scene3dMotion): Sce
     const pulse = motion.pulse
         ? { amplitude: num(motion.pulse.amplitude, 0.06, 0, 100), period: num(motion.pulse.period, 1.5, 0.05, 600) }
         : null;
-    if (!spin && !bob && !pulse) return null;
+    if (!spin && !bob && !pulse)
+        return null;
     return { object, spin, bob, pulse };
 }
-
-function applyMotion(binding: Scene3dMotionBinding, time: number): void {
-    if (binding.spin) {
+function applyMotion(binding: Scene3dMotionBinding, time: number): void { if (binding.spin) {
         const radians = (binding.spin.speed * time * Math.PI) / 180;
-        if (binding.spin.axis === 'x') binding.object.rotation.x += radians;
-        else if (binding.spin.axis === 'z') binding.object.rotation.z += radians;
-        else binding.object.rotation.y += radians;
+        if (binding.spin.axis === 'x')
+            binding.object.rotation.x += radians; else if (binding.spin.axis === 'z')
+            binding.object.rotation.z += radians; else
+            binding.object.rotation.y += radians;
     }
     if (binding.bob) {
         binding.object.position.y += binding.bob.amplitude * Math.sin((time / binding.bob.period) * Math.PI * 2);
@@ -1505,16 +1277,13 @@ function applyMotion(binding: Scene3dMotionBinding, time: number): void {
         binding.object.scale.multiplyScalar(factor);
     }
 }
-
 // ── 科幻增强：粒子 / 光束 / 相机轨道 / 调色着色器 ──
-
 const GRADE_VERTEX = `
 varying vec2 vUv;
 void main() {
     vUv = uv;
     gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
 }`;
-
 // 显示空间调色：曝光/对比/饱和/色温/色调/抬升增益 + 暗角 + 确定性颗粒
 const GRADE_FRAGMENT = `
 uniform sampler2D tDiffuse;
@@ -1530,13 +1299,11 @@ uniform float uGrain;
 uniform float uSeed;
 uniform vec2 uResolution;
 varying vec2 vUv;
-
 float grainHash(vec2 p) {
     vec3 q = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973) + uSeed * 0.00137);
     q += dot(q, q.yzx + 33.33);
     return fract((q.x + q.y) * q.z);
 }
-
 void main() {
     vec4 texel = texture2D(tDiffuse, vUv);
     vec3 c = texel.rgb;
@@ -1553,7 +1320,6 @@ void main() {
     c += noise * uGrain * 0.25;
     gl_FragColor = vec4(clamp(c, 0.0, 1.0), texel.a);
 }`;
-
 const PARTICLE_VERTEX = `
 attribute float size;
 uniform float uScale;
@@ -1562,7 +1328,6 @@ void main() {
     gl_Position = projectionMatrix * mv;
     gl_PointSize = max(1.0, size * uScale / max(0.0001, -mv.z));
 }`;
-
 const PARTICLE_FRAGMENT = `
 uniform vec3 uColor;
 uniform float uOpacity;
@@ -1574,39 +1339,25 @@ void main() {
     #include <tonemapping_fragment>
     #include <colorspace_fragment>
 }`;
-
 /** 确定性粒子场：位置与粒径都是 (spec, t) 的纯函数 */
-function buildParticlesObject(object: Scene3dObject): { points: THREE.Points; update: (time: number) => void } {
-    const count = Math.max(1, Math.min(20_000, Math.round(num(object.count, 200, 1, 20_000))));
+function buildParticlesObject(object: Scene3dObject): { points: THREE.Points;
+    update: (time: number) => void;
+} { const count = Math.max(1, Math.min(20000, Math.round(num(object.count, 200, 1, 20000))));
     const geometry = new THREE.BufferGeometry();
     const positions = new Float32Array(count * 3);
     const sizes = new Float32Array(count);
     geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
     geometry.setAttribute('size', new THREE.BufferAttribute(sizes, 1));
-    const material = new THREE.ShaderMaterial({
-        uniforms: {
-            uColor: { value: color(object.color, '#9fd0ff') },
-            uOpacity: { value: num(object.opacity, 0.85, 0, 1) },
-            uScale: { value: 100 },
-        },
-        vertexShader: PARTICLE_VERTEX,
-        fragmentShader: PARTICLE_FRAGMENT,
-        transparent: true,
-        depthWrite: false,
-        blending: THREE.AdditiveBlending,
-    });
+    const material = new THREE.ShaderMaterial({ uniforms: { uColor: { value: color(object.color, '#9fd0ff') },
+            uOpacity: { value: num(object.opacity, 0.85, 0, 1) }, uScale: { value: 100 }, },
+        vertexShader: PARTICLE_VERTEX, fragmentShader: PARTICLE_FRAGMENT, transparent: true, depthWrite: false,
+        blending: THREE.AdditiveBlending, });
     const points = new THREE.Points(geometry, material);
     points.frustumCulled = false;
     applyTransform(points, object);
-    const update = (time: number) => {
-        const field = particleField({
-            count,
-            seed: num(object.seed, 1, 0, 1_000_000),
-            radius: num(object.spread ?? object.radius, 5, 0.001, 10_000),
-            size: num(object.size, 0.05, 0.0001, 100),
-            drift: num(object.drift, 0.2, -100, 100),
-            twinkle: num(object.twinkle, 0, 0, 1),
-        }, time);
+    const update = (time: number) => { const field = particleField({ count, seed: num(object.seed, 1, 0, 1000000),
+            radius: num(object.spread ?? object.radius, 5, 0.001, 10000), size: num(object.size, 0.05, 0.0001, 100),
+            drift: num(object.drift, 0.2, -100, 100), twinkle: num(object.twinkle, 0, 0, 1), }, time);
         positions.set(field.positions);
         sizes.set(field.sizes);
         geometry.attributes.position.needsUpdate = true;
@@ -1615,98 +1366,74 @@ function buildParticlesObject(object: Scene3dObject): { points: THREE.Points; up
     update(0);
     return { points, update };
 }
-
 /** 体积光束：光源在原点，沿 -Y 射出（用 rotation 调整方向） */
-function buildBeamObject(object: Scene3dObject): THREE.Mesh {
-    const length = num(object.length, 4, 0.001, 10_000);
-    const width = num(object.width, 0.6, 0.001, 10_000);
+function buildBeamObject(object: Scene3dObject): THREE.Mesh { const length = num(object.length, 4, 0.001, 10000);
+    const width = num(object.width, 0.6, 0.001, 10000);
     const angle = num(object.angle, 14, 0.1, 89) * DEG2RAD;
     const geometry = new THREE.CylinderGeometry(width * 0.5, width * 0.5 + Math.tan(angle) * length, length, 24, 1, true);
     geometry.translate(0, -length / 2, 0);
-    const material = new THREE.MeshBasicMaterial({
-        color: color(object.color, '#9fd0ff'),
-        transparent: true,
-        opacity: num(object.opacity, 0.25, 0, 1),
-        blending: THREE.AdditiveBlending,
-        depthWrite: false,
-        side: THREE.DoubleSide,
-    });
+    const material = new THREE.MeshBasicMaterial({ color: color(object.color, '#9fd0ff'), transparent: true,
+        opacity: num(object.opacity, 0.25, 0, 1), blending: THREE.AdditiveBlending, depthWrite: false,
+        side: THREE.DoubleSide, });
     const mesh = new THREE.Mesh(geometry, material);
     applyTransform(mesh, object);
     mesh.castShadow = false;
     mesh.receiveShadow = false;
     return mesh;
 }
-
 const CAMERA_TRACK_PROPERTIES = ['position', 'target', 'fov'];
-
 /** 解析 target="camera" 的轨道：position / position.x / target / fov */
-function parseCameraTrack(raw: Scene3dAnimationTrack): Scene3dParsedTrack | null {
-    if (!raw || typeof raw !== 'object') return null;
+function parseCameraTrack(raw: Scene3dAnimationTrack): Scene3dParsedTrack | null { if (!raw || typeof raw !== 'object')
+        return null;
     const [property, axisName, ...rest] = String(raw.property ?? '').trim().split('.');
-    if (rest.length > 0 || !CAMERA_TRACK_PROPERTIES.includes(property)) return null;
+    if (rest.length > 0 || !CAMERA_TRACK_PROPERTIES.includes(property))
+        return null;
     let axis: 0 | 1 | 2 | undefined;
-    if (axisName !== undefined) {
-        if (property === 'fov') return null;
+    if (axisName !== undefined) { if (property === 'fov')
+            return null;
         const index = TRACK_AXES.indexOf(axisName);
-        if (index < 0) return null;
+        if (index < 0)
+            return null;
         axis = index as 0 | 1 | 2;
     }
     const keys = (Array.isArray(raw.keys) ? raw.keys : [])
-        .filter((key): key is [number, Scene3dTrackValue] => Array.isArray(key) && key.length === 2 && typeof key[0] === 'number' && Number.isFinite(key[0]))
-        .map(([time, value]): { time: number; value: Scene3dParsedValue | undefined } => {
-            if (property === 'fov' || axis !== undefined) {
-                return { time, value: typeof value === 'number' && Number.isFinite(value) ? value : undefined };
-            }
-            return { time, value: isVec3(value) ? new THREE.Vector3(value[0], value[1], value[2]) : undefined };
-        })
+        .filter((key): key is [ number, Scene3dTrackValue
+    ] => Array.isArray(key) && key.length === 2 && typeof key[0] === 'number' && Number.isFinite(key[0]))
+        .map(([time, value]): { time: number;
+        value: Scene3dParsedValue | undefined;
+    } => { if (property === 'fov' || axis !== undefined) {
+            return { time, value: typeof value === 'number' && Number.isFinite(value) ? value : undefined };
+        }
+        return { time, value: isVec3(value) ? new THREE.Vector3(value[0], value[1], value[2]) : undefined };
+    })
         .filter((key): key is Scene3dParsedKey => key.value !== undefined)
         .sort((a, b) => a.time - b.time);
-    if (keys.length === 0) return null;
-    return {
-        target: 'camera',
-        property,
-        axis,
+    if (keys.length === 0)
+        return null;
+    return { target: 'camera', property, axis,
         ease: ['linear', 'in', 'out', 'inOut', 'step'].includes(String(raw.ease)) ? raw.ease as Scene3dTrackEase : 'linear',
-        mode: raw.mode === 'offset' ? 'offset' : 'absolute',
-        keys,
-    };
+        mode: raw.mode === 'offset' ? 'offset' : 'absolute', keys, };
 }
-
 /**
  * 判定 WebGL 上下文是否软件渲染（SwiftShader / llvmpipe 等软光栅）。
  * 客户端只需要一个布尔，故不复刻服务端完整分类器；判定的特征串与 `server/src/scene3d/gpuProfile.ts` 对齐。
  */
-function isSoftwareRenderer(renderer: THREE.WebGLRenderer): boolean {
-    try {
-        const gl = renderer.getContext();
+function isSoftwareRenderer(renderer: THREE.WebGLRenderer): boolean { try { const gl = renderer.getContext();
         const debug = gl.getExtension('WEBGL_debug_renderer_info');
         const raw = debug
             ? `${gl.getParameter(debug.UNMASKED_VENDOR_WEBGL)} ${gl.getParameter(debug.UNMASKED_RENDERER_WEBGL)}`
             : `${gl.getParameter(gl.VENDOR)} ${gl.getParameter(gl.RENDERER)}`;
         return /swiftshader|llvmpipe|softpipe|lavapipe|software\s*(rasterizer|renderer)|microsoft\s*basic\s*render|basic\s*render\s*driver|mesa\s*offscreen/i.test(String(raw));
-    } catch {
-        return false;
+    } catch { return false;
     }
 }
-
-export async function createPreview(
-    canvas: HTMLCanvasElement,
-    spec: Scene3dSpec,
-    options: Scene3dPreviewOptions = {},
-): Promise<Scene3dPreviewHandle> {
+export async function createPreview(canvas: HTMLCanvasElement, spec: Scene3dSpec, options: Scene3dPreviewOptions = {}): Promise<Scene3dPreviewHandle> {
     const interactive = options.interactive !== false;
     const resolveUrl = options.resolveUrl ?? ((src: string) => src);
     const startedAt = Date.now();
     const renderSpec = spec?.render ?? {};
-
-    const renderer = new THREE.WebGLRenderer({
-        canvas,
-        antialias: renderSpec.antialias !== false,
-        alpha: false,
-        preserveDrawingBuffer: true,
-        powerPreference: 'high-performance',
-    });
+    const renderer = new THREE.WebGLRenderer({ canvas, antialias: renderSpec.antialias !== false, alpha: false,
+        preserveDrawingBuffer: true, powerPreference: 'high-performance', });
     // 软件渲染（无可用 GPU）下每像素成本高一个数量级：交互预览优先保可拖拽流畅度，
     // 把像素比上限压到 1（高分屏上相当于省掉 4 倍填充），而不是维持 2x 超采样。
     // 无头渲染本来就是 1，不受影响；显式传 maxPixelRatio 时仍以调用方为准。
@@ -1718,49 +1445,30 @@ export async function createPreview(
     renderer.shadowMap.enabled = renderSpec.shadows !== false;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     renderer.setClearColor(color(spec?.background, DEFAULT_BACKGROUND), 1);
-
     const scene = new THREE.Scene();
     scene.background = color(spec?.background, DEFAULT_BACKGROUND);
-
-    const camera = new THREE.PerspectiveCamera(
-        num(spec?.camera?.fov, DEFAULT_FOV, 5, 120),
-        1,
-        num(spec?.camera?.near, 0.01, 0.0001, 100),
-        num(spec?.camera?.far, 5000, 1, 1e6),
-    );
-
+    const camera = new THREE.PerspectiveCamera(num(spec?.camera?.fov, DEFAULT_FOV, 5, 120), 1, num(spec?.camera?.near, 0.01, 0.0001, 100), num(spec?.camera?.far, 5000, 1, 1e6));
     const root = new THREE.Group();
     root.name = 'scene-root';
     scene.add(root);
-
     const textureCache = new Map<string, THREE.Texture>();
     const modelUrlCache = new Map<string, string>();
-    const shaderRuntime: Scene3dShaderRuntime = {
-        sourceCache: new Map(),
-        materials: [],
-    };
+    const shaderRuntime: Scene3dShaderRuntime = { sourceCache: new Map(), materials: [], };
     const shaderErrors: string[] = [];
-    type OnShaderError = (
-        gl: WebGLRenderingContext,
-        program: WebGLProgram,
-        glVertexShader: WebGLShader,
-        glFragmentShader: WebGLShader,
-    ) => void;
-    const debugState = renderer.debug as unknown as { onShaderError?: OnShaderError | null };
+    type OnShaderError = (gl: WebGLRenderingContext, program: WebGLProgram, glVertexShader: WebGLShader, glFragmentShader: WebGLShader) => void;
+    const debugState = renderer.debug as unknown as { onShaderError?: OnShaderError | null;
+    };
     const defaultOnShaderError = typeof debugState.onShaderError === 'function'
         ? debugState.onShaderError.bind(debugState)
         : null;
     debugState.onShaderError = (gl: WebGLRenderingContext, program: WebGLProgram, glVertexShader: WebGLShader, glFragmentShader: WebGLShader) => {
-        try {
-            const logs = [
-                gl.getShaderInfoLog(glVertexShader),
-                gl.getShaderInfoLog(glFragmentShader),
-                gl.getProgramInfoLog(program),
-            ]
+        try { const logs = [gl.getShaderInfoLog(glVertexShader), gl.getShaderInfoLog(glFragmentShader),
+                gl.getProgramInfoLog(program),]
                 .map((item) => String(item || '').trim())
                 .filter(Boolean);
             const message = (logs.join(' | ') || 'WebGL shader compile/link failed').slice(0, 2000);
-            if (!shaderErrors.includes(message)) shaderErrors.push(message);
+            if (!shaderErrors.includes(message))
+                shaderErrors.push(message);
         } catch {
             // 读取日志失败时仍保留 defaultOnShaderError 的控制台输出
         }
@@ -1774,16 +1482,10 @@ export async function createPreview(
     let environment: THREE.Texture | null = null;
     let disposed = false;
     const clock = new THREE.Clock();
-    const buildContext: SceneBuildContext = {
-        textureCache,
-        resolveUrl,
-        shaderRuntime,
-        billboards: [],
-        motions: [],
-        labels: new Map(),
-    };
-    const registerMotion = (target: THREE.Object3D, object: Scene3dObject) => {
-        if (object.animate) buildContext.motions.push({ object: target, motion: object.animate });
+    const buildContext: SceneBuildContext = { textureCache, resolveUrl, shaderRuntime, billboards: [], motions: [],
+        labels: new Map(), };
+    const registerMotion = (target: THREE.Object3D, object: Scene3dObject) => { if (object.animate)
+            buildContext.motions.push({ object: target, motion: object.animate });
     };
     /** 随时间轴更新的确定性状态（粒子等） */
     const timeUpdaters: Array<(time: number) => void> = [];
@@ -1791,61 +1493,52 @@ export async function createPreview(
     const frameUpdaters: Array<(time: number) => void> = [];
     const particleMaterials: THREE.ShaderMaterial[] = [];
     let cameraAnimator: ((time: number) => void) | null = null;
-
     const buildObject = async (object: Scene3dObject, parent: THREE.Object3D): Promise<void> => {
-        if (!object || typeof object !== 'object') return;
-        if (object.type === 'group') {
-            const group = new THREE.Group();
+        if (!object || typeof object !== 'object')
+            return;
+        if (object.type === 'group') { const group = new THREE.Group();
             applyTransform(group, object);
             parent.add(group);
             registerMotion(group, object);
-            for (const child of object.children ?? []) await buildObject(child, group);
+            for (const child of object.children ?? [])
+                await buildObject(child, group);
             return;
         }
-
-        if (object.type === 'model') {
-            const src = String(object.src ?? '').trim();
-            if (!src) return;
+        if (object.type === 'model') { const src = String(object.src ?? '').trim();
+            if (!src)
+                return;
             const format = fileFormatOf(src);
             let loadedUrl = modelUrlCache.get(src);
-            if (!loadedUrl) {
-                loadedUrl = await resolveUrl(src);
+            if (!loadedUrl) { loadedUrl = await resolveUrl(src);
                 modelUrlCache.set(src, loadedUrl);
             }
             let modelRoot: THREE.Object3D;
             const materialLabel = object.name || object.type;
-            if (format === 'obj') {
-                const text = await (await fetch(loadedUrl)).text();
+            if (format === 'obj') { const text = await (await fetch(loadedUrl)).text();
                 modelRoot = new OBJLoader().parse(text);
                 if (object.material) {
                     const override = await materialFrom(object.material, textureCache, resolveUrl, shaderRuntime, materialLabel);
-                    modelRoot.traverse((child) => {
-                        const mesh = child as THREE.Mesh;
-                        if (mesh.isMesh) mesh.material = override;
+                    modelRoot.traverse((child) => { const mesh = child as THREE.Mesh;
+                        if (mesh.isMesh)
+                            mesh.material = override;
                     });
                 }
-            } else if (format === 'stl') {
-                const buffer = await (await fetch(loadedUrl)).arrayBuffer();
+            } else if (format === 'stl') { const buffer = await (await fetch(loadedUrl)).arrayBuffer();
                 const stlGeometry = new STLLoader().parse(buffer);
                 stlGeometry.computeVertexNormals();
-                modelRoot = new THREE.Mesh(
-                    stlGeometry,
-                    await materialFrom(object.material, textureCache, resolveUrl, shaderRuntime, materialLabel),
-                );
-            } else {
-                const gltf = await new GLTFLoader().loadAsync(loadedUrl);
+                modelRoot = new THREE.Mesh(stlGeometry, await materialFrom(object.material, textureCache, resolveUrl, shaderRuntime, materialLabel));
+            } else { const gltf = await new GLTFLoader().loadAsync(loadedUrl);
                 modelRoot = gltf.scene;
-                if (gltf.animations?.length) {
-                    animations += gltf.animations.length;
+                if (gltf.animations?.length) { animations += gltf.animations.length;
                     const mixer = new THREE.AnimationMixer(modelRoot);
                     mixer.clipAction(gltf.animations[0]).play();
                     mixers.push(mixer);
                 }
                 if (object.material) {
                     const override = await materialFrom(object.material, textureCache, resolveUrl, shaderRuntime, materialLabel);
-                    modelRoot.traverse((child) => {
-                        const mesh = child as THREE.Mesh;
-                        if (mesh.isMesh) mesh.material = override;
+                    modelRoot.traverse((child) => { const mesh = child as THREE.Mesh;
+                        if (mesh.isMesh)
+                            mesh.material = override;
                     });
                 }
             }
@@ -1857,35 +1550,24 @@ export async function createPreview(
             registerMotion(wrapper, object);
             return;
         }
-
-        if (object.type === 'particles') {
-            const { points, update } = buildParticlesObject(object);
+        if (object.type === 'particles') { const { points, update } = buildParticlesObject(object);
             parent.add(points);
             timeUpdaters.push(update);
             particleMaterials.push(points.material as THREE.ShaderMaterial);
             return;
         }
-        if (object.type === 'beam') {
-            const beam = buildBeamObject(object);
+        if (object.type === 'beam') { const beam = buildBeamObject(object);
             parent.add(beam);
             registerMotion(beam, object);
             return;
         }
-
         let built: THREE.Object3D;
-        if (object.type === 'text') {
-            built = buildTextObject(object, buildContext);
-        } else if (object.type === 'line') {
-            built = buildLineObject(object);
-        } else if (object.type === 'bars') {
-            built = await buildBarsObject(object, buildContext);
-        } else if (object.type === 'graph') {
-            built = buildGraphObject(object, buildContext);
+        if (object.type === 'text') { built = buildTextObject(object, buildContext);
+        } else if (object.type === 'line') { built = buildLineObject(object);
+        } else if (object.type === 'bars') { built = await buildBarsObject(object, buildContext);
+        } else if (object.type === 'graph') { built = buildGraphObject(object, buildContext);
         } else {
-            built = new THREE.Mesh(
-                geometryFrom(object),
-                await materialFrom(object.material, textureCache, resolveUrl, shaderRuntime, object.name || object.type),
-            );
+            built = new THREE.Mesh(geometryFrom(object), await materialFrom(object.material, textureCache, resolveUrl, shaderRuntime, object.name || object.type));
             applyTransform(built, object);
             built.castShadow = object.castShadow !== false;
             built.receiveShadow = object.receiveShadow !== false;
@@ -1893,10 +1575,9 @@ export async function createPreview(
         parent.add(built);
         registerMotion(built, object);
     };
-
     const objects = Array.isArray(spec?.objects) ? spec.objects.slice(0, MAX_OBJECTS) : [];
-    for (const object of objects) await buildObject(object, root);
-
+    for (const object of objects)
+        await buildObject(object, root);
     // ── 时间轴：轨道 → 目标对象绑定（按 name 解析，含 bars[i] / node-<id>）──
     const animationSpec = spec?.animation;
     const duration = animationSpec && typeof animationSpec.duration === 'number' && Number.isFinite(animationSpec.duration)
@@ -1907,12 +1588,13 @@ export async function createPreview(
     const trackBindings = new Map<string, Scene3dTrackBinding>();
     for (const rawTrack of Array.isArray(animationSpec?.tracks) ? animationSpec.tracks : []) {
         const track = parseTrack(rawTrack);
-        if (!track) continue;
+        if (!track)
+            continue;
         const target = root.getObjectByName(track.target);
-        if (!target) continue;
+        if (!target)
+            continue;
         let binding = trackBindings.get(track.target);
-        if (!binding) {
-            binding = createTrackBinding(target, buildContext.labels);
+        if (!binding) { binding = createTrackBinding(target, buildContext.labels);
             trackBindings.set(track.target, binding);
         }
         binding.tracks.push(track);
@@ -1921,48 +1603,42 @@ export async function createPreview(
     const cameraTracks: Scene3dParsedTrack[] = [];
     if (root.getObjectByName('camera') === undefined) {
         for (const rawTrack of Array.isArray(animationSpec?.tracks) ? animationSpec.tracks : []) {
-            if (!rawTrack || typeof rawTrack.target !== 'string' || rawTrack.target.trim() !== 'camera') continue;
+            if (!rawTrack || typeof rawTrack.target !== 'string' || rawTrack.target.trim() !== 'camera')
+                continue;
             const parsed = parseCameraTrack(rawTrack);
-            if (parsed) cameraTracks.push(parsed);
+            if (parsed)
+                cameraTracks.push(parsed);
         }
     }
     const motionBindings = buildContext.motions
         .map((entry) => createMotionBinding(entry.object, entry.motion))
         .filter((binding): binding is Scene3dMotionBinding => binding !== null);
     const animationInfo: Scene3dAnimationInfo | null = animationSpec
-        ? {
-            duration,
-            fps: animationFps,
-            loop: loopEnabled,
+        ? { duration, fps: animationFps, loop: loopEnabled,
             tracks: Array.from(trackBindings.values()).reduce((sum, binding) => sum + binding.tracks.length, 0),
-            presets: motionBindings.length,
-        }
+            presets: motionBindings.length, }
         : null;
-
     let currentTime = 0;
     let playing = false;
-
-    const evaluate = (time: number) => {
-        for (const binding of trackBindings.values()) applyBinding(binding, time);
-        for (const binding of motionBindings) applyMotion(binding, time);
-        for (const update of timeUpdaters) update(time);
+    const evaluate = (time: number) => { for (const binding of trackBindings.values())
+            applyBinding(binding, time);
+        for (const binding of motionBindings)
+            applyMotion(binding, time);
+        for (const update of timeUpdaters)
+            update(time);
         cameraAnimator?.(time);
     };
     const billboardQuaternion = new THREE.Quaternion();
-    const updateBillboards = () => {
-        if (buildContext.billboards.length === 0) return;
+    const updateBillboards = () => { if (buildContext.billboards.length === 0)
+            return;
         scene.updateMatrixWorld(true);
-        for (const mesh of buildContext.billboards) {
-            const parent = mesh.parent;
-            if (parent) {
-                parent.getWorldQuaternion(billboardQuaternion).invert();
+        for (const mesh of buildContext.billboards) { const parent = mesh.parent;
+            if (parent) { parent.getWorldQuaternion(billboardQuaternion).invert();
                 mesh.quaternion.copy(billboardQuaternion.multiply(camera.quaternion));
-            } else {
-                mesh.quaternion.copy(camera.quaternion);
+            } else { mesh.quaternion.copy(camera.quaternion);
             }
         }
     };
-
     if (animationInfo || motionBindings.length > 0 || shaderRuntime.materials.length > 0) {
         const requested = Number.isFinite(options.time) ? Number(options.time) : 0;
         currentTime = animationInfo && duration > 0
@@ -1972,13 +1648,10 @@ export async function createPreview(
         // 只有 animate 预设 / 自定义着色器时视为"常驻动效"：交互预览自动播放，无头端等调用方 setTime
         playing = interactive && (animationInfo ? duration > 0 && animationSpec?.autoplay !== false : true);
     }
-
     const bounds = boundsOf(root);
     const center = new THREE.Vector3(bounds.center[0], bounds.center[1], bounds.center[2]);
     const maxDim = Math.max(bounds.size[0], bounds.size[1], bounds.size[2], 1);
-
-    const configureShadowCamera = (light: THREE.DirectionalLight) => {
-        light.shadow.mapSize.set(2048, 2048);
+    const configureShadowCamera = (light: THREE.DirectionalLight) => { light.shadow.mapSize.set(2048, 2048);
         light.shadow.bias = -0.0005;
         const shadowCamera = light.shadow.camera;
         const extent = bounds.radius * 1.8;
@@ -1990,69 +1663,53 @@ export async function createPreview(
         shadowCamera.far = Math.max(bounds.radius * 12, 20);
         shadowCamera.updateProjectionMatrix();
     };
-
     const buildLight = (lightSpec: Scene3dLight): THREE.Light => {
         const intensity = num(lightSpec.intensity, 1, 0, 100);
         const lightColor = color(lightSpec.color, '#ffffff');
         const position = vec3(lightSpec.position, [0, 0, 0]);
         let light: THREE.Light;
-        if (lightSpec.type === 'ambient') {
-            light = new THREE.AmbientLight(lightColor, intensity);
+        if (lightSpec.type === 'ambient') { light = new THREE.AmbientLight(lightColor, intensity);
         } else if (lightSpec.type === 'point') {
             light = new THREE.PointLight(lightColor, intensity, num(lightSpec.distance, 0, 0));
             light.position.copy(position);
         } else if (lightSpec.type === 'spot') {
-            const spot = new THREE.SpotLight(
-                lightColor,
-                intensity,
-                num(lightSpec.distance, 0, 0),
-                num(lightSpec.angle, 45, 1, 89) * DEG2RAD,
-                num(lightSpec.penumbra, 0.2, 0, 1),
-            );
+            const spot = new THREE.SpotLight(lightColor, intensity, num(lightSpec.distance, 0, 0), num(lightSpec.angle, 45, 1, 89) * DEG2RAD, num(lightSpec.penumbra, 0.2, 0, 1));
             spot.position.copy(position);
             spot.target.position.copy(vec3(lightSpec.target, [0, 0, 0]));
             scene.add(spot.target);
-            if (lightSpec.castShadow) {
-                spot.shadow.mapSize.set(1024, 1024);
+            if (lightSpec.castShadow) { spot.shadow.mapSize.set(1024, 1024);
                 spot.shadow.bias = -0.0005;
             }
             spot.castShadow = lightSpec.castShadow === true;
             light = spot;
-        } else {
-            const directional = new THREE.DirectionalLight(lightColor, intensity);
+        } else { const directional = new THREE.DirectionalLight(lightColor, intensity);
             directional.position.copy(position);
             directional.target.position.copy(vec3(lightSpec.target, [0, 0, 0]));
             scene.add(directional.target);
             directional.castShadow = lightSpec.castShadow !== false;
-            if (directional.castShadow) configureShadowCamera(directional);
+            if (directional.castShadow)
+                configureShadowCamera(directional);
             light = directional;
         }
         return light;
     };
-
-    if (Array.isArray(spec?.lights) && spec.lights.length > 0) {
-        for (const lightSpec of spec.lights.slice(0, 16)) {
-            if (!lightSpec || typeof lightSpec !== 'object') continue;
+    if (Array.isArray(spec?.lights) && spec.lights.length > 0) { for (const lightSpec of spec.lights.slice(0, 16)) {
+            if (!lightSpec || typeof lightSpec !== 'object')
+                continue;
             scene.add(buildLight(lightSpec));
         }
-    } else {
-        const key = new THREE.DirectionalLight(color('#ffffff', '#ffffff'), 2.4);
+    } else { const key = new THREE.DirectionalLight(color('#ffffff', '#ffffff'), 2.4);
         key.position.copy(center).add(new THREE.Vector3(1, 1.6, 1).multiplyScalar(maxDim * 1.4));
         key.target.position.copy(center);
         key.castShadow = renderer.shadowMap.enabled;
         configureShadowCamera(key);
         scene.add(key, key.target);
-
         const fill = new THREE.DirectionalLight(color('#9bb8ff', '#9bb8ff'), 0.7);
         fill.position.copy(center).add(new THREE.Vector3(-1.2, 0.8, -1).multiplyScalar(maxDim * 1.6));
         scene.add(fill);
-
         scene.add(new THREE.HemisphereLight(color('#e8f0ff', '#e8f0ff'), color('#1a1d23', '#1a1d23'), 0.6));
     }
-
-    if (renderSpec.environment === 'hdr' && renderSpec.hdr?.src) {
-        try {
-            const src = String(renderSpec.hdr.src).trim();
+    if (renderSpec.environment === 'hdr' && renderSpec.hdr?.src) { try { const src = String(renderSpec.hdr.src).trim();
             const url = await resolveUrl(src);
             const loader = /\.exr$/i.test(src) ? new EXRLoader() : new HDRLoader();
             const hdrTexture = await loader.loadAsync(url);
@@ -2060,52 +1717,40 @@ export async function createPreview(
             environment = hdrTexture;
             scene.environment = hdrTexture;
             scene.environmentIntensity = num(renderSpec.hdr.intensity, 1, 0, 20);
-            if (renderSpec.hdr.background === true) {
-                scene.background = hdrTexture;
+            if (renderSpec.hdr.background === true) { scene.background = hdrTexture;
                 scene.backgroundBlurriness = 0.03;
             }
-        } catch {
-            environment = null;
+        } catch { environment = null;
         }
-    } else if (renderSpec.environment !== 'none') {
-        try {
-            const pmrem = new THREE.PMREMGenerator(renderer);
+    } else if (renderSpec.environment !== 'none') { try { const pmrem = new THREE.PMREMGenerator(renderer);
             environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
             scene.environment = environment;
             scene.environmentIntensity = 0.55;
             pmrem.dispose();
-        } catch {
-            environment = null;
+        } catch { environment = null;
         }
     }
-
-    if (renderSpec.fog) {
-        const fogColor = color(renderSpec.fog.color, spec?.background ?? DEFAULT_BACKGROUND);
+    if (renderSpec.fog) { const fogColor = color(renderSpec.fog.color, spec?.background ?? DEFAULT_BACKGROUND);
         if (renderSpec.fog.near !== undefined || renderSpec.fog.far !== undefined) {
             scene.fog = new THREE.Fog(fogColor, num(renderSpec.fog.near, 1, 0, 1e6), num(renderSpec.fog.far, 50, 0.001, 1e6));
-        } else {
-            scene.fog = new THREE.FogExp2(fogColor, num(renderSpec.fog.density, 0.02, 0, 1));
+        } else { scene.fog = new THREE.FogExp2(fogColor, num(renderSpec.fog.density, 0.02, 0, 1));
         }
     }
-
     if (renderSpec.grid !== false) {
         grid = new THREE.GridHelper(maxDim * 6, 24, color('#3a4250', '#3a4250'), color('#232a35', '#232a35'));
         grid.position.set(center.x, bounds.min[1] - Math.max(maxDim * 0.001, 0.0005), center.z);
         scene.add(grid);
     }
-    if (renderSpec.axes === true) {
-        axes = new THREE.AxesHelper(Math.max(maxDim * 0.75, 1));
+    if (renderSpec.axes === true) { axes = new THREE.AxesHelper(Math.max(maxDim * 0.75, 1));
         axes.position.set(bounds.min[0], bounds.min[1], bounds.min[2]);
         scene.add(axes);
     }
-
     const requestedCamera = spec?.camera;
     const cameraTarget = isVec3(requestedCamera?.target)
         ? new THREE.Vector3(requestedCamera.target[0], requestedCamera.target[1], requestedCamera.target[2])
         : center;
     const baseFov = num(requestedCamera?.fov, DEFAULT_FOV, 5, 120);
-    const basePosition: Vec3 = (() => {
-        if (isVec3(requestedCamera?.position) && requestedCamera?.autoFrame !== true) {
+    const basePosition: Vec3 = (() => { if (isVec3(requestedCamera?.position) && requestedCamera?.autoFrame !== true) {
             return [requestedCamera.position[0], requestedCamera.position[1], requestedCamera.position[2]];
         }
         const fovRad = (baseFov * Math.PI) / 180;
@@ -2114,12 +1759,8 @@ export async function createPreview(
         const auto = center.clone().addScaledVector(direction, distance);
         return [auto.x, auto.y, auto.z];
     })();
-    const basePose: CameraPose = {
-        position: basePosition,
-        target: [cameraTarget.x, cameraTarget.y, cameraTarget.z],
-        fov: baseFov,
-        roll: 0,
-    };
+    const basePose: CameraPose = { position: basePosition, target: [cameraTarget.x, cameraTarget.y, cameraTarget.z],
+        fov: baseFov, roll: 0, };
     const cameraMotion = requestedCamera?.motion;
     const motionFrom = num(requestedCamera?.motionFrom, 0, 0, 1e6);
     const motionTo = num(requestedCamera?.motionTo, duration > 0 ? duration : 1, 0.0001, 1e6);
@@ -2130,32 +1771,28 @@ export async function createPreview(
         const position: Vec3 = [basePose.position[0], basePose.position[1], basePose.position[2]];
         const target: Vec3 = [basePose.target[0], basePose.target[1], basePose.target[2]];
         let fov = basePose.fov;
-        for (const track of cameraTracks) {
-            const value = sampleTrack(track, time);
-            if (value === undefined) continue;
+        for (const track of cameraTracks) { const value = sampleTrack(track, time);
+            if (value === undefined)
+                continue;
             const offset = track.mode === 'offset';
-            if (track.property === 'fov') {
-                if (typeof value === 'number') fov = (offset ? fov : 0) + value;
+            if (track.property === 'fov') { if (typeof value === 'number')
+                    fov = (offset ? fov : 0) + value;
                 continue;
             }
             const vec = track.property === 'position' ? position : target;
             if (track.axis !== undefined && typeof value === 'number') {
                 vec[track.axis] = (offset ? vec[track.axis] : 0) + value;
-            } else if (value instanceof THREE.Vector3) {
-                if (offset) {
-                    vec[0] += value.x;
+            } else if (value instanceof THREE.Vector3) { if (offset) { vec[0] += value.x;
                     vec[1] += value.y;
                     vec[2] += value.z;
-                } else {
-                    vec[0] = value.x;
+                } else { vec[0] = value.x;
                     vec[1] = value.y;
                     vec[2] = value.z;
                 }
             }
         }
         let pose: CameraPose = { position, target, fov, roll: 0 };
-        if (cameraMotion) {
-            const moved = evaluateCameraMotion(cameraMotion, time - motionFrom, pose, motionDuration);
+        if (cameraMotion) { const moved = evaluateCameraMotion(cameraMotion, time - motionFrom, pose, motionDuration);
             pose = { position: moved.position, target: moved.target, fov: moved.fov, roll: moved.roll };
         }
         camera.position.set(pose.position[0], pose.position[1], pose.position[2]);
@@ -2163,19 +1800,20 @@ export async function createPreview(
         camera.up.set(0, 1, 0);
         cameraPoseTarget.set(pose.target[0], pose.target[1], pose.target[2]);
         camera.lookAt(cameraPoseTarget);
-        if (pose.roll) camera.rotateZ(pose.roll);
+        if (pose.roll)
+            camera.rotateZ(pose.roll);
         // 超大场景把近裁剪面推远，避免深度精度不足导致 z-fighting
         camera.near = Math.max(camera.near, Math.min(bounds.radius / 1000, camera.far / 100));
         camera.far = Math.max(camera.far, bounds.radius * 100);
         camera.updateProjectionMatrix();
-        if (controls) controls.target.copy(cameraPoseTarget);
+        if (controls)
+            controls.target.copy(cameraPoseTarget);
     };
     cameraAnimator = applyCameraAt;
     applyCameraAt(currentTime);
-    for (const update of timeUpdaters) update(currentTime);
-
-    if (interactive) {
-        controls = new OrbitControls(camera, canvas);
+    for (const update of timeUpdaters)
+        update(currentTime);
+    if (interactive) { controls = new OrbitControls(camera, canvas);
         controls.enableDamping = true;
         controls.dampingFactor = 0.08;
         controls.minDistance = Math.max(bounds.radius * 0.05, 0.01);
@@ -2183,42 +1821,29 @@ export async function createPreview(
         controls.target.copy(cameraTarget);
         controls.update();
     }
-
     const postSpec = renderSpec.post;
     let composer: EffectComposer | null = null;
     let gradePass: ShaderPass | null = null;
     let dofPass: BokehPass | null = null;
     /** 后期处理链：RenderPass → 辉光 → 景深 → OutputPass → 调色/颗粒/暗角 → 抗锯齿 */
-    const ensureComposer = () => {
-        if (composer || !postSpec) return;
+    const ensureComposer = () => { if (composer || !postSpec)
+            return;
         composer = new EffectComposer(renderer);
         composer.addPass(new RenderPass(scene, camera));
         if (postSpec.bloom) {
-            composer.addPass(new UnrealBloomPass(
-                new THREE.Vector2(256, 256),
-                num(postSpec.bloom.strength, 0.6, 0, 5),
-                num(postSpec.bloom.radius, 0.4, 0, 1),
-                num(postSpec.bloom.threshold, 0.85, 0, 1),
-            ));
+            composer.addPass(new UnrealBloomPass(new THREE.Vector2(256, 256), num(postSpec.bloom.strength, 0.6, 0, 5), num(postSpec.bloom.radius, 0.4, 0, 1), num(postSpec.bloom.threshold, 0.85, 0, 1)));
         }
-        if (postSpec.dof) {
-            dofPass = new BokehPass(scene, camera, {
-                focus: num(postSpec.dof.focus, 1, 0, 1e5),
-                aperture: num(postSpec.dof.aperture, 0.025, 0, 1),
-                maxblur: num(postSpec.dof.maxBlur, 0.01, 0, 0.05),
+        if (postSpec.dof) { dofPass = new BokehPass(scene, camera, { focus: num(postSpec.dof.focus, 1, 0, 1e5),
+                aperture: num(postSpec.dof.aperture, 0.025, 0, 1), maxblur: num(postSpec.dof.maxBlur, 0.01, 0, 0.05),
             });
             composer.addPass(dofPass);
         }
         composer.addPass(new OutputPass());
         const grade = postSpec.colorGrade;
         const hasGrade = Boolean(grade) || postSpec.vignette !== undefined || postSpec.grain !== undefined;
-        if (hasGrade) {
-            const lift = grade?.lift;
+        if (hasGrade) { const lift = grade?.lift;
             const gain = grade?.gain;
-            gradePass = new ShaderPass({
-                name: 'Scene3dGradeShader',
-                uniforms: {
-                    tDiffuse: { value: null },
+            gradePass = new ShaderPass({ name: 'Scene3dGradeShader', uniforms: { tDiffuse: { value: null },
                     uExposure: { value: num(grade?.exposure, 0, -5, 5) },
                     uContrast: { value: num(grade?.contrast, 1, 0, 3) },
                     uSaturation: { value: num(grade?.saturation, 1, 0, 3) },
@@ -2227,50 +1852,46 @@ export async function createPreview(
                     uLift: { value: new THREE.Vector3(lift?.[0] ?? 0, lift?.[1] ?? 0, lift?.[2] ?? 0) },
                     uGain: { value: new THREE.Vector3(gain?.[0] ?? 1, gain?.[1] ?? 1, gain?.[2] ?? 1) },
                     uVignette: { value: num(postSpec.vignette, 0, 0, 1) },
-                    uGrain: { value: num(postSpec.grain, 0, 0, 1) },
-                    uSeed: { value: 0 },
-                    uResolution: { value: new THREE.Vector2(1, 1) },
-                },
-                vertexShader: GRADE_VERTEX,
-                fragmentShader: GRADE_FRAGMENT,
-            });
+                    uGrain: { value: num(postSpec.grain, 0, 0, 1) }, uSeed: { value: 0 },
+                    uResolution: { value: new THREE.Vector2(1, 1) }, }, vertexShader: GRADE_VERTEX,
+                fragmentShader: GRADE_FRAGMENT, });
             composer.addPass(gradePass);
         }
         const aa = postSpec.aa ?? 'smaa';
-        if (aa === 'smaa') composer.addPass(new SMAAPass());
-        else if (aa === 'fxaa') composer.addPass(new FXAAPass());
+        if (aa === 'smaa')
+            composer.addPass(new SMAAPass()); else if (aa === 'fxaa')
+            composer.addPass(new FXAAPass());
     };
-
     const drawingSize = new THREE.Vector2();
-    frameUpdaters.push((time) => {
-        if (gradePass) {
-            gradePass.uniforms.uSeed.value = grainSeed(time, animationFps);
+    frameUpdaters.push((time) => { if (gradePass) { gradePass.uniforms.uSeed.value = grainSeed(time, animationFps);
             renderer.getDrawingBufferSize(drawingSize);
             gradePass.uniforms.uResolution.value.copy(drawingSize);
         }
         if (dofPass && postSpec?.dof?.focus === undefined) {
             // BokehPass.uniforms 在 three 的类型里是宽 object，按实际结构取 focus
-            const dofUniforms = dofPass.uniforms as { focus: { value: number } };
+            const dofUniforms = dofPass.uniforms as { focus: { value: number;
+                };
+            };
             dofUniforms.focus.value = Math.max(0.001, camera.position.distanceTo(cameraPoseTarget));
         }
-        if (particleMaterials.length > 0) {
-            renderer.getDrawingBufferSize(drawingSize);
+        if (particleMaterials.length > 0) { renderer.getDrawingBufferSize(drawingSize);
             const scale = drawingSize.y / (2 * Math.tan((camera.fov * Math.PI) / 360));
-            for (const material of particleMaterials) material.uniforms.uScale.value = scale;
+            for (const material of particleMaterials)
+                material.uniforms.uScale.value = scale;
         }
-        if (shaderRuntime.materials.length > 0) {
-            renderer.getDrawingBufferSize(drawingSize);
+        if (shaderRuntime.materials.length > 0) { renderer.getDrawingBufferSize(drawingSize);
             const widthPx = Math.max(1, drawingSize.x);
             const heightPx = Math.max(1, drawingSize.y);
-            for (const entry of shaderRuntime.materials) {
-                const uniforms = entry.material.uniforms;
-                if (uniforms.uTime) uniforms.uTime.value = time;
-                if (uniforms.uResolution) uniforms.uResolution.value.set(widthPx, heightPx);
-                if (uniforms.uAspect) uniforms.uAspect.value = widthPx / heightPx;
+            for (const entry of shaderRuntime.materials) { const uniforms = entry.material.uniforms;
+                if (uniforms.uTime)
+                    uniforms.uTime.value = time;
+                if (uniforms.uResolution)
+                    uniforms.uResolution.value.set(widthPx, heightPx);
+                if (uniforms.uAspect)
+                    uniforms.uAspect.value = widthPx / heightPx;
             }
         }
     });
-
     const applySize = (width?: number, height?: number) => {
         const w = Math.max(1, Math.round(width ?? canvas.clientWidth ?? canvas.width ?? 1));
         const h = Math.max(1, Math.round(height ?? canvas.clientHeight ?? canvas.height ?? 1));
@@ -2278,33 +1899,27 @@ export async function createPreview(
         renderer.setSize(w, h, false);
         camera.aspect = w / h;
         camera.updateProjectionMatrix();
-        if (postSpec) {
-            ensureComposer();
+        if (postSpec) { ensureComposer();
             composer?.setPixelRatio(renderer.getPixelRatio());
             composer?.setSize(w, h);
         }
     };
     applySize(options.width, options.height);
-
-    const renderFrame = () => {
-        if (disposed) return;
+    const renderFrame = () => { if (disposed)
+            return;
         updateBillboards();
-        for (const update of frameUpdaters) update(currentTime);
-        if (composer) composer.render();
-        else renderer.render(scene, camera);
+        for (const update of frameUpdaters)
+            update(currentTime);
+        if (composer)
+            composer.render(); else
+            renderer.render(scene, camera);
     };
-
-    if (interactive) {
-        renderer.setAnimationLoop(() => {
-            const delta = clock.getDelta();
-            for (const mixer of mixers) mixer.update(delta);
-            if (playing) {
-                if (duration > 0) {
-                    let next = currentTime + delta;
-                    if (next >= duration) {
-                        if (loopEnabled) next = next % duration;
-                        else {
-                            next = duration;
+    if (interactive) { renderer.setAnimationLoop(() => { const delta = clock.getDelta();
+            for (const mixer of mixers)
+                mixer.update(delta);
+            if (playing) { if (duration > 0) { let next = currentTime + delta;
+                    if (next >= duration) { if (loopEnabled)
+                            next = next % duration; else { next = duration;
                             playing = false;
                         }
                     }
@@ -2319,57 +1934,46 @@ export async function createPreview(
             controls?.update();
             renderFrame();
         });
-    } else {
-        renderFrame();
+    } else { renderFrame();
     }
-
-    const collectStats = (): Scene3dStats => {
-        let objectCount = 0;
+    const collectStats = (): Scene3dStats => { let objectCount = 0;
         let meshes = 0;
         let triangles = 0;
-        root.traverse((child) => {
-            objectCount += 1;
+        root.traverse((child) => { objectCount += 1;
             const mesh = child as THREE.Mesh;
-            if (!mesh.isMesh || !mesh.geometry) return;
+            if (!mesh.isMesh || !mesh.geometry)
+                return;
             meshes += 1;
             const geometry = mesh.geometry;
-            if (geometry.index) triangles += Math.floor(geometry.index.count / 3);
-            else if (geometry.attributes?.position) triangles += Math.floor(geometry.attributes.position.count / 3);
+            if (geometry.index)
+                triangles += Math.floor(geometry.index.count / 3); else if (geometry.attributes?.position)
+                triangles += Math.floor(geometry.attributes.position.count / 3);
         });
-        return {
-            objects: objectCount,
-            meshes,
-            triangles,
-            drawCalls: renderer.info.render.calls,
-            textures: renderer.info.memory.textures,
-            geometries: renderer.info.memory.geometries,
-            animations,
+        return { objects: objectCount, meshes, triangles, drawCalls: renderer.info.render.calls,
+            textures: renderer.info.memory.textures, geometries: renderer.info.memory.geometries, animations,
             ...(shaderRuntime.materials.length > 0 ? { shaders: shaderRuntime.materials.length } : {}),
-            ...(shaderErrors.length > 0 ? { shaderErrors: [...shaderErrors] } : {}),
-            bounds: boundsOf(root),
-            durationMs: Date.now() - startedAt,
-            animation: animationInfo,
-        };
+            ...(shaderErrors.length > 0 ? { shaderErrors: [...shaderErrors] } : {}), bounds: boundsOf(root),
+            durationMs: Date.now() - startedAt, animation: animationInfo, };
     };
-
-    const collectPixelStats = (): Scene3dPixelStats | null => {
-        if (!options.pixelStats) return null;
+    const collectPixelStats = (): Scene3dPixelStats | null => { if (!options.pixelStats)
+            return null;
         const gl = renderer.getContext();
         const width = renderer.domElement.width;
         const height = renderer.domElement.height;
-        if (!width || !height) return null;
+        if (!width || !height)
+            return null;
         const buffer = new Uint8Array(width * height * 4);
         gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, buffer);
         // 左上角通常是纯背景，拿它当参照，避免依赖色彩空间换算
-        const background: [number, number, number, number] = [buffer[0], buffer[1], buffer[2], buffer[3]];
+        const background: [ number, number, number, number
+        ] = [buffer[0], buffer[1], buffer[2], buffer[3]];
         let foreground = 0;
         let samples = 0;
         let lumaSum = 0;
         let minLuma = 1;
         let maxLuma = 0;
         const stride = 2;
-        for (let y = 0; y < height; y += stride) {
-            for (let x = 0; x < width; x += stride) {
+        for (let y = 0; y < height; y += stride) { for (let x = 0; x < width; x += stride) {
                 const index = (y * width + x) * 4;
                 const r = buffer[index];
                 const g = buffer[index + 1];
@@ -2377,120 +1981,90 @@ export async function createPreview(
                 samples += 1;
                 const luma = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
                 lumaSum += luma;
-                if (luma < minLuma) minLuma = luma;
-                if (luma > maxLuma) maxLuma = luma;
+                if (luma < minLuma)
+                    minLuma = luma;
+                if (luma > maxLuma)
+                    maxLuma = luma;
                 if (Math.abs(r - background[0]) > 8 || Math.abs(g - background[1]) > 8 || Math.abs(b - background[2]) > 8) {
                     foreground += 1;
                 }
             }
         }
-        return {
-            coverage: samples > 0 ? foreground / samples : 0,
-            meanLuma: samples > 0 ? lumaSum / samples : 0,
-            minLuma,
-            maxLuma,
-            background,
-        };
+        return { coverage: samples > 0 ? foreground / samples : 0, meanLuma: samples > 0 ? lumaSum / samples : 0,
+            minLuma, maxLuma, background, };
     };
-
-    return {
-        resize(width?: number, height?: number) {
-            applySize(width, height);
+    return { resize(width?: number, height?: number) { applySize(width, height);
             renderFrame();
-        },
-        renderOnce: renderFrame,
-        resetView() {
-            applyCameraAt(currentTime);
+        }, renderOnce: renderFrame, resetView() { applyCameraAt(currentTime);
             controls?.update();
             renderFrame();
-        },
-        setWireframe(enabled: boolean) {
-            root.traverse((child) => {
-                const mesh = child as THREE.Mesh;
-                if (!mesh.isMesh) return;
+        }, setWireframe(enabled: boolean) { root.traverse((child) => { const mesh = child as THREE.Mesh;
+                if (!mesh.isMesh)
+                    return;
                 const materials = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
-                for (const material of materials) {
-                    if (material && 'wireframe' in material) {
+                for (const material of materials) { if (material && 'wireframe' in material) {
                         (material as THREE.MeshStandardMaterial).wireframe = enabled;
                         material.needsUpdate = true;
                     }
                 }
             });
             renderFrame();
-        },
-        setGrid(enabled: boolean) {
-            if (grid) grid.visible = enabled;
+        }, setGrid(enabled: boolean) { if (grid)
+                grid.visible = enabled;
             renderFrame();
-        },
-        setAutoRotate(enabled: boolean) {
-            if (controls) controls.autoRotate = enabled;
-        },
-        snapshot(type = 'image/png') {
-            renderFrame();
+        }, setAutoRotate(enabled: boolean) { if (controls)
+                controls.autoRotate = enabled;
+        }, snapshot(type = 'image/png') { renderFrame();
             return canvas.toDataURL(type);
-        },
-        setTime(seconds: number) {
-            const limit = animationInfo && duration > 0 ? duration : Number.MAX_SAFE_INTEGER;
+        }, setTime(seconds: number) { const limit = animationInfo && duration > 0 ? duration : Number.MAX_SAFE_INTEGER;
             currentTime = Math.max(0, Math.min(limit, Number.isFinite(seconds) ? seconds : 0));
             evaluate(currentTime);
             renderFrame();
-        },
-        play() {
-            if (duration > 0 && currentTime >= duration - 1e-6) currentTime = 0;
-            if (duration <= 0 && trackBindings.size === 0 && motionBindings.length === 0) return;
+        }, play() { if (duration > 0 && currentTime >= duration - 1e-6)
+                currentTime = 0;
+            if (duration <= 0 && trackBindings.size === 0 && motionBindings.length === 0)
+                return;
             playing = true;
             clock.getDelta();
-        },
-        pause() {
-            playing = false;
-        },
-        isPlaying() {
-            return playing;
-        },
-        time() {
-            return currentTime;
-        },
-        duration() {
-            return duration;
-        },
-        setLoop(enabled: boolean) {
-            loopEnabled = enabled === true;
-            if (animationInfo) animationInfo.loop = loopEnabled;
-        },
-        animation() {
-            return animationInfo;
-        },
-stats: collectStats,
-        pixelStats: collectPixelStats,
-        gpuInfo() {
+        }, pause() { playing = false;
+        }, isPlaying() { return playing;
+        }, time() { return currentTime;
+        }, duration() { return duration;
+        }, setLoop(enabled: boolean) { loopEnabled = enabled === true;
+            if (animationInfo)
+                animationInfo.loop = loopEnabled;
+        }, animation() { return animationInfo;
+        }, stats: collectStats, pixelStats: collectPixelStats, gpuInfo() {
             return { software: softwareRendering, pixelRatio: renderer.getPixelRatio() };
-        },
-        dispose() {
-            if (disposed) return;
+        }, dispose() { if (disposed)
+                return;
             disposed = true;
             renderer.setAnimationLoop(null);
             controls?.dispose();
             controls = null;
-            scene.traverse((child) => {
-                const mesh = child as THREE.Mesh;
-                if (mesh.geometry) mesh.geometry.dispose();
+            scene.traverse((child) => { const mesh = child as THREE.Mesh;
+                if (mesh.geometry)
+                    mesh.geometry.dispose();
                 const materials = (mesh as THREE.Mesh).material as THREE.Material | THREE.Material[] | undefined;
-                if (!materials) return;
-                for (const material of Array.isArray(materials) ? materials : [materials]) {
-                    if (!material) continue;
+                if (!materials)
+                    return;
+                for (const material of Array.isArray(materials) ? materials : [materials]) { if (!material)
+                        continue;
                     for (const value of Object.values(material as unknown as Record<string, unknown>)) {
                         const maybeTexture = value as THREE.Texture | null;
-                        if (maybeTexture && (maybeTexture as THREE.Texture).isTexture) maybeTexture.dispose();
+                        if (maybeTexture && (maybeTexture as THREE.Texture).isTexture)
+                            maybeTexture.dispose();
                     }
                     material.dispose?.();
                 }
             });
-            for (const texture of textureCache.values()) texture.dispose();
+            for (const texture of textureCache.values())
+                texture.dispose();
             textureCache.clear();
             environment?.dispose();
-            if (composer) {
-                for (const pass of composer.passes) {
-                    const disposable = pass as unknown as { dispose?: () => void };
+            if (composer) { for (const pass of composer.passes) { const disposable = pass as unknown as {
+                        dispose?: () => void;
+                    };
                     disposable.dispose?.();
                 }
                 composer.dispose();
@@ -2502,22 +2076,16 @@ stats: collectStats,
             axes?.geometry.dispose();
             scene.clear();
             renderer.dispose();
-            try { renderer.forceContextLoss(); } catch { /* context may already be lost */ }
-        },
-    };
+            try { renderer.forceContextLoss();
+            }
+            catch { /* context may already be lost */ }
+        }, };
 }
-
 /** 无头渲染入口：加载完成后立即统计一帧，供 Agent 自检 */
-export async function renderPreview(
-    canvas: HTMLCanvasElement,
-    spec: Scene3dSpec,
-    options: Scene3dPreviewOptions = {},
-): Promise<{ stats: Scene3dStats; pixelStats: Scene3dPixelStats | null }> {
-    const handle = await createPreview(canvas, spec, {
-        interactive: false,
-        pixelStats: true,
-        ...options,
-    });
+export async function renderPreview(canvas: HTMLCanvasElement, spec: Scene3dSpec, options: Scene3dPreviewOptions = {}): Promise<{
+    stats: Scene3dStats;
+    pixelStats: Scene3dPixelStats | null;
+}> { const handle = await createPreview(canvas, spec, { interactive: false, pixelStats: true, ...options, });
     handle.renderOnce();
     const stats = handle.stats();
     const pixelStats = handle.pixelStats();

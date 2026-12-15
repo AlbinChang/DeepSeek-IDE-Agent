@@ -1327,8 +1327,8 @@ const AgentChatInner: React.FC<AgentChatProps> = ({ sessionId, controller, onTit
                         </button>
                     )}
                     {isLoading && (
-                        <button 
-                            onClick={stop} 
+                        <button
+                            onClick={stop}
                             title="停止生成"
                             className='p-1.5 hover:bg-white/10 rounded-md transition-colors text-red-500/60 hover:text-red-500'
                         >
@@ -1336,8 +1336,8 @@ const AgentChatInner: React.FC<AgentChatProps> = ({ sessionId, controller, onTit
                         </button>
                     )}
                     {messages.length > 0 && !isLoading && (
-                        <button 
-                            onClick={handleClearHistory} 
+                        <button
+                            onClick={handleClearHistory}
                             title="清空历史会话"
                             className='p-1.5 hover:bg-white/10 rounded-md transition-colors text-white/40 hover:text-red-400 group'
                         >
@@ -1355,7 +1355,7 @@ const AgentChatInner: React.FC<AgentChatProps> = ({ sessionId, controller, onTit
                 </div>
             </div>
 
-            
+
             {/* 虚拟滚动消息列表：仅渲染可视区域内的消息，彻底解决长消息/多轮对话导致的 DOM 膨胀与卡顿 */}
             {messages.length === 0 ? (
                 <div className='flex-1 flex flex-col items-center justify-center opacity-20 py-20'>
@@ -1466,11 +1466,11 @@ const AgentChatInner: React.FC<AgentChatProps> = ({ sessionId, controller, onTit
 
                 <div className='agent-composer max-w-4xl mx-auto relative group'>
                     <div className='relative w-full bg-white/5 border border-white/10 rounded-xl transition-all focus-within:ring-1 focus-within:ring-emerald-500/20 focus-within:border-emerald-500/40'>
-                        <textarea 
+                        <textarea
                             ref={textareaRef}
                             data-testid="agent-chat-input"
-                            value={input} 
-                            onChange={customHandleInputChange} 
+                            value={input}
+                            onChange={customHandleInputChange}
                             onKeyDown={handleKeyDown}
                             onPaste={handleVisionPaste}
                             placeholder={isConfigReady ? (visionEnabled ? `${activeProviderConfig?.name || provider} 正在待命... 视觉理解已开启，可直接粘贴图片` : `${activeProviderConfig?.name || provider} 正在待命...`) : '请先在设置中补全 API Key / Base URL / Model'}
@@ -1655,7 +1655,7 @@ const AgentChatInner: React.FC<AgentChatProps> = ({ sessionId, controller, onTit
                     </div>
                 </div>
             </form>
-            
+
             <SettingsModal isOpen={isSettingsOpen} onClose={() => setIsSettingsOpen(false)} />
 
             {isRecoveryPromptOpen && pendingRecovery && (

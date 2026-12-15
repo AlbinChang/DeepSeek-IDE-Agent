@@ -20,22 +20,18 @@
  * 因此这里在交给 MCP 之前把 `.svg` 目标改写成自动生成的 HTML 包装页，
  * 用 `<img>` 内嵌原文件：截图、视口调整、快照全部恢复正常。
  */
-
 import { createHash } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import * as path from 'node:path';
 import { pathToFileURL } from 'node:url';
-
 /** 包装页存放目录（相对工作区根），复用 MCP 输出目录，避免污染仓库 */
 const VIEW_DIR_SEGMENTS = ['.temp', 'playwright-mcp', 'view'];
-
 export interface SvgViewerOptions {
     /** 页面标题 */
     title?: string;
     /** 视口底色（默认白色，便于截图判断留白） */
     background?: string;
 }
-
 export interface PreparedNavigation {
     /** 实际交给 MCP 的 URL */
     url: string;
@@ -44,39 +40,39 @@ export interface PreparedNavigation {
     /** 改写说明，用于日志 */
     reason?: string;
 }
-
 /** 判断目标是否是会被浏览器当作文档渲染的 SVG */
-export const isSvgDocumentUrl = (url: string): boolean => {
-    if (typeof url !== 'string' || !url.trim()) return false;
+export const isSvgDocumentUrl = (url: string): boolean => { if (typeof url !== 'string' || !url.trim())
+        return false;
     let raw = url.trim();
     // 排除 data:/blob: 等内联形式（它们不会触发该缺陷）
-    if (/^(data|blob):/i.test(raw)) return false;
+    if (/^(data|blob):/i.test(raw))
+        return false;
     // about:blank 之类的特殊页
-    if (!/^[a-z][a-z0-9+.-]*:/i.test(raw)) return false;
+    if (!/^[a-z][a-z0-9+.-]*:/i.test(raw))
+        return false;
     const withoutHash = raw.split('#')[0].split('?')[0];
     return /\.svg$/i.test(withoutHash);
 };
-
 /** 从 SVG 源码里读固有尺寸（width/height 属性优先，其次 viewBox） */
-export const parseSvgIntrinsicSize = (source: string): { width: number; height: number } | null => {
-    if (typeof source !== 'string' || !source) return null;
+export const parseSvgIntrinsicSize = (source: string): { width: number;
+    height: number;
+} | null => { if (typeof source !== 'string' || !source)
+        return null;
     const tagMatch = source.match(/<svg\b[^>]*>/i);
     const tag = tagMatch ? tagMatch[0] : source.slice(0, 2000);
-
     const readLength = (name: string): number | null => {
         const match = tag.match(new RegExp(`${name}\\s*=\\s*["']\\s*([0-9.]+)\\s*(px)?\\s*["']`, 'i'));
-        if (!match) return null;
+        if (!match)
+            return null;
         const value = Number(match[1]);
         return Number.isFinite(value) && value > 0 ? Math.round(value) : null;
     };
-
     const width = readLength('width');
     const height = readLength('height');
-    if (width && height) return { width, height };
-
+    if (width && height)
+        return { width, height };
     const viewBox = tag.match(/viewBox\s*=\s*["']\s*([-0-9.eE]+)[\s,]+([-0-9.eE]+)[\s,]+([0-9.eE]+)[\s,]+([0-9.eE]+)\s*["']/i);
-    if (viewBox) {
-        const boxWidth = Number(viewBox[3]);
+    if (viewBox) { const boxWidth = Number(viewBox[3]);
         const boxHeight = Number(viewBox[4]);
         if (Number.isFinite(boxWidth) && Number.isFinite(boxHeight) && boxWidth > 0 && boxHeight > 0) {
             return { width: Math.round(boxWidth), height: Math.round(boxHeight) };
@@ -84,83 +80,58 @@ export const parseSvgIntrinsicSize = (source: string): { width: number; height: 
     }
     return null;
 };
-
 const escapeHtml = (value: string): string => value
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');
-
 /** 生成内嵌 SVG 的 HTML 包装页 */
-export const buildSvgViewerHtml = (
-    svgUrl: string,
-    size: { width: number; height: number } | null,
-    options: SvgViewerOptions = {},
-): string => {
-    const title = escapeHtml(options.title || 'SVG Preview');
+export const buildSvgViewerHtml = (svgUrl: string, size: { width: number;
+    height: number;
+} | null, options: SvgViewerOptions = {}): string => { const title = escapeHtml(options.title || 'SVG Preview');
     const background = escapeHtml(options.background || '#ffffff');
     const dimensionAttrs = size ? ` width="${size.width}" height="${size.height}"` : '';
-    return [
-        '<!doctype html>',
-        '<html lang="zh-CN"><head>',
-        '<meta charset="utf-8">',
+    return ['<!doctype html>', '<html lang="zh-CN"><head>', '<meta charset="utf-8">',
         `<title>${title}</title>`,
         '<style>',
         `html,body{margin:0;padding:0;background:${background};}`,
-        'body{display:flex;align-items:flex-start;justify-content:flex-start;}',
-        'img{display:block;max-width:none;}',
-        '</style>',
-        '</head><body>',
+        'body{display:flex;align-items:flex-start;justify-content:flex-start;}', 'img{display:block;max-width:none;}',
+        '</style>', '</head><body>',
         `<img src="${escapeHtml(svgUrl)}"${dimensionAttrs} alt="${title}">`,
-        '</body></html>',
-        '',
-    ].join('\n');
+        '</body></html>', '',].join('\n');
 };
-
 /** 包装页文件名：URL 的稳定短哈希，保证同一目标复用同一文件 */
 export const svgViewerFileName = (svgUrl: string): string => `${createHash('sha1').update(svgUrl).digest('hex').slice(0, 16)}.html`;
-
-const toLocalPath = (url: string): string | null => {
-    try {
-        const parsed = new URL(url);
-        if (parsed.protocol !== 'file:') return null;
+const toLocalPath = (url: string): string | null => { try { const parsed = new URL(url);
+        if (parsed.protocol !== 'file:')
+            return null;
         return decodeURIComponent(parsed.pathname.replace(/^\/([a-zA-Z]:)/, '$1')).replace(/\//g, path.sep);
-    } catch {
-        return null;
+    } catch { return null;
     }
 };
-
 export interface NavigationPreparationOptions extends SvgViewerOptions {
     /** 用于存放包装页的工作区根目录（仅 standalone 回退） */
     workspaceRoot: string;
     /** 会话专属 Playwright 根目录；优先于工作区共享临时目录。 */
     sessionDir?: string;
 }
-
 /**
  * 需要时把导航目标改写成 HTML 包装页。
  * 非 SVG 目标原样返回。
  */
-export const prepareNavigation = async (
-    url: string,
-    options: NavigationPreparationOptions,
-): Promise<PreparedNavigation> => {
+export const prepareNavigation = async (url: string, options: NavigationPreparationOptions): Promise<PreparedNavigation> => {
     const original = typeof url === 'string' ? url.trim() : '';
-    if (!isSvgDocumentUrl(original)) {
-        return { url: original };
+    if (!isSvgDocumentUrl(original)) { return { url: original };
     }
-
     // 本地 SVG：读出固有尺寸，让截图按真实像素渲染，避免 img 尺寸为 0
-    let size: { width: number; height: number } | null = null;
+    let size: { width: number;
+        height: number;
+    } | null = null;
     const localPath = toLocalPath(original);
-    if (localPath) {
-        try {
-            size = parseSvgIntrinsicSize(await fs.readFile(localPath, 'utf8'));
-        } catch {
-            size = null;
+    if (localPath) { try { size = parseSvgIntrinsicSize(await fs.readFile(localPath, 'utf8'));
+        } catch { size = null;
         }
     }
-
     const viewDir = options.sessionDir
         ? path.join(options.sessionDir, 'view')
         : path.join(options.workspaceRoot, ...VIEW_DIR_SEGMENTS);
@@ -168,14 +139,8 @@ export const prepareNavigation = async (
     const html = buildSvgViewerHtml(original, size, options);
     await fs.mkdir(viewDir, { recursive: true });
     await fs.writeFile(target, html, 'utf8');
-
-    return {
-        url: pathToFileURL(target).href,
-        rewrittenFrom: original,
-        reason: 'svg-document-mcp-hang',
-    };
+    return { url: pathToFileURL(target).href, rewrittenFrom: original, reason: 'svg-document-mcp-hang', };
 };
-
 /**
  * MCP 返回内容是否表示浏览器后端已经僵死（需要立刻重建，而不是继续排队）。
  *
@@ -193,14 +158,9 @@ export const prepareNavigation = async (
  * 第 48 轮只给「超时」单独开了连续命中才重建的分支，漏了非超时的业务错误分支，本轮补上：
  * 只认 `browserBackend.callTool: Timeout`，其余业务错误一律不触发重建。
  */
-const UNHEALTHY_PATTERNS = [
-    /browserBackend\.callTool:\s*Timeout\b/i,
-    /Target page, context or browser has been closed/i,
-    /browser has been closed/i,
-    /\bTarget closed\b/i,
-];
-
-export const isBrowserSessionUnhealthy = (text: string): boolean => {
-    if (typeof text !== 'string' || !text) return false;
+const UNHEALTHY_PATTERNS = [/browserBackend\.callTool:\s*Timeout\b/i,
+    /Target page, context or browser has been closed/i, /browser has been closed/i, /\bTarget closed\b/i,];
+export const isBrowserSessionUnhealthy = (text: string): boolean => { if (typeof text !== 'string' || !text)
+        return false;
     return UNHEALTHY_PATTERNS.some((pattern) => pattern.test(text));
 };

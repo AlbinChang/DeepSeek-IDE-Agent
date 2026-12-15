@@ -5,7 +5,6 @@
  * 载入 dist/three/scene-runtime.js → 渲染 → 截图 → 回收浏览器与服务。
  * 页面内同时回报三角面/包围盒/像素覆盖率，纯文本模型据此判断构图是否为空。
  */
-
 import { createServer, type Server } from 'node:http';
 import { promises as fs } from 'node:fs';
 import { existsSync } from 'node:fs';
@@ -15,15 +14,7 @@ import crypto from 'node:crypto';
 import { SERVER_ROOT } from '@/utils/PathUtils.js';
 import { createPackagedRequire } from '@/utils/RuntimeRequire.js';
 import { detectSystemBrowserChannel } from '@/utils/SystemBrowser.js';
-import {
-    classifyScene3dRenderer,
-    describeScene3dGpu,
-    planScene3dLaunch,
-    readScene3dGpuPreference,
-    type Scene3dGpuReport,
-    type Scene3dLaunchPlan,
-} from './gpuProfile.js';
-
+import { classifyScene3dRenderer, describeScene3dGpu, planScene3dLaunch, readScene3dGpuPreference, type Scene3dGpuReport, type Scene3dLaunchPlan, } from './gpuProfile.js';
 export interface Scene3dRenderStats {
     objects: number;
     meshes: number;
@@ -36,17 +27,19 @@ export interface Scene3dRenderStats {
     shaders?: number;
     /** WebGL 编译/链接错误（存在时对应材质会缺失或渲染为空） */
     shaderErrors?: string[];
-    bounds: {
-        min: [number, number, number];
-        max: [number, number, number];
-        size: [number, number, number];
-        center: [number, number, number];
+    bounds: { min: [ number, number, number
+        ];
+        max: [ number, number, number
+        ];
+        size: [ number, number, number
+        ];
+        center: [ number, number, number
+        ];
         radius: number;
     };
     durationMs: number;
     animation: Scene3dRenderAnimationInfo | null;
 }
-
 export interface Scene3dRenderAnimationInfo {
     duration: number;
     fps: number;
@@ -54,15 +47,14 @@ export interface Scene3dRenderAnimationInfo {
     tracks: number;
     presets: number;
 }
-
 export interface Scene3dRenderPixelStats {
     coverage: number;
     meanLuma: number;
     minLuma: number;
     maxLuma: number;
-    background: [number, number, number, number];
+    background: [ number, number, number, number
+    ];
 }
-
 export interface Scene3dRenderResult {
     png: Buffer;
     stats: Scene3dRenderStats;
@@ -73,7 +65,6 @@ export interface Scene3dRenderResult {
     /** 本次渲染实际使用的后端（GPU 加速 / CPU 软渲染）；探测失败时为 null */
     gpu?: Scene3dGpuReport | null;
 }
-
 export interface Scene3dRenderRequest {
     workspaceRoot: string;
     /** 已校验的场景（可直接用于渲染） */
@@ -86,7 +77,6 @@ export interface Scene3dRenderRequest {
     /** 渲染时间点（秒）；无动画时忽略 */
     time?: number;
 }
-
 export interface Scene3dAnimationRenderRequest extends Scene3dRenderRequest {
     fps?: number;
     from?: number;
@@ -94,9 +84,11 @@ export interface Scene3dAnimationRenderRequest extends Scene3dRenderRequest {
     /** 是否逐帧导出 PNG（默认 true） */
     frames?: boolean;
     /** 逐帧回调，便于调用方边渲染边写盘，避免大数组驻留内存 */
-    onFrame?: (frame: { index: number; time: number; png: Buffer }) => Promise<void> | void;
+    onFrame?: (frame: { index: number;
+        time: number;
+        png: Buffer;
+    }) => Promise<void> | void;
 }
-
 export interface Scene3dAnimationRenderResult {
     width: number;
     height: number;
@@ -104,37 +96,26 @@ export interface Scene3dAnimationRenderResult {
     from: number;
     to: number;
     frameCount: number;
-    coverage: { min: number; max: number; mean: number; samples: number } | null;
-animation: Scene3dRenderAnimationInfo | null;
+    coverage: { min: number;
+        max: number;
+        mean: number;
+        samples: number;
+    } | null;
+    animation: Scene3dRenderAnimationInfo | null;
     durationMs: number;
     warnings: string[];
     /** 本次渲染实际使用的后端（GPU 加速 / CPU 软渲染）；探测失败时为 null */
     gpu?: Scene3dGpuReport | null;
 }
-
-const MIME_BY_EXT: Record<string, string> = {
-    '.glb': 'model/gltf-binary',
-    '.gltf': 'model/gltf+json',
-    '.obj': 'text/plain; charset=utf-8',
-    '.stl': 'model/stl',
-    '.bin': 'application/octet-stream',
-    '.png': 'image/png',
-    '.jpg': 'image/jpeg',
-    '.jpeg': 'image/jpeg',
-    '.webp': 'image/webp',
-    '.ktx2': 'image/ktx2',
-    '.glsl': 'text/plain; charset=utf-8',
-    '.vert': 'text/plain; charset=utf-8',
-    '.frag': 'text/plain; charset=utf-8',
-};
-
+const MIME_BY_EXT: Record<string, string> = { '.glb': 'model/gltf-binary', '.gltf': 'model/gltf+json',
+    '.obj': 'text/plain; charset=utf-8', '.stl': 'model/stl', '.bin': 'application/octet-stream', '.png': 'image/png',
+    '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.ktx2': 'image/ktx2',
+    '.glsl': 'text/plain; charset=utf-8', '.vert': 'text/plain; charset=utf-8', '.frag': 'text/plain; charset=utf-8', };
 const MAX_VIEWPORT = 4096;
 const MIN_VIEWPORT = 64;
-const DEFAULT_TIMEOUT_MS = 60_000;
-
+const DEFAULT_TIMEOUT_MS = 60000;
 /** 串行化渲染：避免并发拉起多个 Chromium 拖垮桌面环境 */
 let renderQueue: Promise<unknown> = Promise.resolve();
-
 /**
  * 持久化页面会话：浏览器 + 页面 + 本地静态服务在连续渲染间复用。
  *
@@ -153,81 +134,67 @@ interface PooledPreviewSession {
     consoleErrors: string[];
     lastUsedAt: number;
 }
-
 let pooledPreviewSession: PooledPreviewSession | null = null;
 let pooledPreviewLaunch: Promise<PooledPreviewSession> | null = null;
 let previewIdleTimer: NodeJS.Timeout | undefined;
 let playwrightPromise: Promise<any> | null = null;
 let exitHookInstalled = false;
-
-function previewIdleMs(): number {
-    const raw = Number(process.env.SCENE3D_RENDER_IDLE_MS);
-    if (Number.isFinite(raw) && raw >= 0) return raw;
-    return process.env.VITEST ? 2_000 : 30_000;
+function previewIdleMs(): number { const raw = Number(process.env.SCENE3D_RENDER_IDLE_MS);
+    if (Number.isFinite(raw) && raw >= 0)
+        return raw;
+    return process.env.VITEST ? 2000 : 30000;
 }
-
-function cancelPreviewIdleTimer(): void {
-    if (previewIdleTimer) {
-        clearTimeout(previewIdleTimer);
+function cancelPreviewIdleTimer(): void { if (previewIdleTimer) { clearTimeout(previewIdleTimer);
         previewIdleTimer = undefined;
     }
 }
-
-function schedulePreviewIdleClose(): void {
-    cancelPreviewIdleTimer();
+function schedulePreviewIdleClose(): void { cancelPreviewIdleTimer();
     const idleMs = previewIdleMs();
-    if (idleMs <= 0) {
-        void shutdownScene3dPreview();
+    if (idleMs <= 0) { void shutdownScene3dPreview();
         return;
     }
-    previewIdleTimer = setTimeout(() => {
-        previewIdleTimer = undefined;
+    previewIdleTimer = setTimeout(() => { previewIdleTimer = undefined;
         void shutdownScene3dPreview();
     }, idleMs);
     previewIdleTimer.unref?.();
 }
-
 /** 关闭池化的浏览器/页面/本地服务（用户退出、空闲回收或测试显式调用）。 */
-export async function shutdownScene3dPreview(): Promise<void> {
-    cancelPreviewIdleTimer();
+export async function shutdownScene3dPreview(): Promise<void> { cancelPreviewIdleTimer();
     const session = pooledPreviewSession;
     pooledPreviewSession = null;
-    if (!session) return;
-    try {
-        await session.page?.close?.();
-    } catch { /* 页面可能已关闭 */ }
-    try {
-        await session.browser?.close?.();
-    } catch { /* 浏览器可能已退出 */ }
-    try {
-        await closeServer(session.server.server);
-    } catch { /* 服务可能已关闭 */ }
+    if (!session)
+        return;
+    try { await session.page?.close?.();
+    }
+    catch { /* 页面可能已关闭 */ }
+    try { await session.browser?.close?.();
+    }
+    catch { /* 浏览器可能已退出 */ }
+    try { await closeServer(session.server.server);
+    }
+    catch { /* 服务可能已关闭 */ }
 }
-
-function installPreviewExitHook(): void {
-    if (exitHookInstalled) return;
+function installPreviewExitHook(): void { if (exitHookInstalled)
+        return;
     exitHookInstalled = true;
-    process.once('exit', () => {
-        const session = pooledPreviewSession;
+    process.once('exit', () => { const session = pooledPreviewSession;
         pooledPreviewSession = null;
-        try { void session?.browser?.close?.(); } catch { /* ignore */ }
+        try { void session?.browser?.close?.();
+        }
+        catch { /* ignore */ }
     });
 }
-
 /** 首次回退成功后缓存可用的浏览器 channel，后续渲染不再逐层试探 */
 let fallbackBrowserChannel: string | null = null;
-
 /**
  * 最近一次探测到的渲染后端。只用于日志与计划解释，**不做负缓存**：
  * 同一台机器可能换显示器/插拔独显/驱动更新，下一个会话重新探测。
  */
 let probedGpuReport: Scene3dGpuReport | null = null;
-
 function isMissingBrowserExecutable(error: unknown): boolean {
     const message = String((error as Error)?.message || error);
     return /Executable doesn't exist|Please run the following command to download new browsers|browserType\.launch:.*(ENOENT|not found)/i.test(message);
 }
-
 /**
  * 拉起渲染用浏览器。
  *
@@ -242,38 +209,34 @@ async function launchPreviewBrowser(playwright: any, plan: Scene3dLaunchPlan): P
     if (fallbackBrowserChannel) {
         return playwright.chromium.launch({ headless: true, args: plan.args, channel: fallbackBrowserChannel });
     }
-
     // 首选完整 Chromium（含 GPU 栈）；缺失则回退系统 Chrome/Edge（同样是完整浏览器）；
     // 最后才是默认 headless shell——它不含 GPU 栈，只能 SwiftShader 软渲染。
     const systemChannel = detectSystemBrowserChannel();
-    const candidates: Array<{ channel?: string; label: string }> = [];
-    if (plan.channel) candidates.push({ channel: plan.channel, label: `channel=${plan.channel}` });
+    const candidates: Array<{ channel?: string;
+        label: string;
+    }> = [];
+    if (plan.channel)
+        candidates.push({ channel: plan.channel, label: `channel=${plan.channel}` });
     if (systemChannel && systemChannel !== plan.channel) {
         candidates.push({ channel: systemChannel, label: `channel=${systemChannel}` });
     }
     candidates.push({ label: '默认 headless shell' });
-
     let lastError: unknown = null;
-    for (const [index, candidate] of candidates.entries()) {
-        try {
-            const browser = await playwright.chromium.launch({
-                headless: true,
-                args: plan.args,
-                ...(candidate.channel ? { channel: candidate.channel } : {}),
-            });
-            if (candidate.channel) fallbackBrowserChannel = candidate.channel;
+    for (const [index, candidate] of candidates.entries()) { try { const browser = await playwright.chromium.launch({
+                headless: true, args: plan.args, ...(candidate.channel ? { channel: candidate.channel } : {}), });
+            if (candidate.channel)
+                fallbackBrowserChannel = candidate.channel;
             if (index > 0) {
                 console.warn(`[Scene3d] 渲染浏览器回退到 ${candidate.label}（首选 ${plan.channel ?? '默认'} 不可用）`);
             }
             return browser;
-        } catch (error) {
-            lastError = error;
-            if (!isMissingBrowserExecutable(error)) throw error;
+        } catch (error) { lastError = error;
+            if (!isMissingBrowserExecutable(error))
+                throw error;
         }
     }
     throw lastError ?? new Error('3D 渲染浏览器启动失败：所有候选浏览器都不可用');
 }
-
 /** 页面内读取真实 WebGL 后端（UNMASKED_* 需 WEBGL_debug_renderer_info 扩展） */
 const GPU_PROBE_SCRIPT = `(function(){
   try {
@@ -292,107 +255,83 @@ const GPU_PROBE_SCRIPT = `(function(){
     return { webgl2: false, webgl1: false, vendor: null, renderer: null };
   }
 })()`;
-
 /** 探测失败不阻断渲染：拿不到后端就返回 null，渲染照常进行 */
-async function probePageGpu(page: any): Promise<Scene3dGpuReport | null> {
-    try {
+async function probePageGpu(page: any): Promise<Scene3dGpuReport | null> { try {
         const raw = await withPageTimeout(page.evaluate(GPU_PROBE_SCRIPT), 'gpuProbe');
-        if (!raw || typeof raw !== 'object') return null;
-        return classifyScene3dRenderer(raw as { vendor?: string | null; renderer?: string | null; webgl2?: boolean; webgl1?: boolean });
-    } catch {
-        return null;
+        if (!raw || typeof raw !== 'object')
+            return null;
+        return classifyScene3dRenderer(raw as { vendor?: string | null;
+            renderer?: string | null;
+            webgl2?: boolean;
+            webgl1?: boolean;
+        });
+    } catch { return null;
     }
 }
-
 /** 后端变化时打一条日志：走软渲染时把原因和启动计划一起说清，便于排查"为什么慢" */
-function rememberProbedGpu(report: Scene3dGpuReport | null, plan: Scene3dLaunchPlan): void {
-    if (!report) return;
+function rememberProbedGpu(report: Scene3dGpuReport | null, plan: Scene3dLaunchPlan): void { if (!report)
+        return;
     const changed = !probedGpuReport
         || probedGpuReport.backend !== report.backend
         || probedGpuReport.renderer !== report.renderer;
     probedGpuReport = report;
-    if (!changed) return;
+    if (!changed)
+        return;
     if (report.backend === 'hardware') {
         console.info(`[Scene3d] 渲染后端：${describeScene3dGpu(report)}`);
     } else {
         console.warn(`[Scene3d] 渲染后端：${describeScene3dGpu(report)}；启动计划：${plan.note}`);
     }
 }
-
-function runExclusive<T>(task: () => Promise<T>): Promise<T> {
-    const next = renderQueue.then(task, task);
+function runExclusive<T>(task: () => Promise<T>): Promise<T> { const next = renderQueue.then(task, task);
     renderQueue = next.catch(() => undefined);
     return next;
 }
-
 /** 单次渲染墙钟上限（含素材加载与逐帧截图） */
-const MAX_RENDER_WALL_MS = 15 * 60_000;
+const MAX_RENDER_WALL_MS = 15 * 60000;
 /** 单次 page.evaluate 上限：Playwright 对 evaluate 不做超时，页面挂死会一直等下去 */
-const PAGE_EVALUATE_TIMEOUT_MS = 120_000;
-
-function withPageTimeout<T>(
-    promise: Promise<T>,
-    label: string,
-    timeoutMs = PAGE_EVALUATE_TIMEOUT_MS,
-): Promise<T> {
+const PAGE_EVALUATE_TIMEOUT_MS = 120000;
+function withPageTimeout<T>(promise: Promise<T>, label: string, timeoutMs = PAGE_EVALUATE_TIMEOUT_MS): Promise<T> {
     let timer: NodeJS.Timeout | undefined;
-    return Promise.race([
-        promise,
-        new Promise<T>((_resolve, reject) => {
-            timer = setTimeout(
-                () => reject(new Error(`3D 渲染页面无响应：${label} 超过 ${Math.round(timeoutMs / 1000)}s`)),
-                timeoutMs,
-            );
+    return Promise.race([promise, new Promise<T>((_resolve, reject) => {
+            timer = setTimeout(() => reject(new Error(`3D 渲染页面无响应：${label} 超过 ${Math.round(timeoutMs / 1000)}s`)), timeoutMs);
             timer.unref?.();
-        }),
-    ]).finally(() => {
-        if (timer) clearTimeout(timer);
+        }),]).finally(() => { if (timer)
+            clearTimeout(timer);
     });
 }
-
-export function resolveScene3dRuntimePath(): string | null {
-    const candidates = [
-        process.env.SCENE3D_RUNTIME,
+export function resolveScene3dRuntimePath(): string | null { const candidates = [process.env.SCENE3D_RUNTIME,
         path.resolve(SERVER_ROOT, '..', 'electron', 'dist', 'three', 'scene-runtime.js'),
     ].filter((value): value is string => Boolean(value));
-    for (const candidate of candidates) {
-        if (existsSync(candidate)) return candidate;
+    for (const candidate of candidates) { if (existsSync(candidate))
+            return candidate;
     }
     return null;
 }
-
 /**
  * Playwright 在打包产物里被标记为 external；utilityProcess Worker 的入口位于
  * resources/workers，无法按相对路径找到 node_modules，因此优先用主进程注入的
  * SCENE3D_REQUIRE_BASE（应用根 package.json）解析。
  */
-async function loadPlaywright(): Promise<any> {
-    const base = process.env.SCENE3D_REQUIRE_BASE;
-    if (base) {
-        try {
-            return createRequire(base)('playwright');
+async function loadPlaywright(): Promise<any> { const base = process.env.SCENE3D_REQUIRE_BASE;
+    if (base) { try { return createRequire(base)('playwright');
         } catch {
             // 回退到打包感知的 require（resources/app.asar）或常规 ESM 解析
         }
     }
-    try {
-        return createPackagedRequire(import.meta.url)('playwright');
+    try { return createPackagedRequire(import.meta.url)('playwright');
     } catch {
         // 开发/测试环境兜底
     }
     return import('playwright');
 }
-
 function clampViewport(value: unknown, fallback: number): number {
     const parsed = typeof value === 'number' && Number.isFinite(value) ? Math.round(value) : fallback;
     return Math.max(MIN_VIEWPORT, Math.min(MAX_VIEWPORT, parsed));
 }
-
-function isInsideDirectory(parent: string, child: string): boolean {
-    const relative = path.relative(parent, child);
+function isInsideDirectory(parent: string, child: string): boolean { const relative = path.relative(parent, child);
     return relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative));
 }
-
 const PREVIEW_HTML = `<!doctype html>
 <html lang="en">
 <head>
@@ -480,35 +419,25 @@ const PREVIEW_HTML = `<!doctype html>
 </script>
 </body>
 </html>`;
-
 interface StaticServerHandle {
     server: Server;
     origin: string;
     runtimePath: string;
-    active: { token: string; workspaceRoot: string } | null;
+    active: { token: string;
+        workspaceRoot: string;
+    } | null;
 }
-
 async function startStaticServer(runtimePath: string): Promise<StaticServerHandle> {
     const runtimeBytes = await fs.readFile(runtimePath);
-    const handle: StaticServerHandle = {
-        server: null as unknown as Server,
-        origin: '',
-        runtimePath,
-        active: null,
-    };
-
-    const server = createServer(async (req, res) => {
-        try {
+    const handle: StaticServerHandle = { server: null as unknown as Server, origin: '', runtimePath, active: null, };
+    const server = createServer(async (req, res) => { try {
             const requestUrl = new URL(req.url || '/', 'http://127.0.0.1');
             let pathname: string;
-            try {
-                pathname = decodeURIComponent(requestUrl.pathname);
-            } catch {
-                res.writeHead(400);
+            try { pathname = decodeURIComponent(requestUrl.pathname);
+            } catch { res.writeHead(400);
                 res.end('bad request');
                 return;
             }
-
             if (pathname === '/' || pathname === '/preview.html') {
                 res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
                 res.end(PREVIEW_HTML);
@@ -519,48 +448,37 @@ async function startStaticServer(runtimePath: string): Promise<StaticServerHandl
                 res.end(runtimeBytes);
                 return;
             }
-
             const active = handle.active;
             const prefix = active ? `/s/${active.token}/` : '';
-            if (!active || !pathname.startsWith(prefix)) {
-                res.writeHead(404);
+            if (!active || !pathname.startsWith(prefix)) { res.writeHead(404);
                 res.end('not found');
                 return;
             }
             const relative = pathname.slice(prefix.length);
-            if (!relative || relative.includes('\0') || relative.split('/').includes('..')) {
-                res.writeHead(400);
+            if (!relative || relative.includes('\0') || relative.split('/').includes('..')) { res.writeHead(400);
                 res.end('bad path');
                 return;
             }
             const workspaceAbsolute = path.resolve(active.workspaceRoot);
             const absolute = path.resolve(workspaceAbsolute, relative);
-            if (!isInsideDirectory(workspaceAbsolute, absolute)) {
-                res.writeHead(403);
+            if (!isInsideDirectory(workspaceAbsolute, absolute)) { res.writeHead(403);
                 res.end('forbidden');
                 return;
             }
             const stat = await fs.stat(absolute).catch(() => null);
-            if (!stat || !stat.isFile()) {
-                res.writeHead(404);
+            if (!stat || !stat.isFile()) { res.writeHead(404);
                 res.end('not found');
                 return;
             }
             const extension = path.extname(absolute).toLowerCase();
-            res.writeHead(200, {
-                'Content-Type': MIME_BY_EXT[extension] || 'application/octet-stream',
-                'Content-Length': stat.size,
-                'Cache-Control': 'no-store',
-            });
+            res.writeHead(200, { 'Content-Type': MIME_BY_EXT[extension] || 'application/octet-stream',
+                'Content-Length': stat.size, 'Cache-Control': 'no-store', });
             res.end(await fs.readFile(absolute));
-        } catch (error: any) {
-            res.writeHead(500);
+        } catch (error: any) { res.writeHead(500);
             res.end(String(error?.message || error));
         }
     });
-
-    await new Promise<void>((resolve, reject) => {
-        server.once('error', reject);
+    await new Promise<void>((resolve, reject) => { server.once('error', reject);
         server.listen(0, '127.0.0.1', () => resolve());
     });
     const address = server.address();
@@ -569,18 +487,14 @@ async function startStaticServer(runtimePath: string): Promise<StaticServerHandl
     handle.origin = `http://127.0.0.1:${port}`;
     return handle;
 }
-
-async function closeServer(server: Server): Promise<void> {
-    await new Promise<void>((resolve) => {
-        try {
+async function closeServer(server: Server): Promise<void> { await new Promise<void>((resolve) => { try {
             server.close(() => resolve());
-            (server as Server & { closeAllConnections?: () => void }).closeAllConnections?.();
-        } catch {
-            resolve();
+            (server as Server & { closeAllConnections?: () => void;
+            }).closeAllConnections?.();
+        } catch { resolve();
         }
     });
 }
-
 interface PreviewSession {
     page: any;
     origin: string;
@@ -588,41 +502,30 @@ interface PreviewSession {
     gpu: Scene3dGpuReport | null;
     close: () => Promise<void>;
 }
-
 function previewPlanKey(plan: Scene3dLaunchPlan): string {
     return `${plan.channel ?? ''}|${plan.args.join(' ')}`;
 }
-
-function loadPlaywrightCached(): Promise<any> {
-    if (!playwrightPromise) {
-        playwrightPromise = loadPlaywright().catch((error) => {
-            playwrightPromise = null;
+function loadPlaywrightCached(): Promise<any> { if (!playwrightPromise) {
+        playwrightPromise = loadPlaywright().catch((error) => { playwrightPromise = null;
             throw error;
         });
     }
     return playwrightPromise;
 }
-
-async function createPooledPreviewSession(
-    runtimePath: string,
-    plan: Scene3dLaunchPlan,
-): Promise<PooledPreviewSession> {
+async function createPooledPreviewSession(runtimePath: string, plan: Scene3dLaunchPlan): Promise<PooledPreviewSession> {
     let playwright: any;
-    try {
-        playwright = await loadPlaywrightCached();
+    try { playwright = await loadPlaywrightCached();
     } catch (error: any) {
         throw new Error(`Playwright 未安装，无法进行 3D 预渲染：${error?.message || error}`);
     }
-
     const server = await startStaticServer(runtimePath);
     let browser: any = null;
-    try {
-        browser = await launchPreviewBrowser(playwright, plan);
+    try { browser = await launchPreviewBrowser(playwright, plan);
         const page = await browser.newPage({ viewport: { width: 1280, height: 720 }, deviceScaleFactor: 1 });
         const consoleErrors: string[] = [];
         page.on('pageerror', (error: any) => consoleErrors.push(String(error?.message || error)));
-        page.on('console', (message: any) => {
-            if (message.type() === 'error') consoleErrors.push(message.text());
+        page.on('console', (message: any) => { if (message.type() === 'error')
+                consoleErrors.push(message.text());
         });
         const origin = server.origin;
         await page.route('**/*', (route: any) => {
@@ -633,158 +536,101 @@ async function createPooledPreviewSession(
             return route.abort();
         });
         // 页面只加载一次：873KB 的 three.js 运行时与预览脚本在页面生命周期内复用。
-        await page.goto(`${origin}/preview.html`, { waitUntil: 'load', timeout: 20_000 });
+        await page.goto(`${origin}/preview.html`, { waitUntil: 'load', timeout: 20000 });
         installPreviewExitHook();
-        return {
-            browser,
-            page,
-            server,
-            planKey: previewPlanKey(plan),
-            plan,
-            gpu: null,
-            gpuProbed: false,
-            consoleErrors,
-            lastUsedAt: Date.now(),
-        };
-    } catch (error) {
-        if (browser) await browser.close().catch(() => undefined);
+        return { browser, page, server, planKey: previewPlanKey(plan), plan, gpu: null, gpuProbed: false, consoleErrors,
+            lastUsedAt: Date.now(), };
+    } catch (error) { if (browser)
+            await browser.close().catch(() => undefined);
         await closeServer(server.server).catch(() => undefined);
         throw error;
     }
 }
-
-async function openPreviewSession(request: {
-    workspaceRoot: string;
+async function openPreviewSession(request: { workspaceRoot: string;
     spec: Record<string, any>;
     baseDir?: string;
     width: number;
     height: number;
     time?: number;
     timeoutMs?: number;
-}): Promise<PreviewSession> {
-    const runtimePath = resolveScene3dRuntimePath();
+}): Promise<PreviewSession> { const runtimePath = resolveScene3dRuntimePath();
     if (!runtimePath) {
-        throw new Error(
-            '缺少 3D 渲染运行时（scene-runtime.js）。请先执行 `pnpm --filter deepseek-ide-agent-electron run build:scene-runtime`，'
-            + '或设置环境变量 SCENE3D_RUNTIME 指向打包产物。',
-        );
+        throw new Error('缺少 3D 渲染运行时（scene-runtime.js）。请先执行 `pnpm --filter deepseek-ide-agent-electron run build:scene-runtime`，'
+            + '或设置环境变量 SCENE3D_RUNTIME 指向打包产物。');
     }
-
-    const plan = planScene3dLaunch({
-        preference: readScene3dGpuPreference(process.env.SCENE3D_GPU),
-        configuredChannel: process.env.SCENE3D_BROWSER_CHANNEL,
-        probed: probedGpuReport,
-    });
+    const plan = planScene3dLaunch({ preference: readScene3dGpuPreference(process.env.SCENE3D_GPU),
+        configuredChannel: process.env.SCENE3D_BROWSER_CHANNEL, probed: probedGpuReport, });
     const planKey = previewPlanKey(plan);
     cancelPreviewIdleTimer();
-
     let pooled = pooledPreviewSession;
     if (pooled && (pooled.planKey !== planKey
         || pooled.server.runtimePath !== runtimePath
         || pooled.page?.isClosed?.()
-        || pooled.browser?.isConnected?.() === false)) {
-        await shutdownScene3dPreview();
+        || pooled.browser?.isConnected?.() === false)) { await shutdownScene3dPreview();
         pooled = null;
     }
-    if (!pooled) {
-        if (!pooledPreviewLaunch) {
-            const launchPromise = createPooledPreviewSession(runtimePath, plan)
-                .then((session) => {
-                    pooledPreviewSession = session;
-                    return session;
-                })
-                .finally(() => {
-                    if (pooledPreviewLaunch === launchPromise) pooledPreviewLaunch = null;
-                });
+    if (!pooled) { if (!pooledPreviewLaunch) { const launchPromise = createPooledPreviewSession(runtimePath, plan)
+                .then((session) => { pooledPreviewSession = session;
+                return session;
+            })
+                .finally(() => { if (pooledPreviewLaunch === launchPromise)
+                    pooledPreviewLaunch = null;
+            });
             pooledPreviewLaunch = launchPromise;
         }
         pooled = await pooledPreviewLaunch;
     }
     const session = pooled;
-
     const token = crypto.randomUUID();
     session.server.active = { token, workspaceRoot: path.resolve(request.workspaceRoot) };
     session.consoleErrors.length = 0;
     session.lastUsedAt = Date.now();
-
-    try {
-        await session.page.setViewportSize({ width: request.width, height: request.height });
-        const config = {
-            spec: request.spec,
-            token,
-            baseDir: (request.baseDir || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, ''),
-            width: request.width,
-            height: request.height,
-            time: Number.isFinite(request.time) ? Number(request.time) : 0,
-        };
-        const loadTimeoutMs = Math.max(5_000, Math.min(180_000, request.timeoutMs ?? DEFAULT_TIMEOUT_MS));
-        const loaded: any = await withPageTimeout(
-            session.page.evaluate(`window.__scene3dLoad(${JSON.stringify(config)})`),
-            'sceneLoad',
-            loadTimeoutMs,
-        );
+    try { await session.page.setViewportSize({ width: request.width, height: request.height });
+        const config = { spec: request.spec, token,
+            baseDir: (request.baseDir || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, ''), width: request.width,
+            height: request.height, time: Number.isFinite(request.time) ? Number(request.time) : 0, };
+        const loadTimeoutMs = Math.max(5000, Math.min(180000, request.timeoutMs ?? DEFAULT_TIMEOUT_MS));
+        const loaded: any = await withPageTimeout(session.page.evaluate(`window.__scene3dLoad(${JSON.stringify(config)})`), 'sceneLoad', loadTimeoutMs);
         if (!loaded?.ok) {
             const detail = [loaded?.error, ...session.consoleErrors.slice(-4)].filter(Boolean).join(' | ');
             throw new Error(`3D 渲染失败：${detail || '未知错误'}`);
         }
-        if (!session.gpuProbed) {
-            const gpu = await probePageGpu(session.page);
+        if (!session.gpuProbed) { const gpu = await probePageGpu(session.page);
             rememberProbedGpu(gpu, plan);
             session.gpu = gpu;
             session.gpuProbed = true;
         }
         const state = loaded.state;
-        return {
-            page: session.page,
-            origin: session.server.origin,
-            state,
-            gpu: session.gpu,
-            close: async () => {
+        return { page: session.page, origin: session.server.origin, state, gpu: session.gpu, close: async () => {
                 schedulePreviewIdleClose();
-            },
-        };
-    } catch (error) {
-        if (session.page?.isClosed?.() || session.browser?.isConnected?.() === false) {
+            }, };
+    } catch (error) { if (session.page?.isClosed?.() || session.browser?.isConnected?.() === false) {
             await shutdownScene3dPreview();
-        } else {
-            schedulePreviewIdleClose();
+        } else { schedulePreviewIdleClose();
         }
         throw error;
     }
 }
-
 async function renderInternal(request: Scene3dRenderRequest): Promise<Scene3dRenderResult> {
     const startedAt = Date.now();
     const width = clampViewport(request.width, 1280);
     const height = clampViewport(request.height, 720);
     const session = await openPreviewSession({ ...request, width, height });
-    try {
-        const png = await session.page.screenshot({ type: 'png', animations: 'disabled' });
-        return {
-            png: Buffer.from(png),
-            stats: session.state.stats,
-pixelStats: session.state.pixelStats ?? null,
-            width,
-            height,
-            durationMs: Date.now() - startedAt,
-            gpu: session.gpu ?? null,
-        };
-    } finally {
-        await session.close();
+    try { const png = await session.page.screenshot({ type: 'png', animations: 'disabled' });
+        return { png: Buffer.from(png), stats: session.state.stats, pixelStats: session.state.pixelStats ?? null, width,
+            height, durationMs: Date.now() - startedAt, gpu: session.gpu ?? null, };
+    } finally { await session.close();
     }
 }
-
 const MAX_FRAMES = 900;
 const MAX_ANIMATION_SECONDS = 60;
-
 async function renderAnimationInternal(request: Scene3dAnimationRenderRequest): Promise<Scene3dAnimationRenderResult> {
     const startedAt = Date.now();
     const width = clampViewport(request.width, 960);
     const height = clampViewport(request.height, 540);
     const warnings: string[] = [];
     const session = await openPreviewSession({ ...request, width, height });
-    try {
-        const shaderErrors = Array.isArray(session.state.stats?.shaderErrors)
+    try { const shaderErrors = Array.isArray(session.state.stats?.shaderErrors)
             ? (session.state.stats.shaderErrors as string[])
             : [];
         if (shaderErrors.length > 0) {
@@ -794,11 +640,9 @@ async function renderAnimationInternal(request: Scene3dAnimationRenderRequest): 
         const fps = Math.max(1, Math.min(60, Math.round(request.fps ?? animation?.fps ?? 30)));
         const duration = animation?.duration ?? 0;
         const from = Math.max(0, Math.min(duration || MAX_ANIMATION_SECONDS, Number.isFinite(request.from) ? Number(request.from) : 0));
-        let to = Math.min(
-            duration || MAX_ANIMATION_SECONDS,
-            Number.isFinite(request.to) ? Number(request.to) : (duration || Math.min(MAX_ANIMATION_SECONDS, 6)),
-        );
-        if (!(to > from)) to = Math.min(from + 1, duration || from + 1);
+        let to = Math.min(duration || MAX_ANIMATION_SECONDS, Number.isFinite(request.to) ? Number(request.to) : (duration || Math.min(MAX_ANIMATION_SECONDS, 6)));
+        if (!(to > from))
+            to = Math.min(from + 1, duration || from + 1);
         if (to - from > MAX_ANIMATION_SECONDS) {
             warnings.push(`时长 ${(to - from).toFixed(1)}s 超过 ${MAX_ANIMATION_SECONDS}s 上限，已裁剪`);
             to = from + MAX_ANIMATION_SECONDS;
@@ -808,86 +652,49 @@ async function renderAnimationInternal(request: Scene3dAnimationRenderRequest): 
             warnings.push(`帧数 ${frameCount} 超过 ${MAX_FRAMES} 上限，已按 ${MAX_FRAMES} 帧导出（有效帧率 ${(MAX_FRAMES / (to - from)).toFixed(1)}fps）`);
             frameCount = MAX_FRAMES;
         }
-if (!animation) {
-            warnings.push('场景没有 animation 时间轴，导出的是同一静态画面的重复帧');
+        if (!animation) { warnings.push('场景没有 animation 时间轴，导出的是同一静态画面的重复帧');
         }
-
         // 硬截止时间：单帧 evaluate 无响应时没有它，一个挂死页面会永久占住 renderQueue，
         // 之后所有 3D 预览/导出都会排在后面一起卡死。
         const deadline = Date.now() + MAX_RENDER_WALL_MS;
-        const assertDeadline = (stage: string) => {
-            if (Date.now() > deadline) {
+        const assertDeadline = (stage: string) => { if (Date.now() > deadline) {
                 throw new Error(`3D 动画渲染超时（${Math.round(MAX_RENDER_WALL_MS / 1000)}s，${stage} 阶段）`);
             }
         };
-
         let coverage: Scene3dAnimationRenderResult['coverage'] = null;
         const samples = Math.min(9, frameCount);
-        if (samples > 0) {
-            const values: number[] = [];
+        if (samples > 0) { const values: number[] = [];
             for (let index = 0; index < samples; index += 1) {
                 const time = frameCount > 1 ? from + ((to - from) * index) / (samples - 1) : from;
-assertDeadline('采样');
-                const stats = await withPageTimeout(
-                    session.page.evaluate(
-                        `(function(){var s=window.__scene3d.pixelStatsAt(${Number(time)});return s?s.coverage:null;})()`,
-                    ),
-                    'pixelStatsAt',
-                );
-                if (typeof stats === 'number') values.push(stats);
+                assertDeadline('采样');
+                const stats = await withPageTimeout(session.page.evaluate(`(function(){var s=window.__scene3d.pixelStatsAt(${Number(time)});return s?s.coverage:null;})()`), 'pixelStatsAt');
+                if (typeof stats === 'number')
+                    values.push(stats);
             }
-            if (values.length > 0) {
-                coverage = {
-                    min: Math.min(...values),
-                    max: Math.max(...values),
-                    mean: values.reduce((sum, value) => sum + value, 0) / values.length,
-                    samples: values.length,
-                };
+            if (values.length > 0) { coverage = { min: Math.min(...values), max: Math.max(...values),
+                    mean: values.reduce((sum, value) => sum + value, 0) / values.length, samples: values.length, };
             }
         }
-
-        if (request.frames !== false) {
-            const step = frameCount > 1 ? (to - from) / (frameCount - 1) : 0;
-            for (let index = 0; index < frameCount; index += 1) {
-                const time = from + step * index;
-assertDeadline('逐帧截图');
-                const dataUrl = await withPageTimeout(
-                    session.page.evaluate(
-                        `(function(){window.__scene3d.setTime(${Number(time)});return window.__scene3d.capture();})()`,
-                    ),
-                    `capture(frame ${index})`,
-                );
+        if (request.frames !== false) { const step = frameCount > 1 ? (to - from) / (frameCount - 1) : 0;
+            for (let index = 0; index < frameCount; index += 1) { const time = from + step * index;
+                assertDeadline('逐帧截图');
+                const dataUrl = await withPageTimeout(session.page.evaluate(`(function(){window.__scene3d.setTime(${Number(time)});return window.__scene3d.capture();})()`), `capture(frame ${index})`);
                 const base64 = String(dataUrl || '').slice(String(dataUrl || '').indexOf(',') + 1);
-                if (!base64) throw new Error(`第 ${index} 帧截图失败`);
+                if (!base64)
+                    throw new Error(`第 ${index} 帧截图失败`);
                 await request.onFrame?.({ index, time, png: Buffer.from(base64, 'base64') });
             }
         }
-
         // 导出结束后回到初始时间点，便于随后截图保持一致
         await session.page.evaluate(`window.__scene3d.setTime(${Number(from)})`).catch(() => undefined);
-
-        return {
-            width,
-            height,
-            fps,
-            from,
-            to,
-            frameCount: request.frames === false ? 0 : frameCount,
-coverage,
-            animation,
-            durationMs: Date.now() - startedAt,
-            warnings,
-            gpu: session.gpu ?? null,
-        };
-    } finally {
-        await session.close();
+        return { width, height, fps, from, to, frameCount: request.frames === false ? 0 : frameCount, coverage,
+            animation, durationMs: Date.now() - startedAt, warnings, gpu: session.gpu ?? null, };
+    } finally { await session.close();
     }
 }
-
 export function renderScene3dPreview(request: Scene3dRenderRequest): Promise<Scene3dRenderResult> {
     return runExclusive(() => renderInternal(request));
 }
-
 export function renderScene3dAnimation(request: Scene3dAnimationRenderRequest): Promise<Scene3dAnimationRenderResult> {
     return runExclusive(() => renderAnimationInternal(request));
 }

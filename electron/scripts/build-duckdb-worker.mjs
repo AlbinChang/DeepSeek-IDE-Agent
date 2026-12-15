@@ -10,30 +10,15 @@ import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
-
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ELECTRON_ROOT = path.resolve(__dirname, '..');
 const SERVER_SRC = path.resolve(ELECTRON_ROOT, '..', 'server', 'src');
 const workersDir = path.join(ELECTRON_ROOT, 'dist', 'workers');
-
 await fs.mkdir(workersDir, { recursive: true });
 await fs.rm(path.join(workersDir, 'duckdbWorker.js'), { force: true });
-
-await build({
-    entryPoints: [path.join(SERVER_SRC, 'duckdb', 'duckdbWorkerMain.ts')],
-    bundle: true,
-    platform: 'node',
-    target: 'node20',
-    format: 'cjs',
-    outfile: path.join(workersDir, 'duckdbWorker.cjs'),
-    alias: { '@': SERVER_SRC },
-    external: ['@duckdb/node-api', '@duckdb/node-bindings'],
-    define: { 'import.meta.url': '__duckdbImportMetaUrl' },
-    banner: {
-        js: [
-            "const { pathToFileURL: __duckdbPathToFileURL } = require('node:url');",
-            'const __duckdbImportMetaUrl = __duckdbPathToFileURL(__filename).href;',
-        ].join('\n'),
-    },
-    logLevel: 'info',
+await build({ entryPoints: [path.join(SERVER_SRC, 'duckdb', 'duckdbWorkerMain.ts')], bundle: true, platform: 'node',
+    target: 'node20', format: 'cjs', outfile: path.join(workersDir, 'duckdbWorker.cjs'), alias: { '@': SERVER_SRC },
+    external: ['@duckdb/node-api', '@duckdb/node-bindings'], define: { 'import.meta.url': '__duckdbImportMetaUrl' },
+    banner: { js: ["const { pathToFileURL: __duckdbPathToFileURL } = require('node:url');",
+            'const __duckdbImportMetaUrl = __duckdbPathToFileURL(__filename).href;',].join('\n'), }, logLevel: 'info',
 });

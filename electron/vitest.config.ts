@@ -11,26 +11,15 @@
  */
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
-
 const here = path.dirname(fileURLToPath(import.meta.url));
-
-export default {
-    root: here,
-    resolve: {
-        alias: {
+export default { root: here, resolve: { alias: {
             // 与 electron 构建脚本一致：@ → ../server/src
             '@': path.resolve(here, '../server/src'),
             // 单测环境没有真实 electron：用替身模块保证 import 可解析，行为由注入 seam 控制
-            electron: path.resolve(here, 'test/electron-stub.ts'),
-        },
-    },
-    test: {
-        environment: 'node',
+            electron: path.resolve(here, 'test/electron-stub.ts'), }, }, test: { environment: 'node',
         include: ['src/main/**/*.test.ts'],
-        testTimeout: 20_000,
+        testTimeout: 20000,
         // electron 自身没有 vitest 依赖，测试文件 `import { describe } from 'vitest'`
         // 会解析到不完整的副本（表现为 "Cannot read properties of undefined (reading 'config')"）。
         // 打开全局注入后，用例直接用 describe/it/expect/vi，不再 import vitest。
-        globals: true,
-    },
-};
+        globals: true, }, };

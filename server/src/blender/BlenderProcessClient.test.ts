@@ -4,11 +4,9 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { BlenderProcessClient, type BlenderProcessClientOptions } from '@/blender/BlenderProcessClient.js';
 import { BLENDER_ERROR_CODES, BlenderToolError } from '@/blender/blenderProtocol.js';
-
 // 让 worker 入口/venv 的查找根指向临时目录，避免命中仓库里真实的构建产物与 venv。
 const mocks = vi.hoisted(() => ({ projectRoot: '' }));
 vi.mock('@/utils/PathUtils.js', () => ({ PROJECT_ROOT: mocks.projectRoot }));
-
 /** Node 桩 worker：按 STUB_MODE 模拟正常、挂起、崩溃、噪声输出与慢响应。 */
 const WORKER_STUB = `
 const fs = require('node:fs');
@@ -62,52 +60,34 @@ process.stdin.on('data', (chunk) => {
     }
 });
 `;
-
 let root = '';
 let stubEntry = '';
 const clients: BlenderProcessClient[] = [];
-
-beforeAll(async () => {
-    root = await fs.mkdtemp(path.join(os.tmpdir(), 'blender-process-client-'));
+beforeAll(async () => { root = await fs.mkdtemp(path.join(os.tmpdir(), 'blender-process-client-'));
     mocks.projectRoot = root;
     process.env.ELECTRON_PROJECT_ROOT = root;
     stubEntry = path.join(root, 'stub-worker.cjs');
     await fs.writeFile(stubEntry, WORKER_STUB, 'utf8');
 });
-
-afterEach(async () => {
-    await Promise.all(clients.splice(0).map((client) => client.shutdown().catch(() => undefined)));
+afterEach(async () => { await Promise.all(clients.splice(0).map((client) => client.shutdown().catch(() => undefined)));
 });
-
-afterAll(() => {
-    delete process.env.ELECTRON_PROJECT_ROOT;
+afterAll(() => { delete process.env.ELECTRON_PROJECT_ROOT;
 });
-
 function create(overrides: Partial<BlenderProcessClientOptions> = {}): BlenderProcessClient {
-    const client = new BlenderProcessClient({
-        entryPath: stubEntry,
-        nodePath: process.execPath,
+    const client = new BlenderProcessClient({ entryPath: stubEntry, nodePath: process.execPath,
         // 桩 worker 不会真的拉起 Python；这里只需要一个存在的路径通过前置检查。
-        pythonPath: process.execPath,
-        idleTimeoutMs: 0,
-        readyTimeoutMs: 10_000,
-        ...overrides,
-    });
+        pythonPath: process.execPath, idleTimeoutMs: 0, readyTimeoutMs: 10000, ...overrides, });
     clients.push(client);
     return client;
 }
-
-async function expectToolError(promise: Promise<unknown>, code: string): Promise<BlenderToolError> {
-    try {
+async function expectToolError(promise: Promise<unknown>, code: string): Promise<BlenderToolError> { try {
         await promise;
-    } catch (error) {
-        expect(error).toBeInstanceOf(BlenderToolError);
+    } catch (error) { expect(error).toBeInstanceOf(BlenderToolError);
         expect((error as BlenderToolError).code).toBe(code);
         return error as BlenderToolError;
     }
     throw new Error(`expected rejection with ${code}`);
 }
-
 describe('BlenderProcessClient', () => {
     it('returns BLENDER_UNAVAILABLE when the worker entry is missing', async () => {
         const client = create({ entryPath: path.join(root, 'missing-worker.cjs') });
@@ -115,61 +95,60 @@ describe('BlenderProcessClient', () => {
         expect(error.message).toContain('build:blender-worker');
         expect(client.isRunning()).toBe(false);
     });
-
     it('returns BLENDER_UNAVAILABLE when the venv python is missing', async () => {
         const client = create({ pythonPath: path.join(root, 'nope', 'python.exe') });
         const error = await expectToolError(client.request('info'), BLENDER_ERROR_CODES.unavailable);
         expect(error.message).toContain('blender-venv');
         expect(client.isRunning()).toBe(false);
     });
-
     it('completes requests one at a time in submission order', async () => {
         const client = create({ env: { STUB_MODE: 'ok', STUB_DELAY_MS: '80' } });
-        const results = await Promise.all([
-            client.request('run_python', { code: 'first' }),
-            client.request('run_python', { code: 'second' }),
-            client.request('run_python', { code: 'third' }),
-        ]) as { code: string; pid: number }[];
+        const results = await Promise.all([client.request('run_python', { code: 'first' }),
+            client.request('run_python', { code: 'second' }), client.request('run_python', { code: 'third' }),]) as {
+            code: string;
+            pid: number;
+        }[];
         expect(results.map((result) => result.code)).toEqual(['first', 'second', 'third']);
         expect(new Set(results.map((result) => result.pid)).size).toBe(1);
         expect(client.isRunning()).toBe(true);
     });
-
     it('routes the typed helpers through the same channel', async () => {
         const client = create({ env: { STUB_MODE: 'ok' } });
-        const run = await client.runPython('echo') as unknown as { pid: number };
+        const run = await client.runPython('echo') as unknown as { pid: number;
+        };
         expect(run.pid).toBeGreaterThan(0);
-        const info = await client.info() as unknown as { pid: number };
+        const info = await client.info() as unknown as { pid: number;
+        };
         expect(info.pid).toBeGreaterThan(0);
-        const rendered = await client.render({ outputPath: 'a.png' }) as unknown as { pid: number };
+        const rendered = await client.render({ outputPath: 'a.png' }) as unknown as { pid: number;
+        };
         expect(rendered.pid).toBeGreaterThan(0);
-        const exported = await client.exportGlb({ outputPath: 'a.glb' }) as unknown as { pid: number };
+        const exported = await client.exportGlb({ outputPath: 'a.glb' }) as unknown as { pid: number;
+        };
         expect(exported.pid).toBeGreaterThan(0);
     });
-
     it('tolerates oversized, malformed and half lines from the worker', async () => {
         const client = create({ env: { STUB_MODE: 'noisy' } });
-        const result = await client.request('info') as { half: boolean };
+        const result = await client.request('info') as { half: boolean;
+        };
         expect(result.half).toBe(true);
-        const next = await client.request('info') as { half: boolean };
+        const next = await client.request('info') as { half: boolean;
+        };
         expect(next.half).toBe(true);
     });
-
     it('times out with BLENDER_TIMEOUT and kills a hung worker', async () => {
         const client = create({ env: { STUB_MODE: 'hang' } });
         const startedAt = Date.now();
-        await expectToolError(client.request('info', {}, { timeoutMs: 1_000 }), BLENDER_ERROR_CODES.timeout);
+        await expectToolError(client.request('info', {}, { timeoutMs: 1000 }), BLENDER_ERROR_CODES.timeout);
         // worker 自己按 timeoutMs 判定；客户端兜底多等 5s。
-        expect(Date.now() - startedAt).toBeGreaterThanOrEqual(5_000);
-        expect(Date.now() - startedAt).toBeLessThan(15_000);
+        expect(Date.now() - startedAt).toBeGreaterThanOrEqual(5000);
+        expect(Date.now() - startedAt).toBeLessThan(15000);
         // Windows 上 taskkill /T /F 拉起到生效约 0.5s。
-        const deadline = Date.now() + 5_000;
-        while (client.isRunning() && Date.now() < deadline) {
-            await new Promise((resolve) => setTimeout(resolve, 50));
+        const deadline = Date.now() + 5000;
+        while (client.isRunning() && Date.now() < deadline) { await new Promise((resolve) => setTimeout(resolve, 50));
         }
         expect(client.isRunning()).toBe(false);
-    }, 30_000);
-
+    }, 30000);
     it('超时重启后立即重试不会被旧进程迟到的 exit 拒绝', async () => {
         // 回归：stop() 的 1s 宽限可能先于 exit 到期并启动新进程；
         // 旧进程稍后 emit('exit') 时曾无差别清空 child/startPromise 并 rejectAll，
@@ -177,20 +156,20 @@ describe('BlenderProcessClient', () => {
         const marker = path.join(root, `hang-${Date.now()}.marker`);
         const client = create({ env: { STUB_MODE: 'hang-once', STUB_HANG_FILE: marker } });
         await expectToolError(client.request('info', {}, { timeoutMs: 800 }), BLENDER_ERROR_CODES.timeout);
-        const result = await client.request('info') as { pid: number };
+        const result = await client.request('info') as { pid: number;
+        };
         expect(result.pid).toBeGreaterThan(0);
         expect(client.isRunning()).toBe(true);
-    }, 30_000);
-
+    }, 30000);
     it('fails in-flight requests when the worker crashes and restarts on the next call', async () => {
         const marker = path.join(root, `crash-${Date.now()}.marker`);
         const client = create({ env: { STUB_MODE: 'crash-once', STUB_CRASH_FILE: marker } });
         await expectToolError(client.request('info'), BLENDER_ERROR_CODES.workerExited);
-        const result = await client.request('info') as { pid: number };
+        const result = await client.request('info') as { pid: number;
+        };
         expect(result.pid).toBeGreaterThan(0);
         expect(client.isRunning()).toBe(true);
     });
-
     it('cancels an in-flight request through AbortSignal', async () => {
         const client = create({ env: { STUB_MODE: 'ok', STUB_DELAY_MS: '5000' } });
         const controller = new AbortController();
@@ -198,37 +177,28 @@ describe('BlenderProcessClient', () => {
         setTimeout(() => controller.abort(), 100);
         await expectToolError(pending, BLENDER_ERROR_CODES.cancelled);
     });
-
     it('rejects with BLENDER_CANCELLED when the signal is already aborted', async () => {
         const client = create({ env: { STUB_MODE: 'ok' } });
-        await expectToolError(
-            client.request('info', {}, { signal: AbortSignal.abort() }),
-            BLENDER_ERROR_CODES.cancelled,
-        );
+        await expectToolError(client.request('info', {}, { signal: AbortSignal.abort() }), BLENDER_ERROR_CODES.cancelled);
         expect(client.isRunning()).toBe(false);
     });
-
     it('rejects when the queue is full', async () => {
         const client = create({ env: { STUB_MODE: 'ok', STUB_DELAY_MS: '300' }, maxQueueSize: 1 });
         const first = client.request('info');
         await expectToolError(client.request('info'), BLENDER_ERROR_CODES.busy);
         await first;
     });
-
-    it('rejects operations that are not part of the protocol', async () => {
-        const client = create();
+    it('rejects operations that are not part of the protocol', async () => { const client = create();
         await expectToolError(client.request('exec' as any), BLENDER_ERROR_CODES.invalidRequest);
     });
-
     it('stops the worker after the idle timeout', async () => {
         const client = create({ env: { STUB_MODE: 'ok' }, idleTimeoutMs: 200 });
         await client.request('info');
         expect(client.isRunning()).toBe(true);
         // 空闲 200ms 后触发 taskkill；Windows 上拉起到生效约 0.5s，并行时更慢，所以轮询等待。
-        const deadline = Date.now() + 8_000;
-        while (client.isRunning() && Date.now() < deadline) {
-            await new Promise((resolve) => setTimeout(resolve, 50));
+        const deadline = Date.now() + 8000;
+        while (client.isRunning() && Date.now() < deadline) { await new Promise((resolve) => setTimeout(resolve, 50));
         }
         expect(client.isRunning()).toBe(false);
-    }, 15_000);
+    }, 15000);
 });

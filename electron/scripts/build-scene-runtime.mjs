@@ -10,23 +10,11 @@ import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
-
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ELECTRON_ROOT = path.resolve(__dirname, '..');
 const CLIENT_RUNTIME = path.resolve(ELECTRON_ROOT, '..', 'client', 'src', 'three', 'scene-runtime.ts');
 const outputDir = path.join(ELECTRON_ROOT, 'dist', 'three');
-
 await fs.mkdir(outputDir, { recursive: true });
-
-await build({
-    entryPoints: [CLIENT_RUNTIME],
-    bundle: true,
-    platform: 'browser',
-    target: 'chrome110',
-    format: 'iife',
-    globalName: 'Scene3dRuntime',
-    outfile: path.join(outputDir, 'scene-runtime.js'),
-    minify: true,
-    legalComments: 'none',
-    logLevel: 'info',
-});
+await build({ entryPoints: [CLIENT_RUNTIME], bundle: true, platform: 'browser', target: 'chrome110', format: 'iife',
+    globalName: 'Scene3dRuntime', outfile: path.join(outputDir, 'scene-runtime.js'), minify: true,
+    legalComments: 'none', logLevel: 'info', });

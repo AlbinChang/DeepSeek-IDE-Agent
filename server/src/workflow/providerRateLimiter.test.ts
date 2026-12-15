@@ -1,14 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-
 import { ProviderRequestRateLimiter } from '@/workflow/providerRateLimiter.js';
-
-afterEach(() => {
-    vi.useRealTimers();
+afterEach(() => { vi.useRealTimers();
 });
-
 describe('ProviderRequestRateLimiter', () => {
-    it('limits each provider/model independently, honors burst and queues fairly', async () => {
-        vi.useFakeTimers();
+    it('limits each provider/model independently, honors burst and queues fairly', async () => { vi.useFakeTimers();
         const limiter = new ProviderRequestRateLimiter(60, 2);
         const signal = new AbortController().signal;
         await limiter.acquire('one:model', signal);
@@ -27,9 +22,7 @@ describe('ProviderRequestRateLimiter', () => {
         expect(granted).toEqual([1, 2]);
         limiter.shutdown();
     });
-
-    it('removes cancelled waiters and rejects pending requests on shutdown', async () => {
-        vi.useFakeTimers();
+    it('removes cancelled waiters and rejects pending requests on shutdown', async () => { vi.useFakeTimers();
         const limiter = new ProviderRequestRateLimiter(60, 1);
         const first = new AbortController();
         await limiter.acquire('provider:model', first.signal);
@@ -43,7 +36,6 @@ describe('ProviderRequestRateLimiter', () => {
         limiter.shutdown();
         await shutdown;
     });
-
     it('is disabled by default rate zero without delaying requests', async () => {
         const limiter = new ProviderRequestRateLimiter(0, 1);
         const signal = new AbortController().signal;

@@ -169,7 +169,7 @@ export const AgentProvider: React.FC<{ children: ReactNode }> = ({ children }) =
         const params = new URLSearchParams(typeof window !== 'undefined' ? window.location.search : '');
         const rootFromUrl = params.get('root');
         if (rootFromUrl) return rootFromUrl;
-        
+
         return safeStorage.getItem('agent-workspace-root');
     });
     const [initializedWorkspaceRoot, setInitializedWorkspaceRoot] = useState<string | null>(null);

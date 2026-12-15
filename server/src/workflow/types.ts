@@ -4,18 +4,8 @@
  * 该文件不依赖 Electron/Fastify，可同时被 server、Electron 主进程、
  * utilityProcess Worker 与测试引用。
  */
-
-export type WorkflowRunStatus =
-    | 'queued'
-    | 'running'
-    | 'waiting_approval'
-    | 'succeeded'
-    | 'failed'
-    | 'cancelled'
-    | 'interrupted';
-
+export type WorkflowRunStatus = 'queued' | 'running' | 'waiting_approval' | 'succeeded' | 'failed' | 'cancelled' | 'interrupted';
 export type WorkflowValidationSeverity = 'error' | 'warning' | 'info';
-
 export interface WorkflowInputDefinition {
     name: string;
     type?: string;
@@ -23,7 +13,6 @@ export interface WorkflowInputDefinition {
     required?: boolean;
     default?: unknown;
 }
-
 export interface WorkflowSummary {
     /** document.name（缺失时回退文件名） */
     name: string;
@@ -42,7 +31,6 @@ export interface WorkflowSummary {
     inputs: WorkflowInputDefinition[];
     stepCount: number;
 }
-
 export interface WorkflowValidationIssue {
     /** 近似 JSON Pointer，如 /document/name、/do/0 */
     path: string;
@@ -51,7 +39,6 @@ export interface WorkflowValidationIssue {
     /** 编译检查诊断码（结构校验问题没有 code） */
     code?: string;
 }
-
 export interface WorkflowValidationResult {
     ok: boolean;
     issues: WorkflowValidationIssue[];
@@ -62,14 +49,14 @@ export interface WorkflowValidationResult {
     warningCount?: number;
     infoCount?: number;
 }
-
 export interface WorkflowDetail {
     summary: WorkflowSummary;
     yaml: string;
     validation: WorkflowValidationResult;
-    graph?: { mermaid: string; truncated: boolean };
+    graph?: { mermaid: string;
+        truncated: boolean;
+    };
 }
-
 /** 已解析、可直接交给 WorkflowRunner 的定义 */
 export interface WorkflowDefinition {
     summary: WorkflowSummary;
@@ -80,25 +67,14 @@ export interface WorkflowDefinition {
     yaml: string;
     validation: WorkflowValidationResult;
 }
-
 /** 执行器真正需要的最小定义；Worker IPC 只传这个，避免重复传 YAML。 */
 export type WorkflowExecutableDefinition = Pick<WorkflowDefinition, 'summary' | 'steps'>;
-
-export type WorkflowStepStatus =
-    | 'pending'
-    | 'running'
-    | 'succeeded'
-    | 'failed'
-    | 'skipped'
-    | 'waiting_approval'
-    | 'cancelled';
-
+export type WorkflowStepStatus = 'pending' | 'running' | 'succeeded' | 'failed' | 'skipped' | 'waiting_approval' | 'cancelled';
 export interface WorkflowUsage {
     inputTokens: number;
     outputTokens: number;
     totalTokens: number;
 }
-
 export interface WorkflowStepInfo {
     /** JSON Pointer 风格路径，如 /do/0/plan */
     path: string;
@@ -123,14 +99,12 @@ export interface WorkflowStepInfo {
     skipReason?: string;
     usage?: WorkflowUsage;
 }
-
 export interface WorkflowApprovalState {
     stepPath: string;
     message?: string;
     risk?: string;
     requestedAt: number;
 }
-
 export interface WorkflowCheckpoint {
     /** 恢复时从该顶层步骤开始 */
     nextStepIndex: number;
@@ -144,12 +118,10 @@ export interface WorkflowCheckpoint {
     /** 本次暂停涉及的子工作流定义版本。 */
     definitionHashes?: Record<string, string>;
 }
-
 export interface WorkflowRunInfo {
     schemaVersion: 1;
     runId: string;
-    workflow: {
-        name: string;
+    workflow: { name: string;
         title?: string;
         version?: string;
         namespace?: string;
@@ -168,9 +140,10 @@ export interface WorkflowRunInfo {
     inputs: Record<string, unknown>;
     /** 输入未原样持久化时，重启后恢复必须重新提供输入。 */
     resumeInputsRequired?: boolean;
-    trigger?: { type: 'interval' | 'file'; id: string };
-    execution?: {
-        provider?: string;
+    trigger?: { type: 'interval' | 'file';
+        id: string;
+    };
+    execution?: { provider?: string;
         model?: string;
         reasoningEffort?: 'default' | 'low' | 'high' | 'max';
         locale?: string;
@@ -188,13 +161,14 @@ export interface WorkflowRunInfo {
     /** 队列位置（queued 时） */
     position?: number;
     /** in-process 引擎用 workerId='in-process'；多 Worker 时填真实 worker */
-    worker?: { workerId: string; pid?: number };
+    worker?: { workerId: string;
+        pid?: number;
+    };
     /** 事件序号（持久化用） */
     lastSeq?: number;
     /** includeEvents=true 时附带最近事件 */
     events?: WorkflowEvent[];
 }
-
 export interface WorkflowEvent {
     runId: string;
     /** 单调递增序号，便于 renderer 去重/排序 */
@@ -203,7 +177,6 @@ export interface WorkflowEvent {
     timestamp: number;
     [key: string]: unknown;
 }
-
 export interface WorkflowWorkerStats {
     workerId: string;
     pid?: number;
@@ -213,13 +186,11 @@ export interface WorkflowWorkerStats {
     memMB?: number;
     cpu?: number;
 }
-
 export interface WorkflowRuntimeStats {
     active: number;
     queued: number;
     workers: WorkflowWorkerStats[];
 }
-
 export interface WorkflowRunRequest {
     userId: string;
     root: string;
@@ -238,9 +209,10 @@ export interface WorkflowRunRequest {
     timeoutSeconds?: number;
     concurrencyGroup?: string;
     /** 仅由本地自动触发器填充，用于运行来源追踪。 */
-    trigger?: { type: 'interval' | 'file'; id: string };
+    trigger?: { type: 'interval' | 'file';
+        id: string;
+    };
 }
-
 export interface WorkflowRunStartResult {
     ok: boolean;
     runId?: string;
@@ -250,7 +222,6 @@ export interface WorkflowRunStartResult {
     issues?: WorkflowValidationIssue[];
     run?: WorkflowRunInfo;
 }
-
 export interface WorkflowRunLookup {
     userId: string;
     root: string;
@@ -259,14 +230,12 @@ export interface WorkflowRunLookup {
     runId: string;
     includeEvents?: boolean;
 }
-
 export interface WorkflowRunQuery {
     userId?: string;
     root?: string;
     sessionId?: string;
     status?: WorkflowRunStatus;
 }
-
 export interface WorkflowRunCancelRequest {
     userId: string;
     root: string;
@@ -274,13 +243,11 @@ export interface WorkflowRunCancelRequest {
     sessionId?: string;
     runId: string;
 }
-
 export interface WorkflowRunResumeRequest extends WorkflowRunCancelRequest {
     decision?: unknown;
     /** 原始输入未保存在磁盘时，允许调用方重新提供。 */
     inputs?: Record<string, unknown>;
 }
-
 /**
  * Workflow 执行引擎端口。
  * Phase 1 为 InProcessWorkflowEngine；Phase 1.5 为 ProcessWorkerWorkflowEngine。
@@ -297,11 +264,7 @@ export interface WorkflowEngine {
     getStats(): WorkflowRuntimeStats;
     shutdown(): Promise<void>;
 }
-
 export interface WorkflowEventBus {
     publish(event: WorkflowEvent): void;
 }
-
-export const NULL_WORKFLOW_EVENT_BUS: WorkflowEventBus = {
-    publish: () => {},
-};
+export const NULL_WORKFLOW_EVENT_BUS: WorkflowEventBus = { publish: () => { }, };

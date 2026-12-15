@@ -10,44 +10,28 @@
  */
 export class HistoryOptimizerService {
     private static instance: HistoryOptimizerService;
-
-    private constructor() {}
-
-    public static getInstance(): HistoryOptimizerService {
-        if (!HistoryOptimizerService.instance) {
+    private constructor() { }
+    public static getInstance(): HistoryOptimizerService { if (!HistoryOptimizerService.instance) {
             HistoryOptimizerService.instance = new HistoryOptimizerService();
         }
         return HistoryOptimizerService.instance;
     }
-
-    public async optimizeHistory(messages: any[], userId: string, workspaceRoot?: string): Promise<{ messages: any[] }> {
-        
-        
+    public async optimizeHistory(messages: any[], userId: string, workspaceRoot?: string): Promise<{ messages: any[];
+    }> {
         const processed = messages; // 先不清理 reasoning_content，直接进入压缩逻辑，确保不丢失重要上下文
-        
         console.log(`[HistoryOptimizer] Optimizing history for user ${userId}. Initial messages: ${messages.length}, Cleaned messages: ${processed.length}`);
-        
-        if ( processed.length > 4) {
-            
+        if (processed.length > 4) {
             //先进简单过滤：删除所有工具调用消息，只保留用户消息和助手的最终回答消息
             let filtered = processed.filter(m => m.role === "user" || (m.role === "assistant" && !m.tool_calls));
-            
-            
-            if(  filtered.length > 10 ) {
-                
+            if (filtered.length > 10) {
                 //返回最近的10条用户消息和助手消息，确保不丢失重要的上下文，同时压缩历史以适应模型输入限制
                 const recentMessages = filtered.slice(-10);
-                
                 // 注意：reasoning_content 原样保留（不增、不删、不改），由 MessagePreparationService 逐字透传
-                return {
-                    messages: recentMessages
+                return { messages: recentMessages
                 };
+            } else { return { messages: filtered };
             }
-            else{
-                return { messages: filtered };
-            }
-            
         }
-        return { messages: processed};
+        return { messages: processed };
     }
 }

@@ -1,6 +1,5 @@
 export type GitDiffScope = 'worktree' | 'staged' | 'untracked' | 'commit' | 'conflict';
 export type GitOperation = 'none' | 'merge' | 'rebase' | 'cherry-pick';
-
 export interface GitChange {
     path: string;
     oldPath?: string;
@@ -11,14 +10,12 @@ export interface GitChange {
     untracked: boolean;
     conflicted: boolean;
 }
-
 export interface GitStatusGroupCounts {
     conflicted: number;
     staged: number;
     unstaged: number;
     untracked: number;
 }
-
 export interface GitStatusSnapshot {
     repoRoot: string;
     branch: string | null;
@@ -35,38 +32,32 @@ export interface GitStatusSnapshot {
     hasMore?: boolean;
     groupCounts?: GitStatusGroupCounts;
 }
-
 export interface GitStatusPageParams {
     root?: string;
     offset: number;
     limit: number;
     summaryOnly?: boolean;
 }
-
 export interface GitStatusPageInfo {
     offset: number;
     limit: number;
     totalChanges: number;
     hasMore: boolean;
 }
-
 export interface GitStatusPageSnapshot extends GitStatusSnapshot {
     structureRevision: string;
     totalChanges: number;
     hasMore: boolean;
     groupCounts: GitStatusGroupCounts;
 }
-
 export interface GitStatusPageResult {
     snapshot: GitStatusPageSnapshot;
     page: GitStatusPageInfo;
 }
-
 export interface GitDiffSide {
     content: string;
     truncated: boolean;
 }
-
 export interface GitDiffHunk {
     id: string;
     filePath: string;
@@ -79,7 +70,6 @@ export interface GitDiffHunk {
     originalLines: string[];
     modifiedLines: string[];
 }
-
 export interface GitDiffConflict {
     id: string;
     startLine: number;
@@ -87,7 +77,6 @@ export interface GitDiffConflict {
     ours: string[];
     theirs: string[];
 }
-
 export interface GitDiffFileReview {
     path: string;
     oldPath?: string;
@@ -96,7 +85,6 @@ export interface GitDiffFileReview {
     additions: number;
     deletions: number;
 }
-
 export interface GitDiffAnalysis {
     files: GitDiffFileReview[];
     hunks: GitDiffHunk[];
@@ -105,7 +93,6 @@ export interface GitDiffAnalysis {
     deletions: number;
     truncated: boolean;
 }
-
 export interface GitDiffResult {
     scope: GitDiffScope;
     path: string;
@@ -118,7 +105,6 @@ export interface GitDiffResult {
     /** 由专用 Git Diff Worker 计算；旧测试/旧快照可缺省。 */
     analysis?: GitDiffAnalysis;
 }
-
 export interface GitCommitMessageResult {
     message: string;
     truncated: boolean;

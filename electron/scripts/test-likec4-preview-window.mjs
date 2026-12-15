@@ -6,7 +6,6 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
-
 const require = createRequire(import.meta.url);
 const electronBinary = require('electron');
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -17,7 +16,6 @@ const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'likec4-window-e2e-'));
 const modelDir = path.join(tempDir, '.c4');
 await fs.mkdir(modelDir, { recursive: true });
 await fs.writeFile(path.join(modelDir, 'system.c4'), `specification { element system }\nmodel {\n  system api "API"\n  system db "Database"\n  api -> db "SQL"\n}\nviews { view index { title "System Context" include * } }\n`, 'utf8');
-
 const mainTs = `
 import { app, BrowserWindow, ipcMain } from 'electron';
 import { LikeC4Runtime } from ${JSON.stringify(runtimePath)};
@@ -75,28 +73,13 @@ app.whenReady().then(async () => {
 const mainEntry = path.join(tempDir, 'main.ts');
 await fs.writeFile(mainEntry, mainTs, 'utf8');
 const bundledEntry = path.join(tempDir, 'main.cjs');
-await build({
-    entryPoints: [mainEntry],
-    bundle: true,
-    platform: 'node',
-    target: 'node20',
-    format: 'cjs',
-    outfile: bundledEntry,
-    external: ['electron'],
-    alias: { '@': path.join(repoRoot, 'server', 'src') },
-    logLevel: 'silent',
-});
-const child = spawn(electronBinary, [bundledEntry], {
-    cwd: tempDir,
-    env: {
-        ...process.env,
-        LIKEC4_ROOT: tempDir,
+await build({ entryPoints: [mainEntry], bundle: true, platform: 'node', target: 'node20', format: 'cjs',
+    outfile: bundledEntry, external: ['electron'], alias: { '@': path.join(repoRoot, 'server', 'src') },
+    logLevel: 'silent', });
+const child = spawn(electronBinary, [bundledEntry], { cwd: tempDir, env: { ...process.env, LIKEC4_ROOT: tempDir,
         LIKEC4_WORKER_ENTRY: path.join(electronRoot, 'dist', 'workers', 'likec4Worker.cjs'),
         LIKEC4_PRELOAD_PATH: path.join(electronRoot, 'dist', 'preload.cjs'),
-        LIKEC4_RENDERER_INDEX: path.join(repoRoot, 'client', 'dist', 'index.html'),
-    },
-    stdio: 'inherit',
-});
+        LIKEC4_RENDERER_INDEX: path.join(repoRoot, 'client', 'dist', 'index.html'), }, stdio: 'inherit', });
 const code = await new Promise((resolve) => child.on('exit', resolve));
 await fs.rm(tempDir, { recursive: true, force: true });
 process.exitCode = code === 0 ? 0 : 1;

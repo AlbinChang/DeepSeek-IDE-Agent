@@ -13,32 +13,24 @@
  *   - 若该候选不存在，回退为工作区根相对路径（兼容「文档引用仓库文件」的惯例）。
  * - 同时规范化 ../ 与 . 片段。
  */
-
 /**
  * 提取文件路径所在的目录；位于工作区根目录的文件（无路径分隔符）返回空串。
  */
-function dirnameOf(filePath: string): string {
-  return filePath.includes('/') || filePath.includes('\\')
-    ? filePath.replace(/[/\\][^/\\]*$/, '')
-    : '';
+function dirnameOf(filePath: string): string { return filePath.includes('/') || filePath.includes('\\')
+        ? filePath.replace(/[/\\][^/\\]*$/, '')
+        : '';
 }
-
 /**
  * 规范化拼接后的路径（统一斜杠、折叠 ../ 与 . 片段）。
  */
-function normalizeRelPath(joined: string): string {
-  const parts = joined.replace(/\\/g, '/').split('/');
-  const resolved: string[] = [];
-  for (const part of parts) {
-    if (part === '..') {
-      resolved.pop();
-    } else if (part !== '.' && part !== '') {
-      resolved.push(part);
+function normalizeRelPath(joined: string): string { const parts = joined.replace(/\\/g, '/').split('/');
+    const resolved: string[] = [];
+    for (const part of parts) { if (part === '..') { resolved.pop();
+        } else if (part !== '.' && part !== '') { resolved.push(part);
+        }
     }
-  }
-  return resolved.join('/');
+    return resolved.join('/');
 }
-
 /**
  * 将 Markdown 链接解析为「候选路径」列表（均为相对于 workspaceRoot 的相对路径）。
  * 按优先级排列，调用方可借助文件存在性检查选取第一个真实存在的候选：
@@ -48,29 +40,27 @@ function normalizeRelPath(joined: string): string {
  *    再回退工作区根相对（兼容「文档引用仓库文件」的惯例）
  */
 export function resolveMarkdownLinkCandidates(rawSrc: string, filePath?: string): string[] {
-  const raw = String(rawSrc || '').trim();
-  if (!raw) return [];
-
-  if (raw.startsWith('/')) {
-    const rootRel = raw.replace(/^\/+/, '');
-    return rootRel ? [rootRel] : [];
-  }
-
-  const mdDir = filePath ? dirnameOf(filePath) : '';
-
-  if (raw.startsWith('./') || raw.startsWith('../')) {
-    const joined = (mdDir ? `${mdDir}/${raw}` : raw).replace(/\/+/g, '/');
-    const resolved = normalizeRelPath(joined);
-    return resolved ? [resolved] : [];
-  }
-
-  // 裸相对路径：MD 目录相对优先（标准 Markdown），工作区根相对兜底
-  const candidates: string[] = [];
-  if (mdDir) {
-    const mdRel = normalizeRelPath(`${mdDir}/${raw}`.replace(/\/+/g, '/'));
-    if (mdRel) candidates.push(mdRel);
-  }
-  const rootRel = normalizeRelPath(raw);
-  if (rootRel && rootRel !== candidates[0]) candidates.push(rootRel);
-  return candidates;
+    const raw = String(rawSrc || '').trim();
+    if (!raw)
+        return [];
+    if (raw.startsWith('/')) { const rootRel = raw.replace(/^\/+/, '');
+        return rootRel ? [rootRel] : [];
+    }
+    const mdDir = filePath ? dirnameOf(filePath) : '';
+    if (raw.startsWith('./') || raw.startsWith('../')) {
+        const joined = (mdDir ? `${mdDir}/${raw}` : raw).replace(/\/+/g, '/');
+        const resolved = normalizeRelPath(joined);
+        return resolved ? [resolved] : [];
+    }
+    // 裸相对路径：MD 目录相对优先（标准 Markdown），工作区根相对兜底
+    const candidates: string[] = [];
+    if (mdDir) {
+        const mdRel = normalizeRelPath(`${mdDir}/${raw}`.replace(/\/+/g, '/'));
+        if (mdRel)
+            candidates.push(mdRel);
+    }
+    const rootRel = normalizeRelPath(raw);
+    if (rootRel && rootRel !== candidates[0])
+        candidates.push(rootRel);
+    return candidates;
 }

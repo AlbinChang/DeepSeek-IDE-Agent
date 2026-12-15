@@ -5,31 +5,20 @@
  * 会把新进程刚建立的状态与请求一起打掉。
  */
 import { describe, expect, it, vi } from 'vitest';
-
 import { ImageProcessClient } from '@/image/ImageProcessClient.js';
-
-function fakeChild(pid: number) {
-    return { pid, kill: () => true } as any;
+function fakeChild(pid: number) { return { pid, kill: () => true } as any;
 }
-
-describe('ImageProcessClient 迟到 exit（第 66 轮 R66-1）', () => {
-    it('旧进程晚到的 exit 不清空新进程状态、不 reject 新 pending、不计重启', () => {
-        const client = new ImageProcessClient(
-            { sessionId: 's1', sessionDir: 'D:/tmp/image' },
-            { idleTimeoutMs: 0 },
-        ) as any;
+describe('ImageProcessClient 迟到 exit（第 66 轮 R66-1）', () => { it('旧进程晚到的 exit 不清空新进程状态、不 reject 新 pending、不计重启', () => {
+        const client = new ImageProcessClient({ sessionId: 's1', sessionDir: 'D:/tmp/image' }, { idleTimeoutMs: 0 }) as any;
         const oldChild = fakeChild(1001);
         const newChild = fakeChild(1002);
         client.child = newChild;
         const finish = vi.fn();
         client.pending.set(1, { finish });
-
         client.handleExit(oldChild, 1);
-
         expect(client.child).toBe(newChild);
         expect(finish).not.toHaveBeenCalled();
         expect(client.restarts).toHaveLength(0);
-
         // 当前进程退出时才清状态并拒绝它自己的请求
         client.handleExit(newChild, 0);
         expect(client.child).toBeUndefined();

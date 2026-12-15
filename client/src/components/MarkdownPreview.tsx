@@ -1190,8 +1190,8 @@ export const MarkdownPreview: React.FC<MarkdownPreviewProps> = ({ content, fileP
       )}
 
       {/* 可滚动预览内容容器 */}
-      <div 
-        ref={scrollContainerRef} 
+      <div
+        ref={scrollContainerRef}
         onScroll={handleScroll}
         onWheel={handleUserInteraction}
         onTouchMove={handleUserInteraction}
@@ -1219,7 +1219,7 @@ export const MarkdownPreview: React.FC<MarkdownPreviewProps> = ({ content, fileP
           line-height: 1.8;
           font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
         }
-        
+
         .markdown-body p {
           margin-bottom: 20px;
         }

@@ -1,7 +1,6 @@
 import { spawn, type ChildProcess } from 'child_process';
 import { randomBytes } from 'crypto';
 import { ProcessSafetyGuard } from '@/services/ProcessSafetyGuard.js';
-
 /**
  * 长驻 PowerShell 宿主进程。
  *
@@ -18,12 +17,10 @@ import { ProcessSafetyGuard } from '@/services/ProcessSafetyGuard.js';
  *  - 超时/取消时终止宿主进程树（会连同该会话此前拉起的后台子进程一起结束）；
  *  - 空闲释放只杀宿主本身，不误伤命令用 Start-Process 拉起的后台服务。
  */
-
 export interface PowerShellSessionScope {
     sessionId: string;
     sessionDir: string;
 }
-
 export interface PowerShellSessionRunOptions {
     command: string;
     cwd: string;
@@ -31,7 +28,6 @@ export interface PowerShellSessionRunOptions {
     extraEnv?: Record<string, string>;
     abortSignal?: AbortSignal;
 }
-
 export interface PowerShellSessionRunResult {
     stdout: Buffer;
     stderr: Buffer;
@@ -43,29 +39,23 @@ export interface PowerShellSessionRunResult {
     durationMs: number;
     hostError?: string;
 }
-
 /** 会话未成功启动（此时调用方应回退到一次性 spawn，命令尚未执行过）。 */
 export class PowerShellSessionUnavailableError extends Error {
-    constructor(message: string) {
-        super(message);
+    constructor(message: string) { super(message);
         this.name = 'PowerShellSessionUnavailableError';
     }
 }
-
 const READY_PREFIX = '<<<AGENT_PS_READY:';
 const BEGIN_PREFIX = '<<<AGENT_PS_BEGIN:';
 const END_PREFIX = '<<<AGENT_PS_END:';
 const ERR_DATA_PREFIX = '<<<AGENT_PS_E64:';
-
-const STARTUP_TIMEOUT_MS = 20_000;
+const STARTUP_TIMEOUT_MS = 20000;
 const HARD_OUTPUT_LIMIT = 5 * 1024 * 1024;
 const MAX_SESSIONS = 4;
 const DEFAULT_IDLE_MS = 10 * 60 * 1000;
-const MIN_IDLE_MS = 30_000;
-
+const MIN_IDLE_MS = 30000;
 /** 供统计/测试观察：长驻宿主进程真实启动次数。 */
 let hostStartCount = 0;
-
 /**
  * 含 exit 语句或引用 .ps1 脚本的命令回退到一次性 spawn：
  * - Runspace 内 exit 不会落回退出码（且可能终止宿主进程）；
@@ -74,22 +64,15 @@ let hostStartCount = 0;
  */
 const EXIT_STATEMENT_PATTERN = /(?:^|[;\r\n{}])\s*exit(?=\s|\(|$)/i;
 const PS1_REFERENCE_PATTERN = /\.ps1\b/i;
-
-function makeNonce(): string {
-    return randomBytes(8).toString('hex');
+function makeNonce(): string { return randomBytes(8).toString('hex');
 }
-
-function makeCommandId(): string {
-    return randomBytes(6).toString('hex');
+function makeCommandId(): string { return randomBytes(6).toString('hex');
 }
-
-function readIdleMs(): number {
-    const raw = Number(process.env.AGENT_POWERSHELL_SESSION_IDLE_MS);
+function readIdleMs(): number { const raw = Number(process.env.AGENT_POWERSHELL_SESSION_IDLE_MS);
     return Number.isFinite(raw) && raw >= MIN_IDLE_MS ? Math.floor(raw) : DEFAULT_IDLE_MS;
 }
-
 export function buildHostScript(nonce: string): string {
-    return String.raw`
+    return String.raw `
 $ErrorActionPreference = 'Continue'
 $ProgressPreference = 'SilentlyContinue'
 $nonce = '__NONCE__'
@@ -241,14 +224,12 @@ while ($true) {
 }
 `.replace('__NONCE__', nonce);
 }
-
 interface QueuedCommand {
     id: string;
     options: PowerShellSessionRunOptions;
     resolve: (result: PowerShellSessionRunResult) => void;
     reject: (error: unknown) => void;
 }
-
 interface InFlightCommand {
     job: QueuedCommand;
     stdoutChunks: Buffer[];
@@ -261,7 +242,6 @@ interface InFlightCommand {
     timer: NodeJS.Timeout | null;
     onAbort: (() => void) | null;
 }
-
 export class PowerShellSession {
     private child: ChildProcess | null = null;
     private ready = false;
@@ -281,40 +261,25 @@ export class PowerShellSession {
     private idleTimer: NodeJS.Timeout | null = null;
     private readonly nonce = makeNonce();
     private readonly idleMs = readIdleMs();
-
-    constructor(
-        private readonly key: string,
-        private readonly scope: PowerShellSessionScope,
-        private readonly onDispose: (session: PowerShellSession) => void,
-    ) {}
-
+    constructor(private readonly key: string, private readonly scope: PowerShellSessionScope, private readonly onDispose: (session: PowerShellSession) => void) { }
     public lastUsedAt = Date.now();
-
-    public isBusy(): boolean {
-        return Boolean(this.current) || this.queue.length > 0 || this.starting;
+    public isBusy(): boolean { return Boolean(this.current) || this.queue.length > 0 || this.starting;
     }
-
-    public isReady(): boolean {
-        return this.ready && !this.dead && !this.disposed;
+    public isReady(): boolean { return this.ready && !this.dead && !this.disposed;
     }
-
     /** 仅启动宿主与首条命令所需的环境预热，不执行用户命令。 */
-    public prewarm(): Promise<void> {
-        this.touch();
+    public prewarm(): Promise<void> { this.touch();
         return this.ensureStarted();
     }
-
     public enqueue(options: PowerShellSessionRunOptions): Promise<PowerShellSessionRunResult> {
         this.lastUsedAt = Date.now();
         // 新命令常落在 idle 计时器到点前几毫秒；启动宿主最长可到 STARTUP_TIMEOUT_MS，
         // 旧实现要到 pump 结束才 touch()，期间 idle 计时器仍会触发 dispose('idle')，
         // 把正在启动/排队的命令一并拒绝。入队即撤销 idle 计时器。
-        if (this.idleTimer) {
-            clearTimeout(this.idleTimer);
+        if (this.idleTimer) { clearTimeout(this.idleTimer);
             this.idleTimer = null;
         }
-        return new Promise((resolve, reject) => {
-            if (options.abortSignal?.aborted) {
+        return new Promise((resolve, reject) => { if (options.abortSignal?.aborted) {
                 resolve(this.emptyResult({ aborted: true }));
                 return;
             }
@@ -322,16 +287,16 @@ export class PowerShellSession {
             void this.pump();
         });
     }
-
-    public touch(): void {
-        this.lastUsedAt = Date.now();
-        if (this.disposed) return;
-        if (this.idleTimer) clearTimeout(this.idleTimer);
-        if (this.current || this.queue.length > 0 || this.starting) return;
+    public touch(): void { this.lastUsedAt = Date.now();
+        if (this.disposed)
+            return;
+        if (this.idleTimer)
+            clearTimeout(this.idleTimer);
+        if (this.current || this.queue.length > 0 || this.starting)
+            return;
         this.idleTimer = setTimeout(() => {
             // 兜底：即使有路径漏了撤销计时器，忙时也绝不能释放会话（在跑的命令会被误杀）
-            if (this.isBusy()) {
-                this.idleTimer = null;
+            if (this.isBusy()) { this.idleTimer = null;
                 this.touch();
                 return;
             }
@@ -339,19 +304,17 @@ export class PowerShellSession {
         }, this.idleMs);
         this.idleTimer.unref?.();
     }
-
-    public dispose(reason: string, killTree = false): void {
-        if (this.disposed) return;
+    public dispose(reason: string, killTree = false): void { if (this.disposed)
+            return;
         this.disposed = true;
         this.dead = true;
         this.ready = false;
-        if (this.idleTimer) clearTimeout(this.idleTimer);
+        if (this.idleTimer)
+            clearTimeout(this.idleTimer);
         this.idleTimer = null;
         this.failStart(new PowerShellSessionUnavailableError(`PowerShell 会话已释放（${reason}）`));
         this.failQueued(new PowerShellSessionUnavailableError(`PowerShell 会话已释放（${reason}）`));
-        if (this.current) {
-            this.finalizeCurrent({
-                status: 'error',
+        if (this.current) { this.finalizeCurrent({ status: 'error',
                 hostError: `PowerShell 会话已释放（${reason}）`,
             });
         }
@@ -364,45 +327,27 @@ export class PowerShellSession {
         this.child = null;
         this.onDispose(this);
     }
-
     /** 进程退出钩子里不能等待异步任务，只做同步 kill。 */
-    public disposeSync(): void {
-        this.disposed = true;
+    public disposeSync(): void { this.disposed = true;
         this.dead = true;
-        if (this.child?.pid) {
-            try {
-                this.child.kill();
-            } catch { /* ignore */ }
+        if (this.child?.pid) { try { this.child.kill();
+            }
+            catch { /* ignore */ }
         }
         this.child = null;
     }
-
-    private emptyResult(partial: Partial<PowerShellSessionRunResult>): PowerShellSessionRunResult {
-        return {
-            stdout: Buffer.alloc(0),
-            stderr: Buffer.alloc(0),
-            code: null,
-            status: 'error',
-            timedOut: false,
-            aborted: false,
-            hardKilled: false,
-            durationMs: 0,
-            ...partial,
-        };
+    private emptyResult(partial: Partial<PowerShellSessionRunResult>): PowerShellSessionRunResult { return {
+            stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), code: null, status: 'error', timedOut: false,
+            aborted: false, hardKilled: false, durationMs: 0, ...partial, };
     }
-
-    private async pump(): Promise<void> {
-        if (this.pumping) return;
+    private async pump(): Promise<void> { if (this.pumping)
+            return;
         this.pumping = true;
-        try {
-            while (!this.disposed && !this.current && this.queue.length > 0) {
-                const job = this.queue.shift()!;
-                if (job.options.abortSignal?.aborted) {
-                    job.resolve(this.emptyResult({ aborted: true }));
+        try { while (!this.disposed && !this.current && this.queue.length > 0) { const job = this.queue.shift()!;
+                if (job.options.abortSignal?.aborted) { job.resolve(this.emptyResult({ aborted: true }));
                     continue;
                 }
-                try {
-                    await this.ensureStarted();
+                try { await this.ensureStarted();
                 } catch (error) {
                     // 启动失败时命令尚未执行，统一拒绝让调用方回退一次性 spawn；
                     // 同时清空队列，避免为同一次故障反复重试启动。
@@ -411,79 +356,55 @@ export class PowerShellSession {
                     break;
                 }
                 // 启动可能耗时数百毫秒，期间可能已被取消：绝不能再执行该命令。
-                if (job.options.abortSignal?.aborted) {
-                    job.resolve(this.emptyResult({ aborted: true }));
+                if (job.options.abortSignal?.aborted) { job.resolve(this.emptyResult({ aborted: true }));
                     continue;
                 }
                 this.execute(job);
             }
-        } finally {
-            this.pumping = false;
+        } finally { this.pumping = false;
             this.touch();
         }
     }
-
-    private ensureStarted(): Promise<void> {
-        if (this.disposed) {
+    private ensureStarted(): Promise<void> { if (this.disposed) {
             return Promise.reject(new PowerShellSessionUnavailableError('PowerShell 会话已释放'));
         }
-        if (this.ready && this.child && !this.dead) return Promise.resolve();
-        if (this.startPromise) return this.startPromise;
-        this.startPromise = this.start().finally(() => {
-            this.startPromise = null;
+        if (this.ready && this.child && !this.dead)
+            return Promise.resolve();
+        if (this.startPromise)
+            return this.startPromise;
+        this.startPromise = this.start().finally(() => { this.startPromise = null;
         });
         return this.startPromise;
     }
-
-    private start(): Promise<void> {
-        this.dead = false;
+    private start(): Promise<void> { this.dead = false;
         this.ready = false;
         this.starting = true;
         this.stdoutBuffer = Buffer.alloc(0);
         this.hostStderrChunks = [];
         this.hostStderrBytes = 0;
-
         const script = buildHostScript(this.nonce);
         const encoded = Buffer.from(script, 'utf16le').toString('base64');
-        const child = spawn(
-            'powershell.exe',
-            ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded],
-            {
-                cwd: process.cwd(),
-                windowsHide: true,
-                stdio: ['pipe', 'pipe', 'pipe'],
-                env: {
-                    ...process.env,
-                    AGENT_SESSION_ID: this.scope.sessionId,
-                    AGENT_SESSION_DIR: this.scope.sessionDir,
-                },
-            },
-        );
+        const child = spawn('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded], {
+            cwd: process.cwd(), windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env,
+                AGENT_SESSION_ID: this.scope.sessionId, AGENT_SESSION_DIR: this.scope.sessionDir, }, });
         this.child = child;
         hostStartCount += 1;
-
         child.stdout?.on('data', (chunk: Buffer) => this.onStdoutData(chunk));
         child.stderr?.on('data', (chunk: Buffer) => this.onStderrData(chunk));
-        child.on('error', (error) => {
-            if (this.child === child) this.onChildError(error);
+        child.on('error', (error) => { if (this.child === child)
+                this.onChildError(error);
         });
-        child.on('close', (code) => {
-            if (this.child === child) this.onChildClose(code);
+        child.on('close', (code) => { if (this.child === child)
+                this.onChildClose(code);
         });
-
-        if (child.pid) {
-            ProcessSafetyGuard.getInstance().registerCommandChild(child.pid);
+        if (child.pid) { ProcessSafetyGuard.getInstance().registerCommandChild(child.pid);
             console.log(`[PowerShellSession] started host pid=${child.pid} (key=${this.key})`);
         }
-
-        return new Promise<void>((resolve, reject) => {
-            this.startResolve = resolve;
+        return new Promise<void>((resolve, reject) => { this.startResolve = resolve;
             this.startReject = reject;
-            this.startTimer = setTimeout(() => {
-                if (this.child !== child) return;
-                this.failStart(new PowerShellSessionUnavailableError(
-                    `PowerShell 会话启动超时（${STARTUP_TIMEOUT_MS}ms）${this.hostStderrSnippet()}`,
-                ));
+            this.startTimer = setTimeout(() => { if (this.child !== child)
+                    return;
+                this.failStart(new PowerShellSessionUnavailableError(`PowerShell 会话启动超时（${STARTUP_TIMEOUT_MS}ms）${this.hostStderrSnippet()}`));
                 ProcessSafetyGuard.getInstance().unregisterCommandChild(child.pid ?? -1);
                 this.killChild(child, true);
                 this.child = null;
@@ -492,9 +413,8 @@ export class PowerShellSession {
             this.startTimer.unref?.();
         });
     }
-
-    private succeedStart(): void {
-        if (this.startTimer) clearTimeout(this.startTimer);
+    private succeedStart(): void { if (this.startTimer)
+            clearTimeout(this.startTimer);
         this.startTimer = null;
         this.starting = false;
         this.ready = true;
@@ -504,9 +424,8 @@ export class PowerShellSession {
         this.startReject = null;
         resolve?.();
     }
-
-    private failStart(error: unknown): void {
-        if (this.startTimer) clearTimeout(this.startTimer);
+    private failStart(error: unknown): void { if (this.startTimer)
+            clearTimeout(this.startTimer);
         this.startTimer = null;
         this.starting = false;
         this.ready = false;
@@ -515,61 +434,30 @@ export class PowerShellSession {
         this.startReject = null;
         reject?.(error);
     }
-
-    private failQueued(error: unknown): void {
-        const queued = this.queue;
+    private failQueued(error: unknown): void { const queued = this.queue;
         this.queue = [];
-        for (const job of queued) job.reject(error);
+        for (const job of queued)
+            job.reject(error);
     }
-
-    private execute(job: QueuedCommand): void {
-        const child = this.child;
-        if (!child?.stdin) {
-            job.reject(new PowerShellSessionUnavailableError('PowerShell 会话 stdin 不可用'));
+    private execute(job: QueuedCommand): void { const child = this.child;
+        if (!child?.stdin) { job.reject(new PowerShellSessionUnavailableError('PowerShell 会话 stdin 不可用'));
             this.dead = true;
             return;
         }
-
-        const current: InFlightCommand = {
-            job,
-            stdoutChunks: [],
-            stderrChunks: [],
-            stdoutBytes: 0,
-            stderrBytes: 0,
-            inStdout: false,
-            endCode: null,
-            startedAt: Date.now(),
-            timer: null,
-            onAbort: null,
-        };
+        const current: InFlightCommand = { job, stdoutChunks: [], stderrChunks: [], stdoutBytes: 0, stderrBytes: 0,
+            inStdout: false, endCode: null, startedAt: Date.now(), timer: null, onAbort: null, };
         this.current = current;
-
         current.timer = setTimeout(() => this.onTimeout(current), job.options.timeout);
         current.timer.unref?.();
-
         const signal = job.options.abortSignal;
-        if (signal) {
-            current.onAbort = () => this.onAbort(current);
+        if (signal) { current.onAbort = () => this.onAbort(current);
             signal.addEventListener('abort', current.onAbort, { once: true });
         }
-
-        const payload = Buffer.from(JSON.stringify({
-            id: job.id,
-            sessionId: this.scope.sessionId,
-            sessionDir: this.scope.sessionDir,
-            command: job.options.command,
-            cwd: job.options.cwd,
-            env: {
-                ...(job.options.extraEnv || {}),
-                AGENT_SESSION_ID: this.scope.sessionId,
-                AGENT_SESSION_DIR: this.scope.sessionDir,
-            },
-        }), 'utf8').toString('base64');
-
-        child.stdin.write(payload + '\n', (error) => {
-            if (error) {
-                this.finalizeCurrent({
-                    status: 'error',
+        const payload = Buffer.from(JSON.stringify({ id: job.id, sessionId: this.scope.sessionId,
+            sessionDir: this.scope.sessionDir, command: job.options.command, cwd: job.options.cwd, env: {
+                ...(job.options.extraEnv || {}), AGENT_SESSION_ID: this.scope.sessionId,
+                AGENT_SESSION_DIR: this.scope.sessionDir, }, }), 'utf8').toString('base64');
+        child.stdin.write(payload + '\n', (error) => { if (error) { this.finalizeCurrent({ status: 'error',
                     hostError: `PowerShell 会话写入失败：${error.message}`,
                 });
                 this.dead = true;
@@ -577,44 +465,37 @@ export class PowerShellSession {
             }
         });
     }
-
-    private onStdoutData(chunk: Buffer): void {
-        this.stdoutBuffer = Buffer.concat([this.stdoutBuffer, chunk]);
+    private onStdoutData(chunk: Buffer): void { this.stdoutBuffer = Buffer.concat([this.stdoutBuffer, chunk]);
         let index: number;
-        while ((index = this.stdoutBuffer.indexOf(0x0a)) >= 0) {
-            const line = this.stdoutBuffer.subarray(0, index);
+        while ((index = this.stdoutBuffer.indexOf(0x0a)) >= 0) { const line = this.stdoutBuffer.subarray(0, index);
             this.stdoutBuffer = this.stdoutBuffer.subarray(index + 1);
             this.onStdoutLine(line);
         }
     }
-
     private onStderrData(chunk: Buffer): void {
         // 命令级 stderr 通过 stdout 的 E64 帧回传；宿主 stderr 只可能是启动/序列化噪音，
         // 保留少量用于启动失败诊断即可。
-        if (this.hostStderrBytes >= 8192) return;
+        if (this.hostStderrBytes >= 8192)
+            return;
         const slice = chunk.subarray(0, 8192 - this.hostStderrBytes);
         this.hostStderrChunks.push(slice);
         this.hostStderrBytes += slice.length;
     }
-
-    private hostStderrSnippet(limit = 300): string {
-        if (!this.hostStderrChunks.length) return '';
+    private hostStderrSnippet(limit = 300): string { if (!this.hostStderrChunks.length)
+            return '';
         const text = Buffer.concat(this.hostStderrChunks).toString('utf8').replace(/\s+/g, ' ').trim();
         return text ? `：${text.slice(0, limit)}` : '';
     }
-
-    private onStdoutLine(line: Buffer): void {
-        const text = line.toString('latin1').replace(/\r$/, '');
-        if (!this.ready) {
-            if (text.startsWith(READY_PREFIX + this.nonce + '>>>')) this.succeedStart();
+    private onStdoutLine(line: Buffer): void { const text = line.toString('latin1').replace(/\r$/, '');
+        if (!this.ready) { if (text.startsWith(READY_PREFIX + this.nonce + '>>>'))
+                this.succeedStart();
             return;
         }
         const current = this.current;
-        if (!current) return;
-
+        if (!current)
+            return;
         const beginMarker = `${BEGIN_PREFIX}${this.nonce}:${current.job.id}>>>`;
-        if (text === beginMarker) {
-            current.inStdout = true;
+        if (text === beginMarker) { current.inStdout = true;
             return;
         }
         const errDataPrefix = `${ERR_DATA_PREFIX}${this.nonce}:${current.job.id}:`;
@@ -629,21 +510,16 @@ export class PowerShellSession {
             const rawCode = text.slice(endMarkerPrefix.length, -3);
             const parsed = Number(rawCode);
             const code = Number.isFinite(parsed) ? parsed : null;
-            this.finalizeCurrent({
-                status: code === 0 ? 'success' : 'error',
-                code,
-            });
+            this.finalizeCurrent({ status: code === 0 ? 'success' : 'error', code, });
             return;
         }
-        if (current.inStdout) this.appendStdout(current, line);
+        if (current.inStdout)
+            this.appendStdout(current, line);
     }
-
-    private appendStdout(current: InFlightCommand, line: Buffer): void {
-        current.stdoutBytes += line.length + 1;
+    private appendStdout(current: InFlightCommand, line: Buffer): void { current.stdoutBytes += line.length + 1;
         current.stdoutChunks.push(Buffer.concat([line, Buffer.from('\n')]));
         this.checkOutputLimit(current);
     }
-
     private appendStderrText(current: InFlightCommand, text: string): void {
         const normalized = text.endsWith('\n') ? text : text + '\n';
         const buffer = Buffer.from(normalized, 'utf8');
@@ -651,180 +527,125 @@ export class PowerShellSession {
         current.stderrChunks.push(buffer);
         this.checkOutputLimit(current);
     }
-
-    private checkOutputLimit(current: InFlightCommand): void {
-        if (current !== this.current) return;
-        if (current.stdoutBytes + current.stderrBytes <= HARD_OUTPUT_LIMIT) return;
+    private checkOutputLimit(current: InFlightCommand): void { if (current !== this.current)
+            return;
+        if (current.stdoutBytes + current.stderrBytes <= HARD_OUTPUT_LIMIT)
+            return;
         this.killCurrent(true);
-        this.finalizeCurrent({
-            status: 'error',
-            code: 'SIGTERM',
-            hardKilled: true,
-        });
+        this.finalizeCurrent({ status: 'error', code: 'SIGTERM', hardKilled: true, });
     }
-
-    private onTimeout(current: InFlightCommand): void {
-        if (this.current !== current) return;
+    private onTimeout(current: InFlightCommand): void { if (this.current !== current)
+            return;
         this.killCurrent(true);
-        this.finalizeCurrent({
-            status: 'error',
-            code: 'SIGTERM',
-            timedOut: true,
-        });
+        this.finalizeCurrent({ status: 'error', code: 'SIGTERM', timedOut: true, });
     }
-
-    private onAbort(current: InFlightCommand): void {
-        if (this.current !== current) return;
+    private onAbort(current: InFlightCommand): void { if (this.current !== current)
+            return;
         this.killCurrent(true);
-        this.finalizeCurrent({
-            status: 'error',
-            code: 'SIGTERM',
-            aborted: true,
-        });
+        this.finalizeCurrent({ status: 'error', code: 'SIGTERM', aborted: true, });
     }
-
-    private killCurrent(tree: boolean): void {
-        if (this.child) {
-            this.killChild(this.child, tree);
+    private killCurrent(tree: boolean): void { if (this.child) { this.killChild(this.child, tree);
             this.dead = true;
             this.ready = false;
         }
     }
-
-    private finalizeCurrent(overrides: Partial<PowerShellSessionRunResult>): void {
-        const current = this.current;
-        if (!current) return;
+    private finalizeCurrent(overrides: Partial<PowerShellSessionRunResult>): void { const current = this.current;
+        if (!current)
+            return;
         this.current = null;
-
-        if (current.timer) clearTimeout(current.timer);
+        if (current.timer)
+            clearTimeout(current.timer);
         if (current.onAbort && current.job.options.abortSignal) {
             current.job.options.abortSignal.removeEventListener('abort', current.onAbort);
         }
-
         const stdout = Buffer.concat(current.stdoutChunks);
         const stderr = Buffer.concat(current.stderrChunks);
         const code = overrides.code !== undefined ? overrides.code : current.endCode;
         const status = overrides.status
             ?? (code === 0 ? 'success' : 'error');
-
-        current.job.resolve({
-            stdout,
-            stderr,
-            code: code ?? null,
-            status,
-            timedOut: false,
-            aborted: false,
-            hardKilled: false,
-            durationMs: Date.now() - current.startedAt,
-            ...overrides,
-        });
-
+        current.job.resolve({ stdout, stderr, code: code ?? null, status, timedOut: false, aborted: false,
+            hardKilled: false, durationMs: Date.now() - current.startedAt, ...overrides, });
         void this.pump();
     }
-
-    private onChildError(error: Error): void {
-        this.dead = true;
+    private onChildError(error: Error): void { this.dead = true;
         this.ready = false;
         if (this.starting) {
-            this.failStart(new PowerShellSessionUnavailableError(
-                `PowerShell 会话启动失败：${error.message}${this.hostStderrSnippet()}`,
-            ));
+            this.failStart(new PowerShellSessionUnavailableError(`PowerShell 会话启动失败：${error.message}${this.hostStderrSnippet()}`));
         }
-        if (this.current) {
-            this.finalizeCurrent({
-                status: 'error',
+        if (this.current) { this.finalizeCurrent({ status: 'error',
                 hostError: `PowerShell 会话进程错误：${error.message}`,
             });
         }
     }
-
-    private onChildClose(code: number | null): void {
-        const child = this.child;
-        if (child?.pid) {
-            ProcessSafetyGuard.getInstance().unregisterCommandChild(child.pid);
+    private onChildClose(code: number | null): void { const child = this.child;
+        if (child?.pid) { ProcessSafetyGuard.getInstance().unregisterCommandChild(child.pid);
         }
         this.child = null;
         this.ready = false;
         this.dead = true;
-
         if (this.starting) {
-            this.failStart(new PowerShellSessionUnavailableError(
-                `PowerShell 会话进程提前退出（code=${code ?? 'null'}）${this.hostStderrSnippet()}`,
-            ));
+            this.failStart(new PowerShellSessionUnavailableError(`PowerShell 会话进程提前退出（code=${code ?? 'null'}）${this.hostStderrSnippet()}`));
         }
-        if (this.current) {
-            this.finalizeCurrent({
-                status: 'error',
-                code: code ?? 'SIGTERM',
+        if (this.current) { this.finalizeCurrent({ status: 'error', code: code ?? 'SIGTERM',
                 hostError: `PowerShell 会话进程意外退出（code=${code ?? 'null'}）`,
             });
         }
         void this.pump();
     }
-
-    private killChild(child: ChildProcess, tree: boolean): void {
-        if (child.pid) {
+    private killChild(child: ChildProcess, tree: boolean): void { if (child.pid) {
             ProcessSafetyGuard.getInstance().unregisterCommandChild(child.pid);
         }
-        if (!child.pid) {
-            try { child.kill(); } catch { /* ignore */ }
+        if (!child.pid) { try { child.kill();
+            }
+            catch { /* ignore */ }
             return;
         }
-        if (process.platform === 'win32' && tree) {
-            try {
-                const killer = spawn('taskkill', ['/F', '/T', '/PID', String(child.pid)], {
-                    stdio: 'ignore',
-                    windowsHide: true,
-                    detached: true,
-                });
-                killer.on('error', () => {
-                    try { child.kill(); } catch { /* ignore */ }
+        if (process.platform === 'win32' && tree) { try {
+                const killer = spawn('taskkill', ['/F', '/T', '/PID', String(child.pid)], { stdio: 'ignore',
+                    windowsHide: true, detached: true, });
+                killer.on('error', () => { try { child.kill();
+                    }
+                    catch { /* ignore */ }
                 });
                 killer.unref();
                 return;
-            } catch {
-                try { child.kill(); } catch { /* ignore */ }
+            } catch { try { child.kill();
+                }
+                catch { /* ignore */ }
                 return;
             }
         }
-        try {
-            child.kill();
-        } catch { /* ignore */ }
+        try { child.kill();
+        }
+        catch { /* ignore */ }
     }
 }
-
 export class PowerShellSessionManager {
     private static instance: PowerShellSessionManager | null = null;
-
     private readonly sessions = new Map<string, PowerShellSession>();
     private readonly prewarmBlockedUntil = new Map<string, number>();
-
-    private constructor() {
-        process.once('exit', () => this.disposeAllSync());
+    private constructor() { process.once('exit', () => this.disposeAllSync());
     }
-
-    public static getInstance(): PowerShellSessionManager {
-        if (!PowerShellSessionManager.instance) {
+    public static getInstance(): PowerShellSessionManager { if (!PowerShellSessionManager.instance) {
             PowerShellSessionManager.instance = new PowerShellSessionManager();
         }
         return PowerShellSessionManager.instance;
     }
-
     /** 默认在 Windows 启用；AGENT_POWERSHELL_SESSION=0/false/off 可关闭。 */
-    public static isEnabled(): boolean {
-        if (process.platform !== 'win32') return false;
+    public static isEnabled(): boolean { if (process.platform !== 'win32')
+            return false;
         const flag = String(process.env.AGENT_POWERSHELL_SESSION ?? '').trim().toLowerCase();
         return flag !== '0' && flag !== 'false' && flag !== 'off';
     }
-
     /** 该命令是否适合走长驻会话（exit / .ps1 回退到一次性 spawn 以保退出码语义）。 */
-    public static shouldUseSession(command: string): boolean {
-        if (!PowerShellSessionManager.isEnabled()) return false;
-        if (EXIT_STATEMENT_PATTERN.test(command)) return false;
-        if (PS1_REFERENCE_PATTERN.test(command)) return false;
+    public static shouldUseSession(command: string): boolean { if (!PowerShellSessionManager.isEnabled())
+            return false;
+        if (EXIT_STATEMENT_PATTERN.test(command))
+            return false;
+        if (PS1_REFERENCE_PATTERN.test(command))
+            return false;
         return true;
     }
-
     public async run(scope: PowerShellSessionScope, options: PowerShellSessionRunOptions): Promise<PowerShellSessionRunResult> {
         if (!PowerShellSessionManager.isEnabled()) {
             return Promise.reject(new PowerShellSessionUnavailableError('PowerShell 长驻会话未启用'));
@@ -834,102 +655,88 @@ export class PowerShellSessionManager {
         session.touch();
         return session.enqueue(options);
     }
-
     /** 长驻会话是否已就绪；缺 session 明确失败，绝不探测 user/default 键。 */
     public isReady(scope: PowerShellSessionScope): boolean {
         return this.sessions.get(this.keyOf(this.normalizeScope(scope)))?.isReady() ?? false;
     }
-
     /** 后台预热当前 session 的宿主，不执行用户命令。 */
-    public async prewarm(scope: PowerShellSessionScope): Promise<boolean> {
-        if (!PowerShellSessionManager.isEnabled()) return false;
+    public async prewarm(scope: PowerShellSessionScope): Promise<boolean> { if (!PowerShellSessionManager.isEnabled())
+            return false;
         const normalized = this.normalizeScope(scope);
         const key = this.keyOf(normalized);
-        if (this.sessions.get(key)?.isReady()) return true;
-        if (Date.now() < (this.prewarmBlockedUntil.get(key) ?? 0)) return false;
-
-        const session = this.getOrCreateSession(key, normalized);
-        try {
-            await session.prewarm();
+        if (this.sessions.get(key)?.isReady())
             return true;
-        } catch (error) {
-            console.warn('[PowerShellSession] prewarm failed:', (error as Error)?.message || error);
-            this.prewarmBlockedUntil.set(key, Date.now() + 60_000);
+        if (Date.now() < (this.prewarmBlockedUntil.get(key) ?? 0))
+            return false;
+        const session = this.getOrCreateSession(key, normalized);
+        try { await session.prewarm();
+            return true;
+        } catch (error) { console.warn('[PowerShellSession] prewarm failed:', (error as Error)?.message || error);
+            this.prewarmBlockedUntil.set(key, Date.now() + 60000);
             session.dispose('prewarm-failed');
             return false;
         }
     }
-
     private normalizeScope(scope: PowerShellSessionScope): PowerShellSessionScope {
         const sessionId = String(scope?.sessionId || '').trim();
         const sessionDir = String(scope?.sessionDir || '').trim();
         if (!sessionId || !sessionDir) {
-            throw new PowerShellSessionUnavailableError(
-                'PowerShell 长驻宿主需要非空 Agent sessionId/sessionDir；禁止 user/default 退化',
-            );
+            throw new PowerShellSessionUnavailableError('PowerShell 长驻宿主需要非空 Agent sessionId/sessionDir；禁止 user/default 退化');
         }
         return { sessionId, sessionDir };
     }
-
     private keyOf(scope: PowerShellSessionScope): string {
         return `${scope.sessionId}\u0000${scope.sessionDir}`;
     }
-
     private getOrCreateSession(key: string, scope: PowerShellSessionScope): PowerShellSession {
         let session = this.sessions.get(key);
-        if (!session) {
-            session = new PowerShellSession(key, scope, (disposed) => {
-                if (this.sessions.get(key) === disposed) this.sessions.delete(key);
+        if (!session) { session = new PowerShellSession(key, scope, (disposed) => {
+                if (this.sessions.get(key) === disposed)
+                    this.sessions.delete(key);
             });
             this.sessions.set(key, session);
             this.evictIfNeeded(key);
         }
         return session;
     }
-
     /** 精确释放一个 session；不会触碰同 user 或同 workspace 的其他宿主。 */
-    public dispose(scope: PowerShellSessionScope): void {
-        const key = this.keyOf(this.normalizeScope(scope));
+    public dispose(scope: PowerShellSessionScope): void { const key = this.keyOf(this.normalizeScope(scope));
         this.prewarmBlockedUntil.delete(key);
         const session = this.sessions.get(key);
-        if (!session) return;
+        if (!session)
+            return;
         this.sessions.delete(key);
         session.dispose('session-reset');
     }
-
     /** 既有主 Agent 清理入口：只从该 Agent worker 的环境读取 scope，不使用 userId/default。 */
-    public disposeUser(_userId: string | undefined): void {
-        this.dispose({
+    public disposeUser(_userId: string | undefined): void { this.dispose({
             sessionId: String(process.env.AGENT_SESSION_ID || ''),
-            sessionDir: String(process.env.AGENT_SESSION_DIR || ''),
-        });
+            sessionDir: String(process.env.AGENT_SESSION_DIR || ''), });
     }
-
-    public disposeAll(): void {
-        const sessions = Array.from(this.sessions.values());
+    public disposeAll(): void { const sessions = Array.from(this.sessions.values());
         this.sessions.clear();
         this.prewarmBlockedUntil.clear();
-        for (const session of sessions) session.dispose('shutdown');
+        for (const session of sessions)
+            session.dispose('shutdown');
     }
-
-    private disposeAllSync(): void {
-        const sessions = Array.from(this.sessions.values());
+    private disposeAllSync(): void { const sessions = Array.from(this.sessions.values());
         this.sessions.clear();
-        for (const session of sessions) session.disposeSync();
+        for (const session of sessions)
+            session.disposeSync();
     }
-
     /** 仅供测试/诊断：长驻宿主进程启动次数与当前活跃会话数。 */
-    public getStats(): { started: number; active: number } {
-        return { started: hostStartCount, active: this.sessions.size };
+    public getStats(): { started: number;
+        active: number;
+    } { return { started: hostStartCount, active: this.sessions.size };
     }
-
-    private evictIfNeeded(protectedKey: string): void {
-        if (this.sessions.size <= MAX_SESSIONS) return;
+    private evictIfNeeded(protectedKey: string): void { if (this.sessions.size <= MAX_SESSIONS)
+            return;
         const candidates = Array.from(this.sessions.entries())
             .filter(([key, session]) => key !== protectedKey && !session.isBusy())
             .sort((a, b) => a[1].lastUsedAt - b[1].lastUsedAt);
         const victim = candidates[0];
-        if (!victim) return;
+        if (!victim)
+            return;
         this.sessions.delete(victim[0]);
         victim[1].dispose('lru');
     }

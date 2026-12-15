@@ -12,22 +12,18 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { BlenderProcessClient, resolveBlenderPython, resolveBlenderWorkerEntry } from './BlenderProcessClient.js';
 import { NdjsonLineDecoder, encodeNdjsonLine } from './ndjson.js';
-
 const here = path.dirname(fileURLToPath(import.meta.url));
 const SERVER_ROOT = path.resolve(here, '..', '..');
 const python = resolveBlenderPython();
 const workerEntry = resolveBlenderWorkerEntry();
 const workerScript = path.join(SERVER_ROOT, 'src', 'blender', 'bpy_worker.py');
 const READY = Boolean(python && workerEntry);
-
 /** 假 Python worker：按 FAKE_START_DELAY 延迟就绪，不依赖 bpy。 */
 const FAKE_WORKER = `import json, os, sys, time
 time.sleep(float(os.environ.get("FAKE_START_DELAY", "0")))
-
 def send(message):
     sys.stdout.write(json.dumps(message) + "\\n")
     sys.stdout.flush()
-
 send({"type": "ready", "protocolVersion": 1, "pid": os.getpid(), "runtime": "fake"})
 for line in sys.stdin:
     line = line.strip()
@@ -41,30 +37,21 @@ for line in sys.stdin:
         break
     send({"id": message["id"], "ok": True, "result": {"bpyVersion": "fake", "pythonVersion": "fake"}})
 `;
-
-function isAlive(pid: number): boolean {
-    try {
-        process.kill(pid, 0);
+function isAlive(pid: number): boolean { try { process.kill(pid, 0);
         return true;
-    } catch (error: any) {
-        return error?.code === 'EPERM';
+    } catch (error: any) { return error?.code === 'EPERM';
     }
 }
-
-async function waitUntilGone(pid: number, timeoutMs: number): Promise<void> {
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline) {
-        if (!isAlive(pid)) return;
+async function waitUntilGone(pid: number, timeoutMs: number): Promise<void> { const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) { if (!isAlive(pid))
+            return;
         await new Promise((resolve) => setTimeout(resolve, 100));
     }
 }
-
 async function removeDir(directory: string): Promise<void> {
     await fs.rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }).catch(() => undefined);
 }
-
-describe('Blender 进程健壮性与性能', () => {
-    it.skipIf(!READY)('Python 冷启动慢时，工具层兜底不得早于 worker 自身超时误判', async () => {
+describe('Blender 进程健壮性与性能', () => { it.skipIf(!READY)('Python 冷启动慢时，工具层兜底不得早于 worker 自身超时误判', async () => {
         const root = await fs.mkdtemp(path.join(os.tmpdir(), 'blender-slowstart-'));
         const script = path.join(root, 'fake_worker.py');
         await fs.writeFile(script, FAKE_WORKER, 'utf8');
@@ -73,57 +60,46 @@ describe('Blender 进程健壮性与性能', () => {
         // 启动耗时 8s > 操作超时 1s + 旧兜底 5s；Python 侧允许 20s 启动
         process.env.FAKE_START_DELAY = '8';
         process.env.BLENDER_PYTHON_READY_TIMEOUT_MS = '20000';
-        const client = new BlenderProcessClient({
-            entryPath: workerEntry!,
-            pythonPath: python!,
-            scriptPath: script,
-            workDir: root,
-            idleTimeoutMs: 0,
-            readyTimeoutMs: 30_000,
-        });
-        try {
-            const started = Date.now();
-            const info = await client.info({ timeoutMs: 1_000 });
+        const client = new BlenderProcessClient({ entryPath: workerEntry!, pythonPath: python!, scriptPath: script,
+            workDir: root, idleTimeoutMs: 0, readyTimeoutMs: 30000, });
+        try { const started = Date.now();
+            const info = await client.info({ timeoutMs: 1000 });
             const elapsed = Date.now() - started;
             expect(info).toMatchObject({ bpyVersion: 'fake' });
-            expect(elapsed).toBeGreaterThanOrEqual(7_500);
-        } finally {
-            await client.shutdown().catch(() => undefined);
-            if (previousDelay === undefined) delete process.env.FAKE_START_DELAY;
-            else process.env.FAKE_START_DELAY = previousDelay;
-            if (previousReady === undefined) delete process.env.BLENDER_PYTHON_READY_TIMEOUT_MS;
-            else process.env.BLENDER_PYTHON_READY_TIMEOUT_MS = previousReady;
+            expect(elapsed).toBeGreaterThanOrEqual(7500);
+        } finally { await client.shutdown().catch(() => undefined);
+            if (previousDelay === undefined)
+                delete process.env.FAKE_START_DELAY; else
+                process.env.FAKE_START_DELAY = previousDelay;
+            if (previousReady === undefined)
+                delete process.env.BLENDER_PYTHON_READY_TIMEOUT_MS; else
+                process.env.BLENDER_PYTHON_READY_TIMEOUT_MS = previousReady;
             await removeDir(root);
         }
-    }, 120_000);
-
+    }, 120000);
     it.skipIf(!READY)('父进程管道关闭后 worker 与 Python 都会退出（无孤儿进程）', async () => {
         const root = await fs.mkdtemp(path.join(os.tmpdir(), 'blender-orphan-'));
         const child = spawn(process.execPath, [workerEntry!], {
             env: { ...process.env, BLENDER_PYTHON: python!, BLENDER_WORKER_SCRIPT: workerScript },
-            stdio: ['pipe', 'pipe', 'pipe'],
-            windowsHide: true,
-        });
-        try {
-            const decoder = new NdjsonLineDecoder({ maxLineBytes: 4 * 1024 * 1024 });
+            stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, });
+        try { const decoder = new NdjsonLineDecoder({ maxLineBytes: 4 * 1024 * 1024 });
             const waiters = new Map<number, (value: any) => void>();
             const progressPhases: string[] = [];
             let markReady: (() => void) | undefined;
             const ready = new Promise<void>((resolve) => { markReady = resolve; });
-            child.stdout.on('data', (chunk: Buffer) => {
-                for (const item of decoder.push(chunk)) {
-                    if (!item.ok) continue;
+            child.stdout.on('data', (chunk: Buffer) => { for (const item of decoder.push(chunk)) { if (!item.ok)
+                        continue;
                     const message = item.value as any;
-                    if (message.type === 'ready') markReady?.();
-                    else if (message.type === 'progress') progressPhases.push(`${message.id}:${message.phase}`);
-                    else if (Number.isInteger(message.id)) waiters.get(message.id)?.(message);
+                    if (message.type === 'ready')
+                        markReady?.(); else if (message.type === 'progress')
+                        progressPhases.push(`${message.id}:${message.phase}`);
+                    else if (Number.isInteger(message.id))
+                        waiters.get(message.id)?.(message);
                 }
             });
-            const request = (id: number, op: string) => new Promise<any>((resolve) => {
-                waiters.set(id, resolve);
+            const request = (id: number, op: string) => new Promise<any>((resolve) => { waiters.set(id, resolve);
                 child.stdin.write(encodeNdjsonLine({ id, op }));
             });
-
             await ready;
             const info = await request(1, 'info');
             expect(info.ok).toBe(true);
@@ -133,57 +109,43 @@ describe('Blender 进程健壮性与性能', () => {
             const pythonPid = Number(ping.result?.pythonPid);
             expect(Number.isInteger(pythonPid)).toBe(true);
             expect(isAlive(pythonPid)).toBe(true);
-
             const exited = new Promise<void>((resolve) => child.once('exit', () => resolve()));
             child.stdin.end(); // 模拟父进程退出：管道关闭
-            await Promise.race([
-                exited,
-                new Promise((_resolve, reject) => setTimeout(() => reject(new Error('worker 未在 10s 内退出')), 10_000)),
-            ]);
-            await waitUntilGone(pythonPid, 10_000);
+            await Promise.race([exited,
+                new Promise((_resolve, reject) => setTimeout(() => reject(new Error('worker 未在 10s 内退出')), 10000)),]);
+            await waitUntilGone(pythonPid, 10000);
             expect(isAlive(pythonPid)).toBe(false);
-        } finally {
-            try { child.stdin.destroy(); } catch { /* ignore */ }
-            try { child.kill('SIGKILL'); } catch { /* ignore */ }
+        } finally { try { child.stdin.destroy();
+            }
+            catch { /* ignore */ }
+            try { child.kill('SIGKILL');
+            }
+            catch { /* ignore */ }
             await removeDir(root);
         }
-    }, 120_000);
-
+    }, 120000);
     it.skipIf(!READY)('真实 bpy 时延：冷启动、热态、渲染与导出在宽松上限内', async () => {
         const workDir = await fs.mkdtemp(path.join(os.tmpdir(), 'blender-perf-'));
-        const client = new BlenderProcessClient({
-            entryPath: workerEntry!,
-            pythonPath: python!,
-            workDir,
-            idleTimeoutMs: 0,
-            readyTimeoutMs: 30_000,
-        });
-        const timed = async (fn: () => Promise<unknown>): Promise<number> => {
-            const started = Date.now();
+        const client = new BlenderProcessClient({ entryPath: workerEntry!, pythonPath: python!, workDir,
+            idleTimeoutMs: 0, readyTimeoutMs: 30000, });
+        const timed = async (fn: () => Promise<unknown>): Promise<number> => { const started = Date.now();
             await fn();
             return Date.now() - started;
         };
-        try {
-            const cold = await timed(() => client.info());
+        try { const cold = await timed(() => client.info());
             const warm = await timed(() => client.info());
-            const render = await timed(() => client.render({
-                outputPath: 'renders/perf.png',
-                width: 256,
-                height: 256,
-                samples: 16,
-                scene: { objects: [{ type: 'cube' }] },
-            } as any));
+            const render = await timed(() => client.render({ outputPath: 'renders/perf.png', width: 256, height: 256,
+                samples: 16, scene: { objects: [{ type: 'cube' }] }, } as any));
             const glb = await timed(() => client.exportGlb({ outputPath: 'exports/perf.glb' } as any));
             // eslint-disable-next-line no-console
             console.log(`[blender perf] coldInfo=${cold}ms warmInfo=${warm}ms render256x16=${render}ms exportGlb=${glb}ms`);
             expect(warm).toBeLessThan(cold);
-            expect(cold).toBeLessThan(60_000);
-            expect(warm).toBeLessThan(5_000);
-            expect(render).toBeLessThan(120_000);
-            expect(glb).toBeLessThan(30_000);
-        } finally {
-            await client.shutdown().catch(() => undefined);
+            expect(cold).toBeLessThan(60000);
+            expect(warm).toBeLessThan(5000);
+            expect(render).toBeLessThan(120000);
+            expect(glb).toBeLessThan(30000);
+        } finally { await client.shutdown().catch(() => undefined);
             await removeDir(workDir);
         }
-    }, 300_000);
+    }, 300000);
 });

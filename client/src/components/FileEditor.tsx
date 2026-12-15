@@ -608,7 +608,7 @@ export const FileEditor: React.FC<FileEditorProps> = ({
   // 方案七：利用 Ref 维护原子性操作锁，强力干预 Monaco 内部异步 Canceled 链路
 
   const modelLockRef = useRef<boolean>(false);
-  
+
   // 方案八：引入 AbortController，强制中止过期的网络请求，防止多路更新竞态
   const abortControllerRef = useRef<AbortController | null>(null);
   const isMountedRef = useRef(true);
@@ -1196,7 +1196,7 @@ export const FileEditor: React.FC<FileEditorProps> = ({
   };
 
   // 方案九：收缴所有物理 Widget 的直接控制权，合并进 setupModels 闭包，不再通过 fileContent 触发副作用
-  /* 
+  /*
     2026.03 重构：已删除原来的 L262 附近的“兜底同步 Hook”：
     useEffect(() => { ... editor.setValue(fileContent) ... }, [editorReady, fileContent]);
     现在所有内容同步操作都通过 model.setValue 完全托管在 setupModels 的锁定周期内。
@@ -1296,7 +1296,7 @@ export const FileEditor: React.FC<FileEditorProps> = ({
     const fetchContent = async () => {
       try {
           console.log(`[Editor] Fetching content for: ${activeFile}, mode: ${viewMode}`);
-          
+
           const effectiveRoot = workspaceRoot || new URLSearchParams(window.location.search).get('root');
           if (!effectiveRoot) return;
 
@@ -1409,7 +1409,7 @@ export const FileEditor: React.FC<FileEditorProps> = ({
 
           const detail = String(err.message || '未知连接错误');
           const isDeleted = /STATUS:\s*404|File not found|ENOENT/i.test(detail);
-          
+
           const errorDisplay = isDeleted ? `/** [DELETED_FILE] ${activeFile} */` : `/** [CRITICAL_ERROR] ${activeFile} \n DETAIL: ${detail} */`;
           setSavedContent(errorDisplay);
           setIsDirty(false);
@@ -1660,7 +1660,7 @@ export const FileEditor: React.FC<FileEditorProps> = ({
     };
 
     window.addEventListener(GATEWAY_EVENT, handleWsMessage);
-    
+
     return () => {
         window.removeEventListener(GATEWAY_EVENT, handleWsMessage);
     };
@@ -1920,17 +1920,17 @@ export const FileEditor: React.FC<FileEditorProps> = ({
         console.log('[Editor] found _codeEditorService, overriding openCodeEditor');
         const originalOpenCodeEditor = editorService.openCodeEditor.bind(editorService);
         editorService.openCodeEditor = async (input: any, source: any, sideBySide: any) => {
-            console.log('[Navigation Intercepted] Monaco openCodeEditor parameters:', { 
+            console.log('[Navigation Intercepted] Monaco openCodeEditor parameters:', {
                 resource: input.resource?.toString(),
                 selection: input.options?.selection,
                 path: input.resource?.path
             });
-            
+
             if (input.resource && input.resource.path) {
                 // uri.path 是 URL 编码形式（如 /d%3A/ws/a.ts），不解码会在 Windows 打开错误路径。
                 let rawPath = decodeURIComponent(input.resource.path);
                 let normalizedPath = rawPath.replace(/\\/g, '/');
-                
+
                 // 工业级修复：处理各种路径格式 (对齐 33.1 & 30.0 节)
                 let cleanPath = '';
                 if (normalizedPath.startsWith('/workspace/')) {
@@ -1947,10 +1947,10 @@ export const FileEditor: React.FC<FileEditorProps> = ({
                     cleanPath = normalizedPath.startsWith('/') ? normalizedPath.substring(1) : normalizedPath;
                     console.log(`[Navigation] Fallback mapping, stripped leading slash: ${cleanPath}`);
                 }
-                
+
                 console.log(`[Navigation] Final mapped relative path: ${cleanPath}, dispatching ui:file:select`);
                 window.dispatchEvent(new CustomEvent('ui:file:select', { detail: cleanPath }));
-                return editor; 
+                return editor;
             }
             return originalOpenCodeEditor(input, source, sideBySide);
         };
@@ -2310,11 +2310,11 @@ export const FileEditor: React.FC<FileEditorProps> = ({
                 </>
               )}
               {isMarkdown && (
-                <button 
+                <button
                   onClick={handleToggleMarkdownView}
                   className={`flex items-center gap-1 px-1.5 py-0.5 rounded text-[8px] font-bold tracking-wider transition-all ${
-                    viewMode === 'preview' 
-                      ? 'bg-white/20 text-white border border-white/20' 
+                    viewMode === 'preview'
+                      ? 'bg-white/20 text-white border border-white/20'
                       : 'text-white/40 hover:text-white hover:bg-white/5 border border-transparent'
                   }`}
                 >
@@ -2323,7 +2323,7 @@ export const FileEditor: React.FC<FileEditorProps> = ({
                 </button>
               )}
               {isMarkdown && viewMode === 'preview' && (
-                <button 
+                <button
                   onClick={() => window.dispatchEvent(new CustomEvent('ui:markdown:find'))}
                   title="在文档中查找文本 (Ctrl+F)"
                   className="flex items-center gap-1 px-1.5 py-0.5 rounded text-[8px] font-bold tracking-wider text-white/50 hover:text-white hover:bg-white/10 border border-transparent hover:border-white/10 transition-all"
@@ -2333,11 +2333,11 @@ export const FileEditor: React.FC<FileEditorProps> = ({
                 </button>
               )}
               {isCsv && (
-                <button 
+                <button
                   onClick={handleToggleCsvView}
                   className={`flex items-center gap-1 px-1.5 py-0.5 rounded text-[8px] font-bold tracking-wider transition-all ${
-                    viewMode === 'table' 
-                      ? 'bg-white/20 text-white border border-white/20' 
+                    viewMode === 'table'
+                      ? 'bg-white/20 text-white border border-white/20'
                       : 'text-white/40 hover:text-white hover:bg-white/5 border border-transparent'
                   }`}
                 >
@@ -2346,11 +2346,11 @@ export const FileEditor: React.FC<FileEditorProps> = ({
                 </button>
               )}
               {is3dText && (
-                <button 
+                <button
                   onClick={handleToggle3dView}
                   className={`flex items-center gap-1 px-1.5 py-0.5 rounded text-[8px] font-bold tracking-wider transition-all ${
-                    viewMode === '3d' 
-                      ? 'bg-white/20 text-white border border-white/20' 
+                    viewMode === '3d'
+                      ? 'bg-white/20 text-white border border-white/20'
                       : 'text-white/40 hover:text-white hover:bg-white/5 border border-transparent'
                   }`}
                 >
@@ -2378,15 +2378,15 @@ export const FileEditor: React.FC<FileEditorProps> = ({
                 </button>
               )}
               <div className="h-3 w-[1px] bg-white/10 mx-0.5" />
-              <div 
-                  data-testid="language-status-badge" 
+              <div
+                  data-testid="language-status-badge"
                   className="flex items-center gap-1 px-1.5 py-0.5 rounded text-[8px] font-mono font-bold tracking-wider bg-white/10 text-white/80"
               >
                   {languageId.toUpperCase()}
               </div>
           </div>
       </div>
-      
+
       <div className="flex-1 min-h-0 relative bg-[#000000]">
         {/* Monaco 视图只在实际编辑时挂载；TextModel 与未保存内容独立保留。
             隐藏视图仍会对大型 CSV/超长行执行 word-wrap 测量，不能仅靠 display:none。 */}

@@ -5,7 +5,6 @@ export interface OntologyClass {
     subClassOf?: string[];
     equivalentTo?: string[];
 }
-
 export interface OntologyProperty {
     id: string;
     kind: 'object';
@@ -20,20 +19,16 @@ export interface OntologyProperty {
     transitive?: boolean;
     chain?: string[];
 }
-
 export interface OntologyModel {
     ontologyId: string;
     version: string;
     classes: OntologyClass[];
     properties: OntologyProperty[];
-    options?: {
-        allowExternalTerms?: boolean;
+    options?: { allowExternalTerms?: boolean;
     };
 }
-
 export type DiagnosticSeverity = 'error' | 'warning' | 'info';
 export type DiagnosticPhase = 'syntax' | 'unsupported' | 'references' | 'semantics';
-
 export interface OntologyDiagnostic {
     code: string;
     severity: DiagnosticSeverity;
@@ -43,37 +38,30 @@ export interface OntologyDiagnostic {
     message: string;
     hint: string;
 }
-
 export interface SubClassRule {
     subClass: string;
     superClass: string;
 }
-
 export interface SubPropertyRule {
     subProperty: string;
     superProperty: string;
 }
-
 export interface DomainRule {
     property: string;
     class: string;
 }
-
 export interface RangeRule {
     property: string;
     class: string;
 }
-
 export interface InverseRule {
     property: string;
     inverseProperty: string;
 }
-
 export interface PropertyChain {
     property: string;
     chain: string[];
 }
-
 export interface OntologyCapabilities {
     classHierarchy: true;
     propertyHierarchy: true;
@@ -89,7 +77,6 @@ export interface OntologyCapabilities {
     classExpressions: false;
     negation: false;
 }
-
 export interface OntologyIR {
     classes: string[];
     properties: string[];
@@ -108,5 +95,4 @@ export interface OntologyIR {
     profile: 'dumate-ontology-stable-ir-v1';
     capabilities: OntologyCapabilities;
 }
-
 export type OntologyCompilerInput = OntologyModel | unknown;

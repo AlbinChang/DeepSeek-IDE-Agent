@@ -151,15 +151,15 @@ export const Header: React.FC<HeaderProps> = ({
 
                 {/* 历史导航 */}
                 <div className="flex items-center gap-1 mr-2 scale-75">
-                    <button 
-                        disabled={!canBack} 
+                    <button
+                        disabled={!canBack}
                         onClick={onBack}
                         className={`p-1 rounded hover:bg-white/5 transition-colors ${canBack ? 'text-white' : 'text-white/70 cursor-not-allowed'}`}
                     >
                         <ArrowLeft size={12} />
                     </button>
-                    <button 
-                        disabled={!canForward} 
+                    <button
+                        disabled={!canForward}
                         onClick={onForward}
                         className={`p-1 rounded hover:bg-white/5 transition-colors ${canForward ? 'text-white' : 'text-white/70 cursor-not-allowed'}`}
                     >

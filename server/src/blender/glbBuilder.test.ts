@@ -1,13 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import { buildGlbFromObjects } from '@/blender/glbBuilder.js';
-
 /**
  * 阶段 0：纯 JS glb 导出。这里不比对 bpy 的输出字节（两者 writer 不同），
  * 而是校验 GLB 容器结构合法、几何统计与 bpy_worker 的图元参数一致。
  */
-describe('glbBuilder（纯 JS glb 导出）', () => {
-    const parseGlb = (glb: Buffer) => {
-        const magic = glb.readUInt32LE(0);
+describe('glbBuilder（纯 JS glb 导出）', () => { const parseGlb = (glb: Buffer) => { const magic = glb.readUInt32LE(0);
         const version = glb.readUInt32LE(4);
         const total = glb.readUInt32LE(8);
         const jsonLength = glb.readUInt32LE(12);
@@ -18,9 +15,7 @@ describe('glbBuilder（纯 JS glb 导出）', () => {
         const binType = glb.readUInt32LE(binOffset + 4);
         return { magic, version, total, jsonLength, jsonType, json, binLength, binType, actual: glb.length };
     };
-
-    it('生成结构合法的 GLB 容器（magic/version/chunk 类型/长度自洽）', () => {
-        const built = buildGlbFromObjects([{ type: 'cube' }]);
+    it('生成结构合法的 GLB 容器（magic/version/chunk 类型/长度自洽）', () => { const built = buildGlbFromObjects([{ type: 'cube' }]);
         const parsed = parseGlb(built.glb);
         expect(parsed.magic).toBe(0x46546c67);
         expect(parsed.version).toBe(2);
@@ -39,18 +34,14 @@ describe('glbBuilder（纯 JS glb 导出）', () => {
         expect(parsed.json.accessors[0].min).toHaveLength(3);
         expect(parsed.json.accessors[0].max).toHaveLength(3);
     });
-
-    it('cube 的三角形数与包围盒与 Blender 默认 size=1 一致', () => {
-        const built = buildGlbFromObjects([{ type: 'cube' }]);
+    it('cube 的三角形数与包围盒与 Blender 默认 size=1 一致', () => { const built = buildGlbFromObjects([{ type: 'cube' }]);
         expect(built.triangles).toBe(12);
         expect(built.objects).toBe(1);
         expect(built.meshes).toBe(1);
         expect(built.bbox.min).toEqual([-0.5, -0.5, -0.5]);
         expect(built.bbox.max).toEqual([0.5, 0.5, 0.5]);
     });
-
-    it('位置偏移只烘焙进顶点，node 不得再挂一次变换', () => {
-        const built = buildGlbFromObjects([{ type: 'cube', location: [1, 2, 3] }]);
+    it('位置偏移只烘焙进顶点，node 不得再挂一次变换', () => { const built = buildGlbFromObjects([{ type: 'cube', location: [1, 2, 3] }]);
         expect(built.bbox.min).toEqual([0.5, 1.5, 2.5]);
         expect(built.bbox.max).toEqual([1.5, 2.5, 3.5]);
         const parsed = parseGlb(built.glb);
@@ -59,36 +50,28 @@ describe('glbBuilder（纯 JS glb 导出）', () => {
         expect(parsed.json.nodes[0].rotation).toBeUndefined();
         expect(parsed.json.nodes[0].scale).toBeUndefined();
     });
-
-    it('sphere 三角形数与 bpy 的 32x16 分段一致（1024）', () => {
-        const built = buildGlbFromObjects([{ type: 'sphere' }]);
+    it('sphere 三角形数与 bpy 的 32x16 分段一致（1024）', () => { const built = buildGlbFromObjects([{ type: 'sphere' }]);
         expect(built.triangles).toBe(32 * 16 * 2);
     });
-
-    it('多对象累加三角形数并各自生成 node/mesh', () => {
-        const built = buildGlbFromObjects([{ type: 'cube' }, { type: 'plane' }]);
+    it('多对象累加三角形数并各自生成 node/mesh', () => { const built = buildGlbFromObjects([{ type: 'cube' }, { type: 'plane' }]);
         expect(built.objects).toBe(2);
         expect(built.meshes).toBe(2);
         expect(built.triangles).toBe(12 + 2);
         const parsed = parseGlb(built.glb);
         expect(parsed.json.scenes[0].nodes).toEqual([0, 1]);
     });
-
     it('不支持的图元被跳过并记录，不抛异常', () => {
         const built = buildGlbFromObjects([{ type: 'monkey', name: 'Suzanne' }, { type: 'cube' }]);
         expect(built.objects).toBe(1);
         expect(built.skipped).toEqual(['Suzanne(monkey)']);
         expect(built.triangles).toBe(12);
     });
-
-    it('空场景返回 0 对象、包围盒归零', () => {
-        const built = buildGlbFromObjects([]);
+    it('空场景返回 0 对象、包围盒归零', () => { const built = buildGlbFromObjects([]);
         expect(built.objects).toBe(0);
         expect(built.triangles).toBe(0);
         expect(built.bbox.min).toEqual([0, 0, 0]);
         expect(built.bbox.max).toEqual([0, 0, 0]);
     });
-
     it('材质因子按传入值写入并做 0..1 截断', () => {
         const built = buildGlbFromObjects([{ type: 'cube', color: [1, 0.5, 0], metallic: 2, roughness: -1 }]);
         const parsed = parseGlb(built.glb);

@@ -10,15 +10,12 @@
  * - 时间取**真实发生时刻**，按北京自然日分桶；
  * - 主键带上日期（`<messageId>:<date>`），跨零点自然拆成两条记录。
  */
-
 import { getBeijingDateKey } from '../utils/beijingDate.js';
-
 export interface UsageTotals {
     inputTokens: number;
     outputTokens: number;
     totalTokens: number;
 }
-
 /** 一条待写入 IndexedDB 的用量记录 */
 export interface TokenUsageWrite extends UsageTotals {
     /** 主键：`<messageId>:<北京日期>` */
@@ -33,7 +30,6 @@ export interface TokenUsageWrite extends UsageTotals {
     /** 本次新增的**生成** token 数（不含 prompt），用于状态栏 T/s 速率 */
     deltaOutputTokens: number;
 }
-
 export interface UsageRecorderOptions {
     /** 本轮 assistant 消息 id（用作主键前缀，保证同一轮内幂等） */
     messageId: string;
@@ -43,7 +39,6 @@ export interface UsageRecorderOptions {
     /** 可注入的日期换算，默认北京时间 */
     toDateKey?: (timestamp: number) => string;
 }
-
 export interface UsageRecorder {
     /**
      * 传入「本轮累计 usage」，返回本该写入的记录。
@@ -53,60 +48,34 @@ export interface UsageRecorder {
     /** 已落库的累计值，未写过时为 null */
     getPersisted(): UsageTotals | null;
 }
-
-const toFiniteCount = (value: number): number => (
-    Number.isFinite(value) && value > 0 ? Math.trunc(value) : 0
-);
-
-const normalizeTotals = (totals: UsageTotals): UsageTotals => ({
-    inputTokens: toFiniteCount(totals.inputTokens),
-    outputTokens: toFiniteCount(totals.outputTokens),
-    totalTokens: toFiniteCount(totals.totalTokens),
-});
-
+const toFiniteCount = (value: number): number => (Number.isFinite(value) && value > 0 ? Math.trunc(value) : 0);
+const normalizeTotals = (totals: UsageTotals): UsageTotals => ({ inputTokens: toFiniteCount(totals.inputTokens),
+    outputTokens: toFiniteCount(totals.outputTokens), totalTokens: toFiniteCount(totals.totalTokens), });
 export const createUsageRecorder = (options: UsageRecorderOptions): UsageRecorder => {
     const now = options.now ?? Date.now;
     const toDateKey = options.toDateKey ?? getBeijingDateKey;
-
     let persisted: UsageTotals | null = null;
     /** 每个自然日已写入的量 */
     const writtenByDate = new Map<string, UsageTotals>();
-
-    return {
-        record(cumulative: UsageTotals): TokenUsageWrite | null {
-            const current = normalizeTotals(cumulative);
-            if (current.totalTokens <= 0) return null;
-
+    return { record(cumulative: UsageTotals): TokenUsageWrite | null { const current = normalizeTotals(cumulative);
+            if (current.totalTokens <= 0)
+                return null;
             const deltaTotal = current.totalTokens - (persisted?.totalTokens ?? 0);
-            if (deltaTotal <= 0) return null;
-
+            if (deltaTotal <= 0)
+                return null;
             const deltaInput = Math.max(0, current.inputTokens - (persisted?.inputTokens ?? 0));
             const deltaOutput = Math.max(0, current.outputTokens - (persisted?.outputTokens ?? 0));
             persisted = current;
-
             const timestamp = now();
             const date = toDateKey(timestamp);
             const previous = writtenByDate.get(date) ?? { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
-            const next: UsageTotals = {
-                inputTokens: previous.inputTokens + deltaInput,
-                outputTokens: previous.outputTokens + deltaOutput,
-                totalTokens: previous.totalTokens + deltaTotal,
-            };
+            const next: UsageTotals = { inputTokens: previous.inputTokens + deltaInput,
+                outputTokens: previous.outputTokens + deltaOutput, totalTokens: previous.totalTokens + deltaTotal, };
             writtenByDate.set(date, next);
-
             return {
                 id: `${options.messageId}:${date}`,
-                workspaceRoot: options.workspaceRoot,
-                timestamp,
-                date,
-                ...next,
-                deltaTotalTokens: deltaTotal,
-                deltaOutputTokens: deltaOutput,
-            };
-        },
-
-        getPersisted(): UsageTotals | null {
-            return persisted ? { ...persisted } : null;
-        },
-    };
+                workspaceRoot: options.workspaceRoot, timestamp, date, ...next, deltaTotalTokens: deltaTotal,
+                deltaOutputTokens: deltaOutput, };
+        }, getPersisted(): UsageTotals | null { return persisted ? { ...persisted } : null;
+        }, };
 };

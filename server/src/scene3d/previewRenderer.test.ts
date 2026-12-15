@@ -4,28 +4,26 @@ import * as path from 'node:path';
 import { inflateSync } from 'node:zlib';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { renderScene3dAnimation, renderScene3dPreview } from './previewRenderer.js';
-
 const RUN_RENDER = process.env.RUN_3D_RENDER_TEST === '1';
-
 /** 解码 8-bit 非隔行 RGB/RGBA PNG，用于比较截图像素而不是 PNG 编码字节（预览走 page.screenshot 是 RGB，动画走 toDataURL 是 RGBA）。 */
-function decodePng(png: Buffer): { width: number; height: number; channels: number; data: Buffer } {
-    let pos = 8;
+function decodePng(png: Buffer): { width: number;
+    height: number;
+    channels: number;
+    data: Buffer;
+} { let pos = 8;
     let width = 0;
     let height = 0;
     let bitDepth = 0;
     let colorType = 0;
     const idat: Buffer[] = [];
-    while (pos + 12 <= png.length) {
-        const length = png.readUInt32BE(pos);
+    while (pos + 12 <= png.length) { const length = png.readUInt32BE(pos);
         const type = png.toString('ascii', pos + 4, pos + 8);
         const chunk = png.subarray(pos + 8, pos + 8 + length);
-        if (type === 'IHDR') {
-            width = chunk.readUInt32BE(0);
+        if (type === 'IHDR') { width = chunk.readUInt32BE(0);
             height = chunk.readUInt32BE(4);
             bitDepth = chunk[8];
             colorType = chunk[9];
-        } else if (type === 'IDAT') {
-            idat.push(chunk);
+        } else if (type === 'IDAT') { idat.push(chunk);
         }
         pos += 12 + length;
     }
@@ -37,20 +35,17 @@ function decodePng(png: Buffer): { width: number; height: number; channels: numb
     const stride = width * channels;
     const out = Buffer.alloc(stride * height);
     const prev = Buffer.alloc(stride);
-    for (let y = 0; y < height; y += 1) {
-        const filter = raw[y * (stride + 1)];
+    for (let y = 0; y < height; y += 1) { const filter = raw[y * (stride + 1)];
         const row = raw.subarray(y * (stride + 1) + 1, (y + 1) * (stride + 1));
         const cur = out.subarray(y * stride, (y + 1) * stride);
-        for (let x = 0; x < stride; x += 1) {
-            const a = x >= channels ? cur[x - channels] : 0;
+        for (let x = 0; x < stride; x += 1) { const a = x >= channels ? cur[x - channels] : 0;
             const b = prev[x];
             const c = x >= channels ? prev[x - channels] : 0;
             let value = row[x];
-            if (filter === 1) value = (value + a) & 255;
-            else if (filter === 2) value = (value + b) & 255;
-            else if (filter === 3) value = (value + ((a + b) >> 1)) & 255;
-            else if (filter === 4) {
-                const p = a + b - c;
+            if (filter === 1)
+                value = (value + a) & 255; else if (filter === 2)
+                value = (value + b) & 255; else if (filter === 3)
+                value = (value + ((a + b) >> 1)) & 255; else if (filter === 4) { const p = a + b - c;
                 const pa = Math.abs(p - a);
                 const pb = Math.abs(p - b);
                 const pc = Math.abs(p - c);
@@ -62,40 +57,29 @@ function decodePng(png: Buffer): { width: number; height: number; channels: numb
     }
     return { width, height, channels, data: out };
 }
-
-function samePngPixels(left: Buffer, right: Buffer): boolean {
-    const a = decodePng(left);
+function samePngPixels(left: Buffer, right: Buffer): boolean { const a = decodePng(left);
     const b = decodePng(right);
-    if (a.width !== b.width || a.height !== b.height) return false;
-    if (a.channels === b.channels) return a.data.equals(b.data);
+    if (a.width !== b.width || a.height !== b.height)
+        return false;
+    if (a.channels === b.channels)
+        return a.data.equals(b.data);
     for (let i = 0, j = 0; i < a.data.length; i += a.channels, j += b.channels) {
-        if (a.data[i] !== b.data[j] || a.data[i + 1] !== b.data[j + 1] || a.data[i + 2] !== b.data[j + 2]) return false;
+        if (a.data[i] !== b.data[j] || a.data[i + 1] !== b.data[j + 1] || a.data[i + 2] !== b.data[j + 2])
+            return false;
     }
     return true;
 }
-
-function buildTriangleGlb(): Buffer {
-    const positions = new Float32Array([-1, -1, 0, 1, -1, 0, 0, 1, 0]);
+function buildTriangleGlb(): Buffer { const positions = new Float32Array([-1, -1, 0, 1, -1, 0, 0, 1, 0]);
     const indices = new Uint16Array([0, 1, 2]);
     const bin = Buffer.alloc(44);
     Buffer.from(positions.buffer).copy(bin, 0);
     Buffer.from(indices.buffer).copy(bin, 36);
-    const json = {
-        asset: { version: '2.0', generator: 'vitest' },
-        scene: 0,
-        scenes: [{ nodes: [0] }],
-        nodes: [{ mesh: 0 }],
-        meshes: [{ primitives: [{ attributes: { POSITION: 0 }, indices: 1 }] }],
-        accessors: [
+    const json = { asset: { version: '2.0', generator: 'vitest' }, scene: 0, scenes: [{ nodes: [0] }],
+        nodes: [{ mesh: 0 }], meshes: [{ primitives: [{ attributes: { POSITION: 0 }, indices: 1 }] }], accessors: [
             { bufferView: 0, componentType: 5126, count: 3, type: 'VEC3', min: [-1, -1, 0], max: [1, 1, 0] },
-            { bufferView: 1, componentType: 5123, count: 3, type: 'SCALAR' },
-        ],
-        bufferViews: [
+            { bufferView: 1, componentType: 5123, count: 3, type: 'SCALAR' }, ], bufferViews: [
             { buffer: 0, byteOffset: 0, byteLength: 36, target: 34962 },
-            { buffer: 0, byteOffset: 36, byteLength: 6, target: 34963 },
-        ],
-        buffers: [{ byteLength: 42 }],
-    };
+            { buffer: 0, byteOffset: 36, byteLength: 6, target: 34963 }, ], buffers: [{ byteLength: 42 }], };
     const jsonBuffer = Buffer.from(JSON.stringify(json), 'utf8');
     const jsonPadded = Buffer.concat([jsonBuffer, Buffer.alloc((4 - (jsonBuffer.length % 4)) % 4, 0x20)]);
     const total = 12 + 8 + jsonPadded.length + 8 + bin.length;
@@ -111,223 +95,110 @@ function buildTriangleGlb(): Buffer {
     binHeader.writeUInt32LE(0x004e4942, 4);
     return Buffer.concat([header, jsonHeader, jsonPadded, binHeader, bin]);
 }
-
-describe('3D 无头渲染', () => {
-    let workspaceRoot = '';
-
-    beforeAll(async () => {
-        workspaceRoot = await mkdtemp(path.join(tmpdir(), 'scene3d-render-'));
+describe('3D 无头渲染', () => { let workspaceRoot = '';
+    beforeAll(async () => { workspaceRoot = await mkdtemp(path.join(tmpdir(), 'scene3d-render-'));
         await writeFile(path.join(workspaceRoot, 'triangle.glb'), buildTriangleGlb());
     });
-
-    afterAll(async () => {
-        if (workspaceRoot) await rm(workspaceRoot, { recursive: true, force: true });
+    afterAll(async () => { if (workspaceRoot)
+            await rm(workspaceRoot, { recursive: true, force: true });
     });
-
-    it.skipIf(!RUN_RENDER)('渲染内联场景并回报像素统计', async () => {
-        const result = await renderScene3dPreview({
-            workspaceRoot,
-            spec: {
-                schema: 'scene3d/v1',
-                background: '#0b0d12',
-                objects: [{ type: 'box', size: [1, 1, 1], material: { color: '#4f9cff' } }],
-            },
-            width: 320,
-            height: 200,
+    it.skipIf(!RUN_RENDER)('渲染内联场景并回报像素统计', async () => { const result = await renderScene3dPreview({ workspaceRoot,
+            spec: { schema: 'scene3d/v1', background: '#0b0d12',
+                objects: [{ type: 'box', size: [1, 1, 1], material: { color: '#4f9cff' } }], }, width: 320, height: 200,
         });
-
         expect(result.png.subarray(0, 8).toString('hex')).toBe('89504e470d0a1a0a');
         expect(result.stats.triangles).toBe(12);
         expect(result.pixelStats?.coverage ?? 0).toBeGreaterThan(0.01);
         expect(result.pixelStats?.meanLuma ?? 0).toBeGreaterThan(0);
         expect(result.width).toBe(320);
         expect(result.height).toBe(200);
-    }, 120_000);
-
-    it.skipIf(!RUN_RENDER)('通过 GLTFLoader 渲染 .glb 模型', async () => {
-        const result = await renderScene3dPreview({
-            workspaceRoot,
-            spec: {
-                schema: 'scene3d/v1',
-                objects: [{ type: 'model', src: 'triangle.glb', material: { color: '#ffb454', side: 'double' } }],
-            },
-            width: 240,
-            height: 160,
-        });
-
+    }, 120000);
+    it.skipIf(!RUN_RENDER)('通过 GLTFLoader 渲染 .glb 模型', async () => { const result = await renderScene3dPreview({
+            workspaceRoot, spec: { schema: 'scene3d/v1',
+                objects: [{ type: 'model', src: 'triangle.glb', material: { color: '#ffb454', side: 'double' } }], },
+            width: 240, height: 160, });
         expect(result.stats.triangles).toBe(1);
         expect(result.stats.meshes).toBe(1);
         expect(result.png.length).toBeGreaterThan(1000);
-    }, 120_000);
-
+    }, 120000);
     it.skipIf(!RUN_RENDER)('加载 material.map 贴图（HTTP 资源路径）', async () => {
-        await writeFile(
-            path.join(workspaceRoot, 'red.png'),
-            Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64'),
-        );
-        const result = await renderScene3dPreview({
-            workspaceRoot,
-            spec: {
-                schema: 'scene3d/v1',
-                background: '#000000',
+        await writeFile(path.join(workspaceRoot, 'red.png'), Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64'));
+        const result = await renderScene3dPreview({ workspaceRoot, spec: { schema: 'scene3d/v1', background: '#000000',
                 render: { grid: false, environment: 'none', shadows: false },
-                lights: [{ type: 'ambient', intensity: 3 }],
-                objects: [{
-                    type: 'box',
-                    size: [2, 2, 2],
-                    material: { color: '#ffffff', map: 'red.png', metalness: 0, roughness: 1 },
-                }],
-            },
-            width: 160,
-            height: 160,
-        });
-
+                lights: [{ type: 'ambient', intensity: 3 }], objects: [{ type: 'box', size: [2, 2, 2],
+                        material: { color: '#ffffff', map: 'red.png', metalness: 0, roughness: 1 }, }], }, width: 160,
+            height: 160, });
         // 白色基底 * 红色贴图 → 红色；若贴图未加载会保持高亮白色
         expect(result.pixelStats).not.toBeNull();
         expect(result.pixelStats!.coverage).toBeGreaterThan(0.05);
         expect(result.pixelStats!.meanLuma).toBeLessThan(0.5);
-    }, 120_000);
-
+    }, 120000);
     it.skipIf(!RUN_RENDER)('画面全黑时 coverage 接近 0（供 Agent 识别空场景）', async () => {
-        const result = await renderScene3dPreview({
-            workspaceRoot,
-            spec: {
-                schema: 'scene3d/v1',
-                background: '#000000',
+        const result = await renderScene3dPreview({ workspaceRoot, spec: { schema: 'scene3d/v1', background: '#000000',
                 render: { grid: false, environment: 'none', shadows: false },
                 lights: [{ type: 'ambient', intensity: 0.1 }],
                 objects: [{ type: 'box', size: [1, 1, 1], material: { color: '#000000', metalness: 0, roughness: 1 } }],
-            },
-            width: 200,
-            height: 120,
-        });
-
+            }, width: 200, height: 120, });
         expect(result.pixelStats).not.toBeNull();
         expect(result.pixelStats!.coverage).toBeLessThan(0.005);
-    }, 120_000);
-
-    it.skipIf(!RUN_RENDER)('只有 animate 预设时也能按时间定格（无需 animation 块）', async () => {
-        const spec = {
-            schema: 'scene3d/v1',
-            background: '#000000',
-            render: { grid: false, environment: 'none', shadows: false },
+    }, 120000);
+    it.skipIf(!RUN_RENDER)('只有 animate 预设时也能按时间定格（无需 animation 块）', async () => { const spec = { schema: 'scene3d/v1',
+            background: '#000000', render: { grid: false, environment: 'none', shadows: false },
             lights: [{ type: 'ambient', intensity: 3 }],
-            camera: { position: [0, 1.5, 6], target: [0, 0.5, 0], fov: 45 },
-            objects: [{
-                type: 'box',
-                name: 'spinner',
-                size: [1.4, 0.4, 0.4],
-                position: [0, 0.5, 0],
-                material: { color: '#4f9cff', metalness: 0, roughness: 1 },
-                animate: { spin: 180 },
-            }],
-        };
-
+            camera: { position: [0, 1.5, 6], target: [0, 0.5, 0], fov: 45 }, objects: [{ type: 'box', name: 'spinner',
+                    size: [1.4, 0.4, 0.4], position: [0, 0.5, 0],
+                    material: { color: '#4f9cff', metalness: 0, roughness: 1 }, animate: { spin: 180 }, }], };
         const atZero = await renderScene3dPreview({ workspaceRoot, spec, width: 200, height: 150, time: 0 });
         const atHalf = await renderScene3dPreview({ workspaceRoot, spec, width: 200, height: 150, time: 0.25 });
-
         expect(atZero.stats.animation).toBeNull();
         expect(atZero.png.equals(atHalf.png)).toBe(false);
-    }, 180_000);
-
+    }, 180000);
     it.skipIf(!RUN_RENDER)('动画导出的覆盖率预采样不会污染 t=0 文字（时间可逆）', async () => {
         // 复现 counting-sort 的结构：phase 的文本轨道首帧晚于 0，caption 在动画中途由长变短。
         // render_3d_animation 出帧前会先用 pixelStatsAt 在整段时间上采样（最后停在末尾），
         // 若 setTime 不能回到基准文字或文字贴图尺寸变化复用旧纹理，首帧会显示后续文字/残影。
-        const spec = {
-            schema: 'scene3d/v1',
-            background: '#000000',
+        const spec = { schema: 'scene3d/v1', background: '#000000',
             render: { grid: false, environment: 'none', shadows: false },
-            camera: { position: [0, 0, 6], target: [0, 0, 0], fov: 40 },
-            lights: [{ type: 'ambient', intensity: 3 }],
+            camera: { position: [0, 0, 6], target: [0, 0, 0], fov: 40 }, lights: [{ type: 'ambient', intensity: 3 }],
             objects: [
                 { type: 'text', name: 'phase', text: '① 找最大值', size: 0.5, position: [0, 1.1, 0], color: '#ffffff' },
                 { type: 'text', name: 'caption', text: '数组 [5, 2, 5, 1, 2, 3] · 先数，再写回', size: 0.5, position: [0, 0.2, 0], color: '#ffffff' },
-            ],
-            animation: {
-                duration: 2,
-                fps: 10,
-                tracks: [
+            ], animation: { duration: 2, fps: 10, tracks: [
                     { target: 'phase', property: 'text', ease: 'step', keys: [[1.3, '① 找最大值'], [1.8, '✓ 排好了']] },
                     { target: 'caption', property: 'text', ease: 'step', keys: [[0, '数组 [5, 2, 5, 1, 2, 3] · 先数，再写回'], [1, '✓ 排好了']] },
-                ],
-            },
-        };
-
+                ], }, };
         const reference = await renderScene3dPreview({ workspaceRoot, spec, width: 240, height: 160, time: 0 });
         const frames: Buffer[] = [];
-        await renderScene3dAnimation({
-            workspaceRoot,
-            spec,
-            width: 240,
-            height: 160,
-            fps: 10,
-            from: 0,
-            to: 2,
-            frames: true,
-            onFrame: ({ png }) => frames.push(png),
-        });
-
+        await renderScene3dAnimation({ workspaceRoot, spec, width: 240, height: 160, fps: 10, from: 0, to: 2,
+            frames: true, onFrame: ({ png }) => frames.push(png), });
         expect(frames.length).toBeGreaterThan(0);
         expect(samePngPixels(frames[0], reference.png)).toBe(true);
-    }, 240_000);
-
-    it.skipIf(!RUN_RENDER)('时间轴：不同时刻画面不同，并可导出帧序列与 WebM', async () => {
-        const spec = {
-            schema: 'scene3d/v1',
-            background: '#000000',
-            render: { grid: false, environment: 'none', shadows: false },
-            camera: { position: [0, 1.6, 7], target: [0, 1, 0], fov: 45 },
-            lights: [{ type: 'ambient', intensity: 3 }],
-            objects: [
-                {
-                    type: 'bars',
-                    name: 'arr',
-                    values: [1, 2, 3],
-                    maxHeight: 2,
-                    labels: true,
-                    material: { color: '#4f9cff', metalness: 0, roughness: 1 },
-                },
-                { type: 'text', name: 'caption', text: 'Step 1', size: 0.5, position: [0, 3, 0], color: '#ffffff' },
-            ],
-            animation: {
-                duration: 2,
-                fps: 10,
-                tracks: [
+    }, 240000);
+    it.skipIf(!RUN_RENDER)('时间轴：不同时刻画面不同，并可导出帧序列与 WebM', async () => { const spec = { schema: 'scene3d/v1',
+            background: '#000000', render: { grid: false, environment: 'none', shadows: false },
+            camera: { position: [0, 1.6, 7], target: [0, 1, 0], fov: 45 }, lights: [{ type: 'ambient', intensity: 3 }],
+            objects: [{ type: 'bars', name: 'arr', values: [1, 2, 3], maxHeight: 2, labels: true,
+                    material: { color: '#4f9cff', metalness: 0, roughness: 1 }, },
+                { type: 'text', name: 'caption', text: 'Step 1', size: 0.5, position: [0, 3, 0], color: '#ffffff' },],
+            animation: { duration: 2, fps: 10, tracks: [
                     { target: 'arr[0]', property: 'position.x', keys: [[0, -2], [2, 2]], ease: 'linear' },
-                    { target: 'caption', property: 'text', keys: [[0, 'Step 1'], [1, 'Step 2']], ease: 'step' },
-                ],
-            },
+                    { target: 'caption', property: 'text', keys: [[0, 'Step 1'], [1, 'Step 2']], ease: 'step' }, ], },
         };
-
         const first = await renderScene3dPreview({ workspaceRoot, spec, width: 240, height: 160, time: 0 });
         const second = await renderScene3dPreview({ workspaceRoot, spec, width: 240, height: 160, time: 1.8 });
-
         expect(first.stats.animation?.duration).toBe(2);
         expect(first.stats.animation?.tracks).toBe(2);
         // 柱子在 x 轴上移动，两个时间点的像素必须不同
         expect(first.png.equals(second.png)).toBe(false);
-
         const frames: Buffer[] = [];
-        const result = await renderScene3dAnimation({
-            workspaceRoot,
-            spec,
-            width: 160,
-            height: 120,
-            fps: 5,
-            from: 0,
-            to: 1.6,
-            frames: true,
-            onFrame: ({ png }) => {
-                frames.push(png);
-            },
-        });
-
+        const result = await renderScene3dAnimation({ workspaceRoot, spec, width: 160, height: 120, fps: 5, from: 0,
+            to: 1.6, frames: true, onFrame: ({ png }) => { frames.push(png);
+            }, });
         expect(result.frameCount).toBe(8);
         expect(frames).toHaveLength(8);
         expect(frames[0].subarray(0, 8).toString('hex')).toBe('89504e470d0a1a0a');
         expect(frames[0].equals(frames[7])).toBe(false);
         expect(result.coverage?.mean ?? 0).toBeGreaterThan(0.01);
         expect(result.animation?.tracks).toBe(2);
-    }, 240_000);
+    }, 240000);
 });

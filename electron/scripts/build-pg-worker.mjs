@@ -10,30 +10,14 @@ import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
-
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ELECTRON_ROOT = path.resolve(__dirname, '..');
 const SERVER_SRC = path.resolve(ELECTRON_ROOT, '..', 'server', 'src');
 const workersDir = path.join(ELECTRON_ROOT, 'dist', 'workers');
-
 await fs.mkdir(workersDir, { recursive: true });
 await fs.rm(path.join(workersDir, 'pgWorker.cjs'), { force: true });
-
-await build({
-    entryPoints: [path.join(SERVER_SRC, 'pg', 'pgWorkerMain.ts')],
-    bundle: true,
-    platform: 'node',
-    target: 'node20',
-    format: 'cjs',
-    outfile: path.join(workersDir, 'pgWorker.cjs'),
-    alias: { '@': SERVER_SRC },
-    external: ['pg-native'],
-    define: { 'import.meta.url': '__pgImportMetaUrl' },
-    banner: {
-        js: [
+await build({ entryPoints: [path.join(SERVER_SRC, 'pg', 'pgWorkerMain.ts')], bundle: true, platform: 'node',
+    target: 'node20', format: 'cjs', outfile: path.join(workersDir, 'pgWorker.cjs'), alias: { '@': SERVER_SRC },
+    external: ['pg-native'], define: { 'import.meta.url': '__pgImportMetaUrl' }, banner: { js: [
             "const { pathToFileURL: __pgPathToFileURL } = require('node:url');",
-            'const __pgImportMetaUrl = __pgPathToFileURL(__filename).href;',
-        ].join('\n'),
-    },
-    logLevel: 'info',
-});
+            'const __pgImportMetaUrl = __pgPathToFileURL(__filename).href;', ].join('\n'), }, logLevel: 'info', });

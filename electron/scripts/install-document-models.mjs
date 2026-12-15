@@ -8,12 +8,11 @@ import { existsSync } from 'node:fs';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
-
 const BASE_URL = (process.env.DOCLING_RS_MODELS_URL
     || 'https://github.com/docling-project/docling.rs/releases/download/models-v1').replace(/\/$/, '');
 const TARGET = process.env.DOCLING_RS_MODELS_DIR
     || path.join(os.homedir(), '.cache', 'docling.rs', 'models');
-const TIMEOUT_MS = Number(process.env.DOCUMENT_MODEL_DOWNLOAD_TIMEOUT_MS || 900_000);
+const TIMEOUT_MS = Number(process.env.DOCUMENT_MODEL_DOWNLOAD_TIMEOUT_MS || 900000);
 const ASSETS = [
     ['layout_heron_int8.onnx', 'layout_heron_int8.onnx', '387be1f67bd58ec7fc575c53966492890d91af0810866bb383af45a18cc66161'],
     ['encoder_fp16.onnx', 'tableformer/encoder_fp16.onnx', '3fb23e039b635ad34ac8a8984d9521e6bb596bd8bac2be1ce16b02deb4fb52d8'],
@@ -24,29 +23,23 @@ const ASSETS = [
     ['LICENSE-Apache-2.0.txt', 'LICENSE-Apache-2.0.txt', '074e6e32c86a4c0ef8b3ed25b721ca23aca83df277cd88106ef7177c354615ff'],
     ['LICENSE-CDLA-Permissive-2.0.txt', 'LICENSE-CDLA-Permissive-2.0.txt', '4531a67d443284d93ffed0803df5b10634aff21c3d77e381f2d48af01d875868'],
 ];
-
-async function sha256(filePath) {
-    const data = await fs.readFile(filePath);
+async function sha256(filePath) { const data = await fs.readFile(filePath);
     return createHash('sha256').update(data).digest('hex');
 }
-
-async function download(url) {
-    let lastError;
-    for (let attempt = 1; attempt <= 3; attempt += 1) {
-        try {
+async function download(url) { let lastError;
+    for (let attempt = 1; attempt <= 3; attempt += 1) { try {
             const response = await fetch(url, { signal: AbortSignal.timeout(TIMEOUT_MS), redirect: 'follow' });
-            if (!response.ok) throw new Error(`HTTP ${response.status}`);
+            if (!response.ok)
+                throw new Error(`HTTP ${response.status}`);
             return Buffer.from(await response.arrayBuffer());
-        } catch (error) {
-            lastError = error;
-            if (attempt < 3) await new Promise((resolve) => setTimeout(resolve, attempt * 2000));
+        } catch (error) { lastError = error;
+            if (attempt < 3)
+                await new Promise((resolve) => setTimeout(resolve, attempt * 2000));
         }
     }
     throw lastError;
 }
-
-for (const [asset, relativeTarget, expected] of ASSETS) {
-    const output = path.join(TARGET, relativeTarget);
+for (const [asset, relativeTarget, expected] of ASSETS) { const output = path.join(TARGET, relativeTarget);
     if (existsSync(output) && await sha256(output) === expected) {
         console.log(`= ${relativeTarget} (verified, already installed)`);
         continue;

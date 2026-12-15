@@ -1,13 +1,13 @@
 ﻿import { useState, useRef, useEffect, useCallback, useMemo, lazy, Suspense, memo, type ComponentProps } from 'react';
-import { 
-  Files, Box, Cpu, HardDrive, Terminal as TerminalIcon, 
+import {
+  Files, Box, Cpu, HardDrive, Terminal as TerminalIcon,
   RefreshCw, FolderSync, GitBranch, Search, Puzzle, ListTodo, X, AlertCircle, MoreHorizontal, Workflow
 } from 'lucide-react';
 import { TabOverflowMenu } from '@/components/TabOverflowMenu';
-import { 
-  Panel, 
-  Group as PanelGroup, 
-  Separator as PanelResizeHandle 
+import {
+  Panel,
+  Group as PanelGroup,
+  Separator as PanelResizeHandle
 } from 'react-resizable-panels';
 import { FileTree } from '@/components/FileTree';
 import { Header } from '@/components/Header';
@@ -460,12 +460,12 @@ function App() {
     <div className="flex flex-col h-full w-full bg-black text-white font-sans overflow-hidden antialiased relative">
       <div className="h-[24px] shrink-0 z-50 bg-[#080808] border-b border-white/50 shadow-[0_1px_4px_rgba(0,0,0,0.5)]">
         <MemoHeader
-          activeFile={activeFile} 
+          activeFile={activeFile}
           workspaceRoot={workspaceRoot}
           recentWorkspaces={recentWorkspaces}
-          onBack={goBack} 
-          onForward={goForward} 
-          canBack={historyIndex > 0} 
+          onBack={goBack}
+          onForward={goForward}
+          canBack={historyIndex > 0}
           canForward={historyIndex < history.length - 1}
           onOpenWorkspace={handleOpenWorkspace}
           onSwitchWorkspace={handleSwitchWorkspace}
@@ -484,7 +484,7 @@ function App() {
                  { id: 'git', icon: GitBranch, label: '源代码管理' },
                  { id: 'workflow', icon: Workflow, label: '工作流' }
                ].map((item) => (
-                 <button 
+                 <button
                   key={item.id}
                   onClick={() => setActiveSidebarView(item.id as any)}
                   data-testid={`activity-bar-${item.id}`}
@@ -513,7 +513,7 @@ function App() {
 
                 <div className="ml-auto flex items-center gap-1">
                   {workspaceRoot && (
-                    <button 
+                    <button
                       onClick={handleRequestWorkspaceSwitch}
                       disabled={workspaceSwitchRequest !== null}
                       className="p-1 hover:bg-white/10 rounded-sm transition-colors text-white opacity-80 hover:opacity-100 disabled:opacity-40 disabled:cursor-not-allowed"
@@ -523,7 +523,7 @@ function App() {
                       <FolderSync size={10} />
                     </button>
                   )}
-                  <button 
+                  <button
                     onClick={() => window.dispatchEvent(new CustomEvent('ui:file-tree:refresh'))}
                     className="p-1 hover:bg-white/10 rounded-sm transition-colors text-white opacity-40 hover:opacity-100"
                     title="同步文件系统 (SYNC)"
