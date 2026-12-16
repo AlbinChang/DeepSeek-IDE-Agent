@@ -41,7 +41,9 @@ import { buildCorruptionMessage, detectRepeatedControlToken, findControlToken, i
 import { detectNaturalLanguageRepetition, ModelOutputQualityError, ModelOutputTruncatedToolCallError, } from "@/services/ModelOutputQuality.js";
 import { buildClaimCorrectionDirective, buildClaimDisclosure, evaluateCompletionClaims, toToolEvidence, type ToolEvidence, } from "@/services/CompletionClaimGuard.js";
 import { selectVisionToolsMetadata, VISION_IMAGE_BATCH_MARKER, type ViewImageToolBatchResult, type VisionTurnState } from "@/services/AgentVisionService.js";
+import { ToolExecutionScheduler, extractToolParallelFlag, isToolParallelEligible, resolveToolResourceKeys, } from "@/services/ToolExecutionScheduler.js";
 const getTS = () => getBeijingLogTimePrefix();
+const TODO_TOOL_NAMES = new Set(['manage_todo', 'list_todos', 'append_todo', 'update_todo', 'delete_todo']);
 /** 首段正文至少攒够这么多字符再判定是否泄漏控制标记，避免把控制标记拆包后漏检。 */
 const PREFIX_PROBE_CHARS = 32;
 /**
@@ -659,6 +661,7 @@ export class AgentTurnEngine {
             ...(runId ? { runId } : {}), ...(stepPath ? { stepPath } : {}), ...(workerId ? { workerId } : {}),
             ...(allowedToolNames ? { allowedToolNames } : {}),
             ...(options.visionState ? { visionState: options.visionState } : {}), };
+        const toolScheduler = new ToolExecutionScheduler();
         const outputGuardEnabled = globalConfig.agent.modelOutputGuard;
         const substitutionRetryLimit = globalConfig.agent.modelSubstitutionRetries;
         // 模型输出异常（控制标记泄漏）时的丢弃重试预算，可通过 AGENT_MODEL_CORRUPTION_RETRIES 覆盖
@@ -1371,140 +1374,218 @@ export class AgentTurnEngine {
                 // 同一 assistant 可并发声明多个工具。DeepSeek 要求这些 tool 结果连续紧跟
                 // assistant；view_image 的 user 图片消息必须等本组工具结果全部写入后再插入。
                 const pendingVisionUserMessages: any[] = [];
+                type PreparedToolCall = { tc: any;
+                    toolName: string;
+                    parsedArgs: any;
+                    parallel: boolean;
+                    resourceKeys: string[];
+                    immediateError?: string;
+                };
+                const preparedCalls: PreparedToolCall[] = [];
                 for (const tc of tool_calls_map) { if (!tc.function.name)
                         continue;
                     if (abortSignal?.aborted)
                         break;
-                    if (allowedToolNames && !allowedToolNames.has(tc.function.name)) {
-                        const errMessage = `Tool "${tc.function.name}" is not allowed in this run`;
-                        console.warn(`${getTS()} [AgentTurnEngine] Blocked disallowed tool call: ${tc.function.name}`);
-                        emit({ type: "annotation", method: "tool/error",
-                            params: { toolCallId: tc.id, toolName: tc.function.name, error: errMessage }, });
-                        activeHistory.push({ role: "tool", tool_call_id: tc.id,
-                            content: sanitizeLoneSurrogates(`Error: ${errMessage}`),
-                        });
+                    const toolName = tc.function.name;
+                    let parsedArgs: any = {};
+                    let immediateError: string | undefined;
+                    if (allowedToolNames && !allowedToolNames.has(toolName)) {
+                        const errMessage = `Tool "${toolName}" is not allowed in this run`;
+                        console.warn(`${getTS()} [AgentTurnEngine] Blocked disallowed tool call: ${toolName}`);
+                        immediateError = errMessage;
+                    } else {
+                        const rawArguments = typeof tc.function.arguments === "string" ? tc.function.arguments.trim() : "";
+                        if (rawArguments) { try { parsedArgs = JSON.parse(rawArguments);
+                            } catch (e: any) {
+                                // 参数被截断/污染时不要退化成空参数执行工具（可能造成误操作），
+                                // 把错误回传给模型，让它在下一轮重新发起合法调用。
+                                const originalArgumentsLength = typeof tc.function.arguments === "string"
+                                    ? tc.function.arguments.length
+                                    : 0;
+                                const { message: errMessage, looksTruncated } = buildToolArgumentErrorMessage(toolName, originalArgumentsLength, String(tc.function.arguments || ""), finishReason, e?.message || e);
+                                // 被截断/污染的 arguments 不能原样回放：严格网关会校验
+                                // tool_calls[].function.arguments 必须是合法 JSON，否则整个请求
+                                // 返回 400（如「请求格式不合法」）。收敛为 "{}"：工具不会执行，
+                                // 下一轮由模型根据 tool 错误信息重新发起合法调用。
+                                tc.function.arguments = "{}";
+                                console.error(`${getTS()} [AgentTurnEngine] JSON parse error for tool ${toolName}.`
+                                    + ` argumentsLength=${originalArgumentsLength} finishReason=${finishReason ?? 'unknown'} looksTruncated=${looksTruncated}`);
+                                immediateError = errMessage;
+                            }
+                        }
+                        if (parsedArgs === null || typeof parsedArgs !== "object") { parsedArgs = {};
+                        }
+                    }
+                    if (immediateError) {
+                        preparedCalls.push({ tc, toolName, parsedArgs, parallel: false, resourceKeys: [], immediateError });
                         continue;
                     }
-                    let parsedArgs: any = {};
-                    const rawArguments = typeof tc.function.arguments === "string" ? tc.function.arguments.trim() : "";
-                    if (rawArguments) { try { parsedArgs = JSON.parse(rawArguments);
-                        } catch (e: any) {
-                            // 参数被截断/污染时不要退化成空参数执行工具（可能造成误操作），
-                            // 把错误回传给模型，让它在下一轮重新发起合法调用。
-                            const originalArgumentsLength = typeof tc.function.arguments === "string"
-                                ? tc.function.arguments.length
-                                : 0;
-                            const { message: errMessage, looksTruncated } = buildToolArgumentErrorMessage(tc.function.name, originalArgumentsLength, String(tc.function.arguments || ""), finishReason, e?.message || e);
-                            // 被截断/污染的 arguments 不能原样回放：严格网关会校验
-                            // tool_calls[].function.arguments 必须是合法 JSON，否则整个请求
-                            // 返回 400（如「请求格式不合法」）。收敛为 "{}"：工具不会执行，
-                            // 下一轮由模型根据 tool 错误信息重新发起合法调用。
-                            tc.function.arguments = "{}";
-                            console.error(`${getTS()} [AgentTurnEngine] JSON parse error for tool ${tc.function.name}.`
-                                + ` argumentsLength=${originalArgumentsLength} finishReason=${finishReason ?? 'unknown'} looksTruncated=${looksTruncated}`);
-                            emit({ type: "annotation", method: "tool/error",
-                                params: { toolCallId: tc.id, toolName: tc.function.name, error: errMessage }, });
-                            activeHistory.push({ role: "tool", tool_call_id: tc.id,
-                                content: sanitizeLoneSurrogates(`Error: ${errMessage}`),
-                            });
-                            continue;
-                        }
-                    }
-                    if (parsedArgs === null || typeof parsedArgs !== "object") { parsedArgs = {};
-                    }
+                    const extracted = extractToolParallelFlag(parsedArgs);
+                    parsedArgs = extracted.args;
+                    const parallel = extracted.parallel && isToolParallelEligible(toolName);
+                    preparedCalls.push({ tc, toolName, parsedArgs, parallel,
+                        resourceKeys: parallel ? resolveToolResourceKeys(toolName, parsedArgs, root) : [] });
+                }
+                const emitImmediateToolError = (call: PreparedToolCall) => {
+                    emit({ type: "annotation", method: "tool/error",
+                        params: { toolCallId: call.tc.id, toolName: call.toolName, error: call.immediateError }, });
+                    activeHistory.push({ role: "tool", tool_call_id: call.tc.id,
+                        content: sanitizeLoneSurrogates(`Error: ${call.immediateError}`),
+                    });
+                };
+                const emitToolCallStart = (call: PreparedToolCall) => {
                     emit({ type: "annotation", method: "tool/call",
-                        params: buildClientToolCallParams(tc.id, tc.function.name, parsedArgs), });
-                    emit({ type: "stage", content: `执行工具: ${tc.function.name}...` });
-                    try { if (process.env.DEBUG_LOG === "true") {
-                            const clientSafeParams = buildClientToolCallParams(tc.id, tc.function.name, parsedArgs);
-                            console.log(`${getTS()} [AgentTurnEngine] [DEBUG] Executing tool: ${tc.function.name} with args:`, JSON.stringify(clientSafeParams.args));
-                        }
-                        const result = await agentService.toolManager.executeTool(userId, tc.function.name, parsedArgs, currentTraceId, toolExecutionContext);
-                        if (tc.function.name === "activate_tool_group")
-                            refreshToolsMetadata();
-                        if (process.env.DEBUG_LOG === "true") {
-                            console.log(`${getTS()} [AgentTurnEngine] [DEBUG] Tool ${tc.function.name} result success.`);
-                        }
-                        // 完成声明校验的可信凭证来源：只有真实执行成功的调用才算数，
-                        // 工具以 status/error 形式返回失败时同样记为失败。
-                        claimEvidence.push(toToolEvidence(tc.function.name, !(result && typeof result === "object"
-                            && ((result as any).status === "error" || (result as any).error)), parsedArgs as Record<string, unknown>));
-                        // 文件编辑工具执行后附上文件路径，供前端编辑器感知刷新：
-                        // - filePath: Agent 传入的相对路径（原样）
-                        // - absolutePath: 基于工作区 root 解析的绝对路径
-                        //   前端用两者 + workspaceRoot 做归一化比较，兼容绝对/相对两种 activeFile
-                        // 参数没有 path 时回退到工具结果里的 path（如 create_3d_scene 返回生成路径）
-                        const argsPath = typeof parsedArgs === 'object' && parsedArgs !== null
-                            ? (typeof (parsedArgs as any).path === 'string'
-                                ? (parsedArgs as any).path
-                                : (typeof (parsedArgs as any).filePath === 'string'
-                                    ? (parsedArgs as any).filePath
-                                    : (typeof (parsedArgs as any).targetPath === 'string'
-                                        ? (parsedArgs as any).targetPath
-                                        : null)))
-                            : null;
-                        const resultPath = result && typeof result === 'object' && typeof (result as any).path === 'string'
-                            ? String((result as any).path)
-                            : null;
-                        const fileRelPath = argsPath || resultPath;
-                        // view_image 的 blocks 只允许进入紧随其后的 user 消息：
-                        // tool 结果、annotation 与持久化历史均只携带紧凑元数据。
-                        const visionBatchResult: ViewImageToolBatchResult | null = result && typeof result === "object"
-                            && (result as any)[VISION_IMAGE_BATCH_MARKER] === true
-                            ? result as ViewImageToolBatchResult
-                            : null;
-                        const resultForClient = visionBatchResult
-                            ? { [VISION_IMAGE_BATCH_MARKER]: true, batchId: visionBatchResult.batchId,
-                                items: visionBatchResult.items, summary: visionBatchResult.summary, }
-                            : result;
-                        emit({ type: "annotation", method: "tool/result", params: { toolCallId: tc.id,
-                                toolName: tc.function.name, result: resultForClient, ...(fileRelPath
-                                    ? { filePath: fileRelPath, absolutePath: path.resolve(root, fileRelPath) }
-                                    : {}), }, });
-                        // tool 消息的 content 必须是字符串：工具返回 undefined/函数时
-                        // JSON.stringify 会得到 undefined，字段被丢弃后请求体会变成非法结构。
-                        const serializedResult = visionBatchResult
-                            ? visionBatchResult.summary
-                            : typeof result === "string" ? result : JSON.stringify(result);
-                        activeHistory.push({ role: "tool", tool_call_id: tc.id,
-                            // 工具结果可能回显文件内容（如 insert_in_file 的 contextSnapshot）：
-                            // UTF-16 解码/截断产生的孤立代理码元必须在回传模型前修复，
-                            // 否则下一次请求会被服务端以 400 拒绝。
-                            content: sanitizeLoneSurrogates(typeof serializedResult === "string" ? serializedResult : "null"),
-                        });
-                        if (visionBatchResult) { pendingVisionUserMessages.push({ role: "user", content: [{
-                                        type: "text",
-                                        text: `图片批次 ${visionBatchResult.batchId} 来自工具调用 ${tc.id}（view_image）。以下 image blocks 即该批次内容，请直接理解图像。`,
-                                    }, ...visionBatchResult.blocks,], });
-                        }
-                        // todo 工具执行后同步 TODO 状态到前端（原子工具集）
-                        const todoToolNames = new Set(['manage_todo', 'list_todos', 'append_todo', 'update_todo', 'delete_todo']);
-                        if (todoToolNames.has(tc.function.name)) {
-                            const todosFromTool = result && typeof result === "object" ? (result as any).todos : undefined;
-                            const todos = Array.isArray(todosFromTool)
-                                ? todosFromTool
-                                : await TodoService.getTodos(root, userId);
-                            emit({ type: "annotation", method: "todo/update", params: { todos } });
-                        }
-                    } catch (toolErr: any) {
-                        console.error(`${getTS()} [AgentTurnEngine] Tool execution error (${tc.function.name}):`, toolErr);
-                        claimEvidence.push(toToolEvidence(tc.function.name, false, parsedArgs as Record<string, unknown>));
-                        // 工具执行错误属于可恢复错误，不应以 type:"error" 发送，
-                        // 否则前端/Electron bridge 会将其视为致命错误终止整个会话。
-                        // 改用 annotation 事件，模型可在下一轮根据错误信息修正参数重试。
-                        const errMessage = String(toolErr?.message || toolErr || 'Unknown tool error');
-                        emit({ type: "annotation", method: "tool/error",
-                            params: { toolCallId: tc.id, toolName: tc.function.name, error: errMessage }, });
-                        if (tc.function.name === "view_image"
-                            && (toolErr?.name === "ImageToolError" || String(toolErr?.code || "").startsWith("IMAGE_"))) {
-                            // 图片转换失败（尤其 48MB 熔断）不是可修复的参数错误：
-                            // 必须终止任务并让用户看到明确原因，而不是让模型重试空转。
-                            throw toolErr;
-                        }
-                        activeHistory.push({ role: "tool", tool_call_id: tc.id,
-                            content: sanitizeLoneSurrogates(`Error: ${errMessage}`),
-                        });
+                        params: buildClientToolCallParams(call.tc.id, call.toolName, call.parsedArgs), });
+                    emit({ type: "stage", content: `执行工具: ${call.toolName}...` });
+                };
+                const executePreparedTool = async (call: PreparedToolCall) => {
+                    if (process.env.DEBUG_LOG === "true") {
+                        const clientSafeParams = buildClientToolCallParams(call.tc.id, call.toolName, call.parsedArgs);
+                        console.log(`${getTS()} [AgentTurnEngine] [DEBUG] Executing tool: ${call.toolName} with args:`, JSON.stringify(clientSafeParams.args));
                     }
+                    return await agentService.toolManager.executeTool(userId, call.toolName, call.parsedArgs, currentTraceId, toolExecutionContext);
+                };
+                const foldToolSuccess = async (call: PreparedToolCall, result: any) => {
+                    if (call.toolName === "activate_tool_group")
+                        refreshToolsMetadata();
+                    if (process.env.DEBUG_LOG === "true") {
+                        console.log(`${getTS()} [AgentTurnEngine] [DEBUG] Tool ${call.toolName} result success.`);
+                    }
+                    // 完成声明校验的可信凭证来源：只有真实执行成功的调用才算数，
+                    // 工具以 status/error 形式返回失败时同样记为失败。
+                    claimEvidence.push(toToolEvidence(call.toolName, !(result && typeof result === "object"
+                        && ((result as any).status === "error" || (result as any).error)), call.parsedArgs as Record<string, unknown>));
+                    // 文件编辑工具执行后附上文件路径，供前端编辑器感知刷新：
+                    // - filePath: Agent 传入的相对路径（原样）
+                    // - absolutePath: 基于工作区 root 解析的绝对路径
+                    //   前端用两者 + workspaceRoot 做归一化比较，兼容绝对/相对两种 activeFile
+                    // 参数没有 path 时回退到工具结果里的 path（如 create_3d_scene 返回生成路径）
+                    const argsPath = typeof call.parsedArgs === 'object' && call.parsedArgs !== null
+                        ? (typeof (call.parsedArgs as any).path === 'string'
+                            ? (call.parsedArgs as any).path
+                            : (typeof (call.parsedArgs as any).filePath === 'string'
+                                ? (call.parsedArgs as any).filePath
+                                : (typeof (call.parsedArgs as any).targetPath === 'string'
+                                    ? (call.parsedArgs as any).targetPath
+                                    : null)))
+                        : null;
+                    const resultPath = result && typeof result === 'object' && typeof (result as any).path === 'string'
+                        ? String((result as any).path)
+                        : null;
+                    const fileRelPath = argsPath || resultPath;
+                    // view_image 的 blocks 只允许进入紧随其后的 user 消息：
+                    // tool 结果、annotation 与持久化历史均只携带紧凑元数据。
+                    const visionBatchResult: ViewImageToolBatchResult | null = result && typeof result === "object"
+                        && (result as any)[VISION_IMAGE_BATCH_MARKER] === true
+                        ? result as ViewImageToolBatchResult
+                        : null;
+                    const resultForClient = visionBatchResult
+                        ? { [VISION_IMAGE_BATCH_MARKER]: true, batchId: visionBatchResult.batchId,
+                            items: visionBatchResult.items, summary: visionBatchResult.summary, }
+                        : result;
+                    emit({ type: "annotation", method: "tool/result", params: { toolCallId: call.tc.id,
+                            toolName: call.toolName, result: resultForClient, ...(fileRelPath
+                                ? { filePath: fileRelPath, absolutePath: path.resolve(root, fileRelPath) }
+                                : {}), }, });
+                    // tool 消息的 content 必须是字符串：工具返回 undefined/函数时
+                    // JSON.stringify 会得到 undefined，字段被丢弃后请求体会变成非法结构。
+                    const serializedResult = visionBatchResult
+                        ? visionBatchResult.summary
+                        : typeof result === "string" ? result : JSON.stringify(result);
+                    activeHistory.push({ role: "tool", tool_call_id: call.tc.id,
+                        // 工具结果可能回显文件内容（如 insert_in_file 的 contextSnapshot）：
+                        // UTF-16 解码/截断产生的孤立代理码元必须在回传模型前修复，
+                        // 否则下一次请求会被服务端以 400 拒绝。
+                        content: sanitizeLoneSurrogates(typeof serializedResult === "string" ? serializedResult : "null"),
+                    });
+                    if (visionBatchResult) { pendingVisionUserMessages.push({ role: "user", content: [{
+                                    type: "text",
+                                    text: `图片批次 ${visionBatchResult.batchId} 来自工具调用 ${call.tc.id}（view_image）。以下 image blocks 即该批次内容，请直接理解图像。`,
+                                }, ...visionBatchResult.blocks,], });
+                    }
+                    // todo 工具执行后同步 TODO 状态到前端（原子工具集）
+                    if (TODO_TOOL_NAMES.has(call.toolName)) {
+                        const todosFromTool = result && typeof result === "object" ? (result as any).todos : undefined;
+                        const todos = Array.isArray(todosFromTool)
+                            ? todosFromTool
+                            : await TodoService.getTodos(root, userId);
+                        emit({ type: "annotation", method: "todo/update", params: { todos } });
+                    }
+                };
+                const handleToolFailure = (call: PreparedToolCall, toolErr: any): boolean => {
+                    console.error(`${getTS()} [AgentTurnEngine] Tool execution error (${call.toolName}):`, toolErr);
+                    claimEvidence.push(toToolEvidence(call.toolName, false, call.parsedArgs as Record<string, unknown>));
+                    // 工具执行错误属于可恢复错误，不应以 type:"error" 发送，
+                    // 否则前端/Electron bridge 会将其视为致命错误终止整个会话。
+                    // 改用 annotation 事件，模型可在下一轮根据错误信息修正参数重试。
+                    const errMessage = String(toolErr?.message || toolErr || 'Unknown tool error');
+                    emit({ type: "annotation", method: "tool/error",
+                        params: { toolCallId: call.tc.id, toolName: call.toolName, error: errMessage }, });
+                    if (call.toolName === "view_image"
+                        && (toolErr?.name === "ImageToolError" || String(toolErr?.code || "").startsWith("IMAGE_"))) {
+                        // 图片转换失败（尤其 48MB 熔断）不是可修复的参数错误：
+                        // 必须终止任务并让用户看到明确原因，而不是让模型重试空转。
+                        return true;
+                    }
+                    activeHistory.push({ role: "tool", tool_call_id: call.tc.id,
+                        content: sanitizeLoneSurrogates(`Error: ${errMessage}`),
+                    });
+                    return false;
+                };
+                for (let cursor = 0; cursor < preparedCalls.length;) {
+                    if (abortSignal?.aborted)
+                        break;
+                    const call = preparedCalls[cursor];
+                    if (call.immediateError) {
+                        emitImmediateToolError(call);
+                        cursor++;
+                        continue;
+                    }
+                    // 默认 parallel=false：严格保持历史串行语义（每次仅一个工具执行）。
+                    if (!call.parallel) {
+                        emitToolCallStart(call);
+                        try { const result = await executePreparedTool(call);
+                            await foldToolSuccess(call, result);
+                        } catch (toolErr: any) { if (handleToolFailure(call, toolErr))
+                                throw toolErr;
+                        }
+                        cursor++;
+                        continue;
+                    }
+                    // 连续 parallel:true 调用组成一个并发批次；串行/错误调用作为屏障，
+                    // 保证前置并行结果全部结算后才继续，历史消息仍按原始 tool_calls 顺序写入。
+                    const groupStart = cursor;
+                    while (cursor < preparedCalls.length && preparedCalls[cursor].parallel && !preparedCalls[cursor].immediateError)
+                        cursor++;
+                    const group = preparedCalls.slice(groupStart, cursor);
+                    for (const grouped of group)
+                        emitToolCallStart(grouped);
+                    const outcomes = await toolScheduler.runAll(group.map((grouped, groupIndex) => ({
+                        id: grouped.tc.id || `tool-${groupStart + groupIndex}`,
+                        resourceKeys: grouped.resourceKeys,
+                        run: () => executePreparedTool(grouped),
+                    })), abortSignal);
+                    let fatalError: any = null;
+                    for (let outcomeIndex = 0; outcomeIndex < group.length; outcomeIndex++) {
+                        const grouped = group[outcomeIndex];
+                        const outcome = outcomes[outcomeIndex];
+                        if (outcome?.status === 'fulfilled') {
+                            try { await foldToolSuccess(grouped, outcome.value);
+                            } catch (foldErr: any) { if (handleToolFailure(grouped, foldErr))
+                                    fatalError = fatalError || foldErr;
+                            }
+                        } else {
+                            const reason = outcome?.reason ?? new Error('Tool execution failed');
+                            if (abortSignal?.aborted && (reason as any)?.name === 'AbortError')
+                                break;
+                            if (handleToolFailure(grouped, reason))
+                                fatalError = fatalError || reason;
+                        }
+                        if (abortSignal?.aborted)
+                            break;
+                    }
+                    if (fatalError)
+                        throw fatalError;
                 }
                 // 保持 assistant → tool(call_00) → tool(call_01) → user(image) 顺序，
                 // 避免图片消息插在 tool 结果之间触发 insufficient tool messages 400。

@@ -1,6 +1,7 @@
 import { LiveContextStore } from '@/services/LiveContextStore.js';
 import { ToolManager } from '@/services/ToolManager.js';
 import type { ToolMetadata } from '@/services/ToolManager.js';
+import { withToolParallelParameter } from '@/services/ToolExecutionScheduler.js';
 import { WorkspaceRegistry } from '@/services/WorkspaceRegistry.js';
 import { SkillService } from '@/services/SkillService.js';
 import { BuiltinSkillService, buildAutoLoadedSkills, buildBuiltinSkillIndex } from '@/services/BuiltinSkillService.js';
@@ -1351,6 +1352,8 @@ export class AgentService extends EventEmitter {
             // 2.1 按需能力组：只说明"存在"，不把 schema 背进提示词
             toolsAvailable ? '### 按需能力组' : '',
             toolsAvailable ? '低频/重型工具默认不加载以节省上下文，需要时先 `activate_tool_group({group})` 取回工具与用法再执行。可用组：scene3d（3D 场景与渲染）、blender（bpy 渲染与 GLB 导出）、knowledge_graph（知识图谱建模/查询/分析）。' : '',
+            toolsAvailable ? '### 工具并行执行' : '',
+            toolsAvailable ? '同一轮多个互不依赖的 tool_calls 可并行：在各自参数中传 `parallel: true`；不传或 false 严格串行。仅当调用间无先后依赖、不读写同一文件、不影响同一共享会话状态时使用（如并行读取多个独立文件、独立只读查询或计算）。依赖前序结果、同文件连续修改、shell/工作流/浏览器/桌面/图片查看/工具组激活/TODO 必须保持串行。系统会自动串行化资源冲突并限制并发，结果始终按 tool_calls 原顺序返回。' : '',
             '### 操作准则', guidelines, '### 运行建议', tips,
             // 2.5 编码设计与数值计算仅适用于具备实际工具能力的 Agent
             toolsAvailable ? '### 编码设计规范：先画流程图，后写代码' : '', toolsAvailable ? [
@@ -1362,7 +1365,11 @@ export class AgentService extends EventEmitter {
                 '**铁律**：算术、百分比/增长率、统计量、金额与税费、单位/进制换算、日期差、大数、多步公式等任何数值结果，必须先由 `calculate`（单行 mathjs 表达式或 JS 脚本）或实际执行的代码/命令算出，再写进回复、代码、文档与表格；凭心算、估算或记忆写出的数字一律视为幻觉。',
                 '**流程**：列清公式与输入 → 调 `calculate` 或跑脚本 → 原样引用返回的 `result`/`logs`，禁止手改结果或在换算后再次心算。',
                 '**追溯**：每个数字都要能对应本轮工具输出、文件原文或命令回显；对应不上就重新计算，无法计算时标注「未验证/估算」，不得写成精确值。',
-                '**例外**：直接抄录已有字面量（源码常量、命令原样输出、文件原文）无需计算。', ].join('\n') : '', evidenceBoundaryPrompt,
+                '**例外**：直接抄录已有字面量（源码常量、命令原样输出、文件原文）无需计算。', ].join('\n') : '',
+            toolsAvailable ? '### 高效算法与性能设计准则' : '', toolsAvailable ? [
+                '**先选型再编码**：完成任务前先比较算法与数据结构的时间/空间复杂度，优先线性或 O(n log n) 方案；避免无意的 O(n²)、重复扫描、深拷贝、无界缓存与循环内 IO/查询/序列化。',
+                '**批量化与复用**：大批量数据用流式分块、Map/索引查找、批量读写与缓存；并发优先复用现有专用 worker/进程与工具并行调度（仅无依赖任务并行，共享资源加锁或串行），禁止重复造 worker。',
+                '**交付前性能自检**：对热点路径核对复杂度、IO/内存峰值与并发安全；性能目标须给出优化前后测量或复杂度依据，并用功能/回归测试保证行为与性能不回退，不能只报告问题或为微优化牺牲正确性。', ].join('\n') : '', evidenceBoundaryPrompt,
             // 3. 工作区维度的稳定上下文（同一 workspace 内不变）
             '### 静态环境与项目元信息', [
                 `- **工作目录（唯一作业边界）**: ${root}`,
@@ -1508,7 +1515,7 @@ export class AgentService extends EventEmitter {
         return this.toolManager.getAllTools()
             .filter((t) => !allowed || allowed.has(t.name))
             .map((t) => ({ type: 'function' as const, function: { name: t.name, description: t.description,
-                parameters: t.parameters,
+                parameters: withToolParallelParameter(t.parameters),
                 // strict: true 强制模型遵守 JSON Schema 的 required 字段，
                 // 配合 /beta 端点使用，防止模型依赖预训练记忆忽略必填参数
                 strict: true, }, }));

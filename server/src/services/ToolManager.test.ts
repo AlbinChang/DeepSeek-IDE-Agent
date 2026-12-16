@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { ToolManager } from '@/services/ToolManager.js';
+import { AgentService } from '@/services/AgentService.js';
 import { DuckDbProcessClient } from '@/duckdb/DuckDbProcessClient.js';
 const createManager = () => { const manager = new ToolManager();
     manager.registerTool({ name: 'write_file', description: 'test file writer', parameters: { type: 'object',
@@ -108,6 +109,42 @@ describe('ToolManager legacy tool-name aliases', () => {
     });
     it('accepts a legacy name in the allowed tool set', async () => { const manager = createManager();
         await expect(manager.executeTool('user', 'write_file', { path: 'report.md', content: 'hello' }, 'trace', { allowedToolNames: new Set(['file_write']) })).resolves.toEqual({ status: 'success' });
+    });
+});
+describe('ToolManager parallel control arg', () => {
+    it('strips the parallel flag before validation/execution even for strict schemas', async () => { const manager = new ToolManager();
+        let seen: any = null;
+        manager.registerTool({ name: 'strict_tool', description: 'strict test tool',
+            parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'],
+                additionalProperties: false }, execute: async (params: any) => { seen = params;
+                return { status: 'success' };
+            }, });
+        await expect(manager.executeTool('user', 'strict_tool', { path: 'a.txt', parallel: true }, 'trace'))
+            .resolves.toEqual({ status: 'success' });
+        expect(seen).toEqual({ path: 'a.txt' });
+        expect(manager.getTool('strict_tool')?.parameters.properties.parallel).toBeUndefined();
+    });
+    it('exposes the parallel parameter through getAITools and strips it in the wrapper', async () => { const manager = new ToolManager();
+        let seen: any = null;
+        manager.registerTool({ name: 'strict_tool', description: 'strict test tool', parameters: { type: 'object',
+                properties: { path: { type: 'string' } }, required: ['path'], additionalProperties: false },
+            execute: async (params: any) => { seen = params;
+                return { status: 'success' };
+            }, });
+        const tools = manager.getAITools(() => ({ workspaceRoot: '/workspace', sessionId: 's1' }));
+        expect(tools.strict_tool.parameters.properties.parallel).toMatchObject({ type: 'boolean', default: false });
+        await expect(tools.strict_tool.execute({ path: 'a.txt', parallel: true }, { toolCallId: 'call-1' }))
+            .resolves.toEqual({ status: 'success' });
+        expect(seen).toEqual({ path: 'a.txt' });
+    });
+    it('decorates every shared tool metadata schema with the optional parallel flag', () => { const manager = createManager();
+        const metadata = (AgentService.prototype as any).getSharedToolsMetadata.call({ toolManager: manager });
+        expect(metadata.length).toBeGreaterThan(0);
+        for (const tool of metadata) { expect(tool.function.parameters.properties.parallel, tool.function.name)
+                .toMatchObject({ type: 'boolean', default: false });
+            expect(tool.parameters).toBeUndefined();
+        }
+        expect(manager.getTool('write_file')?.parameters.properties.parallel).toBeUndefined();
     });
 });
 describe('ToolManager DuckDB keep-alive', () => {

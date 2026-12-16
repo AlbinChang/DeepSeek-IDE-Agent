@@ -54,6 +54,30 @@ describe('system prompt assembly contracts', () => {
         expect(service).toContain('### 数值计算准则：先算后写，禁止心算');
         expect(service).toContain('凭心算、估算或记忆写出的数字一律视为幻觉');
     });
+    it('exposes the parallel tool execution contract in the system prompt and tool schema', async () => {
+        const service = await readSource('services/AgentService.ts');
+        expect(service).toContain('### 工具并行执行');
+        expect(service).toContain('`parallel: true`');
+        expect(service).toContain('不传或 false 严格串行');
+        expect(service).toContain('withToolParallelParameter(t.parameters)');
+        const scheduler = await readSource('services/ToolExecutionScheduler.ts');
+        expect(scheduler).toContain("TOOL_PARALLEL_PARAMETER = 'parallel'");
+        expect(scheduler).toContain('TOOL_PARALLEL_DESCRIPTION');
+    });
+    it('requires efficient algorithm and performance design in generation and evaluation prompts', async () => {
+        const service = await readSource('services/AgentService.ts');
+        expect(service).toContain('### 高效算法与性能设计准则');
+        expect(service).toContain('O(n log n)');
+        expect(service).toContain('O(n²)');
+        expect(service).toContain('交付前性能自检');
+        expect(service).toContain('禁止重复造 worker');
+        const evaluator = await readJson('config/evaluator-agent.json');
+        expect(evaluator.operation_guidelines.algorithm_efficiency_contract).toContain('复杂度');
+        expect(evaluator.operation_guidelines.algorithm_efficiency_contract).toContain('前后测量');
+        const reviewSkill = await readSource('config/skills/code-review/SKILL.md');
+        expect(reviewSkill).toContain('算法与性能');
+        expect(reviewSkill).toContain('复杂度依据');
+    });
     it('keeps the evaluator config compact', async () => {
         const evaluator = await readJson('config/evaluator-agent.json');
         const textLength = (value: unknown) => (Array.isArray(value) ? value.join('') : String(value)).length;

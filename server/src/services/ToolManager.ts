@@ -1,5 +1,6 @@
 import * as path from 'node:path';
 import { listArgAliases, normalizeArgAliases } from './toolArgAliases.js';
+import { stripToolParallelFlag, withToolParallelParameter } from './ToolExecutionScheduler.js';
 import { ToolLogger } from '@/utils/ToolLogger.js';
 import { AgentService } from "@/services/AgentService.js";
 import { DuckDbProcessClient } from '@/duckdb/DuckDbProcessClient.js';
@@ -300,9 +301,12 @@ export class ToolManager {
             && !Array.from(allowed, (name) => resolveToolName(name)).includes(resolvedToolName)) {
             throw new Error(`Tool "${resolvedToolName}" is not allowed in this run`);
         }
+        // parallel 是调度控制位，不是工具业务参数：在任何归一/校验/执行前剥离，
+        // 避免 additionalProperties:false 或自定义 normalizeArgs 误判/透传。
+        const businessArgs = stripToolParallelFlag(resolvedArgs);
         // 参数别名归一：模型常把 query 写成 pattern / q / keyword（见 toolArgAliases.ts）。
         // 只补必填字段，且不覆盖已有值、不抢该工具已声明的同名字段。
-        const aliasResult = normalizeArgAliases(resolvedArgs, tool.parameters);
+        const aliasResult = normalizeArgAliases(businessArgs, tool.parameters);
         if (aliasResult.notes.length > 0) {
             console.log(`[ToolManager] arg alias normalized for ${resolvedToolName}: ${aliasResult.notes.join(', ')}`);
         }
@@ -366,9 +370,10 @@ export class ToolManager {
      */
     getAITools(contextGetter: () => any) { const aiTools: any = {};
         this.tools.forEach((tool, name) => { aiTools[name] = { description: tool.description,
-                parameters: tool.parameters, execute: async (params: any, { toolCallId }: any) => {
+                parameters: withToolParallelParameter(tool.parameters), execute: async (params: any, { toolCallId }: any) => {
                     const ctx = contextGetter();
-                    const aliasResult = normalizeArgAliases(params, tool.parameters);
+                    const businessArgs = stripToolParallelFlag(params);
+                    const aliasResult = normalizeArgAliases(businessArgs, tool.parameters);
                     const coercedArgs = this.coerceParams(aliasResult.args, tool.parameters);
                     const safeArgs = tool.normalizeArgs ? tool.normalizeArgs(coercedArgs) : coercedArgs;
                     this.validateParams(safeArgs, tool.parameters, name);
