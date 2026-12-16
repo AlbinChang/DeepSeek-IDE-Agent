@@ -2,8 +2,12 @@
  * 会话级 Agent 控件偏好。
  *
  * provider/model/reasoningEffort/visionEnabled 都以 sessionId 为主键持久化。
- * 旧版本的全局 localStorage 仅在会话首次初始化时迁移一次；写入会话偏好后，
- * 后续读取不再受全局控件或其他会话影响。
+ * 旧版本的全局 localStorage 仅在会话首次初始化时迁移一次；provider/effort/vision 写入后
+ * 不再受全局控件或其他会话影响。
+ *
+ * 注意：会话不提供独立于 provider 配置的自定义 modelId（模型选择器每个条目对应一个
+ * provider 配置）。因此 model 必须按当前 provider 配置的 modelId 校正；否则开发者在设置里
+ * 切换模型后，旧会话仍会把过期的 modelId 发给后端。
  */
 export type SessionReasoningEffort = 'default' | 'low' | 'high' | 'max';
 export interface SessionControlPreferences {
@@ -14,6 +18,16 @@ export interface SessionControlPreferences {
 }
 export type SessionControlDefaults = Partial<SessionControlPreferences>;
 export type SessionControlPatch = Partial<SessionControlPreferences>;
+export interface SessionProviderSnapshot {
+    id: string;
+    modelId?: string;
+    defaultReasoningEffort?: SessionReasoningEffort;
+}
+export interface SessionSettingsSnapshot {
+    providers?: SessionProviderSnapshot[];
+    activeProvider?: string;
+    activeModel?: string;
+}
 const STORAGE_PREFIX = 'agent-session-controls:';
 const memoryStore = new Map<string, SessionControlPreferences>();
 export const sessionPreferencesStorageKey = (sessionId: string): string => `${STORAGE_PREFIX}${sessionId}`;
@@ -67,13 +81,72 @@ export function readSessionPreferences(sessionId: string, defaults: SessionContr
                 ? legacyVisionRaw === '1'
                 : defaults.visionEnabled === true, };
 }
-/** 首次读取时固化会话默认值，避免之后全局 provider/model 变化反向污染已有会话。 */
+/** 首次读取时固化会话默认值；后续 provider 选择保持会话隔离，model 由 reconcileSessionPreferences 校正。 */
 export function ensureSessionPreferences(sessionId: string, defaults: SessionControlDefaults = {}): SessionControlPreferences {
     const preferences = readSessionPreferences(sessionId, defaults);
     if (!readStored(sessionId) && !memoryStore.has(sessionId)) { writeStored(sessionId, preferences);
     } else { memoryStore.set(sessionId, preferences);
     }
     return preferences;
+}
+const normalizeProviderKey = (value: unknown): string | undefined => nonEmpty(value)?.toLowerCase();
+/** 纯函数：把会话选择校正到当前 provider 配置（provider 选择保持隔离，model 跟随配置）。 */
+export function reconcileSessionSelection(current: SessionControlPreferences, settings?: SessionSettingsSnapshot | null): SessionControlPreferences {
+    const providers = (settings?.providers || []).filter((provider) => nonEmpty(provider?.id));
+    if (providers.length === 0) {
+        return current;
+    }
+    const requestedProvider = normalizeProviderKey(current.provider);
+    const activeProvider = normalizeProviderKey(settings?.activeProvider);
+    const pickedProvider = providers.find((provider) => normalizeProviderKey(provider.id) === requestedProvider)
+        || providers.find((provider) => normalizeProviderKey(provider.id) === activeProvider)
+        || providers[0];
+    const pickedProviderKey = normalizeProviderKey(pickedProvider.id);
+    const configuredModel = nonEmpty(pickedProvider.modelId)
+        || (pickedProviderKey === activeProvider ? nonEmpty(settings?.activeModel) : undefined);
+    const provider = nonEmpty(pickedProvider.id) || current.provider;
+    const model = configuredModel || current.model;
+    return provider === current.provider && model === current.model ? current : { ...current, provider, model };
+}
+/**
+ * 解析会话的有效控件并落盘修复：provider/effort/vision 保持会话隔离，model 始终跟随所选 provider 的当前配置。
+ * settings 为 null 表示后端配置尚未加载完成，此时只补全会话偏好，不改写用户/服务端配置。
+ */
+export function reconcileSessionPreferences(sessionId: string, defaults: SessionControlDefaults = {}, settings?: SessionSettingsSnapshot | null): SessionControlPreferences {
+    if (!settings?.providers?.length) {
+        return ensureSessionPreferences(sessionId, defaults);
+    }
+    const providers = settings.providers.filter((provider) => nonEmpty(provider?.id));
+    if (providers.length === 0) {
+        return ensureSessionPreferences(sessionId, defaults);
+    }
+    const current = readSessionPreferences(sessionId, defaults);
+    const selected = reconcileSessionSelection(current, { ...settings, providers });
+    const pickedProvider = providers.find((provider) => normalizeProviderKey(provider.id) === normalizeProviderKey(selected.provider)) || providers[0];
+    const scoped = readStored(sessionId) || memoryStore.get(sessionId);
+    const legacyReasoning = scoped ? null : readLegacy('reasoning_effort');
+    const providerDefaultEffort = isReasoningEffort(pickedProvider?.defaultReasoningEffort)
+        ? pickedProvider.defaultReasoningEffort
+        : undefined;
+    const reasoningEffort = isReasoningEffort(scoped?.reasoningEffort)
+        ? scoped!.reasoningEffort
+        : isReasoningEffort(legacyReasoning)
+            ? legacyReasoning
+            : providerDefaultEffort || current.reasoningEffort;
+    const next: SessionControlPreferences = {
+        ...selected,
+        reasoningEffort,
+        visionEnabled: current.visionEnabled,
+    };
+    const hadScoped = !!readStored(sessionId) || memoryStore.has(sessionId);
+    const changed = next.provider !== current.provider || next.model !== current.model
+        || next.reasoningEffort !== current.reasoningEffort || next.visionEnabled !== current.visionEnabled;
+    if (!hadScoped || changed) {
+        writeStored(sessionId, next);
+    } else {
+        memoryStore.set(sessionId, next);
+    }
+    return next;
 }
 export function updateSessionPreferences(sessionId: string, patch: SessionControlPatch, defaults: SessionControlDefaults = {}): SessionControlPreferences {
     const current = readSessionPreferences(sessionId, defaults);

@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from 'vitest';
-import { ensureSessionPreferences, readSessionPreferences, removeSessionPreferences, resetSessionPreferencesMemory, sessionPreferencesStorageKey, updateSessionPreferences, } from '@/services/sessionPreferences';
+import { ensureSessionPreferences, readSessionPreferences, reconcileSessionPreferences, removeSessionPreferences, resetSessionPreferencesMemory, sessionPreferencesStorageKey, updateSessionPreferences, } from '@/services/sessionPreferences';
 describe('sessionPreferences', () => { beforeEach(() => { localStorage.clear();
         resetSessionPreferencesMemory();
     });
@@ -43,5 +43,44 @@ describe('sessionPreferences', () => { beforeEach(() => { localStorage.clear();
         expect(localStorage.getItem(sessionPreferencesStorageKey('a'))).toBeNull();
         expect(localStorage.getItem(sessionPreferencesStorageKey('b'))).not.toBeNull();
         expect(readSessionPreferences('b').reasoningEffort).toBe('max');
+    });
+    it('reconciles a stale session model to the selected provider current modelId', () => {
+        localStorage.setItem(sessionPreferencesStorageKey('stale-model'), JSON.stringify({
+            provider: 'deepseek', model: 'deepseek-reasoner', reasoningEffort: 'high', visionEnabled: false,
+        }));
+        const next = reconcileSessionPreferences('stale-model', {}, {
+            providers: [{ id: 'deepseek', modelId: 'deepseek-flash', defaultReasoningEffort: 'high' }],
+            activeProvider: 'deepseek', activeModel: 'deepseek-flash',
+        });
+        expect(next).toMatchObject({ provider: 'deepseek', model: 'deepseek-flash' });
+        expect(readSessionPreferences('stale-model').model).toBe('deepseek-flash');
+    });
+    it('preserves a session-selected provider while updating its model and reasoning default', () => {
+        updateSessionPreferences('provider-other', { provider: 'other', model: 'other-old', reasoningEffort: 'low', visionEnabled: true });
+        const next = reconcileSessionPreferences('provider-other', {}, {
+            providers: [
+                { id: 'deepseek', modelId: 'deepseek-flash', defaultReasoningEffort: 'high' },
+                { id: 'other', modelId: 'other-new', defaultReasoningEffort: 'max' },
+            ],
+            activeProvider: 'deepseek', activeModel: 'deepseek-flash',
+        });
+        expect(next).toMatchObject({ provider: 'other', model: 'other-new', reasoningEffort: 'low', visionEnabled: true });
+        expect(readSessionPreferences('provider-other').model).toBe('other-new');
+    });
+    it('falls back to active provider when the stored provider no longer exists', () => {
+        updateSessionPreferences('removed-provider', { provider: 'removed', model: 'removed-model' });
+        const next = reconcileSessionPreferences('removed-provider', {}, {
+            providers: [{ id: 'deepseek', modelId: 'deepseek-flash' }],
+            activeProvider: 'deepseek', activeModel: 'deepseek-flash',
+        });
+        expect(next).toMatchObject({ provider: 'deepseek', model: 'deepseek-flash' });
+    });
+    it('does not rewrite stored preferences before backend settings are loaded', () => {
+        localStorage.setItem(sessionPreferencesStorageKey('before-load'), JSON.stringify({
+            provider: 'other', model: 'other-model', reasoningEffort: 'high', visionEnabled: false,
+        }));
+        const next = reconcileSessionPreferences('before-load', {}, null);
+        expect(next).toMatchObject({ provider: 'other', model: 'other-model' });
+        expect(readSessionPreferences('before-load').model).toBe('other-model');
     });
 });

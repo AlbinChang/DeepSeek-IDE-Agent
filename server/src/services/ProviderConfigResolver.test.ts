@@ -49,6 +49,28 @@ describe('ProviderConfigResolver', () => { let projectRoot: string;
         expect(resolved.modelId).toBe('override-model');
         expect(resolved.providerConfig.modelId).toBe('override-model');
     });
+    it('prefers the configured provider model when a stale requested model is supplied', async () => {
+        await writeSettings(path.join(projectRoot, '.electron-store', 'settings.json'), {
+            [`user:${userId}`]: {
+                providers: [{ id: 'deepseek', name: 'DeepSeek', modelId: 'deepseek-flash', apiKey: 'key-1' }],
+                activeProvider: 'deepseek', activeModel: 'deepseek-flash', }, });
+        const resolved = ProviderConfigResolver.resolveForUser(userId, undefined, 'deepseek', 'deepseek-reasoner', {
+            projectRoot, preferConfiguredModel: true,
+        });
+        expect(resolved.provider).toBe('deepseek');
+        expect(resolved.modelId).toBe('deepseek-flash');
+        expect(resolved.providerConfig.modelId).toBe('deepseek-flash');
+    });
+    it('does not leak activeModel into another requested provider', async () => {
+        await writeSettings(path.join(projectRoot, '.electron-store', 'settings.json'), {
+            [`user:${userId}`]: {
+                providers: [{ id: 'first', name: 'First', modelId: 'first-model', apiKey: 'key-1' },
+                    { id: 'second', name: 'Second', modelId: 'second-model', apiKey: 'key-2' },],
+                activeProvider: 'first', activeModel: 'first-model', }, });
+        const resolved = ProviderConfigResolver.resolveForUser(userId, undefined, 'second', undefined, { projectRoot });
+        expect(resolved.provider).toBe('second');
+        expect(resolved.modelId).toBe('second-model');
+    });
     it('reports the settings path that was actually loaded', async () => {
         const settingsPath = path.join(projectRoot, '.electron-store', 'settings.json');
         await writeSettings(settingsPath, {

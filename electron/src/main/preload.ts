@@ -208,7 +208,7 @@ export interface ElectronAPI {
         expectedRevision: string;
     }) => Promise<any>;
     // 设置
-    getSettings: (userId: string) => Promise<any>;
+    getSettings: (userId: string, root?: string) => Promise<any>;
     saveSettings: (params: SettingsParams) => Promise<any>;
     syncSettings: (params: SettingsSyncParams) => Promise<any>;
     testConnection: (params: any) => Promise<any>;
@@ -781,7 +781,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
     gitAbortMerge: (params: GitParams) => ipcRenderer.invoke('git:abortMerge', params),
     gitResolveConflict: (params) => ipcRenderer.invoke('git:resolveConflict', params),
     // 设置
-    getSettings: (userId: string) => ipcRenderer.invoke('settings:get', userId),
+    getSettings: (userId: string, root?: string) => ipcRenderer.invoke('settings:get', userId, root),
     saveSettings: (params: SettingsParams) => ipcRenderer.invoke('settings:set', params),
     syncSettings: (params: SettingsSyncParams) => ipcRenderer.invoke('settings:sync', params),
     testConnection: (params: any) => ipcRenderer.invoke('settings:test-connection', params),

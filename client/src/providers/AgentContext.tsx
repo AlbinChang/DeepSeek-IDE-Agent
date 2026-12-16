@@ -49,6 +49,8 @@ interface AgentContextType {
     locale: string;
     setLocale: (l: string) => void;
     settings: UserSettings | null;
+    /** 后端工作区配置是否已恢复完成；加载完成前不得用本地缓存默认值覆盖后端配置。 */
+    settingsLoaded: boolean;
     updateSettings: (newSettings: UserSettings) => Promise<void>;
     refreshSettings: () => Promise<void>;
     workspaceRoot: string | null;
@@ -153,6 +155,8 @@ function readInitialSettings(): UserSettings {
 
 export const AgentProvider: React.FC<{ children: ReactNode }> = ({ children }) => {
     const [settings, setSettings] = useState<UserSettings>(readInitialSettings);
+    const [settingsLoadedRoot, setSettingsLoadedRoot] = useState<string | null>(null);
+    const settingsRevisionRef = useRef(0);
 
     // 状态管理：首屏从 LocalStorage 恢复 (对齐 9.0 节)
     const [provider, setProviderState] = useState(settings.activeProvider || settings.providers[0].id);
@@ -172,6 +176,8 @@ export const AgentProvider: React.FC<{ children: ReactNode }> = ({ children }) =
 
         return safeStorage.getItem('agent-workspace-root');
     });
+    const workspaceSettingsKey = workspaceRoot || '';
+    const settingsLoaded = settingsLoadedRoot !== null && settingsLoadedRoot === workspaceSettingsKey;
     const [initializedWorkspaceRoot, setInitializedWorkspaceRoot] = useState<string | null>(null);
     const [workspaceInitFailure, setWorkspaceInitFailure] = useState<{ root: string; message: string } | null>(null);
     const [workspaceInitAttempt, setWorkspaceInitAttempt] = useState(0);
@@ -321,22 +327,30 @@ export const AgentProvider: React.FC<{ children: ReactNode }> = ({ children }) =
         safeStorage.setItem('agent-model', normalized.activeModel || normalized.providers[0]?.modelId || '');
     }, []);
 
-    // 初始同步：从后端恢复配置 (对齐 6.1 节：后端持久化)
+    // 初始同步：从后端恢复当前工作区配置（优先级与 ProviderConfigResolver 一致：工作区 > 全局）。
+    // 加载完成前禁止把本地缓存/默认值同步回后端，避免启动瞬间用默认 deepseek-reasoner 覆盖用户配置。
     useEffect(() => {
+        let active = true;
+        const revision = settingsRevisionRef.current;
         const initSettings = async () => {
             try {
-                const result = await electronBridge.getSettings(USER_ID);
+                const result = await electronBridge.getSettings(USER_ID, workspaceRoot || undefined);
+                if (!active || settingsRevisionRef.current !== revision) return;
                 if (result?.success && result?.settings?.providers?.length > 0) {
                     const normalized = normalizeSettings(result.settings);
                     applySettingsState(normalized);
                     console.log('[Settings] Restored via Electron IPC');
                 }
             } catch (e) {
+                if (!active) return;
                 console.warn('[Settings] Initial backend restore skipped:', e);
+            } finally {
+                if (active) setSettingsLoadedRoot(workspaceSettingsKey);
             }
         };
-        initSettings();
-    }, [workspaceRoot]);
+        void initSettings();
+        return () => { active = false; };
+    }, [workspaceRoot, workspaceSettingsKey, applySettingsState]);
 
     // 记录最近打开的工作区（仅在 workspaceRoot 有效时）
     useEffect(() => {
@@ -358,16 +372,16 @@ export const AgentProvider: React.FC<{ children: ReactNode }> = ({ children }) =
         }
     }, [workspaceRoot]);
 
-    // 触发同步
+    // 触发同步：仅在工作区配置恢复完成后写回，防止启动竞态覆盖磁盘设置。
     useEffect(() => {
-        if (settings) {
-            syncSettingsWithServer(settings);
+        if (settingsLoaded && settings) {
+            void syncSettingsWithServer(settings);
         }
-    }, [settings, syncSettingsWithServer]);
+    }, [settings, settingsLoaded, syncSettingsWithServer]);
 
     const refreshSettings = useCallback(async () => {
         try {
-            const result = await electronBridge.getSettings(USER_ID);
+            const result = await electronBridge.getSettings(USER_ID, workspaceRoot || undefined);
             if (result?.success && result?.settings?.providers?.length > 0) {
                 const normalized = normalizeSettings(result.settings);
                 applySettingsState(normalized);
@@ -376,11 +390,12 @@ export const AgentProvider: React.FC<{ children: ReactNode }> = ({ children }) =
         } catch (e) {
             console.error('Failed to fetching settings:', e);
         }
-    }, [applySettingsState]);
+    }, [applySettingsState, workspaceRoot]);
 
     const updateSettings = useCallback(async (newSettings: UserSettings) => {
         try {
             const normalized = normalizeSettings(newSettings);
+            settingsRevisionRef.current += 1;
             // 1. 持久化到浏览器缓存 (User Cache)
             safeStorage.setItem('agent-settings', JSON.stringify(normalized));
             safeStorage.setItem('agent-provider', normalized.activeProvider || normalized.providers[0].id);
@@ -394,6 +409,7 @@ export const AgentProvider: React.FC<{ children: ReactNode }> = ({ children }) =
     }, []);
 
     const setProvider = useCallback((p: string) => {
+        settingsRevisionRef.current += 1;
         setProviderState(p);
         safeStorage.setItem('agent-provider', p);
 
@@ -410,6 +426,7 @@ export const AgentProvider: React.FC<{ children: ReactNode }> = ({ children }) =
     }, []);
 
     const setModel = useCallback((m: string) => {
+        settingsRevisionRef.current += 1;
         setModelState(m);
         safeStorage.setItem('agent-model', m);
 
@@ -424,6 +441,7 @@ export const AgentProvider: React.FC<{ children: ReactNode }> = ({ children }) =
     }, []);
 
     const setLocale = useCallback((l: string) => {
+        settingsRevisionRef.current += 1;
         setLocaleState(l);
         safeStorage.setItem('agent-locale', l);
         setSettings(prev => normalizeSettings({ ...normalizeSettings(prev), locale: l === 'en-US' ? 'en-US' : 'zh-CN' }));
@@ -435,14 +453,14 @@ export const AgentProvider: React.FC<{ children: ReactNode }> = ({ children }) =
         provider, setProvider,
         model, setModel,
         locale, setLocale,
-        settings, updateSettings, refreshSettings,
+        settings, settingsLoaded, updateSettings, refreshSettings,
         workspaceRoot, setWorkspaceRoot,
         workspaceReady, workspaceInitError, retryWorkspaceInitialization,
     }), [
         provider, setProvider,
         model, setModel,
         locale, setLocale,
-        settings, updateSettings, refreshSettings,
+        settings, settingsLoaded, updateSettings, refreshSettings,
         workspaceRoot, setWorkspaceRoot,
         workspaceReady, workspaceInitError, retryWorkspaceInitialization,
     ]);

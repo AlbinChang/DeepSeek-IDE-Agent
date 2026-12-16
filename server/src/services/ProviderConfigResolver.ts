@@ -13,6 +13,8 @@ export interface ProviderConfigResolveOptions {
     projectRoot?: string;
     /** 命中配置文件时的回调（用于调用方保留原有日志格式） */
     onLoaded?: (settingsPath: string) => void;
+    /** 以设置里 provider 当前配置的 modelId 为准，忽略调用方遗留的 requestedModel（会话缓存/恢复记录）。 */
+    preferConfiguredModel?: boolean;
 }
 /**
  * Provider 配置解析（主进程 IPC / Worker / 测试共用）。
@@ -55,6 +57,8 @@ export class ProviderConfigResolver {
                 // 文件损坏或不可读，尝试下一个路径
             }
         }
-        return AIProviderFactory.resolveSelection(settings.providers, settings.activeProvider, settings.activeModel, requestedProvider, requestedModel);
+        return AIProviderFactory.resolveSelection(settings.providers, settings.activeProvider, settings.activeModel, requestedProvider, requestedModel, {
+            preferConfiguredModel: options.preferConfiguredModel,
+        });
     }
 }

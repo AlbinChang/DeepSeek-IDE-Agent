@@ -119,7 +119,7 @@ start "" "D:\web-ide-agent\electron\release\win-unpacked\DeepSeek IDE Agent.exe"
 ### 3.2 首次启动后
 
 1. 选择**与第一个实例不同**的工作区目录。
-2. 模型/API Key 是**按工作区**存放的（`<工作区>\.llm\users\<用户名>\settings.json`）：新工作区没有配置时会回退到 `resources/.env` 的 `DEEPSEEK_API_KEY`，通常可直接使用；若使用自定义 provider/模型，需在该窗口重新配置一次（只影响该工作区）。
+2. 模型/API Key 是**按工作区**存放的（`<工作区>\.llm\users\<用户名>\settings.json`）：新工作区没有配置时会回退到 `resources/.env` 的 `DEEPSEEK_API_KEY`，通常可直接使用；若使用自定义 provider/模型，需在该窗口重新配置一次（只影响该工作区）。界面恢复配置与后端请求解析使用同一优先级（工作区 `.llm` > 全局 `.llm` > `.electron-store`）；在设置里切换模型后，已有会话缓存中过期的 modelId 会自动校正为所选 provider 当前配置的 modelId。
 
 ### 3.3 确认实例数量
 

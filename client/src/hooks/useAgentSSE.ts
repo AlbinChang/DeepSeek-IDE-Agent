@@ -12,7 +12,7 @@ import { electronBridge, type AgentRecoveryInfo } from "@/services/electron-brid
 import { rollbackCommittedAttempt, rollbackPendingAttempt } from "@/hooks/agentAttemptRollback";
 import { StreamFlushScheduler } from "@/hooks/streamFlushScheduler";
 import { buildAttachmentPlaceholder } from "@/services/visionAttachments";
-import { ensureSessionPreferences, readSessionPreferences } from "@/services/sessionPreferences";
+import { reconcileSessionPreferences, type SessionControlPreferences } from "@/services/sessionPreferences";
 export interface MessagePart {
     id: string;
     type: 'reasoning' | 'text' | 'stage' | 'annotation' | 'error' | 'notice' | 'meta';
@@ -239,7 +239,7 @@ type FrozenAgentInstruction = {
     id: string;
     msg: AgentUserMessage;
     runOptions: AgentStreamRunOptions;
-    controls: ReturnType<typeof ensureSessionPreferences>;
+    controls: SessionControlPreferences;
     editorContext: EditorContextSnapshot;
     queuedAt: number;
 };
@@ -251,7 +251,7 @@ export type QueuedInstructionView = {
 };
 const MAX_QUEUED_INSTRUCTIONS = 20;
 export function useAgentSSE(sessionId: string, active = true, workspaceRootOverride?: string) {
-    const { locale, workspaceRoot: contextWorkspaceRoot, provider: defaultProvider, model: defaultModel, settings } = useAgentContext();
+    const { locale, workspaceRoot: contextWorkspaceRoot, provider: defaultProvider, model: defaultModel, settings, settingsLoaded = true } = useAgentContext();
     const workspaceRoot = workspaceRootOverride ?? contextWorkspaceRoot;
     const [todos, setTodos] = useState<any[]>([]);
     const { addProblems } = useProblemContext();
@@ -506,16 +506,9 @@ export function useAgentSSE(sessionId: string, active = true, workspaceRootOverr
             void persistence.flush();
         };
     }, []);
-    const resolveStreamControls = useCallback(() => { const selection = readSessionPreferences(sessionId, {
-            provider: defaultProvider, model: defaultModel, });
-        const activeProvider = settings?.providers?.find(p => p.id === selection.provider) || settings?.providers?.[0];
-        const defaultEffort: 'default' | 'low' | 'high' | 'max' = activeProvider?.defaultReasoningEffort === 'max' ? 'max'
-            : activeProvider?.defaultReasoningEffort === 'low' ? 'low'
-                : activeProvider?.defaultReasoningEffort === 'default' ? 'default'
-                    : 'high';
-        return ensureSessionPreferences(sessionId, { provider: selection.provider, model: selection.model,
-            reasoningEffort: defaultEffort, visionEnabled: selection.visionEnabled, });
-    }, [sessionId, defaultProvider, defaultModel, settings]);
+    const resolveStreamControls = useCallback(() => reconcileSessionPreferences(sessionId, {
+        provider: defaultProvider, model: defaultModel,
+    }, settingsLoaded ? settings : null), [sessionId, defaultProvider, defaultModel, settings, settingsLoaded]);
     const commitQueuedInstructions = useCallback((instructions: FrozenAgentInstruction[]) => {
         pendingInstructionsRef.current = instructions;
         setQueuedInstructions(instructions.map(instruction => ({ id: instruction.id, content: instruction.msg.content,

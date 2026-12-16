@@ -557,7 +557,7 @@ export const electronBridge = {
         return () => { };
     },
     // ═══ Settings ═══
-    async getSettings(userId: string) { return callIpc('getSettings', [userId]);
+    async getSettings(userId: string, root?: string) { return callIpc('getSettings', [userId, root]);
     }, async saveSettings(params: { userId: string;
         settings: any;
         root?: string;

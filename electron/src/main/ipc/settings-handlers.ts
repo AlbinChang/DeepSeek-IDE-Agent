@@ -8,6 +8,7 @@ import { IpcMain, IpcMainInvokeEvent } from 'electron';
 import * as path from 'path';
 import * as fs from 'fs';
 import { PROJECT_ROOT } from '../index.js';
+import { mergeSettingsSources, readUserLlmSettings } from './settings-sources.js';
 // 简单 JSON 文件存储（替代 electron-store 的复杂依赖）
 class JsonStore {
     private filePath: string;
@@ -38,14 +39,6 @@ class JsonStore {
     }
 }
 const settingsStore = new JsonStore('settings');
-// 读取 .llm/users/<userId>/settings.json（兼容原有格式）
-function loadUserLlmSettings(userId: string): any | null {
-    const llmSettingsPath = path.join(PROJECT_ROOT, '.llm', 'users', userId, 'settings.json');
-    try { if (fs.existsSync(llmSettingsPath)) { return JSON.parse(fs.readFileSync(llmSettingsPath, 'utf-8'));
-        }
-    } catch { }
-    return null;
-}
 function saveUserLlmSettings(userId: string, settings: any, root: string = PROJECT_ROOT): void {
     const dir = path.join(root, '.llm', 'users', userId);
     if (!fs.existsSync(dir)) { fs.mkdirSync(dir, { recursive: true });
@@ -54,14 +47,12 @@ function saveUserLlmSettings(userId: string, settings: any, root: string = PROJE
 }
 export function registerSettingsIpc(ipcMain: IpcMain) {
     // ── 获取设置 ──
-    ipcMain.handle('settings:get', async (_event: IpcMainInvokeEvent, userId: string) => { try {
-            // 优先读取 .llm 配置
-            const llmSettings = loadUserLlmSettings(userId);
-            // 合并 electron-store 中的设置
+    ipcMain.handle('settings:get', async (_event: IpcMainInvokeEvent, userId: string, root?: string) => { try {
+            // 优先级与 ProviderConfigResolver 一致：工作区 .llm > 全局 .llm > electron-store。
+            const workspaceLlmSettings = root ? readUserLlmSettings(userId, root) : null;
+            const projectLlmSettings = readUserLlmSettings(userId, PROJECT_ROOT);
             const localSettings = settingsStore.get(`user:${userId}`) || {};
-            return { success: true, settings: { ...localSettings, ...(llmSettings || {}),
-                    // 标记配置来源
-                    _hasLlmConfig: !!llmSettings, }, };
+            return { success: true, settings: mergeSettingsSources(localSettings, projectLlmSettings, workspaceLlmSettings) };
         } catch (err: any) { return { success: false, error: err?.message || String(err) };
         }
     });

@@ -231,7 +231,14 @@ async function runRealChat(params: AgentChatParams, streamId: string, signal: Ab
         recoveryRequest = await journal.readPendingRequest(session!.workspaceRoot, params.userId, params.recoveryRequestIndex);
     }
     const { ProviderConfigResolver } = await import('@/services/ProviderConfigResolver.js');
-    const resolved = await ProviderConfigResolver.resolveForUser(params.userId, session!.workspaceRoot, recoveryRequest?.metadata.providerId || params.provider, recoveryRequest?.metadata.modelId || params.model);
+    // 会话偏好/恢复记录里的 modelId 可能来自旧配置；Agent 对话始终以当前 provider 配置的 modelId 为准。
+    const resolved = await ProviderConfigResolver.resolveForUser(
+        params.userId,
+        session!.workspaceRoot,
+        recoveryRequest?.metadata.providerId || params.provider,
+        undefined,
+        { preferConfiguredModel: true },
+    );
     if (recoveryRequest?.metadata.providerId && resolved.provider !== recoveryRequest.metadata.providerId) {
         throw new Error(`Cannot resume request: provider "${recoveryRequest.metadata.providerId}" is no longer configured`);
     }
@@ -239,7 +246,7 @@ async function runRealChat(params: AgentChatParams, streamId: string, signal: Ab
     activeTraceIds.set(streamId, traceId);
     const instruction = recoveryRequest?.metadata.recoveryContext?.userInstruction ?? params.userInstruct;
     sendEvent(streamId, {
-        type: 'init', traceId, model: recoveryRequest?.metadata.modelId || resolved.modelId, timestamp: Date.now(), });
+        type: 'init', traceId, model: resolved.modelId, timestamp: Date.now(), });
     let terminal = false;
     await agentChatComponent.handleChat(agentService, params.userId, resolved.provider, resolved.modelId, instruction, traceId, params.locale, signal, (chunk: any) => {
         if (chunk.type === 'done' || chunk.type === 'error')

@@ -138,7 +138,7 @@ beforeEach(async () => {
     (URL as any).createObjectURL = vi.fn(() => `blob:vision-${++previewId}`);
     (URL as any).revokeObjectURL = vi.fn();
     // fake-indexeddb 在模块级持久化，用例间必须清掉同一 sessionId 的历史消息。
-    await Promise.all([SESSION_ID, 'controls-a', 'controls-b'].map(sessionId => clearSessionChatHistory(sessionId)));
+    await Promise.all([SESSION_ID, 'controls-a', 'controls-b', 'model-refresh', 'stale-pref'].map(sessionId => clearSessionChatHistory(sessionId)));
     state.starts = [];
     state.stageCalls = [];
     state.stageResult = undefined;
@@ -605,6 +605,53 @@ describe('AgentChat 视觉理解模式', () => {
         await finishStream();
         expect(localStorage.getItem('vision_enabled')).toBeNull();
         expect(localStorage.getItem('reasoning_effort')).toBeNull();
+    });
+
+    it('k2. 设置里切换模型后，当前会话选择器与请求同步使用新模型', async () => {
+        ctx.settings = {
+            providers: [
+                { id: 'test', name: 'Test', modelId: 'model-reasoner', apiKey: 'key', baseURL: 'http://test' },
+                { id: 'other', name: 'Other', modelId: 'other-model', apiKey: 'key2', baseURL: 'http://other' },
+            ],
+        };
+        const view = renderChat('model-refresh');
+        await screen.findByTestId('vision-toggle');
+        expect(screen.getByRole('button', { name: /Test \/ model-reasoner/ })).toBeInTheDocument();
+
+        ctx.settings = {
+            providers: [
+                { id: 'test', name: 'Test', modelId: 'flash-model', apiKey: 'key', baseURL: 'http://test' },
+                { id: 'other', name: 'Other', modelId: 'other-model', apiKey: 'key2', baseURL: 'http://other' },
+            ],
+        };
+        view.rerender(<Harness sessionId='model-refresh' />);
+        await waitFor(() => expect(screen.getByRole('button', { name: /Test \/ flash-model/ })).toBeInTheDocument());
+
+        fireEvent.change(screen.getByTestId('agent-chat-input'), { target: { value: '继续' } });
+        await sendCurrent();
+        expect(state.starts[0]).toMatchObject({ sessionId: 'model-refresh', provider: 'test', model: 'flash-model' });
+        expect(readSessionPreferences('model-refresh').model).toBe('flash-model');
+        await finishStream();
+    });
+
+    it('k3. 旧会话缓存了过期模型时，渲染和发送均按当前 provider 配置修复', async () => {
+        localStorage.setItem(sessionPreferencesStorageKey('stale-pref'), JSON.stringify({
+            provider: 'deepseek', model: 'deepseek-reasoner', reasoningEffort: 'high', visionEnabled: false,
+        }));
+        ctx.settings = {
+            providers: [
+                { id: 'deepseek', name: 'DeepSeek', modelId: 'deepseek-flash', apiKey: 'key', baseURL: 'http://test' },
+            ],
+        };
+        renderChat('stale-pref');
+        await screen.findByTestId('vision-toggle');
+        expect(screen.getByRole('button', { name: /DeepSeek \/ deepseek-flash/ })).toBeInTheDocument();
+        expect(readSessionPreferences('stale-pref').model).toBe('deepseek-flash');
+
+        fireEvent.change(screen.getByTestId('agent-chat-input'), { target: { value: '继续' } });
+        await sendCurrent();
+        expect(state.starts[0]).toMatchObject({ sessionId: 'stale-pref', provider: 'deepseek', model: 'deepseek-flash' });
+        await finishStream();
     });
 
     it('l. 同一截图跨重复 paste 事件只生成一张卡片，悬浮预览可打开关闭并在删除时释放', async () => {

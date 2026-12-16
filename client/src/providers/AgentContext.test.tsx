@@ -24,6 +24,7 @@ vi.mock('@/services/RecentWorkspaces', () => ({
 }));
 
 import { AgentProvider, useAgentContext, useProblemContext, useTodoContext } from './AgentContext';
+import { USER_ID } from '@/config';
 
 function WorkspaceStateProbe() {
   const {
@@ -101,6 +102,47 @@ describe('AgentProvider workspace restoration', () => {
     await waitFor(() => expect(screen.getByTestId('workspace-ready')).toHaveTextContent('true'));
     expect(screen.getByTestId('workspace-error')).toHaveTextContent('');
     expect(mocks.initWorkspace).toHaveBeenCalledTimes(2);
+  });
+
+  it('hydrates workspace-scoped settings before syncing cached defaults back', async () => {
+    localStorage.setItem('agent-workspace-root', 'C:\\restored-workspace');
+    localStorage.setItem('agent-settings', JSON.stringify({
+      providers: [{ id: 'deepseek', name: 'DeepSeek', type: 'openai-compatible', modelId: 'deepseek-reasoner', apiKey: '' }],
+      activeProvider: 'deepseek',
+      activeModel: 'deepseek-reasoner',
+    }));
+    let resolveSettings: (value: any) => void = () => {};
+    mocks.getSettings.mockImplementation(() => new Promise((resolve) => { resolveSettings = resolve; }));
+
+    let latest: ReturnType<typeof useAgentContext> | null = null;
+    function SettingsProbe() {
+      latest = useAgentContext();
+      return <div data-testid="loaded">{String(latest.settingsLoaded)}:{latest.model}</div>;
+    }
+
+    render(<AgentProvider><SettingsProbe /></AgentProvider>);
+    expect(mocks.getSettings).toHaveBeenCalledWith(USER_ID, 'C:\\restored-workspace');
+    expect(screen.getByTestId('loaded')).toHaveTextContent('false:deepseek-reasoner');
+    expect(mocks.syncSettings).not.toHaveBeenCalled();
+
+    resolveSettings({
+      success: true,
+      settings: {
+        providers: [{ id: 'deepseek', name: 'DeepSeek', type: 'openai-compatible', modelId: 'deepseek-flash', apiKey: 'key' }],
+        activeProvider: 'deepseek',
+        activeModel: 'deepseek-flash',
+      },
+    });
+
+    await waitFor(() => expect(screen.getByTestId('loaded')).toHaveTextContent('true:deepseek-flash'));
+    await waitFor(() => expect(mocks.syncSettings).toHaveBeenCalledWith(expect.objectContaining({
+      userId: USER_ID,
+      root: 'C:\\restored-workspace',
+      settings: expect.objectContaining({ activeModel: 'deepseek-flash' }),
+    })));
+    expect(mocks.syncSettings).not.toHaveBeenCalledWith(expect.objectContaining({
+      settings: expect.objectContaining({ activeModel: 'deepseek-reasoner' }),
+    }));
   });
 
   it('keeps useAgentContext consumers stable when todos or problems update', () => {

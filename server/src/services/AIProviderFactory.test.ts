@@ -31,6 +31,22 @@ describe("AIProviderFactory.mapReasoningEffort", () => { it("DeepSeek: low | hig
         expect(AIProviderFactory.mapReasoningEffort(provider, null)).toBe("high");
     });
 });
+describe("AIProviderFactory.resolveSelection", () => {
+    const providers = [
+        { id: "first", name: "First", type: "openai-compatible" as const, modelId: "first-model", apiKey: "k1" },
+        { id: "second", name: "Second", type: "openai-compatible" as const, modelId: "second-model", apiKey: "k2" },
+    ];
+    it("only applies activeModel to the active provider", () => {
+        expect(AIProviderFactory.resolveSelection(providers, "first", "first-model", "second", undefined))
+            .toMatchObject({ provider: "second", modelId: "second-model" });
+        expect(AIProviderFactory.resolveSelection(providers, "first", "first-model", "first", undefined))
+            .toMatchObject({ provider: "first", modelId: "first-model" });
+    });
+    it("preferConfiguredModel ignores a stale requested model", () => {
+        expect(AIProviderFactory.resolveSelection(providers, "first", "first-model", "first", "stale-model", { preferConfiguredModel: true }))
+            .toMatchObject({ provider: "first", modelId: "first-model" });
+    });
+});
 describe("AIProviderFactory session-scoped KV identity", () => {
     it("keeps main/evaluator identities stable per session, distinct across sessions, and absent for Qwen", () => {
         const previous = process.env.AGENT_SESSION_ID;

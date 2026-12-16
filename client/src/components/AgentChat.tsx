@@ -30,7 +30,8 @@ import {
     type VisionAttachmentRef,
 } from '@/services/visionAttachments';
 import {
-    ensureSessionPreferences,
+    reconcileSessionPreferences,
+    reconcileSessionSelection,
     updateSessionPreferences,
     type SessionControlPreferences,
 } from '@/services/sessionPreferences';
@@ -194,15 +195,29 @@ const ChatMessageItem: React.FC<ChatMessageItemProps> = React.memo(({
 
 const AgentChatInner: React.FC<AgentChatProps> = ({ sessionId, controller, onTitleChange }) => {
     const { messages, input, setInput, handleInputChange, handleSubmit, isLoading, stop, data, streamProgress, clearHistory, resume, todos, setTodos, queuedInstructions, queueNotice, clearQueuedInstructions, updateQueuedInstruction, removeQueuedInstruction } = controller;
-    const { workspaceRoot, provider: defaultProvider, model: defaultModel, settings } = useAgentContext();
+    const { workspaceRoot, provider: defaultProvider, model: defaultModel, settings, settingsLoaded = true } = useAgentContext();
     const initialProviderConfig = settings?.providers?.find(item => item.id === defaultProvider) || settings?.providers?.[0];
+    const defaultSessionReasoningEffort = initialProviderConfig?.defaultReasoningEffort || 'high';
     // 当前会话的 provider/model/reasoning/vision 使用同一存储；全局 Context 只提供首次默认值。
-    const [sessionControls, setSessionControls] = useState<SessionControlPreferences>(() => ensureSessionPreferences(sessionId, {
+    // provider 保持会话隔离，model 必须按当前 provider 配置校正，UI 展示才与请求参数一致。
+    const [sessionControls, setSessionControls] = useState<SessionControlPreferences>(() => reconcileSessionPreferences(sessionId, {
         provider: defaultProvider,
         model: defaultModel,
-        reasoningEffort: initialProviderConfig?.defaultReasoningEffort || 'high',
-    }));
-    const { provider, model, reasoningEffort, visionEnabled } = sessionControls;
+        reasoningEffort: defaultSessionReasoningEffort,
+    }, settingsLoaded ? settings : null));
+    const effectiveSessionControls = useMemo(
+        () => reconcileSessionSelection(sessionControls, settingsLoaded ? settings : null),
+        [sessionControls, settingsLoaded, settings],
+    );
+    const { provider, model, reasoningEffort, visionEnabled } = effectiveSessionControls;
+    // 配置变化后只修复持久化缓存，不触发额外 setState：展示与请求参数均由派生值直接得到。
+    useEffect(() => {
+        reconcileSessionPreferences(sessionId, {
+            provider: defaultProvider,
+            model: defaultModel,
+            reasoningEffort: defaultSessionReasoningEffort,
+        }, settingsLoaded ? settings : null);
+    }, [sessionId, settingsLoaded, settings, defaultProvider, defaultModel, defaultSessionReasoningEffort]);
     const updateSessionControls = useCallback((patch: Partial<SessionControlPreferences>) => {
         setSessionControls(updateSessionPreferences(sessionId, patch, {
             provider: defaultProvider,
@@ -1642,7 +1657,7 @@ const AgentChatInner: React.FC<AgentChatProps> = ({ sessionId, controller, onTit
                                     className='w-full flex items-center justify-between gap-3 bg-white/5 border border-white/10 rounded-lg py-1.5 pl-3 pr-3 text-[11px] text-white/85 outline-none focus:border-[#0088ff]/50 transition-all font-medium hover:bg-white/[0.08]'
                                 >
                                     <span className='truncate'>
-                                        {(settings.providers.find((item) => item.id === provider)?.name || provider)} / {(settings.providers.find((item) => item.id === provider)?.modelId || model)}
+                                        {(settings.providers.find((item) => item.id === provider)?.name || provider)} / {model || settings.providers.find((item) => item.id === provider)?.modelId}
                                     </span>
                                     <ChevronDown className={`w-3.5 h-3.5 text-white/40 transition-transform duration-200 ${isProviderMenuOpen ? 'rotate-180' : ''}`} />
                                 </button>

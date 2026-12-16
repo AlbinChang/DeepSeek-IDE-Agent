@@ -464,7 +464,7 @@ interface ElectronAPI {
     gitResolveConflict: (params: GitParams & { path: string; resolution: 'ours' | 'theirs' | 'worktree'; expectedRevision: string }) => Promise<any>;
 
     // Settings
-    getSettings: (userId: string) => Promise<any>;
+    getSettings: (userId: string, root?: string) => Promise<any>;
     saveSettings: (params: SettingsParams) => Promise<any>;
     syncSettings: (params: SettingsSyncParams) => Promise<any>;
     testConnection: (params: any) => Promise<any>;

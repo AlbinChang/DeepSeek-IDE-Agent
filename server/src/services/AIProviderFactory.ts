@@ -35,7 +35,7 @@ export class AIProviderFactory {
             enableThinking: input?.enableThinking !== false,
             defaultReasoningEffort: this.normalizeReasoningEffort(input?.defaultReasoningEffort), };
     }
-    static resolveSelection(providers: ModelProviderConfig[] | undefined, activeProvider?: string, activeModel?: string, requestedProvider?: string, requestedModel?: string): {
+    static resolveSelection(providers: ModelProviderConfig[] | undefined, activeProvider?: string, activeModel?: string, requestedProvider?: string, requestedModel?: string, options: { preferConfiguredModel?: boolean } = {}): {
         providerConfig: ModelProviderConfig;
         provider: string;
         modelId: string;
@@ -46,7 +46,12 @@ export class AIProviderFactory {
         const pickedProvider = list.find((p) => p.id === requestedProviderId)
             || list.find((p) => p.id === currentActiveId)
             || list[0];
-        const modelId = (requestedModel || activeModel || pickedProvider.modelId || '').trim() || pickedProvider.modelId;
+        // activeModel 只属于当前激活 provider；切到其他 provider 时不能把它的模型串过去。
+        const activeModelForPicked = pickedProvider.id === currentActiveId ? (activeModel || '').trim() : '';
+        const configuredModelId = (pickedProvider.modelId || '').trim();
+        const modelId = (options.preferConfiguredModel
+            ? (configuredModelId || activeModelForPicked)
+            : (requestedModel || activeModelForPicked || configuredModelId || '')).trim() || configuredModelId;
         return { providerConfig: { ...pickedProvider, modelId }, provider: pickedProvider.id, modelId, };
     }
     /**
