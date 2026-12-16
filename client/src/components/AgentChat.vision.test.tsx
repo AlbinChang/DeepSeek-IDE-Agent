@@ -639,4 +639,13 @@ describe('AgentChat 视觉理解模式', () => {
         await waitFor(() => expect(screen.getAllByTestId('vision-attachment')).toHaveLength(2));
         await waitFor(() => expect(state.stageCalls).toHaveLength(2));
     });
+
+    it('n. recovery:get 瞬时超时自动重试成功，不显示红色超时错误条', async () => {
+        const api = (window as any).electronAPI;
+        api.getAgentRecovery.mockRejectedValueOnce(new Error('Agent worker recovery:get request timed out after 10000ms'));
+        renderChat();
+        await waitFor(() => expect(api.getAgentRecovery).toHaveBeenCalledTimes(2), { timeout: 3000 });
+        await waitFor(() => expect(screen.queryByText(/recovery:get request timed out/i)).toBeNull());
+        expect(screen.queryByText(/读取恢复状态超时/)).toBeNull();
+    });
 });

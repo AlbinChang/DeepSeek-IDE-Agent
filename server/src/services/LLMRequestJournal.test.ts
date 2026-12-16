@@ -1,7 +1,7 @@
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { calculateCrc32, LLMRequestJournal } from "./LLMRequestJournal.js";
 const REQUEST_FILE = /^request-\d+\.json$/;
 describe("LLMRequestJournal", () => { let root: string;
@@ -163,4 +163,45 @@ describe("LLMRequestJournal", () => { let root: string;
         await expect(fs.access(path.join(directory, "request-100.json"))).resolves.toBeUndefined();
         expect((await fs.readdir(directory)).filter((file) => REQUEST_FILE.test(file))).toHaveLength(100);
     }, 60000);
+    it("answers recovery queries while a journal write is blocked", async () => {
+        const initial = await journal.recordRequest(recordOptions({ timestamp: 1 }));
+        let blockedTemporaryPath = "";
+        let releaseWrite!: () => void;
+        const writeGate = new Promise<void>((resolve) => { releaseWrite = resolve; });
+        const realOpen = fs.open.bind(fs);
+        const openSpy = vi.spyOn(fs, "open").mockImplementation((async (filePath: any, flags: any, mode?: any) => {
+            if (String(filePath).endsWith(".tmp")) { blockedTemporaryPath = String(filePath);
+                await writeGate;
+            }
+            return realOpen(filePath, flags, mode);
+        }) as typeof fs.open);
+        try {
+            const pendingWrite = journal.recordRequest(recordOptions({ timestamp: 2 }));
+            for (let attempt = 0; attempt < 50 && !blockedTemporaryPath; attempt++) {
+                await new Promise((resolve) => setTimeout(resolve, 10));
+            }
+            expect(blockedTemporaryPath).not.toBe("");
+            const recovery = await Promise.race([
+                journal.getPendingRecovery(root, "test-user"),
+                new Promise<never>((_, reject) => setTimeout(() => reject(new Error("recovery query blocked behind write")), 1000)),
+            ]);
+            expect(recovery).toMatchObject({ requestIndex: initial.requestIndex,
+                metadata: { status: "pending", traceId: "trace-1" } });
+            releaseWrite();
+            await pendingWrite;
+        } finally { releaseWrite();
+            openSpy.mockRestore();
+        }
+    });
+    it("finds the pending payload for a trace after parsing metadata of unrelated records", async () => {
+        await journal.recordRequest(recordOptions({ traceId: "older-trace", timestamp: 1,
+            payload: { model: "test-model", messages: [{ role: "user", content: "old" }], stream: true } }));
+        await journal.recordRequest(recordOptions({ traceId: "target-trace", timestamp: 2,
+            payload: { model: "test-model", messages: [{ role: "user", content: "target" }], stream: true } }));
+        await journal.completeTrace(root, "test-user", "older-trace");
+        const found = await journal.findLatestPendingRequestForTrace(root, "test-user", "target-trace", "主Agent");
+        expect(found).toMatchObject({ requestIndex: 1, metadata: { traceId: "target-trace" },
+            payload: { messages: [{ role: "user", content: "target" }] } });
+        expect(await journal.findLatestPendingRequestForTrace(root, "test-user", "older-trace", "主Agent")).toBeNull();
+    });
 }, 60000);

@@ -3,6 +3,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AgentSessionManager } from './AgentSessionManager.js';
+import { LLMRequestJournal } from '@/services/LLMRequestJournal.js';
 import { SessionStore } from './SessionStore.js';
 import { resolveStagedImages } from '@/services/AgentVisionService.js';
 import type { AgentMainToWorkerMessage, AgentWorkerHandle, AgentWorkerSpawner, AgentWorkerToMainMessage } from './workerProtocol.js';
@@ -558,6 +559,58 @@ describe('AgentSessionManager', () => {
         controller.abort(new Error('workflow cancelled'));
         await expect(executing).rejects.toThrow('workflow cancelled');
         expect(spawner.cancelledTools).toEqual([spawner.toolExecutions[0].requestId]);
+        await manager.shutdown();
+    });
+    it('reads and discards recovery records from the session journal without spawning a worker', async () => {
+        const { manager, spawner, store } = setup();
+        const root = path.join(tempDir, 'workspace');
+        await manager.createSession({ userId: 'u', root, sessionId: 'recover-direct' });
+        const sessionDir = store.getSessionDir('u', 'recover-direct');
+        const previousSessionDir = process.env.AGENT_SESSION_DIR;
+        process.env.AGENT_SESSION_DIR = sessionDir;
+        try { const journal = new LLMRequestJournal();
+            await journal.recordRequest({ root, userId: 'u', modelId: 'model-1', providerId: 'provider-1',
+                agentStage: '主Agent', traceId: 'trace-direct',
+                recoveryContext: { userInstruction: 'continue the task' },
+                payload: { model: 'model-1', messages: [{ role: 'user', content: 'continue the task' }], stream: true } });
+        } finally { if (previousSessionDir === undefined)
+                delete process.env.AGENT_SESSION_DIR; else
+                process.env.AGENT_SESSION_DIR = previousSessionDir;
+        }
+        const result = await manager.getRecovery({ sessionId: 'recover-direct', userId: 'u', root }) as any;
+        expect(spawner.handles).toHaveLength(0);
+        expect(result).toEqual({ success: true, recovery: expect.objectContaining({ requestIndex: 0, userId: 'u',
+                modelId: 'model-1', providerId: 'provider-1', agentStage: '主Agent', traceId: 'trace-direct',
+            }) });
+        await expect(manager.getRecovery({ sessionId: 'recover-direct', userId: 'other', root })).rejects.toThrow('does not match');
+        const discarded = await manager.discardRecovery({ sessionId: 'recover-direct', userId: 'u', root, requestIndex: 0 });
+        expect(discarded).toEqual({ success: true });
+        expect(spawner.handles).toHaveLength(0);
+        await expect(manager.getRecovery({ sessionId: 'recover-direct', userId: 'u', root })).resolves.toEqual({
+            success: true, recovery: null });
+        await manager.shutdown();
+    });
+    it('hides journal recovery while the same trace is actively streaming', async () => {
+        const { manager, spawner, store, events } = setup();
+        const root = path.join(tempDir, 'workspace');
+        await manager.createSession({ userId: 'u', root, sessionId: 'recover-active' });
+        const stream = manager.startChat({ sessionId: 'recover-active', userId: 'u', userInstruct: 'run', traceId: 'trace-active' });
+        await waitFor(() => spawner.active.has(stream));
+        const sessionDir = store.getSessionDir('u', 'recover-active');
+        const previousSessionDir = process.env.AGENT_SESSION_DIR;
+        process.env.AGENT_SESSION_DIR = sessionDir;
+        try { const journal = new LLMRequestJournal();
+            await journal.recordRequest({ root, userId: 'u', modelId: 'model-1', agentStage: '主Agent',
+                traceId: 'trace-active', payload: { model: 'model-1',
+                    messages: [{ role: 'user', content: 'run' }], stream: true } });
+        } finally { if (previousSessionDir === undefined)
+                delete process.env.AGENT_SESSION_DIR; else
+                process.env.AGENT_SESSION_DIR = previousSessionDir;
+        }
+        await expect(manager.getRecovery({ sessionId: 'recover-active', userId: 'u', root })).resolves.toEqual({
+            success: true, recovery: null });
+        spawner.active.get(stream)!.complete(stream);
+        await waitFor(() => events.some((event) => event.streamId === stream && event.type === 'done'));
         await manager.shutdown();
     });
     it('starts a replacement worker for a new chat after a crash without duplicating the old stream', async () => {

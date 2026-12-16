@@ -325,6 +325,7 @@ export const electronBridge = {
         return new Promise((resolve, reject) => { const ipcApi = getIpcApi();
             let streamId: string | null = null;
             let settled = false;
+            let errorFallbackTimer: ReturnType<typeof setTimeout> | undefined;
             let removeAbortListener: () => void = () => { };
             let cleanupEvents: () => void = () => { };
             // startAgentChat resolve 之前事件可能已到；先缓存，拿到本流 ID 后再按序回放。
@@ -332,6 +333,9 @@ export const electronBridge = {
             const finish = () => { if (settled)
                     return;
                 settled = true;
+                if (errorFallbackTimer !== undefined) { clearTimeout(errorFallbackTimer);
+                    errorFallbackTimer = undefined;
+                }
                 cleanupEvents();
                 removeAbortListener();
                 resolve();
@@ -345,8 +349,16 @@ export const electronBridge = {
                     turn: event.turn, timestamp: event.timestamp, isFinal: event.isFinal, });
                 if (event.type === 'error') {
                     console.error(`[ElectronBridge] Agent error: ${event.content || 'unknown'}`);
+                    // 后端错误事件后总会紧跟同步合成的 terminal done；继续监听以接收它（用于终态刷新/落库）。
+                    // 若旧协议只发了 error，则用短兜底定时器收敛 Promise，避免永久挂起。
+                    if (errorFallbackTimer === undefined) {
+                        errorFallbackTimer = setTimeout(() => { errorFallbackTimer = undefined;
+                            finish();
+                        }, 1000);
+                    }
+                    return;
                 }
-                if (event.type === 'done' || event.type === 'error')
+                if (event.type === 'done')
                     finish();
             };
             const adoptStream = (sid: string) => { if (!sid || settled)

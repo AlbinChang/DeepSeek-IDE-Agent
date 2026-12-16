@@ -511,6 +511,64 @@ describe("AgentTurnEngine request recovery", () => { let root: string;
         } finally { setTimeoutSpy.mockRestore();
         }
     });
+    it("treats 554 empty-body responses as transient overload and retries successfully", async () => {
+        const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout").mockImplementation(((handler: () => void) => {
+            handler();
+            return 0 as any;
+        }) as any);
+        try { vi.spyOn(TodoService, "getTodos").mockResolvedValue([]);
+            const emitted: any[] = [];
+            const create = vi.fn()
+                .mockImplementationOnce(async () => {
+                throw Object.assign(new Error("554 status code (no body)"), { status: 554 });
+            })
+                .mockImplementationOnce(async () => (async function* () {
+                yield { choices: [{ delta: { content: "evaluated" } }] };
+            })());
+            const agentService = { toolManager: { executeTool: vi.fn() }, updateSessionHistory: vi.fn(),
+            } as unknown as AgentService;
+            const result = await AgentTurnEngine.runTurns({ client: { chat: { completions: { create } } },
+                finalModelId: "test-model", activeHistory: [], toolsMetadata: [], thinkingOptions: {}, agentService,
+                root, userId: "evaluation-user", currentTraceId: "trace-554", optimizedMessages: [],
+                lastUserMsgRecord: { role: "user", content: "evaluate the result" },
+                prepareMessages: async (messages) => messages, emit: (chunk) => emitted.push(chunk),
+                startTimeStamp: Date.now(), skipJournal: true, skipPersist: true, skipTelemetry: true,
+                agentStage: "评估Agent" });
+            expect(create).toHaveBeenCalledTimes(2);
+            expect(result.finalAssistantContent).toBe("evaluated");
+            expect(emitted.some((chunk) => chunk.type === "stage"
+                && String(chunk.content).includes("第 1 次自动重试"))).toBe(true);
+        } finally { setTimeoutSpy.mockRestore();
+        }
+    });
+    it("does not rewrite identical journal payloads for retry attempts", async () => {
+        const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout").mockImplementation(((handler: () => void) => {
+            handler();
+            return 0 as any;
+        }) as any);
+        try { vi.spyOn(TodoService, "getTodos").mockResolvedValue([]);
+            const create = vi.fn()
+                .mockImplementationOnce(async () => {
+                throw Object.assign(new Error("429 rate limited"), { status: 429 });
+            })
+                .mockImplementationOnce(async () => (async function* () {
+                yield { choices: [{ delta: { content: "recovered" } }] };
+            })());
+            const agentService = { toolManager: { executeTool: vi.fn() }, updateSessionHistory: vi.fn(),
+            } as unknown as AgentService;
+            await AgentTurnEngine.runTurns({ client: { chat: { completions: { create } } }, finalModelId: "test-model",
+                activeHistory: [{ role: "system", content: "system" }, { role: "user", content: "do work" }],
+                toolsMetadata: [], thinkingOptions: {}, agentService, root, userId: "journal-dedupe-user",
+                currentTraceId: "trace-journal-dedupe", optimizedMessages: [],
+                lastUserMsgRecord: { role: "user", content: "do work" }, prepareMessages: async (messages) => messages,
+                emit: vi.fn(), startTimeStamp: Date.now(), skipPersist: true, skipTelemetry: true });
+            const journalDirectory = path.join(root, ".llm-request");
+            const requestFiles = (await fs.readdir(journalDirectory)).filter((name) => /^request-\d+\.json$/.test(name));
+            expect(create).toHaveBeenCalledTimes(2);
+            expect(requestFiles).toEqual(["request-0.json"]);
+        } finally { setTimeoutSpy.mockRestore();
+        }
+    });
     it("does not retry a successful model response when usage validation fails", async () => {
         vi.spyOn(TodoService, "getTodos").mockResolvedValue([]);
         const create = vi.fn().mockImplementation(async () => (async function* () {

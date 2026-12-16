@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import * as path from 'node:path';
+import { LLMRequestJournal } from '@/services/LLMRequestJournal.js';
 import { SessionStore } from './SessionStore.js';
 import { isWorkflowToolForbidden, normalizeWorkflowToolName } from '@/workflow/workflowToolPolicy.js';
 import { isSameWorkspaceRoot } from '@/services/WorkspaceSwitchGuard.js';
@@ -56,6 +57,8 @@ export interface AgentSessionManagerOptions {
     };
     onEvent?: (event: AgentStreamEvent) => void;
     requestTimeoutMs?: number;
+    /** Cold worker startup loads the full tool runtime; defaults to 30s unless requestTimeoutMs is explicitly provided. */
+    initTimeoutMs?: number;
     /** Gracefully stop an inactive worker after this delay. Set 0 to disable. */
     idleTimeoutMs?: number;
 }
@@ -64,6 +67,7 @@ export class AgentSessionManager {
     private readonly spawner: AgentWorkerSpawner;
     private readonly paths: AgentSessionManagerOptions['paths'];
     private readonly requestTimeoutMs: number;
+    private readonly initTimeoutMs: number;
     private readonly idleTimeoutMs: number;
     private onEvent: (event: AgentStreamEvent) => void;
     private readonly workers = new Map<string, WorkerRecord>();
@@ -84,6 +88,9 @@ export class AgentSessionManager {
         this.paths = options.paths;
         this.onEvent = options.onEvent || (() => undefined);
         this.requestTimeoutMs = options.requestTimeoutMs ?? 10000;
+        // 冷启动要加载完整工具链与会话历史；测试显式传入 requestTimeoutMs 时沿用该值，
+        // 生产默认提高到 30s，避免首次进入会话被误判为 init 超时并杀掉 worker。
+        this.initTimeoutMs = options.initTimeoutMs ?? options.requestTimeoutMs ?? 30000;
         const configuredIdleTimeout = options.idleTimeoutMs ?? Number(process.env.AGENT_SESSION_IDLE_TIMEOUT_MS ?? 600000);
         this.idleTimeoutMs = Number.isFinite(configuredIdleTimeout) && configuredIdleTimeout >= 0
             ? Math.floor(configuredIdleTimeout)
@@ -301,19 +308,32 @@ export class AgentSessionManager {
             this.streams.delete(streamId);
         }
     }
+    /**
+     * 恢复查询直接读会话 journal：不启动/唤醒 worker，也不受 worker 内写入队列影响。
+     * 冷启动时只为查恢复状态而拉起数十秒的完整 worker 正是 recovery:get 超时的根因。
+     */
     public async getRecovery(params: AgentRecoveryParams): Promise<unknown> {
         const session = await this.requireSession(params.sessionId);
         this.assertAuthority(session, params.userId, params.root);
-        const worker = await this.ensureWorker(session);
-        return this.request(worker, { type: 'recovery:get', requestId: randomUUID(),
-            params: { ...params, userId: session.userId, root: session.workspaceRoot }, });
+        const journalDirectory = path.join(this.store.getSessionDir(session.userId, session.sessionId), 'journal');
+        const record = await LLMRequestJournal.getInstance().getPendingRecoveryFromDirectory(
+            journalDirectory, session.userId,
+            (traceId) => Boolean(traceId) && [...this.streams.values()].some((stream) =>
+                stream.sessionId === session.sessionId && !stream.terminal && stream.traceId === traceId));
+        return { success: true, recovery: record ? {
+                requestIndex: record.requestIndex, userId: record.metadata.userId,
+                modelId: record.metadata.modelId, providerId: record.metadata.providerId,
+                agentStage: record.metadata.agentStage, timestamp: record.metadata.timestamp,
+                traceId: record.metadata.traceId,
+            } : null };
     }
     public async discardRecovery(params: AgentRecoveryDiscardParams): Promise<unknown> {
         const session = await this.requireSession(params.sessionId);
         this.assertAuthority(session, params.userId, params.root);
-        const worker = await this.ensureWorker(session);
-        return this.request(worker, { type: 'recovery:discard', requestId: randomUUID(),
-            params: { ...params, userId: session.userId, root: session.workspaceRoot }, });
+        const journalDirectory = path.join(this.store.getSessionDir(session.userId, session.sessionId), 'journal');
+        await LLMRequestJournal.getInstance().discardRecoveryFromDirectory(
+            journalDirectory, session.userId, params.requestIndex);
+        return { success: true };
     }
     public async clearSession(params: { sessionId: string;
         userId: string;
@@ -416,7 +436,8 @@ export class AgentSessionManager {
         handle.onExit((code) => this.onWorkerExit(record, code));
         this.workers.set(session.sessionId, record);
         try { await this.request(record, {
-                type: 'init', requestId: randomUUID(), session, sessionDir, paths: this.paths, });
+                type: 'init', requestId: randomUUID(), session, sessionDir, paths: this.paths, },
+            { timeoutMs: this.initTimeoutMs });
             return record;
         } catch (error) { record.stopping = true;
             try { await handle.kill();

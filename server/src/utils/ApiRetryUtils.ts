@@ -15,7 +15,8 @@
  * 避免各调用点重复实现分类与退避逻辑。
  */
 /** 服务过载/临时故障类 HTTP 状态码（值得自动重试） */
-export const SERVICE_BUSY_HTTP_STATUS = new Set([408, 409, 425, 429, 500, 502, 503, 504, 524]);
+// 554 是国内网关/代理常见的「上游超时/无响应」非标准状态（错误体通常为空），与 524 同类，可安全重试。
+export const SERVICE_BUSY_HTTP_STATUS = new Set([408, 409, 425, 429, 500, 502, 503, 504, 524, 554]);
 /** 常见 Node.js/undici 网络层错误码（未收到 HTTP 响应） */
 const NETWORK_ERROR_CODES = new Set(['ETIMEDOUT', 'ECONNRESET', 'ECONNREFUSED', 'ECONNABORTED', 'ENOTFOUND',
     'EAI_AGAIN', 'ENETUNREACH', 'EHOSTUNREACH', 'EADDRINFO', 'EPIPE',]);
@@ -30,6 +31,7 @@ export function describeHttpStatusHint(status: number): string | null { if (!Num
         case 504: return '上游网关等待超时（504 Gateway Timeout）。可重新发送；若反复出现请缩小单轮输入。';
         case 502: return '上游网关收到无效响应（502 Bad Gateway）。可重新发送重试。';
         case 503: return '上游服务暂时过载（503）。系统会自动重试；若持续出现请稍后再试。';
+        case 554: return '上游服务暂时不可用或响应超时（554）。系统会自动重试；若持续出现请稍后再试。';
         case 429: return '上游触发限流（429）。系统会自动重试并压缩上下文；若持续出现请稍后再试。';
         default: return null;
     }
@@ -99,12 +101,51 @@ export function classifyRetryableError(error: any): RetryVerdict {
     // 3) 无 HTTP 状态且无法归类 → 保守视为网络层错误，沿用旧逻辑（可重试）
     return { retryable: true, category: 'network', reason: 'no-http-status', status: -1 };
 }
+const MAX_RETRY_AFTER_MS = 120000;
+function parseRetryAfterMs(value: unknown): number | undefined {
+    if (value === undefined || value === null || value === '')
+        return undefined;
+    if (typeof value === 'number' && Number.isFinite(value))
+        return Math.max(0, Math.min(value * 1000, MAX_RETRY_AFTER_MS));
+    const text = String(value).trim();
+    if (/^\d+(?:\.\d+)?$/.test(text))
+        return Math.max(0, Math.min(Number(text) * 1000, MAX_RETRY_AFTER_MS));
+    const timestamp = Date.parse(text);
+    if (Number.isFinite(timestamp))
+        return Math.max(0, Math.min(timestamp - Date.now(), MAX_RETRY_AFTER_MS));
+    return undefined;
+}
+/** 从 OpenAI SDK / fetch / undici 错误对象里读取 Retry-After（秒数或 HTTP 日期）。 */
+export function getRetryAfterMs(error: any): number | undefined {
+    if (!error || typeof error !== 'object')
+        return undefined;
+    const candidates = [error.headers, error.response?.headers, error.cause?.headers];
+    for (const headers of candidates) {
+        if (!headers)
+            continue;
+        let raw: unknown;
+        if (typeof headers.get === 'function') {
+            try { raw = headers.get('retry-after') ?? headers.get('Retry-After');
+            } catch { raw = undefined;
+            }
+        } else { raw = headers['retry-after'] ?? headers['Retry-After'];
+        }
+        const parsed = parseRetryAfterMs(raw);
+        if (parsed !== undefined)
+            return parsed;
+    }
+    return parseRetryAfterMs(error.retryAfter ?? error.retry_after);
+}
 /**
  * 计算第 attempt 次（从 0 开始）重试前的等待毫秒数。
- * 指数退避 + ±20% 抖动，避免多请求同时重试形成惊群。
+ * 服务端明确返回 Retry-After 时优先遵守（TPM 限流往往按 60s 窗口重置，固定 30s 上限会提前重试）；
+ * 否则指数退避 + ±20% 抖动，避免同请求同时重试形成惊群。
  * 服务过载/限流类错误退避更激进（base 2s），网络层 base 1s。
  */
-export function computeRetryDelayMs(attempt: number, category: RetryCategory, maxDelayMs: number = 30000): number {
+export function computeRetryDelayMs(attempt: number, category: RetryCategory, maxDelayMs: number = 30000, error?: any): number {
+    const retryAfterMs = getRetryAfterMs(error);
+    if (retryAfterMs !== undefined)
+        return Math.round(retryAfterMs);
     const base = category === 'network' ? 1000 : 2000;
     const exponential = Math.min(base * Math.pow(2, Math.max(0, attempt)), maxDelayMs);
     const jitter = 1 + (Math.random() * 0.4 - 0.2); // 0.8 ~ 1.2
@@ -148,7 +189,7 @@ export async function withApiRetry<T>(fn: () => Promise<T>, options: WithApiRetr
             if (!verdict.retryable || !category || attempt >= maxAttempts) { throw error;
             }
             attempts[category] = attempt + 1;
-            const delayMs = computeRetryDelayMs(attempt, category);
+            const delayMs = computeRetryDelayMs(attempt, category, undefined, error);
             if (options.onRetry) { options.onRetry({ attempt: attempt + 1, maxAttempts, verdict, delayMs });
             }
             await new Promise((resolve) => setTimeout(resolve, delayMs));

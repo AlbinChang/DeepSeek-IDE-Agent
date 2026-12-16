@@ -44,6 +44,18 @@ interface AgentChatProps {
 
 
 const RECOVERY_EXPIRED_MESSAGE = '上次未完成的请求已失效或仍在执行中，本次恢复已跳过。可直接发送新的指令继续任务。';
+const RECOVERY_RETRY_DELAYS_MS = [600, 1600];
+function isTransientRecoveryFailure(detail: unknown): boolean {
+    const text = detail instanceof Error ? `${detail.name} ${detail.message}` : String(detail ?? '');
+    return /timed?\s*out|timeout|超时|worker.*(?:start|init)|初始化/i.test(text);
+}
+function describeRecoveryLoadError(error: unknown): string {
+    const raw = error instanceof Error ? error.message : String(error ?? '');
+    if (/timed?\s*out|timeout|超时/i.test(raw)) {
+        return '读取恢复状态超时，Agent 可能仍在初始化或处理任务；请稍后重试或直接发送新指令。';
+    }
+    return raw || '读取上次未完成的 Agent 请求失败';
+}
 
 type ReasoningEffortValue = 'default' | 'low' | 'high' | 'max';
 const REASONING_EFFORT_LABELS: Record<ReasoningEffortValue, string> = {
@@ -239,33 +251,50 @@ const AgentChatInner: React.FC<AgentChatProps> = ({ sessionId, controller, onTit
             setRecoveryError(null);
             return;
         }
+        // 对话执行期间不查询恢复记录：此时查询既无意义（当前 trace 处于活跃态），
+        // 又会和 429 重试/上下文压缩争抢 worker；等本轮结束后再查，避免误报超时。
+        if (isLoading) {
+            setRecoveryError(null);
+            return;
+        }
 
         setPendingRecovery(null);
         setIsRecoveryPromptOpen(false);
         setRecoveryError(null);
         let cancelled = false;
         void (async () => {
-            try {
-                const result = await electronBridge.getAgentRecovery({ userId: USER_ID, root: workspaceRoot, sessionId });
-                if (cancelled) return;
-                if (!result.success) {
-                    setRecoveryError(result.error || '读取上次未完成的 Agent 请求失败');
+            const maxAttempts = RECOVERY_RETRY_DELAYS_MS.length + 1;
+            for (let attempt = 0; attempt < maxAttempts; attempt++) {
+                if (attempt > 0) {
+                    await new Promise((resolve) => setTimeout(resolve, RECOVERY_RETRY_DELAYS_MS[attempt - 1]));
+                    if (cancelled) return;
+                }
+                try {
+                    const result = await electronBridge.getAgentRecovery({ userId: USER_ID, root: workspaceRoot, sessionId });
+                    if (cancelled) return;
+                    if (!result.success) {
+                        if (isTransientRecoveryFailure(result.error) && attempt + 1 < maxAttempts) continue;
+                        setRecoveryError(result.error || '读取上次未完成的 Agent 请求失败');
+                        return;
+                    }
+                    setPendingRecovery(result.recovery);
+                    setIsRecoveryPromptOpen(!!result.recovery);
+                    setRecoveryError(null);
+                    return;
+                } catch (error) {
+                    if (cancelled) return;
+                    if (isTransientRecoveryFailure(error) && attempt + 1 < maxAttempts) continue;
+                    console.error('[AgentChat] Failed to load pending recovery:', error);
+                    setRecoveryError(describeRecoveryLoadError(error));
                     return;
                 }
-                setPendingRecovery(result.recovery);
-                setIsRecoveryPromptOpen(!!result.recovery);
-                setRecoveryError(null);
-            } catch (error) {
-                if (cancelled) return;
-                console.error('[AgentChat] Failed to load pending recovery:', error);
-                setRecoveryError(error instanceof Error ? error.message : String(error));
             }
         })();
 
         return () => {
             cancelled = true;
         };
-    }, [workspaceRoot, sessionId]);
+    }, [workspaceRoot, sessionId, isLoading]);
 
     // 恢复弹窗里的数据来自一次快照，期间记录可能已被清理或被更早的流程标记完成。
     // 恢复/放弃前都以磁盘上的最新状态为准，避免拿着失效的序号反复失败。

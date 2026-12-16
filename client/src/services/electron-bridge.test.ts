@@ -84,4 +84,25 @@ describe('electronBridge agent stream isolation', () => { beforeEach(() => { vi.
         expect(cancelAgentChat).toHaveBeenCalledWith('mine');
         expect(cleanup).toHaveBeenCalledTimes(1);
     });
+    it('keeps listening after error so the terminal done event is forwarded', async () => {
+        let listener: (event: any) => void = () => { };
+        const start = deferred<string>();
+        const cleanup = vi.fn();
+        (window as any).electronAPI = { startAgentChat: vi.fn(() => start.promise),
+            onAgentEvent: vi.fn((callback: (event: any) => void) => { listener = callback;
+                return cleanup;
+            }), };
+        const { electronBridge } = await import('@/services/electron-bridge');
+        const events: any[] = [];
+        const pending = electronBridge.startAgentChat({ userId: 'u', sessionId: 'session-a', userInstruct: 'go', traceId: 'trace' }, (event) => events.push(event));
+        start.resolve('stream-a');
+        await Promise.resolve();
+        listener({ sessionId: 'session-a', traceId: 'trace', streamId: 'stream-a', type: 'init', timestamp: 1 });
+        listener({ sessionId: 'session-a', traceId: 'trace', streamId: 'stream-a', type: 'error', content: '429 rate limited', timestamp: 2 });
+        expect(cleanup).toHaveBeenCalledTimes(0);
+        listener({ sessionId: 'session-a', traceId: 'trace', streamId: 'stream-a', type: 'done', timestamp: 3 });
+        await pending;
+        expect(events.map((event) => event.type)).toEqual(['init', 'error', 'done']);
+        expect(cleanup).toHaveBeenCalledTimes(1);
+    });
 });

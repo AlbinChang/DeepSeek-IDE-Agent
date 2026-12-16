@@ -752,6 +752,11 @@ export class AgentTurnEngine {
             // 各分类的重试预算相互独立：网络错误不应挤占服务过载/限流的重试次数
             const retryAttempts: Record<'rate_limited' | 'service_busy' | 'network', number> = { rate_limited: 0,
                 service_busy: 0, network: 0, };
+            // 同一轮内的 429/5xx 重试通常请求体完全相同：不重复写数 MB 的 journal 文件，
+            // 只保留首个可恢复记录；上下文压缩或进入下一轮工具循环后自然会写入新记录。
+            let journaledHistoryRef: any[] | undefined;
+            let journaledReplayPayload: any;
+            let journaledForceFinalAnswer: boolean | undefined;
             while (retryCount <= MAX_ALLOWED_RETRIES && !apiSuccess) { fullContent = "";
                 fullReasoning = "";
                 toolCalls = [];
@@ -857,11 +862,17 @@ export class AgentTurnEngine {
                     console.warn(`${getTS()} [AgentTurnEngine] 请求体包含 ${sanitizedRequest.repairedStrings} 处孤立 UTF-16 代理码元，`
                         + `已替换为 U+FFFD（否则服务端会以 400 拒绝整个请求；turn=${turns}）`);
                 }
-                if (!skipJournal) { try { await LLMRequestJournal.getInstance().recordRequest({ root, userId,
+                const requestJournalUnchanged = journaledHistoryRef === activeHistory
+                    && journaledReplayPayload === replayPayload
+                    && journaledForceFinalAnswer === forceFinalAnswer;
+                if (!skipJournal && !requestJournalUnchanged) { try { await LLMRequestJournal.getInstance().recordRequest({ root, userId,
                             modelId: typeof requestPayload.model === "string" ? requestPayload.model : finalModelId,
                             providerId: options.provider?.id, agentStage: options.agentStage ?? "主Agent",
                             traceId: currentTraceId, recoveryContext: options.recoveryContext, payload: requestPayload,
                         });
+                        journaledHistoryRef = activeHistory;
+                        journaledReplayPayload = replayPayload;
+                        journaledForceFinalAnswer = forceFinalAnswer;
                     } catch (journalError) {
                         // 请求日志是诊断用途：磁盘满/目录只读时只告警，绝不能中断整轮对话。
                         console.warn(`${getTS()} [AgentTurnEngine] LLM request journal write failed:`, journalError);
@@ -1295,7 +1306,7 @@ export class AgentTurnEngine {
                                         overloadRetryCount = 0;
                                 }
                             }
-                            const delayMs = computeRetryDelayMs(retryAttempts[retryCategory] - 1, retryCategory);
+                            const delayMs = computeRetryDelayMs(retryAttempts[retryCategory] - 1, retryCategory, undefined, error);
                             const errCode = error.cause?.code || error.code || (verdict.status > 0 ? `HTTP ${verdict.status}` : 'NETWORK');
                             console.warn(`${getTS()} [AgentTurnEngine] 遇到${label}错误 (${verdict.reason}, code=${errCode})，`
                                 + `正在进行第 ${retryAttempts[retryCategory]}/${maxRetries} 次重试`

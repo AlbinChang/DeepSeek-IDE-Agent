@@ -11,6 +11,7 @@ import { getBeijingLogTimePrefix } from "@/utils/TimeUtils.js";
 import { resolveAgentStateRoot } from "@/utils/AgentSessionState.js";
 import type { LLMRequestRecord } from "@/services/LLMRequestJournal.js";
 import { selectVisionToolsMetadata, type VisionTurnState } from "@/services/AgentVisionService.js";
+import { describeHttpStatusHint } from "@/utils/ApiRetryUtils.js";
 /** 最近一次评估报告落盘路径（工作区相对路径，系统内部上下文补充文件） */
 const EVALUATION_REPORT_RELATIVE_PATH = ".evaluate/evl_result.md";
 /** 评估报告不完整时，最多自动续写几次（避免无限循环） */
@@ -251,6 +252,8 @@ export class EvaluationAgentService {
         } catch (err: any) { if (requestGateFailed || err?.name === "AbortError" || abortSignal?.aborted)
                 throw err;
             const errMsg = String(err?.message || err || "未知异常").trim();
+            const statusMatch = errMsg.match(/^(?:HTTP\s*)?(\d{3})\b/);
+            const statusHint = statusMatch ? describeHttpStatusHint(Number.parseInt(statusMatch[1], 10)) : null;
             // 评估异常不能伪装成“需要主Agent继续迭代”：否则主Agent会把异常文本
             // 当成修复清单，反复扫描工作区却找不到可执行项。
             decision = "evaluation_failed";
@@ -258,7 +261,7 @@ export class EvaluationAgentService {
             p0p1IssueCount = 1;
             finalReportComplete = false;
             finalReply = ["## 评估执行异常", "",
-                `评估Agent在运行过程中出现异常：${errMsg}`,
+                `评估Agent在运行过程中出现异常：${errMsg}${statusHint ? `\n${statusHint}` : ""}`,
                 "", "系统已停止本轮修复循环；请重试评估，不要依据本报告臆造「可直接修复清单」。", "", "问题个数：1", "P0+P1问题个数：1", "执行结论：评估失败",].join("\n");
             console.error(`${getTS()} [EvaluationAgent] runTurns failed for user: ${userId}`, err);
         }

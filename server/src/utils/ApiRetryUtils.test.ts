@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { classifyRetryableError, computeRetryDelayMs, withApiRetry, describeHttpStatusHint, SERVICE_BUSY_HTTP_STATUS, } from "./ApiRetryUtils.js";
+import { classifyRetryableError, computeRetryDelayMs, withApiRetry, describeHttpStatusHint, getRetryAfterMs, SERVICE_BUSY_HTTP_STATUS, } from "./ApiRetryUtils.js";
 describe("classifyRetryableError", () => {
     it("treats HTTP 503 (DeepSeek Service is too busy) as retryable service_busy", () => {
         const verdict = classifyRetryableError({ status: 503, message: "Service is too busy" });
@@ -155,7 +155,51 @@ describe("withApiRetry", () => {
     });
 });
 describe("SERVICE_BUSY_HTTP_STATUS", () => { it("includes the transient overload status codes", () => {
-        expect([...SERVICE_BUSY_HTTP_STATUS].sort((a, b) => a - b)).toEqual([408, 409, 425, 429, 500, 502, 503, 504, 524]);
+        expect([...SERVICE_BUSY_HTTP_STATUS].sort((a, b) => a - b)).toEqual([408, 409, 425, 429, 500, 502, 503, 504, 524, 554]);
+    });
+});
+describe("554 上游超时（空响应体）", () => {
+    it("归类为可重试的 service_busy 并给出提示", () => {
+        const verdict = classifyRetryableError(Object.assign(new Error("554 status code (no body)"), { status: 554 }));
+        expect(verdict).toMatchObject({ retryable: true, category: "service_busy", status: 554 });
+        expect(classifyRetryableError({ message: "554 status code (no body)" })).toMatchObject({
+            retryable: true, category: "service_busy", status: 554 });
+        expect(describeHttpStatusHint(554)).toContain("554");
+        expect(describeHttpStatusHint(554)).toContain("重试");
+    });
+    it("重试一次 554 后成功返回", async () => {
+        vi.useFakeTimers();
+        try { let calls = 0;
+            const fn = vi.fn(async () => { calls += 1;
+                if (calls === 1) { throw Object.assign(new Error("554 status code (no body)"), { status: 554 });
+                }
+                return "ok";
+            });
+            const promise = withApiRetry(fn, { serviceBusyRetries: 2 });
+            await vi.advanceTimersByTimeAsync(5000);
+            await expect(promise).resolves.toBe("ok");
+            expect(fn).toHaveBeenCalledTimes(2);
+        } finally { vi.useRealTimers();
+        }
+    });
+});
+describe("Retry-After 解析", () => {
+    it("支持数字秒数、Headers.get 与 HTTP 日期，并限制上限", () => {
+        vi.useFakeTimers();
+        try {
+            vi.setSystemTime(new Date("2026-12-16T08:00:00.000Z"));
+            expect(getRetryAfterMs({ headers: { "retry-after": "45" } })).toBe(45000);
+            expect(getRetryAfterMs({ response: { headers: { "Retry-After": "12" } } })).toBe(12000);
+            expect(getRetryAfterMs({ headers: new Headers({ "retry-after": "7" }) })).toBe(7000);
+            expect(getRetryAfterMs({ headers: { "retry-after": "Wed, 16 Dec 2026 08:01:30 GMT" } })).toBe(90000);
+            expect(getRetryAfterMs({ headers: { "retry-after": "999" } })).toBe(120000);
+            expect(getRetryAfterMs({ message: "no headers" })).toBeUndefined();
+            const err = { status: 429, headers: { "retry-after": "60" } };
+            vi.spyOn(Math, "random").mockReturnValue(0.5);
+            expect(computeRetryDelayMs(0, "rate_limited", undefined, err)).toBe(60000);
+        } finally { vi.restoreAllMocks();
+            vi.useRealTimers();
+        }
     });
 });
 describe("withApiRetry（524 网关超时）", () => { it("重试一次 524 后成功返回", async () => { vi.useFakeTimers();

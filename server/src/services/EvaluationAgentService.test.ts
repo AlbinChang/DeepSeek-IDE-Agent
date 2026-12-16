@@ -342,4 +342,13 @@ describe("EvaluationAgentService report integrity", () => { const service = new 
         expect(result.finalReply).toContain("gateway closed");
         expect(result.finalReply).toContain("执行结论：评估失败");
     });
+    it("adds an actionable hint when the evaluator fails with an HTTP gateway status", async () => {
+        const agentService = mockEvaluationDependencies();
+        vi.spyOn(AgentTurnEngine, "runTurns").mockRejectedValueOnce(Object.assign(new Error("554 status code (no body)"), { status: 554 }));
+        const result = await new EvaluationAgentService().runEvaluation(buildEvaluationInput(agentService));
+        expect(result.decision).toBe("evaluation_failed");
+        expect(result.finalReply).toContain("554 status code (no body)");
+        expect(result.finalReply).toContain("554");
+        expect(result.finalReply).toContain("重试");
+    });
 });
