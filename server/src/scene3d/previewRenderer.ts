@@ -142,6 +142,7 @@ export interface Scene3dVideoRenderResult {
 const MIME_BY_EXT: Record<string, string> = { '.glb': 'model/gltf-binary', '.gltf': 'model/gltf+json',
     '.obj': 'text/plain; charset=utf-8', '.stl': 'model/stl', '.bin': 'application/octet-stream', '.png': 'image/png',
     '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.ktx2': 'image/ktx2',
+    '.hdr': 'application/octet-stream', '.exr': 'application/octet-stream',
     '.glsl': 'text/plain; charset=utf-8', '.vert': 'text/plain; charset=utf-8', '.frag': 'text/plain; charset=utf-8', };
 const MAX_VIEWPORT = 4096;
 const MIN_VIEWPORT = 64;
@@ -797,8 +798,8 @@ async function renderInternal(request: Scene3dRenderRequest): Promise<Scene3dRen
     } finally { await session.close();
     }
 }
-const MAX_FRAMES = 900;
-const MAX_ANIMATION_SECONDS = 60;
+const MAX_FRAMES = 14400;
+const MAX_ANIMATION_SECONDS = 600;
 async function renderAnimationInternal(request: Scene3dAnimationRenderRequest): Promise<Scene3dAnimationRenderResult> {
     const startedAt = Date.now();
     const width = clampViewport(request.width, 960);

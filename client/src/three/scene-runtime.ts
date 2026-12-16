@@ -20,12 +20,15 @@ import { OBJLoader } from 'three/addons/loaders/OBJLoader.js';
 import { STLLoader } from 'three/addons/loaders/STLLoader.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { Sky } from 'three/addons/objects/Sky.js';
+import { Reflector } from 'three/addons/objects/Reflector.js';
 import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { BokehPass } from 'three/addons/postprocessing/BokehPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import { GTAOPass } from 'three/addons/postprocessing/GTAOPass.js';
+import { SSRPass } from 'three/addons/postprocessing/SSRPass.js';
 import { SMAAPass } from 'three/addons/postprocessing/SMAAPass.js';
 import { FXAAPass } from 'three/addons/postprocessing/FXAAPass.js';
 import { HDRLoader } from 'three/addons/loaders/HDRLoader.js';
@@ -81,22 +84,70 @@ export interface Scene3dMaterial {
     /** MeshPhysicalMaterial 扩展（存在时启用物理材质：清漆/玻璃/织物/虹彩） */
     clearcoat?: number;
     clearcoatRoughness?: number;
+    clearcoatNormalMap?: string;
+    clearcoatNormalScale?: number;
     transmission?: number;
+    transmissionMap?: string;
     thickness?: number;
+    thicknessMap?: string;
     ior?: number;
     specularIntensity?: number;
+    specularColor?: string;
+    anisotropy?: number;
+    anisotropyRotation?: number;
+    dispersion?: number;
     iridescence?: number;
     iridescenceIOR?: number;
+    iridescenceThicknessRange?: [number, number];
     sheen?: number;
     sheenRoughness?: number;
     sheenColor?: string;
     attenuationColor?: string;
     attenuationDistance?: number;
+    /** 顶点色（`mesh` 原始网格自带 colors 时自动启用） */
+    vertexColors?: boolean;
     /** 自定义 GLSL 着色器材质（存在时忽略 PBR 字段，使用 ShaderMaterial） */
     shader?: Scene3dShaderSpec;
 }
+/** 真实感水面：平面镜像反射 + 程序化波浪法线 + 菲涅尔 + 掠射日辉 */
+export interface Scene3dWaterSpec {
+    deepColor?: string;
+    shallowColor?: string;
+    /** 0-1：整体反射占比 */
+    reflection?: number;
+    /** 波浪空间频率（1/m） */
+    waveScale?: number;
+    /** 波浪法线斜率幅度（0-1） */
+    waveHeight?: number;
+    waveSpeed?: number;
+    /** 反射采样扰动强度（屏幕 UV） */
+    distortion?: number;
+    glint?: number;
+    glintColor?: string;
+    opacity?: number;
+    fresnelPower?: number;
+    /** 镜像渲染分辨率系数（0.25-1，默认 0.5） */
+    reflectionResolution?: number;
+    roughness?: number;
+}
+export interface Scene3dInstanceEntry {
+    position?: Vec3;
+    rotation?: Vec3;
+    scale?: Vec3 | number;
+}
+export interface Scene3dCloudSpec {
+    coverage?: number;
+    density?: number;
+    color?: string;
+    shadowColor?: string;
+    sunColor?: string;
+    scale?: number;
+    speed?: number;
+    opacity?: number;
+    horizonFade?: number;
+}
 export interface Scene3dObject {
-    type: 'box' | 'sphere' | 'cylinder' | 'cone' | 'torus' | 'torusKnot' | 'plane' | 'ring' | 'capsule' | 'text' | 'line' | 'bars' | 'graph' | 'model' | 'group' | 'particles' | 'beam';
+    type: 'box' | 'sphere' | 'cylinder' | 'cone' | 'torus' | 'torusKnot' | 'plane' | 'ring' | 'capsule' | 'text' | 'line' | 'bars' | 'graph' | 'model' | 'group' | 'particles' | 'beam' | 'water' | 'instances' | 'mesh';
     name?: string;
     position?: Vec3;
     /** 角度制，避免模型在弧度上反复算错 */
@@ -166,6 +217,19 @@ export interface Scene3dObject {
     spread?: number;
     /** beam：光束锥角（度） */
     angle?: number;
+    /** water：水面材质参数（平面法线朝 +Y，宽高见 width/height） */
+    water?: Scene3dWaterSpec;
+    /** instances：实例化几何（复用同一 primitive 几何 + material 绘制大量实例） */
+    geometry?: 'box' | 'sphere' | 'cylinder' | 'cone' | 'capsule' | 'plane' | 'ring' | 'torus';
+    positions?: Vec3[];
+    rotations?: Vec3[];
+    scales?: Array<Vec3 | number>;
+    /** mesh：原始三角网格（展平顶点坐标，3 的倍数；indices 可选；normals/uvs/colors 可选） */
+    vertices?: number[];
+    indices?: number[];
+    normals?: number[];
+    uvs?: number[];
+    colors?: number[];
 }
 export interface Scene3dGraphNode {
     id?: string;
@@ -257,7 +321,36 @@ export interface Scene3dPostSpec {
         lift?: Vec3;
         gain?: Vec3;
     };
+    /** 屏幕空间环境光遮蔽（GTAO），补充接触阴影与空间层次 */
+    ao?: { intensity?: number;
+        radius?: number;
+        distanceExponent?: number;
+        thickness?: number;
+        scale?: number;
+        samples?: number;
+        screenSpaceRadius?: boolean;
+    };
+    /** 屏幕空间反射（SSR），适合湿润地面/玻璃幕墙等非平面反射 */
+    ssr?: { intensity?: number;
+        maxDistance?: number;
+        thickness?: number;
+        blur?: boolean;
+        resolutionScale?: number;
+        bouncing?: boolean;
+    };
+    /** 自定义全屏后期 pass（GLSL 片元着色器；可读取 tDiffuse 并自由实现体积光/镜头效果/风格化调色） */
+    passes?: Scene3dPostPassSpec[];
     aa?: 'none' | 'fxaa' | 'smaa';
+}
+export interface Scene3dPostPassSpec {
+    name?: string;
+    /** 片元 .glsl 文件（相对场景文件）或内联 fragmentSource */
+    fragment?: string;
+    fragmentSource?: string;
+    uniforms?: Record<string, unknown>;
+    /** true=在色调映射前的线性空间执行；默认 false=显示空间执行 */
+    linear?: boolean;
+    enabled?: boolean;
 }
 export interface Scene3dSpec {
     schema?: string;
@@ -280,8 +373,8 @@ export interface Scene3dSpec {
     render?: { shadows?: boolean;
         grid?: boolean;
         axes?: boolean;
-        /** studio=室内灯箱；hdr=外部 HDR/EXR；city/day/dawn/golden/night/overcast=程序化 IBL 环境预设 */
-        environment?: 'studio' | 'none' | 'hdr' | 'city' | 'day' | 'dawn' | 'golden' | 'night' | 'overcast';
+        /** studio=室内灯箱；hdr=外部 HDR/EXR；sky=由物理天空实时生成 IBL；city/day/dawn/golden/night/overcast=程序化 IBL 环境预设 */
+        environment?: 'studio' | 'none' | 'hdr' | 'sky' | 'city' | 'day' | 'dawn' | 'golden' | 'night' | 'overcast';
         environmentIntensity?: number;
         /** 是否把环境贴图作为背景（程序化预设与 hdr 均可用） */
         environmentBackground?: boolean;
@@ -298,6 +391,8 @@ export interface Scene3dSpec {
             mieCoefficient?: number;
             mieDirectionalG?: number;
         };
+        /** 程序化体积云层（跟随相机的半球天穹，逐帧确定性演化） */
+        clouds?: Scene3dCloudSpec;
         /** 后期处理链：配置后走 EffectComposer，预览与无头导出同源 */
         post?: Scene3dPostSpec;
         fog?: { color?: string;
@@ -386,7 +481,7 @@ export interface Scene3dPreviewHandle {
 }
 const DEFAULT_BACKGROUND = '#0b0d12';
 const DEFAULT_FOV = 40;
-const MAX_OBJECTS = 400;
+const MAX_OBJECTS = 4000;
 const DEG2RAD = Math.PI / 180;
 function color(value: string | undefined, fallback: string): THREE.Color { if (!value)
         return new THREE.Color(fallback);
@@ -548,6 +643,8 @@ async function loadShaderTexture(src: string, colorSpace: 'srgb' | 'linear', tex
     textureCache.set(key, texture);
     return texture;
 }
+const MANAGED_SHADER_UNIFORMS = new Set(['uTime', 'uResolution', 'uAspect', 'uEnvMap', 'uEnvIntensity',
+    'uSunDirection', 'uSunColor', 'uFogColor', 'uFogDensity',]);
 async function buildShaderMaterial(shaderSpec: Scene3dShaderSpec, materialSpec: Scene3dMaterial, textureCache: Map<string, THREE.Texture>, resolveUrl: (src: string) => string | Promise<string>, runtime: Scene3dShaderRuntime, label: string): Promise<THREE.ShaderMaterial> {
     const vertexShader = await loadShaderSource(shaderSpec.vertex, shaderSpec.vertexSource, resolveUrl, runtime.sourceCache);
     const fragmentShader = await loadShaderSource(shaderSpec.fragment, shaderSpec.fragmentSource, resolveUrl, runtime.sourceCache);
@@ -563,7 +660,7 @@ async function buildShaderMaterial(shaderSpec: Scene3dShaderSpec, materialSpec: 
     const textureLoads: Array<Promise<void>> = [];
     const handled = new Set<string>();
     for (const [name, raw] of Object.entries(provided)) {
-        if (name === 'uTime' || name === 'uResolution' || name === 'uAspect')
+        if (MANAGED_SHADER_UNIFORMS.has(name))
             continue;
         handled.add(name);
         const descriptor = unwrapShaderUniform(raw);
@@ -621,7 +718,8 @@ async function buildShaderMaterial(shaderSpec: Scene3dShaderSpec, materialSpec: 
     return material;
 }
 const MATERIAL_TEXTURE_CHANNELS: Array<{ specKey: keyof Scene3dMaterial;
-    materialKey: 'map' | 'normalMap' | 'roughnessMap' | 'metalnessMap' | 'aoMap' | 'emissiveMap' | 'alphaMap' | 'bumpMap';
+    materialKey: 'map' | 'normalMap' | 'roughnessMap' | 'metalnessMap' | 'aoMap' | 'emissiveMap' | 'alphaMap' | 'bumpMap'
+        | 'clearcoatNormalMap' | 'transmissionMap' | 'thicknessMap';
     colorSpace: 'srgb' | 'linear';
 }> = [
     { specKey: 'map', materialKey: 'map', colorSpace: 'srgb' },
@@ -632,10 +730,14 @@ const MATERIAL_TEXTURE_CHANNELS: Array<{ specKey: keyof Scene3dMaterial;
     { specKey: 'emissiveMap', materialKey: 'emissiveMap', colorSpace: 'srgb' },
     { specKey: 'alphaMap', materialKey: 'alphaMap', colorSpace: 'linear' },
     { specKey: 'bumpMap', materialKey: 'bumpMap', colorSpace: 'linear' },
+    { specKey: 'clearcoatNormalMap', materialKey: 'clearcoatNormalMap', colorSpace: 'linear' },
+    { specKey: 'transmissionMap', materialKey: 'transmissionMap', colorSpace: 'linear' },
+    { specKey: 'thicknessMap', materialKey: 'thicknessMap', colorSpace: 'linear' },
 ];
-const PHYSICAL_MATERIAL_KEYS = ['clearcoat', 'clearcoatRoughness', 'transmission', 'thickness', 'ior',
-    'specularIntensity', 'iridescence', 'iridescenceIOR', 'sheen', 'sheenRoughness', 'sheenColor',
-    'attenuationColor', 'attenuationDistance',] as const;
+const PHYSICAL_MATERIAL_KEYS = ['clearcoat', 'clearcoatRoughness', 'clearcoatNormalMap', 'clearcoatNormalScale',
+    'transmission', 'transmissionMap', 'thickness', 'thicknessMap', 'ior', 'specularIntensity', 'specularColor',
+    'anisotropy', 'anisotropyRotation', 'dispersion', 'iridescence', 'iridescenceIOR', 'iridescenceThicknessRange',
+    'sheen', 'sheenRoughness', 'sheenColor', 'attenuationColor', 'attenuationDistance',] as const;
 async function loadMaterialTexture(src: string, colorSpace: 'srgb' | 'linear', spec: Scene3dMaterial, textureCache: Map<string, THREE.Texture>, resolveUrl: (src: string) => string | Promise<string>): Promise<THREE.Texture> {
     const repeat = Array.isArray(spec.mapRepeat) && spec.mapRepeat.length === 2 ? spec.mapRepeat : [1, 1];
     const offset = Array.isArray(spec.mapOffset) && spec.mapOffset.length === 2 ? spec.mapOffset : [0, 0];
@@ -658,6 +760,49 @@ async function loadMaterialTexture(src: string, colorSpace: 'srgb' | 'linear', s
     textureCache.set(key, texture);
     return texture;
 }
+interface PreparedCustomPostPass {
+    name: string;
+    fragmentShader: string;
+    uniforms: Record<string, THREE.IUniform>;
+    linear: boolean;
+}
+async function prepareCustomPostPasses(postSpec: Scene3dPostSpec | undefined, textureCache: Map<string, THREE.Texture>, resolveUrl: (src: string) => string | Promise<string>, shaderRuntime: Scene3dShaderRuntime): Promise<PreparedCustomPostPass[]> {
+    const result: PreparedCustomPostPass[] = [];
+    const passes = Array.isArray(postSpec?.passes) ? postSpec.passes : [];
+    for (let index = 0; index < passes.length; index += 1) { const pass = passes[index];
+        if (!pass || pass.enabled === false)
+            continue;
+        const fragmentShader = await loadShaderSource(pass.fragment, pass.fragmentSource, resolveUrl, shaderRuntime.sourceCache);
+        const declarations = parseShaderUniformDeclarations(fragmentShader);
+        const declared = new Map(declarations.map((declaration) => [declaration.name, declaration]));
+        const uniforms: Record<string, THREE.IUniform> = { tDiffuse: { value: null },
+            uTime: { value: 0 }, uResolution: { value: new THREE.Vector2(1, 1) }, uAspect: { value: 1 } };
+        const provided = isPlainRecord(pass.uniforms) ? pass.uniforms : {};
+        for (const [name, raw] of Object.entries(provided)) { if (name === 'tDiffuse' || MANAGED_SHADER_UNIFORMS.has(name))
+                continue;
+            const descriptor = unwrapShaderUniform(raw);
+            const declaration = declared.get(name);
+            const type = descriptor.type ?? declaration?.type ?? 'float';
+            if (type === 'sampler2D') { if (typeof descriptor.value === 'string' && descriptor.value.trim()) {
+                    try { uniforms[name] = { value: await loadShaderTexture(descriptor.value.trim(), descriptor.colorSpace,
+                            textureCache, resolveUrl), }; } catch { uniforms[name] = { value: null };
+                    }
+                } else { uniforms[name] = { value: null };
+                }
+                continue;
+            }
+            uniforms[name] = { value: convertShaderUniformValue(type, descriptor.value, declaration?.arrayLength) };
+        }
+        for (const declaration of declarations) { if (Object.prototype.hasOwnProperty.call(uniforms, declaration.name))
+                continue;
+            uniforms[declaration.name] = { value: declaration.type === 'sampler2D'
+                    ? null
+                    : convertShaderUniformValue(declaration.type, undefined, declaration.arrayLength), };
+        }
+        result.push({ name: pass.name ?? `post-pass-${index}`, fragmentShader, uniforms, linear: pass.linear === true });
+    }
+    return result;
+}
 async function materialFrom(spec: Scene3dMaterial | undefined, textureCache: Map<string, THREE.Texture>, resolveUrl: (src: string) => string | Promise<string>, shaderRuntime?: Scene3dShaderRuntime, label?: string): Promise<THREE.Material> {
     if (spec?.shader && shaderRuntime) {
         return buildShaderMaterial(spec.shader, spec, textureCache, resolveUrl, shaderRuntime, label || 'shader');
@@ -679,7 +824,13 @@ async function materialFrom(spec: Scene3dMaterial | undefined, textureCache: Map
         clearcoat: num(spec?.clearcoat, 0, 0, 1), clearcoatRoughness: num(spec?.clearcoatRoughness, 0.1, 0, 1),
         transmission: num(spec?.transmission, 0, 0, 1), thickness: num(spec?.thickness, 0, 0, 1000),
         ior: num(spec?.ior, 1.5, 1, 2.5), specularIntensity: num(spec?.specularIntensity, 1, 0, 2),
+        specularColor: color(spec?.specularColor, '#ffffff'),
+        anisotropy: num(spec?.anisotropy, 0, 0, 1), anisotropyRotation: num(spec?.anisotropyRotation, 0, -720, 720) * DEG2RAD,
+        dispersion: num(spec?.dispersion, 0, 0, 10),
         iridescence: num(spec?.iridescence, 0, 0, 1), iridescenceIOR: num(spec?.iridescenceIOR, 1.3, 1, 2.5),
+        iridescenceThicknessRange: Array.isArray(spec?.iridescenceThicknessRange)
+            ? [num(spec!.iridescenceThicknessRange[0], 100, 0, 10000), num(spec!.iridescenceThicknessRange[1], 400, 0, 10000)]
+            : [100, 400],
         sheen: num(spec?.sheen, 0, 0, 1), sheenRoughness: num(spec?.sheenRoughness, 0.5, 0, 1),
         sheenColor: color(spec?.sheenColor, '#ffffff'),
         attenuationColor: color(spec?.attenuationColor, '#ffffff'),
@@ -702,6 +853,9 @@ async function materialFrom(spec: Scene3dMaterial | undefined, textureCache: Map
     }
     if (spec?.normalScale !== undefined && material.normalScale)
         material.normalScale.set(num(spec.normalScale, 1, 0, 10), num(spec.normalScale, 1, 0, 10));
+    if (spec?.clearcoatNormalScale !== undefined && 'clearcoatNormalScale' in material) { const coatScale = material.clearcoatNormalScale as THREE.Vector2;
+        coatScale.set(num(spec.clearcoatNormalScale, 1, 0, 10), num(spec.clearcoatNormalScale, 1, 0, 10));
+    }
     if (spec?.bumpScale !== undefined && material.bumpScale !== undefined)
         material.bumpScale = num(spec.bumpScale, 1, 0, 10);
     if (spec?.aoMapIntensity !== undefined)
@@ -1439,6 +1593,174 @@ void main() {
     c += noise * uGrain * 0.25;
     gl_FragColor = vec4(clamp(c, 0.0, 1.0), texel.a);
 }`;
+const WATER_VERTEX = `
+uniform mat4 textureMatrix;
+varying vec4 vReflectCoord;
+varying vec3 vWorld;
+void main() {
+    vec4 world = modelMatrix * vec4(position, 1.0);
+    vWorld = world.xyz;
+    vReflectCoord = textureMatrix * vec4(position, 1.0);
+    gl_Position = projectionMatrix * viewMatrix * world;
+}`;
+const WATER_FRAGMENT = `
+uniform sampler2D tDiffuse;
+uniform float uTime;
+uniform vec3 uDeepColor;
+uniform vec3 uShallowColor;
+uniform float uReflectivity;
+uniform float uWaveScale;
+uniform float uWaveHeight;
+uniform float uWaveSpeed;
+uniform float uDistortion;
+uniform float uGlint;
+uniform vec3 uGlintColor;
+uniform vec3 uSunDirection;
+uniform vec3 uSunColor;
+uniform vec3 uFogColor;
+uniform float uFogDensity;
+uniform float uOpacity;
+uniform float uFresnelPower;
+uniform float uRoughness;
+varying vec4 vReflectCoord;
+varying vec3 vWorld;
+
+vec3 waterNormal(vec2 p, float t) {
+    vec2 slope = vec2(0.0);
+    float freq = 1.0;
+    float amp = 0.055;
+    float phase = 0.0;
+    for (int i = 0; i < 4; i++) {
+        vec2 dir = normalize(vec2(cos(phase * 1.7 + 0.4), sin(phase * 1.3 + 0.8)));
+        float k = freq * 6.2831853;
+        float w = sqrt(9.81 * k) * 0.22;
+        float ph = dot(p, dir) * k + t * w + phase;
+        slope += dir * (amp * k * cos(ph));
+        freq *= 1.85;
+        amp *= 0.52;
+        phase += 2.13;
+    }
+    slope *= uWaveHeight * mix(1.0, 0.4, clamp(uRoughness, 0.0, 1.0));
+    return normalize(vec3(-slope.x, 1.0, -slope.y));
+}
+void main() {
+    vec3 V = normalize(cameraPosition - vWorld);
+    float dist = length(cameraPosition - vWorld);
+    vec3 N = waterNormal(vWorld.xz * uWaveScale, uTime * uWaveSpeed);
+    float ndv = clamp(dot(N, V), 0.0, 1.0);
+    float fresnel = clamp(0.03 + 0.97 * pow(1.0 - ndv, max(1.0, uFresnelPower)), 0.0, 1.0);
+    float reflection = clamp(uReflectivity * fresnel, 0.0, 0.98);
+    vec2 ruv = vReflectCoord.xy / max(vReflectCoord.w, 0.0001);
+    ruv += N.xz * uDistortion * (0.2 + 0.8 * fresnel);
+    ruv = clamp(ruv, vec2(0.002), vec2(0.998));
+    vec3 reflected = texture2D(tDiffuse, ruv).rgb;
+    vec3 body = mix(uDeepColor, uShallowColor, 0.25 + 0.75 * pow(1.0 - ndv, 2.5));
+    vec3 col = mix(body, reflected, reflection);
+    vec3 lightDir = normalize(uSunDirection);
+    vec3 H = normalize(V + lightDir);
+    float spec = pow(max(dot(N, H), 0.0), 260.0) * uGlint;
+    col += uSunColor * uGlintColor * spec;
+    float fog = 1.0 - exp(-uFogDensity * uFogDensity * dist * dist);
+    col = mix(col, uFogColor, clamp(fog, 0.0, 1.0));
+    gl_FragColor = vec4(col, uOpacity);
+    #include <tonemapping_fragment>
+    #include <colorspace_fragment>
+}`;
+const WATER_SHADER = {
+    name: 'Scene3dWaterShader',
+    uniforms: {
+        color: { value: new THREE.Color('#ffffff') },
+        tDiffuse: { value: null as THREE.Texture | null },
+        textureMatrix: { value: new THREE.Matrix4() },
+        uTime: { value: 0 },
+        uDeepColor: { value: new THREE.Color('#082238') },
+        uShallowColor: { value: new THREE.Color('#184a5c') },
+        uReflectivity: { value: 0.85 },
+        uWaveScale: { value: 0.02 },
+        uWaveHeight: { value: 0.08 },
+        uWaveSpeed: { value: 0.5 },
+        uDistortion: { value: 0.035 },
+        uGlint: { value: 1.0 },
+        uGlintColor: { value: new THREE.Color('#ffd8a8') },
+        uSunDirection: { value: new THREE.Vector3(0.4, 0.6, 0.4).normalize() },
+        uSunColor: { value: new THREE.Color('#ffffff') },
+        uFogColor: { value: new THREE.Color('#0b0d12') },
+        uFogDensity: { value: 0.0001 },
+        uOpacity: { value: 1 },
+        uFresnelPower: { value: 5.0 },
+        uRoughness: { value: 0.25 },
+    },
+    vertexShader: WATER_VERTEX,
+    fragmentShader: WATER_FRAGMENT,
+};
+const CLOUD_VERTEX = `
+varying vec3 vDir;
+void main() {
+    vDir = position;
+    gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+}`;
+const CLOUD_FRAGMENT = `
+uniform float uTime;
+uniform float uCoverage;
+uniform float uDensity;
+uniform float uScale;
+uniform float uSpeed;
+uniform float uOpacity;
+uniform float uHorizonFade;
+uniform vec3 uColor;
+uniform vec3 uShadowColor;
+uniform vec3 uSunColor;
+uniform vec3 uSunDirection;
+varying vec3 vDir;
+
+float hash21(vec2 p) {
+    p = fract(p * vec2(123.34, 456.21));
+    p += dot(p, p + 45.32);
+    return fract(p.x * p.y);
+}
+float noise2(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float a = hash21(i);
+    float b = hash21(i + vec2(1.0, 0.0));
+    float c = hash21(i + vec2(0.0, 1.0));
+    float d = hash21(i + vec2(1.0, 1.0));
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+float fbm(vec2 p) {
+    float value = 0.0;
+    float amp = 0.52;
+    mat2 rot = mat2(1.6, 1.2, -1.2, 1.6);
+    for (int i = 0; i < 5; i++) {
+        value += amp * noise2(p);
+        p = rot * p + vec2(3.1, 1.7);
+        amp *= 0.5;
+    }
+    return value;
+}
+void main() {
+    vec3 dir = normalize(vDir);
+    if (dir.y <= -0.04) discard;
+    float horizon = smoothstep(-0.02, uHorizonFade, dir.y);
+    if (horizon <= 0.001) discard;
+    vec2 p = dir.xz / max(dir.y + 0.06, 0.055) * uScale;
+    vec2 wind = vec2(uTime * uSpeed, uTime * uSpeed * 0.37);
+    float base = fbm(p + wind);
+    float detail = fbm(p * 2.35 - wind * 1.6 + 7.1);
+    float n = mix(base, detail, 0.35);
+    float threshold = 1.0 - clamp(uCoverage, 0.0, 1.0);
+    float cloud = smoothstep(threshold, threshold + 0.24 / max(0.25, uDensity), n);
+    cloud *= horizon * uOpacity;
+    if (cloud <= 0.003) discard;
+    vec3 sunDir = normalize(uSunDirection);
+    float sunAlign = max(dot(dir, sunDir), 0.0);
+    vec3 lit = mix(uColor, uSunColor, 0.18 + 0.55 * pow(sunAlign, 3.0));
+    vec3 col = mix(uShadowColor, lit, smoothstep(0.32, 0.78, n));
+    gl_FragColor = vec4(col, cloud);
+    #include <tonemapping_fragment>
+    #include <colorspace_fragment>
+}`;
 const PARTICLE_VERTEX = `
 attribute float size;
 uniform float uScale;
@@ -1764,11 +2086,82 @@ export async function createPreview(canvas: HTMLCanvasElement, spec: Scene3dSpec
     let controls: OrbitControls | null = null;
     let environment: THREE.Texture | null = null;
     let environmentSource: THREE.Texture | null = null;
+    let environmentIntensityValue = 0;
     let skyObject: Sky | null = null;
+    let cloudMesh: THREE.Mesh | null = null;
+    let cloudMaterial: THREE.ShaderMaterial | null = null;
+    let waterReflectionActive = false;
+    const waterHandles: Array<{ mesh: Reflector;
+        material: THREE.ShaderMaterial;
+        resolution: number;
+    }> = [];
     let disposed = false;
     const clock = new THREE.Clock();
     const buildContext: SceneBuildContext = { textureCache, resolveUrl, shaderRuntime, billboards: [], motions: [],
         labels: new Map(), };
+    const buildWaterObject = (object: Scene3dObject): THREE.Object3D => {
+        const waterSpec = object.water ?? {};
+        const width = num(object.width, 100, 0.001, 1e6);
+        const height = num(object.height, 100, 0.001, 1e6);
+        const geometry = new THREE.PlaneGeometry(width, height, 1, 1);
+        const resolution = num(waterSpec.reflectionResolution, 0.5, 0.1, 1);
+        const textureWidth = Math.max(128, Math.min(2048, Math.round((canvas.width || 1280) * resolution)));
+        const textureHeight = Math.max(128, Math.min(2048, Math.round((canvas.height || 720) * resolution)));
+        const reflector = new Reflector(geometry, { color: color(waterSpec.deepColor, '#082238'),
+            textureWidth, textureHeight, clipBias: 0.003, multisample: 0, shader: WATER_SHADER as object, });
+        const material = reflector.material as THREE.ShaderMaterial;
+        const uniforms = material.uniforms;
+        uniforms.uDeepColor.value = color(waterSpec.deepColor, '#082238');
+        uniforms.uShallowColor.value = color(waterSpec.shallowColor, '#184a5c');
+        uniforms.uReflectivity.value = num(waterSpec.reflection, 0.85, 0, 1);
+        uniforms.uWaveScale.value = num(waterSpec.waveScale, 0.02, 0.0001, 10);
+        uniforms.uWaveHeight.value = num(waterSpec.waveHeight, 0.08, 0, 1);
+        uniforms.uWaveSpeed.value = num(waterSpec.waveSpeed, 0.5, -10, 10);
+        uniforms.uDistortion.value = num(waterSpec.distortion, 0.035, 0, 0.5);
+        uniforms.uGlint.value = num(waterSpec.glint, 1, 0, 20);
+        uniforms.uGlintColor.value = color(waterSpec.glintColor, '#ffd8a8');
+        uniforms.uOpacity.value = num(waterSpec.opacity, 1, 0, 1);
+        uniforms.uFresnelPower.value = num(waterSpec.fresnelPower, 5, 1, 12);
+        uniforms.uRoughness.value = num(waterSpec.roughness, 0.25, 0, 1);
+        material.transparent = num(waterSpec.opacity, 1, 0, 1) < 1;
+        material.needsUpdate = true;
+        reflector.castShadow = false;
+        reflector.receiveShadow = false;
+        const originalBeforeRender = reflector.onBeforeRender.bind(reflector);
+        reflector.onBeforeRender = (renderer: THREE.WebGLRenderer, scene: THREE.Scene, camera: THREE.Camera,
+            geometry: THREE.BufferGeometry, materialArg: THREE.Material, group: THREE.Group) => { if (waterReflectionActive)
+                return;
+            waterReflectionActive = true;
+            try { originalBeforeRender(renderer, scene, camera, geometry, materialArg, group);
+            } finally { waterReflectionActive = false;
+            }
+        };
+        waterHandles.push({ mesh: reflector, material, resolution });
+        applyTransform(reflector, object);
+        // Reflector 以网格本地 XY 平面为镜面（法线 +Z）；water 始终水平铺在 XZ（法线 +Y），
+        // 忽略 rotation.x（兼容按 plane 习惯写 -90 的旧场景），保留 rotation.y/z 作为偏航/滚转。
+        reflector.rotation.x = -Math.PI / 2;
+        return reflector;
+    };
+    const buildRawMeshGeometry = (object: Scene3dObject): THREE.BufferGeometry => {
+        const geometry = new THREE.BufferGeometry();
+        const vertices = Array.isArray(object.vertices) ? object.vertices : [];
+        geometry.setAttribute('position', new THREE.Float32BufferAttribute(vertices, 3));
+        if (Array.isArray(object.normals) && object.normals.length === vertices.length)
+            geometry.setAttribute('normal', new THREE.Float32BufferAttribute(object.normals, 3));
+        if (Array.isArray(object.uvs) && object.uvs.length % 2 === 0)
+            geometry.setAttribute('uv', new THREE.Float32BufferAttribute(object.uvs, 2));
+        if (Array.isArray(object.colors) && object.colors.length > 0)
+            geometry.setAttribute('color', new THREE.Float32BufferAttribute(object.colors, object.colors.length / (vertices.length / 3) === 4 ? 4 : 3));
+        if (Array.isArray(object.indices) && object.indices.length > 0)
+            geometry.setIndex(object.indices);
+        if (!geometry.getAttribute('normal') || object.normals === undefined)
+            geometry.computeVertexNormals();
+        ensureUv1(geometry);
+        geometry.computeBoundingBox();
+        geometry.computeBoundingSphere();
+        return geometry;
+    };
     const registerMotion = (target: THREE.Object3D, object: Scene3dObject) => { if (object.animate)
             buildContext.motions.push({ object: target, motion: object.animate });
     };
@@ -1848,6 +2241,64 @@ export async function createPreview(canvas: HTMLCanvasElement, spec: Scene3dSpec
         if (object.type === 'beam') { const beam = buildBeamObject(object);
             parent.add(beam);
             registerMotion(beam, object);
+            return;
+        }
+        if (object.type === 'water') { const water = buildWaterObject(object);
+            parent.add(water);
+            registerMotion(water, object);
+            return;
+        }
+        if (object.type === 'instances') {
+            const positions = (Array.isArray(object.positions) ? object.positions : []).filter(isVec3);
+            if (positions.length === 0)
+                return;
+            const baseGeometry = geometryFrom({ ...object, type: object.geometry ?? 'box' });
+            ensureUv1(baseGeometry);
+            const material = await materialFrom(object.material, textureCache, resolveUrl, shaderRuntime, object.name || 'instances');
+            const mesh = new THREE.InstancedMesh(baseGeometry, material, positions.length);
+            const dummy = new THREE.Object3D();
+            for (let index = 0; index < positions.length; index += 1) { const point = positions[index];
+                dummy.position.set(point[0], point[1], point[2]);
+                const rotation = Array.isArray(object.rotations) ? object.rotations[index] : undefined;
+                if (isVec3(rotation))
+                    dummy.rotation.set(rotation[0] * DEG2RAD, rotation[1] * DEG2RAD, rotation[2] * DEG2RAD);
+                else
+                    dummy.rotation.set(0, 0, 0);
+                const rawScale = Array.isArray(object.scales) ? object.scales[index] : undefined;
+                if (typeof rawScale === 'number' && Number.isFinite(rawScale))
+                    dummy.scale.setScalar(rawScale);
+                else if (isVec3(rawScale))
+                    dummy.scale.set(rawScale[0], rawScale[1], rawScale[2]);
+                else
+                    dummy.scale.set(1, 1, 1);
+                dummy.updateMatrix();
+                mesh.setMatrixAt(index, dummy.matrix);
+            }
+            mesh.instanceMatrix.needsUpdate = true;
+            mesh.castShadow = object.castShadow !== false;
+            mesh.receiveShadow = object.receiveShadow !== false;
+            try { mesh.computeBoundingBox();
+                mesh.computeBoundingSphere();
+            } catch { /* older three builds */ }
+            applyTransform(mesh, object);
+            parent.add(mesh);
+            registerMotion(mesh, object);
+            return;
+        }
+        if (object.type === 'mesh') {
+            const geometry = buildRawMeshGeometry(object);
+            const material = await materialFrom(object.material, textureCache, resolveUrl, shaderRuntime, object.name || 'mesh');
+            if (Array.isArray(object.colors) && object.colors.length > 0) { const standard = material as THREE.MeshStandardMaterial;
+                if ('vertexColors' in standard) { standard.vertexColors = true;
+                    standard.needsUpdate = true;
+                }
+            }
+            const mesh = new THREE.Mesh(geometry, material);
+            applyTransform(mesh, object);
+            mesh.castShadow = object.castShadow !== false;
+            mesh.receiveShadow = object.receiveShadow !== false;
+            parent.add(mesh);
+            registerMotion(mesh, object);
             return;
         }
         let built: THREE.Object3D;
@@ -2029,6 +2480,19 @@ export async function createPreview(canvas: HTMLCanvasElement, spec: Scene3dSpec
         scene.add(fill);
         scene.add(new THREE.HemisphereLight(color('#e8f0ff', '#e8f0ff'), color('#1a1d23', '#1a1d23'), 0.6));
     }
+    const primarySun = scene.children.find((child): child is THREE.DirectionalLight => (child as THREE.DirectionalLight).isDirectionalLight);
+    const sceneSunDirection = primarySun
+        ? primarySun.position.clone().sub(primarySun.target.position).normalize()
+        : vec3(renderSpec.sky?.sunPosition, [0.4, 0.6, 0.4]).normalize();
+    if (sceneSunDirection.lengthSq() < 1e-8)
+        sceneSunDirection.set(0.4, 0.6, 0.4).normalize();
+    const sceneSunColor = primarySun ? primarySun.color.clone() : color('#ffffff', '#ffffff');
+    const fogUniformColor = color(renderSpec.fog?.color, spec?.background ?? DEFAULT_BACKGROUND);
+    const fogUniformDensity = renderSpec.fog
+        ? (renderSpec.fog.density !== undefined
+            ? num(renderSpec.fog.density, 0.02, 0, 1)
+            : num(renderSpec.fog.far, 50, 1, 1e6) > 0 ? 2.2 / num(renderSpec.fog.far, 50, 1, 1e6) : 0)
+        : 0;
     const environmentName = renderSpec.environment ?? 'studio';
     if (environmentName === 'hdr' && renderSpec.hdr?.src) { try { const src = String(renderSpec.hdr.src).trim();
             const url = await resolveUrl(src);
@@ -2038,52 +2502,118 @@ export async function createPreview(canvas: HTMLCanvasElement, spec: Scene3dSpec
             environment = hdrTexture;
             environmentSource = hdrTexture;
             scene.environment = hdrTexture;
-            scene.environmentIntensity = num(renderSpec.environmentIntensity ?? renderSpec.hdr.intensity, 1, 0, 20);
+            environmentIntensityValue = num(renderSpec.environmentIntensity ?? renderSpec.hdr.intensity, 1, 0, 20);
+            scene.environmentIntensity = environmentIntensityValue;
             if (renderSpec.hdr.background === true || renderSpec.environmentBackground === true) { scene.background = hdrTexture;
                 scene.backgroundBlurriness = 0.03;
             }
         } catch { environment = null;
             environmentSource = null;
         }
-    } else if (environmentName !== 'none') { try { const pmrem = new THREE.PMREMGenerator(renderer);
+    } else if (environmentName !== 'none' && environmentName !== 'sky') { try { const pmrem = new THREE.PMREMGenerator(renderer);
             const preset = SCENE3D_ENVIRONMENT_PRESETS[environmentName];
             if (preset) { const envTexture = createEnvironmentPresetTexture(environmentName);
                 if (envTexture) { environmentSource = envTexture;
                     environment = pmrem.fromEquirectangular(envTexture).texture;
                     scene.environment = environment;
-                    scene.environmentIntensity = num(renderSpec.environmentIntensity, preset.intensity, 0, 20);
+                    environmentIntensityValue = num(renderSpec.environmentIntensity, preset.intensity, 0, 20);
+                    scene.environmentIntensity = environmentIntensityValue;
                     if (renderSpec.environmentBackground === true) { scene.background = envTexture;
                         scene.backgroundBlurriness = 0.02;
                     }
                 }
             } else { environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
                 scene.environment = environment;
-                scene.environmentIntensity = num(renderSpec.environmentIntensity, 0.55, 0, 20);
+                environmentIntensityValue = num(renderSpec.environmentIntensity, 0.55, 0, 20);
+                scene.environmentIntensity = environmentIntensityValue;
             }
             pmrem.dispose();
         } catch { environment = null;
             environmentSource = null;
         }
     }
-    if (renderSpec.sky) { try { const sky = new Sky();
-            sky.scale.setScalar(450000);
-            sky.renderOrder = -1;
-            const uniforms = sky.material.uniforms;
-            if (uniforms.turbidity)
-                uniforms.turbidity.value = num(renderSpec.sky.turbidity, 2, 0, 20);
-            if (uniforms.rayleigh)
-                uniforms.rayleigh.value = num(renderSpec.sky.rayleigh, 1, 0, 4);
-            if (uniforms.mieCoefficient)
-                uniforms.mieCoefficient.value = num(renderSpec.sky.mieCoefficient, 0.005, 0, 0.1);
-            if (uniforms.mieDirectionalG)
-                uniforms.mieDirectionalG.value = num(renderSpec.sky.mieDirectionalG, 0.8, 0, 1);
-            if (uniforms.sunPosition) { const sunDirection = vec3(renderSpec.sky.sunPosition, [0, 0.35, -1]).normalize();
-                uniforms.sunPosition.value.copy(sunDirection);
-            }
-            skyObject = sky;
-            scene.add(sky);
+    const createSky = (): Sky => { const sky = new Sky();
+        sky.scale.setScalar(450000);
+        sky.renderOrder = -1;
+        const skySpec = renderSpec.sky ?? {};
+        const uniforms = sky.material.uniforms;
+        if (uniforms.turbidity)
+            uniforms.turbidity.value = num(skySpec.turbidity, 2, 0, 20);
+        if (uniforms.rayleigh)
+            uniforms.rayleigh.value = num(skySpec.rayleigh, 1, 0, 4);
+        if (uniforms.mieCoefficient)
+            uniforms.mieCoefficient.value = num(skySpec.mieCoefficient, 0.005, 0, 0.1);
+        if (uniforms.mieDirectionalG)
+            uniforms.mieDirectionalG.value = num(skySpec.mieDirectionalG, 0.8, 0, 1);
+        if (uniforms.sunPosition) { const skySunDirection = vec3(skySpec.sunPosition, [0, 0.35, -1]).normalize();
+            uniforms.sunPosition.value.copy(skySunDirection);
+        }
+        return sky;
+    };
+    if (renderSpec.sky) { try { skyObject = createSky();
+            scene.add(skyObject);
         } catch { skyObject = null;
         }
+    }
+    if (environmentName === 'sky' && skyObject) { try { const pmrem = new THREE.PMREMGenerator(renderer);
+            const envSky = createSky();
+            envSky.scale.setScalar(1);
+            const envScene = new THREE.Scene();
+            envScene.add(envSky);
+            environment = pmrem.fromScene(envScene, 0.04).texture;
+            scene.environment = environment;
+            // Sky 输出的是物理量级 HDR 辐射（太阳盘面远高于 1）；按 1/16 归一化，
+            // 让 environmentIntensity=1 与程序化预设/HDRI 的观感处于同一曝光区间。
+            environmentIntensityValue = num(renderSpec.environmentIntensity, 1, 0, 20) * 0.0625;
+            scene.environmentIntensity = environmentIntensityValue;
+            envSky.geometry.dispose();
+            envSky.material.dispose();
+            pmrem.dispose();
+        } catch { environment = null;
+            environmentSource = null;
+        }
+    }
+    if (renderSpec.clouds) { try { const cloudSpec = renderSpec.clouds;
+            cloudMaterial = new THREE.ShaderMaterial({ name: 'Scene3dCloudLayer', transparent: true, depthWrite: false,
+                depthTest: true, side: THREE.BackSide, fog: false, vertexShader: CLOUD_VERTEX, fragmentShader: CLOUD_FRAGMENT,
+                uniforms: { uTime: { value: 0 }, uCoverage: { value: num(cloudSpec.coverage, 0.55, 0, 1) },
+                    uDensity: { value: num(cloudSpec.density, 1, 0.1, 5) }, uScale: { value: num(cloudSpec.scale, 1.2, 0.05, 20) },
+                    uSpeed: { value: num(cloudSpec.speed, 0.015, -5, 5) }, uOpacity: { value: num(cloudSpec.opacity, 0.85, 0, 1) },
+                    uHorizonFade: { value: num(cloudSpec.horizonFade, 0.1, 0.001, 1) },
+                    uColor: { value: color(cloudSpec.color, '#f2f0ea') },
+                    uShadowColor: { value: color(cloudSpec.shadowColor, '#8b93a3') },
+                    uSunColor: { value: color(cloudSpec.sunColor, '#ffd9b0') } } });
+            cloudMaterial.uniforms.uSunDirection = { value: sceneSunDirection.clone() };
+            cloudMaterial.uniforms.uSunColor.value = cloudSpec.sunColor
+                ? color(cloudSpec.sunColor, '#ffd9b0')
+                : sceneSunColor.clone();
+            cloudMesh = new THREE.Mesh(new THREE.SphereGeometry(1, 48, 24), cloudMaterial);
+            cloudMesh.frustumCulled = false;
+            cloudMesh.renderOrder = -1;
+            scene.add(cloudMesh);
+        } catch { cloudMesh = null;
+            cloudMaterial = null;
+        }
+    }
+    for (const handle of waterHandles) { const uniforms = handle.material.uniforms;
+        uniforms.uSunDirection.value.copy(sceneSunDirection);
+        uniforms.uSunColor.value.copy(sceneSunColor);
+        uniforms.uFogColor.value.copy(fogUniformColor);
+        uniforms.uFogDensity.value = fogUniformDensity;
+    }
+    for (const entry of shaderRuntime.materials) { const uniforms = entry.material.uniforms;
+        if (uniforms.uEnvMap)
+            uniforms.uEnvMap.value = environmentSource;
+        if (uniforms.uEnvIntensity)
+            uniforms.uEnvIntensity.value = environmentIntensityValue;
+        if (uniforms.uSunDirection)
+            uniforms.uSunDirection.value.copy(sceneSunDirection);
+        if (uniforms.uSunColor)
+            uniforms.uSunColor.value.copy(sceneSunColor);
+        if (uniforms.uFogColor)
+            uniforms.uFogColor.value.copy(fogUniformColor);
+        if (uniforms.uFogDensity)
+            uniforms.uFogDensity.value = fogUniformDensity;
     }
     if (renderSpec.fog) { const fogColor = color(renderSpec.fog.color, spec?.background ?? DEFAULT_BACKGROUND);
         if (renderSpec.fog.near !== undefined || renderSpec.fog.far !== undefined) {
@@ -2177,23 +2707,59 @@ export async function createPreview(canvas: HTMLCanvasElement, spec: Scene3dSpec
         controls.update();
     }
     const postSpec = renderSpec.post;
+    const preparedCustomPostPasses = await prepareCustomPostPasses(postSpec, textureCache, resolveUrl, shaderRuntime);
     let composer: EffectComposer | null = null;
     let gradePass: ShaderPass | null = null;
     let dofPass: BokehPass | null = null;
-    /** 后期处理链：RenderPass → 辉光 → 景深 → OutputPass → 调色/颗粒/暗角 → 抗锯齿 */
+    let ssrPass: SSRPass | null = null;
+    let aoPass: GTAOPass | null = null;
+    const customPostPasses: ShaderPass[] = [];
+    /** 后期处理链：Render/SSR → GTAO → 辉光 → 景深 → 线性自定义 pass → OutputPass → 调色 → 显示空间自定义 pass → 抗锯齿 */
     const ensureComposer = () => { if (composer || !postSpec)
             return;
         composer = new EffectComposer(renderer);
-        composer.addPass(new RenderPass(scene, camera));
-        if (postSpec.bloom) {
-            composer.addPass(new UnrealBloomPass(new THREE.Vector2(256, 256), num(postSpec.bloom.strength, 0.6, 0, 5), num(postSpec.bloom.radius, 0.4, 0, 1), num(postSpec.bloom.threshold, 0.85, 0, 1)));
+        if (postSpec.ssr) {
+            const ssr = postSpec.ssr;
+            ssrPass = new SSRPass({ renderer, scene, camera, width: 1, height: 1, selects: null, groundReflector: null });
+            ssrPass.opacity = num(ssr.intensity, 0.5, 0, 1);
+            ssrPass.maxDistance = num(ssr.maxDistance, Math.max(bounds.radius * 0.4, 20), 1, 1e6);
+            ssrPass.thickness = num(ssr.thickness, Math.max(bounds.radius * 0.002, 0.01), 0.001, 1000);
+            ssrPass.blur = ssr.blur !== false;
+            ssrPass.bouncing = ssr.bouncing === true;
+            ssrPass.resolutionScale = num(ssr.resolutionScale, 0.5, 0.1, 1);
+            composer.addPass(ssrPass);
+        } else { composer.addPass(new RenderPass(scene, camera));
+        }
+        if (postSpec.ao) {
+            const ao = postSpec.ao;
+            aoPass = new GTAOPass(scene, camera, 1, 1);
+            aoPass.output = GTAOPass.OUTPUT.Default;
+            aoPass.blendIntensity = num(ao.intensity, 0.85, 0, 2);
+            aoPass.updateGtaoMaterial({ radius: num(ao.radius, Math.max(bounds.radius * 0.008, 0.1), 0.001, 1e4),
+                distanceExponent: num(ao.distanceExponent, 1, 0.1, 10), thickness: num(ao.thickness, 1, 0.01, 1000),
+                scale: num(ao.scale, 1, 0, 10), samples: Math.round(num(ao.samples, 16, 4, 64)),
+                screenSpaceRadius: ao.screenSpaceRadius === true, });
+            composer.addPass(aoPass);
         }
         if (postSpec.dof) { dofPass = new BokehPass(scene, camera, { focus: num(postSpec.dof.focus, 1, 0, 1e5),
                 aperture: num(postSpec.dof.aperture, 0.025, 0, 1), maxblur: num(postSpec.dof.maxBlur, 0.01, 0, 0.05),
             });
             composer.addPass(dofPass);
         }
+        const addCustomPass = (prepared: PreparedCustomPostPass) => { const pass = new ShaderPass({ name: prepared.name,
+                uniforms: prepared.uniforms, vertexShader: GRADE_VERTEX, fragmentShader: prepared.fragmentShader });
+            composer!.addPass(pass);
+            customPostPasses.push(pass);
+        };
+        for (const prepared of preparedCustomPostPasses) { if (prepared.linear)
+                addCustomPass(prepared);
+        }
         composer.addPass(new OutputPass());
+        if (postSpec.bloom) {
+            // 辉光放在 OutputPass 之后（显示空间）：阈值 0–1 对不同曝光/物理天空/HDRI 一致，
+            // 避免在线性 HDR 缓冲上按 0.85 取阈值时整片天空都过亮、辉光糊满画面。
+            composer.addPass(new UnrealBloomPass(new THREE.Vector2(256, 256), num(postSpec.bloom.strength, 0.6, 0, 5), num(postSpec.bloom.radius, 0.4, 0, 1), num(postSpec.bloom.threshold, 0.85, 0, 1)));
+        }
         const grade = postSpec.colorGrade;
         const hasGrade = Boolean(grade) || postSpec.vignette !== undefined || postSpec.grain !== undefined;
         if (hasGrade) { const lift = grade?.lift;
@@ -2212,15 +2778,31 @@ export async function createPreview(canvas: HTMLCanvasElement, spec: Scene3dSpec
                 fragmentShader: GRADE_FRAGMENT, });
             composer.addPass(gradePass);
         }
+        for (const prepared of preparedCustomPostPasses) { if (!prepared.linear)
+                addCustomPass(prepared);
+        }
         const aa = postSpec.aa ?? 'smaa';
         if (aa === 'smaa')
             composer.addPass(new SMAAPass()); else if (aa === 'fxaa')
             composer.addPass(new FXAAPass());
     };
     const drawingSize = new THREE.Vector2();
-    frameUpdaters.push((time) => { if (gradePass) { gradePass.uniforms.uSeed.value = grainSeed(time, animationFps);
-            renderer.getDrawingBufferSize(drawingSize);
-            gradePass.uniforms.uResolution.value.copy(drawingSize);
+    frameUpdaters.push((time) => { for (const handle of waterHandles)
+            handle.material.uniforms.uTime.value = time;
+        if (cloudMaterial)
+            cloudMaterial.uniforms.uTime.value = time;
+        if (gradePass || customPostPasses.length > 0) { renderer.getDrawingBufferSize(drawingSize);
+            if (gradePass) { gradePass.uniforms.uSeed.value = grainSeed(time, animationFps);
+                gradePass.uniforms.uResolution.value.copy(drawingSize);
+            }
+            for (const pass of customPostPasses) { const uniforms = pass.uniforms;
+                if (uniforms.uTime)
+                    uniforms.uTime.value = time;
+                if (uniforms.uResolution)
+                    uniforms.uResolution.value.copy(drawingSize);
+                if (uniforms.uAspect)
+                    uniforms.uAspect.value = Math.max(1, drawingSize.x) / Math.max(1, drawingSize.y);
+            }
         }
         if (dofPass && postSpec?.dof?.focus === undefined) {
             // BokehPass.uniforms 在 three 的类型里是宽 object，按实际结构取 focus
@@ -2250,10 +2832,15 @@ export async function createPreview(canvas: HTMLCanvasElement, spec: Scene3dSpec
     const applySize = (width?: number, height?: number) => {
         const w = Math.max(1, Math.round(width ?? canvas.clientWidth ?? canvas.width ?? 1));
         const h = Math.max(1, Math.round(height ?? canvas.clientHeight ?? canvas.height ?? 1));
-        renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, maxPixelRatio));
+        const pixelRatio = Math.min(window.devicePixelRatio || 1, maxPixelRatio);
+        renderer.setPixelRatio(pixelRatio);
         renderer.setSize(w, h, false);
         camera.aspect = w / h;
         camera.updateProjectionMatrix();
+        for (const handle of waterHandles) { const target = handle.mesh.getRenderTarget();
+            target.setSize(Math.max(64, Math.min(4096, Math.round(w * pixelRatio * handle.resolution))),
+                Math.max(64, Math.min(4096, Math.round(h * pixelRatio * handle.resolution))));
+        }
         if (postSpec) { ensureComposer();
             composer?.setPixelRatio(renderer.getPixelRatio());
             composer?.setSize(w, h);
@@ -2264,6 +2851,9 @@ export async function createPreview(canvas: HTMLCanvasElement, spec: Scene3dSpec
             return;
         if (skyObject)
             skyObject.position.copy(camera.position);
+        if (cloudMesh) { cloudMesh.position.copy(camera.position);
+            cloudMesh.scale.setScalar(Math.max(camera.far * 0.82, 10));
+        }
         updateBillboards();
         for (const update of frameUpdaters)
             update(currentTime);
@@ -2418,6 +3008,11 @@ export async function createPreview(canvas: HTMLCanvasElement, spec: Scene3dSpec
             for (const texture of textureCache.values())
                 texture.dispose();
             textureCache.clear();
+            for (const handle of waterHandles)
+                handle.mesh.getRenderTarget().dispose();
+            waterHandles.length = 0;
+            cloudMesh = null;
+            cloudMaterial = null;
             environment?.dispose();
             if (environmentSource && environmentSource !== environment)
                 environmentSource.dispose();

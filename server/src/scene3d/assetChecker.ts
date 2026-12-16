@@ -65,7 +65,7 @@ const MAX_IMAGE_HEADER_BYTES = 64 * 1024;
 const MAX_BUFFER_BYTES = 200 * 1024 * 1024;
 const MAX_BATCH_FILES = 120;
 const MAX_BATCH_DEPTH = 5;
-const IMAGE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.ktx2']);
+const IMAGE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.ktx2', '.hdr', '.exr']);
 const MODEL_EXTENSIONS = new Set(['.glb', '.gltf', '.obj', '.stl']);
 const SUPPORTED_RENDER_EXTENSIONS = new Set(['KHR_materials_unlit', 'KHR_texture_transform',
     'KHR_materials_emissive_strength', 'KHR_mesh_quantization',]);
@@ -114,12 +114,57 @@ function finalizeReport(target: string, format: Scene3dCheckFormat, collector: I
 // 图片头解析（PNG / JPEG / WebP / KTX2）
 // ═══════════════════════════════════════════════════════════════
 export interface ImageHeader {
-    format: 'png' | 'jpeg' | 'webp' | 'ktx2' | 'unknown';
+    format: 'png' | 'jpeg' | 'webp' | 'ktx2' | 'hdr' | 'exr' | 'unknown';
     width?: number;
     height?: number;
     bitDepth?: number;
 }
+function resolveHdrResolution(buffer: Buffer): { width: number;
+    height: number;
+} | null { const text = buffer.toString('latin1');
+    const match = /[-+][XY]\s+(\d+)\s+[-+][XY]\s+(\d+)/.exec(text);
+    if (!match)
+        return null;
+    const firstAxis = text[match.index];
+    const vertical = Number(match[1]);
+    const horizontal = Number(match[2]);
+    return firstAxis === '-' ? { width: horizontal, height: vertical } : { width: horizontal, height: vertical };
+}
+function resolveExrResolution(buffer: Buffer): { width: number;
+    height: number;
+} | null { let offset = 8;
+    while (offset + 1 < buffer.length) { const nameEnd = buffer.indexOf(0, offset);
+        if (nameEnd < 0 || nameEnd === offset)
+            break;
+        const name = buffer.toString('latin1', offset, nameEnd);
+        const typeEnd = buffer.indexOf(0, nameEnd + 1);
+        if (typeEnd < 0)
+            break;
+        const valueSizeOffset = typeEnd + 1;
+        if (valueSizeOffset + 4 > buffer.length)
+            break;
+        const valueSize = buffer.readInt32LE(valueSizeOffset);
+        const valueOffset = valueSizeOffset + 4;
+        if (valueSize < 0 || valueOffset + valueSize > buffer.length)
+            break;
+        if (name === 'dataWindow' && valueSize === 16) { const xMin = buffer.readInt32LE(valueOffset);
+            const yMin = buffer.readInt32LE(valueOffset + 4);
+            const xMax = buffer.readInt32LE(valueOffset + 8);
+            const yMax = buffer.readInt32LE(valueOffset + 12);
+            return { width: xMax - xMin + 1, height: yMax - yMin + 1 };
+        }
+        offset = valueOffset + valueSize;
+    }
+    return null;
+}
 export function readImageHeader(buffer: Buffer): ImageHeader {
+    if (buffer.length >= 10 && (buffer.toString('latin1', 0, 10) === '#?RADIANCE' || buffer.toString('latin1', 0, 6) === '#?RGBE')) {
+        const resolution = resolveHdrResolution(buffer);
+        return { format: 'hdr', ...(resolution ?? {}), bitDepth: 32 };
+    }
+    if (buffer.length >= 8 && buffer.readUInt32LE(0) === 20000630) { const resolution = resolveExrResolution(buffer);
+        return { format: 'exr', ...(resolution ?? {}), bitDepth: 16 };
+    }
     if (buffer.length >= 26 && buffer.readUInt32BE(0) === 0x89504e47 && buffer.toString('ascii', 12, 16) === 'IHDR') {
         return { format: 'png', width: buffer.readUInt32BE(16), height: buffer.readUInt32BE(20), bitDepth: buffer[24],
         };
@@ -185,7 +230,7 @@ async function checkTexture(absolutePath: string, relPath: string, collector: Is
     const header = readImageHeader(buffer);
     stats.format = header.format;
     if (header.format === 'unknown') {
-        collector.error('TEXTURE_FORMAT_UNKNOWN', relPath, '无法识别图片格式（支持 PNG/JPEG/WebP/KTX2）');
+        collector.error('TEXTURE_FORMAT_UNKNOWN', relPath, '无法识别图片格式（支持 PNG/JPEG/WebP/KTX2/HDR/EXR）');
         return;
     }
     const extension = path.extname(relPath).toLowerCase();
@@ -195,15 +240,21 @@ async function checkTexture(absolutePath: string, relPath: string, collector: Is
             ? 'png'
             : extension === '.webp'
                 ? 'webp'
-                : extension === '.ktx2' ? 'ktx2' : null;
+                : extension === '.ktx2'
+                    ? 'ktx2'
+                    : extension === '.hdr'
+                        ? 'hdr'
+                        : extension === '.exr' ? 'exr' : null;
     if (expected && expected !== header.format) {
         collector.warn('TEXTURE_MIME_MISMATCH', relPath, `扩展名 ${extension} 与实际格式 ${header.format} 不一致`, '统一扩展名与文件内容');
     }
     if (header.width && header.height) {
         stats.size = `${header.width}x${header.height}`;
         const maxSide = Math.max(header.width, header.height);
-        if (maxSide > 2048) {
-            collector.warn('TEXTURE_TOO_LARGE', relPath, `尺寸 ${header.width}x${header.height} 超过 2048，Web 端建议 ≤2048`, '压缩或生成 mipmap/LOD');
+        const isHdri = header.format === 'hdr' || header.format === 'exr';
+        const maxRecommended = isHdri ? 8192 : 2048;
+        if (maxSide > maxRecommended) {
+            collector.warn('TEXTURE_TOO_LARGE', relPath, `尺寸 ${header.width}x${header.height} 超过 ${maxRecommended}，建议压缩或生成 LOD`, '压缩或生成 mipmap/LOD');
         }
         if (!isPowerOfTwo(header.width) || !isPowerOfTwo(header.height)) {
             collector.warn('TEXTURE_NOT_POT', relPath, `尺寸 ${header.width}x${header.height} 不是 2 的幂`, '尽量使用 2 的幂尺寸（512/1024/2048）');
@@ -212,8 +263,9 @@ async function checkTexture(absolutePath: string, relPath: string, collector: Is
             collector.warn('TEXTURE_TINY', relPath, `尺寸 ${header.width}x${header.height} 过小，可能是占位图`);
         }
     }
-    if (typeof stats.bytes === 'number' && stats.bytes > 5 * 1024 * 1024) {
-        collector.warn('TEXTURE_HEAVY', relPath, `文件 ${formatBytes(stats.bytes)} 超过 5MB`, '压缩为 WebP/JPEG 或降低分辨率');
+    const maxHeavyBytes = header.format === 'hdr' || header.format === 'exr' ? 64 * 1024 * 1024 : 5 * 1024 * 1024;
+    if (typeof stats.bytes === 'number' && stats.bytes > maxHeavyBytes) {
+        collector.warn('TEXTURE_HEAVY', relPath, `文件 ${formatBytes(stats.bytes)} 超过 ${formatBytes(maxHeavyBytes)}`, '压缩为 WebP/JPEG 或降低分辨率');
     }
 }
 // ═══════════════════════════════════════════════════════════════
@@ -1476,6 +1528,9 @@ function primitiveBounds(object: any): Bounds3 | null {
         default: return null;
     }
 }
+function isSkyDomeObject(object: Record<string, any>): boolean { const name = typeof object.name === 'string' ? object.name.trim() : '';
+    return /^(?:sky|skybox|skydome|sky-sphere|dome|backdrop|environment|天空|天穹)$/i.test(name);
+}
 function scenePrimitiveBounds(objects: any[]): Bounds3 | null {
     const target: Bounds3 = { min: [Infinity, Infinity, Infinity], max: [-Infinity, -Infinity, -Infinity] };
     let found = false;
@@ -1484,6 +1539,9 @@ function scenePrimitiveBounds(objects: any[]): Bounds3 | null {
             if (object.type === 'group' && Array.isArray(object.children)) { walk(object.children);
                 continue;
             }
+            // 天空球/背景穹顶本来就包裹相机，不代表相机钻进实体模型
+            if (isSkyDomeObject(object))
+                continue;
             const bounds = primitiveBounds(object);
             if (bounds) { unionBounds(target, bounds);
                 found = true;
@@ -1542,8 +1600,8 @@ async function checkScene3dSpecContent(workspaceRoot: string, relPath: string, c
         stats.animTracks = animation.tracks;
         stats.animPresets = animation.presets;
         const frames = Math.round(animation.duration * animation.fps);
-        if (frames > 900) {
-            collector.warn('SCENE3D_ANIMATION_BUDGET', 'animation', `按 ${animation.fps}fps 导出约 ${frames} 帧，超过 render_3d_animation 的 900 帧上限`, '降低 fps 或缩短 duration');
+        if (frames > 14400) {
+            collector.warn('SCENE3D_ANIMATION_BUDGET', 'animation', `按 ${animation.fps}fps 导出约 ${frames} 帧，超过 render_3d_animation 的 14400 帧上限`, '降低 fps、缩短 duration 或分镜导出');
         }
         if (animation.tracks === 0 && animation.presets === 0) {
             collector.warn('SCENE3D_ANIMATION_EMPTY', 'animation', '时间轴既没有 tracks 也没有对象级 animate 预设，导出结果是静态画面', '补关键帧轨道，或删掉 animation 直接出静图');
@@ -1599,8 +1657,9 @@ async function checkScene3dSpecContent(workspaceRoot: string, relPath: string, c
                 const size = info.meta?.bounds?.size;
                 if (Array.isArray(size)) { const maxSide = Math.max(...size);
                     const minSide = Math.min(...size.filter((value: number) => value > 0));
-                    if (maxSide > 1000)
-                        collector.warn('SCENE3D_MODEL_SCALE', src, `模型尺寸 ${maxSide.toFixed(1)} 单位偏大，检查导出单位`);
+                    // 真实世界米制模型（城市/园区可达数公里）不应被误报；只在离谱尺度提示单位问题
+                    if (maxSide > 50000)
+                        collector.warn('SCENE3D_MODEL_SCALE', src, `模型尺寸 ${maxSide.toFixed(1)} 单位偏大，检查导出单位（米制下超过 50km）`);
                     if (Number.isFinite(minSide) && minSide < 0.001)
                         collector.warn('SCENE3D_MODEL_SCALE', src, `模型尺寸 ${minSide} 过小，可能是毫米单位未换算`);
                 }
@@ -1836,22 +1895,25 @@ export async function checkScene3dFile(workspaceRoot: string, target: string, op
         const extension = path.extname(relPath).toLowerCase();
         const expected = extension === '.jpg' || extension === '.jpeg' ? 'jpeg' : extension.slice(1);
         if (header.format === 'unknown') {
-            collector.error('TEXTURE_FORMAT_UNKNOWN', relPath, '无法识别图片格式（支持 PNG/JPEG/WebP/KTX2）');
+            collector.error('TEXTURE_FORMAT_UNKNOWN', relPath, '无法识别图片格式（支持 PNG/JPEG/WebP/KTX2/HDR/EXR）');
         } else if (expected && expected !== header.format) {
             collector.warn('TEXTURE_MIME_MISMATCH', relPath, `扩展名 ${extension} 与实际格式 ${header.format} 不一致`, '统一扩展名与文件内容');
         }
         stats.format = header.format;
+        const isHdri = header.format === 'hdr' || header.format === 'exr';
         if (header.width && header.height) {
             stats.size = `${header.width}x${header.height}`;
-            if (Math.max(header.width, header.height) > 2048) {
-                collector.warn('TEXTURE_TOO_LARGE', relPath, `尺寸 ${header.width}x${header.height} 超过 2048`, '压缩或生成 LOD');
+            const maxRecommended = isHdri ? 8192 : 2048;
+            if (Math.max(header.width, header.height) > maxRecommended) {
+                collector.warn('TEXTURE_TOO_LARGE', relPath, `尺寸 ${header.width}x${header.height} 超过 ${maxRecommended}`, '压缩或生成 LOD');
             }
             if (!isPowerOfTwo(header.width) || !isPowerOfTwo(header.height)) {
                 collector.warn('TEXTURE_NOT_POT', relPath, `尺寸 ${header.width}x${header.height} 不是 2 的幂`, '使用 512/1024/2048');
             }
         }
-        if (size > 5 * 1024 * 1024) {
-            collector.warn('TEXTURE_HEAVY', relPath, `文件 ${formatBytes(size)} 超过 5MB`, '压缩或降低分辨率');
+        const maxHeavy = isHdri ? 64 * 1024 * 1024 : 5 * 1024 * 1024;
+        if (size > maxHeavy) {
+            collector.warn('TEXTURE_HEAVY', relPath, `文件 ${formatBytes(size)} 超过 ${formatBytes(maxHeavy)}`, '压缩或降低分辨率');
         }
         return finalizeReport(relPath, 'texture', collector, stats, maxIssues, startedAt);
     }

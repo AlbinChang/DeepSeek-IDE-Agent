@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { analyzeGlsl, checkGlslPair, checkScene3dShaders, glslStageFromPath, inferGlslStageFromSource, isGlslPath, stripGlslComments, validateGlslUniformValue, } from './glsl.js';
+import { analyzeGlsl, checkGlslPair, checkScene3dShaders, collectSceneShaderRefs, glslStageFromPath, inferGlslStageFromSource, isGlslPath, stripGlslComments, validateGlslUniformValue, } from './glsl.js';
 const VALID_VERTEX = `
 varying vec2 vUv;
 void main() {
@@ -149,5 +149,29 @@ describe('scene3d 着色器引用检查', () => { let workspaceRoot = '';
                         shader: { vertexSource: VALID_VERTEX, fragmentSource: 'void main() { vec4 x = vec4(1.0); }', },
                     }, }], });
         expect(inlineBroken.issues.some((issue) => issue.code === 'GLSL_FRAGMENT_OUTPUT_MISSING')).toBe(true);
+    });
+    it('校验自定义后期 pass：源码、uniform 类型、文件引用与统计', async () => {
+        const postFragment = `
+            uniform sampler2D tDiffuse;
+            uniform float uStrength;
+            uniform float uTime;
+            varying vec2 vUv;
+            void main() {
+                vec4 c = texture2D(tDiffuse, vUv);
+                gl_FragColor = vec4(c.rgb * uStrength + uTime * 0.0, c.a);
+            }
+        `;
+        await writeFile(path.join(workspaceRoot, '.3d', 'shaders', 'post.frag.glsl'), postFragment);
+        const spec = { render: { post: { passes: [{ fragment: '../shaders/post.frag.glsl', uniforms: { uStrength: 0.5 } }] } },
+            objects: [{ type: 'box' }], };
+        const result = await checkScene3dShaders(workspaceRoot, '.3d/scenes/demo.scene3d.json', spec);
+        expect(result.issues.some((issue) => issue.severity === 'error')).toBe(false);
+        expect(result.stats.shaders).toBe(1);
+        expect(result.stats.uniforms).toBe(3);
+        const refs = collectSceneShaderRefs(spec);
+        expect(refs).toContain('../shaders/post.frag.glsl');
+        const wrongType = await checkScene3dShaders(workspaceRoot, '.3d/scenes/demo.scene3d.json', {
+            render: { post: { passes: [{ fragmentSource: postFragment, uniforms: { uStrength: 'high' } }] } }, objects: [{ type: 'box' }], });
+        expect(wrongType.issues.some((issue) => issue.code === 'SCENE3D_SHADER_UNIFORM_TYPE')).toBe(true);
     });
 });

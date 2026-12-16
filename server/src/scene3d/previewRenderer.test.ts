@@ -231,6 +231,58 @@ describe('3D 无头渲染', () => { let workspaceRoot = '';
         expect(result.pixelStats?.coverage ?? 0).toBeGreaterThan(0.03);
         expect(result.pixelStats?.meanLuma ?? 0).toBeGreaterThan(0.03);
     }, 180000);
+    it.skipIf(!RUN_RENDER)('写实渲染 v2：水面镜像反射 + 体积云 + GTAO + 自定义后期 + 原始网格/实例化', async () => {
+        const spec = { schema: 'scene3d/v1', background: '#0a1018',
+            camera: { position: [0, 4, 12], target: [0, 1.6, 0], fov: 45 },
+            render: { grid: false, shadows: true, shadowType: 'pcfsoft', environment: 'sky', environmentIntensity: 1.0,
+                toneMapping: 'aces',
+                sky: { sunPosition: [0.45, 0.35, -0.6], turbidity: 3, rayleigh: 1.2 },
+                clouds: { coverage: 0.58, density: 1.1, scale: 1.2, speed: 0.02, color: '#f2efe8', shadowColor: '#7c8798',
+                    sunColor: '#ffd9b0', opacity: 0.8 },
+                post: { bloom: { strength: 0.25, radius: 0.5, threshold: 0.85 },
+                    ao: { intensity: 0.6, radius: 1.5, samples: 8 },
+                    ssr: { intensity: 0.35, maxDistance: 40, thickness: 0.2, resolutionScale: 0.5 },
+                    passes: [{ name: 'linear-gain', linear: true, uniforms: { uGain: 1.05 },
+                        fragmentSource: `uniform sampler2D tDiffuse;
+uniform float uGain;
+varying vec2 vUv;
+void main() {
+    vec4 c = texture2D(tDiffuse, vUv);
+    gl_FragColor = vec4(c.rgb * uGain, c.a);
+}` }, { name: 'custom-grade', uniforms: { uStrength: 0.25 },
+                        fragmentSource: `uniform sampler2D tDiffuse;
+uniform float uStrength;
+varying vec2 vUv;
+void main() {
+    vec4 c = texture2D(tDiffuse, vUv);
+    float v = smoothstep(0.95, 0.25, distance(vUv, vec2(0.5)));
+    c.rgb *= mix(1.0 - uStrength, 1.0, v);
+    gl_FragColor = c;
+}` }], aa: 'fxaa' }, },
+            lights: [{ type: 'directional', position: [6, 10, 6], intensity: 2.4, castShadow: true },
+                { type: 'hemisphere', skyColor: '#bcd4ff', groundColor: '#2a2118', intensity: 0.6 }],
+            objects: [
+                { type: 'water', name: 'river', width: 30, height: 30, position: [0, -0.15, 0], rotation: [-90, 0, 0],
+                    water: { deepColor: '#082238', shallowColor: '#1a4a5c', reflection: 0.9, waveScale: 0.25,
+                        waveHeight: 0.06, waveSpeed: 0.4, distortion: 0.03, glint: 1.4, roughness: 0.2 }, },
+                { type: 'box', name: 'tower', size: [2, 6, 2], position: [0, 3, 0],
+                    material: { color: '#dfe8f5', metalness: 0.65, roughness: 0.18, clearcoat: 0.8,
+                        clearcoatRoughness: 0.05, envMapIntensity: 1.2 }, },
+                { type: 'mesh', name: 'pyramid', position: [-3, 0, 0],
+                    vertices: [0, 2, 0, -1, 0, 1, 1, 0, 1, 0, 0, -1],
+                    indices: [0, 1, 2, 0, 2, 3, 0, 3, 1, 1, 3, 2],
+                    colors: [1, 0.8, 0.4, 0.2, 0.8, 0.4, 0.2, 0.4, 0.8, 0.8, 0.4, 0.2],
+                    material: { roughness: 0.5, metalness: 0.1 }, castShadow: true, receiveShadow: true, },
+                { type: 'instances', name: 'blocks', geometry: 'box', size: [0.8, 1, 0.8],
+                    positions: [[3, 0.5, 0], [4.2, 0.5, 0.6], [5.4, 0.5, -0.4], [6.6, 0.5, 0.3]],
+                    material: { color: '#8899aa', roughness: 0.6, metalness: 0.2 }, },
+            ], };
+        const result = await renderScene3dPreview({ workspaceRoot, spec, width: 320, height: 200 });
+        expect(result.png.subarray(0, 8).toString('hex')).toBe('89504e470d0a1a0a');
+        expect(result.stats.shaderErrors ?? []).toHaveLength(0);
+        expect(result.pixelStats?.coverage ?? 0).toBeGreaterThan(0.02);
+        expect(result.pixelStats?.meanLuma ?? 0).toBeGreaterThan(0.02);
+    }, 240000);
     it.skipIf(!RUN_RENDER)('WebCodecs 快速视频通道：浏览器直出 H.264 Annex B', async () => {
         const spec = { schema: 'scene3d/v1', background: '#0b0d12',
             render: { grid: false, environment: 'none', shadows: false }, lights: [{ type: 'ambient', intensity: 3 }],

@@ -105,7 +105,7 @@ export function assetIdFromPath(relPath: string): string { const normalized = no
         const slug = toAssetSlug(base, 'shader');
         return stage ? `${slug}-${stage === 'vertex' ? 'vert' : 'frag'}` : slug;
     }
-    return toAssetSlug(fileName.replace(/\.(scene3d\.json|glb|gltf|obj|stl|png|jpe?g|webp|ktx2)$/i, ''));
+    return toAssetSlug(fileName.replace(/\.(scene3d\.json|glb|gltf|obj|stl|png|jpe?g|webp|ktx2|hdr|exr)$/i, ''));
 }
 export function isInsideScene3dDir(relPath: string): boolean { const normalized = normalizeAssetPath(relPath);
     return normalized === SCENE3D_DIR || normalized.startsWith(`${SCENE3D_DIR}/`);

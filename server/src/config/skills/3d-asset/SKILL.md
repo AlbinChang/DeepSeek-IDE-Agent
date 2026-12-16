@@ -50,8 +50,9 @@ triggers:
 | 网页 3D 展示、产品旋转、交互 H5、营销页 | `scene3d/v1` 场景 + 本 IDE 预览 / Three.js | 声明式 JSON 可 diff、秒级迭代、零构建 |
 | **算法/数据结构可视化动画**（排序、图遍历、树、DP 表） | `bars`/`graph`/`text` 基元 + `animation` 时间轴 + `audio` 音效 + `render_3d_animation` | 数据驱动、帧可复现、一次导出带音轨的 MP4/WebM |
 | **镜头感动画**（科幻/大片：辉光、运镜、多镜头、字幕） | `render.post` + `camera.motion` + `shots[]` + `subtitles[]` + `render_3d_keyframes` 质检 | 声明式镜头语言，确定性逐帧，ffmpeg 转场与字幕 |
-| 需要真实建模、雕刻、绑定、动画、物理仿真、影视级渲染 | Blender 产出 `.glb` → `.3d/models/` | Three.js 不适合做资产生产管线 |
-| **复杂资产 + 运行时特效着色**（能量护盾、扫描线、全息、水面、云、溶解、卡通描边） | Blender 建模导出 `.glb` + `create_3d_shader` 写 GLSL `material.shader` | 几何归 Blender、着色归 GLSL、编排归 scene3d |
+| **高写实/实景还原 3D 动画**（城市、建筑、产品、自然景观，目标照片级） | 真实坐标/比例几何（`.glb` 或 `mesh`/`instances`）+ PBR 物理材质与照片贴图 + HDRI/程序化 IBL + 阴影/GTAO/SSR + `render.sky`/`render.clouds` + `water` 真实水面反射 + `post.passes` 镜头后期 | scene3d 支持 GPU 硬件加速的 PBR 渲染管线，可组合真实 HDRI、多通道贴图、物理材质、屏幕空间 GI 与自定义 GLSL 后期；90% 相似度取决于素材精度与闭环校验，不要预设不可达 |
+| 需要真实建模、雕刻、绑定、动画、物理仿真、影视级离线渲染 | Blender 等 DCC 产出 `.glb` → `.3d/models/`（当前机器未必安装 Blender，可直接用场景原语/脚本生成 `.glb` 或 `mesh`） | 重型资产生产可外置；scene3d 负责实时 PBR 渲染与动画编排 |
+| **复杂资产 + 运行时特效着色**（能量护盾、扫描线、全息、水面、云、溶解、卡通描边） | `.glb`/`mesh`/`instances` + `create_3d_shader` 写 GLSL `material.shader`（或直接使用内置 `water`/`clouds`/PBR） | 几何可由外部或 `mesh` 生成，着色可走 PBR 或 GLSL，编排归 scene3d |
 | 扁平图表、流程图、图标 | SVG（`read_skill("svg-diagram")`） | 2D 需求不要上 3D |
 | 只差一张静态主图 | `render_3d_preview` 出 PNG | 不必引入完整 3D 前端 |
 | 只差配乐/音效 | 场景 `audio` + `render_3d_audio` 出 WAV/MP3 | 不用渲染画面，秒级出音轨 |
@@ -103,10 +104,10 @@ triggers:
 }
 ```
 
-- 对象类型：`box`(size) `sphere`(radius,widthSegments,heightSegments) `cylinder`(radiusTop,radiusBottom,height,radialSegments,openEnded) `cone`(radius,height,radialSegments) `torus`(radius,tube,radialSegments,tubularSegments,arc) `torusKnot`(radius,tube,tubularSegments,radialSegments,p,q) `plane`(width,height,widthSegments,heightSegments) `ring`(innerRadius,outerRadius,thetaSegments) `capsule`(radius,length,capSegments,radialSegments) `text` `line` `bars` `graph` `model`(src) `group`(children) `particles` `beam`（后两个见 3.4）。
+- 对象类型：`box`(size) `sphere`(radius,widthSegments,heightSegments) `cylinder`(radiusTop,radiusBottom,height,radialSegments,openEnded) `cone`(radius,height,radialSegments) `torus`(radius,tube,radialSegments,tubularSegments,arc) `torusKnot`(radius,tube,tubularSegments,radialSegments,p,q) `plane`(width,height,widthSegments,heightSegments) `ring`(innerRadius,outerRadius,thetaSegments) `capsule`(radius,length,capSegments,radialSegments) `text` `line` `bars` `graph` `model`(src) `group`(children) `particles` `beam` `water`（平面镜像反射水面：`width height water{deepColor shallowColor reflection waveScale waveHeight waveSpeed distortion glint glintColor opacity fresnelPower roughness reflectionResolution}`）`instances`（同几何海量实例：`geometry positions rotations scales` + 原语尺寸字段 + `material`）`mesh`（原始三角网格：`vertices` 展平坐标、可选 `indices normals uvs colors` + `material`）。
 - 通用字段：`name position rotation scale material castShadow receiveShadow animate`。
-- 材质：`color metalness roughness emissive emissiveIntensity opacity transparent wireframe flatShading side(front|back|double)`；PBR 贴图通道 `map normalMap roughnessMap metalnessMap aoMap emissiveMap alphaMap bumpMap`（`bumpScale normalScale aoMapIntensity envMapIntensity textureAnisotropy`）；UV 变换 `mapRepeat [u,v] mapOffset [u,v] mapRotation`；物理材质扩展 `clearcoat clearcoatRoughness transmission thickness ior specularIntensity iridescence iridescenceIOR sheen sheenRoughness sheenColor attenuationColor attenuationDistance`（出现任一物理字段时自动切换 `MeshPhysicalMaterial`）。GLSL 自定义着色器见 3.5：`material.shader = { vertex, fragment, uniforms, blending, depthWrite, transparent }`。
-- 灯光：`ambient directional point spot hemisphere`，`color skyColor groundColor intensity position target castShadow distance decay angle penumbra`，阴影质量可逐灯覆盖 `shadowMapSize shadowBias shadowNormalBias shadowRadius shadowCameraSize`；全场景最多 16 盏。
+- 材质：`color metalness roughness emissive emissiveIntensity opacity transparent wireframe flatShading side(front|back|double)`；PBR 贴图通道 `map normalMap roughnessMap metalnessMap aoMap emissiveMap alphaMap bumpMap clearcoatNormalMap transmissionMap thicknessMap`（`bumpScale normalScale clearcoatNormalScale aoMapIntensity envMapIntensity textureAnisotropy`）；UV 变换 `mapRepeat [u,v] mapOffset [u,v] mapRotation`；物理材质扩展 `clearcoat clearcoatRoughness transmission thickness ior specularIntensity specularColor anisotropy anisotropyRotation dispersion iridescence iridescenceIOR iridescenceThicknessRange sheen sheenRoughness sheenColor attenuationColor attenuationDistance`（出现任一物理字段时自动切换 `MeshPhysicalMaterial`）；`mesh` 带 `colors` 时自动启用 `vertexColors`。GLSL 自定义着色器见 3.5：`material.shader = { vertex, fragment, uniforms, blending, depthWrite, transparent }`。
+- 灯光：`ambient directional point spot hemisphere`，`color skyColor groundColor intensity position target castShadow distance decay angle penumbra`，阴影质量可逐灯覆盖 `shadowMapSize shadowBias shadowNormalBias shadowRadius shadowCameraSize`；全场景最多 64 盏。
 - 相机：不给 `position` 时自动取景；`autoFrame: true` 强制自动取景；`motion` 运镜预设见 3.4。
 - 引用模型/贴图用**相对场景文件**的路径：`../models/x.glb`、`../textures/floor.png`。
 
@@ -158,7 +159,7 @@ triggers:
 - `ease`：`linear`(默认) `in` `out` `inOut` `step`。**算法步骤切换用 `step`**（保持上一状态直到下一个关键帧），过渡用 `inOut`。
 - `mode`：`absolute`(默认，覆盖基准值) 或 `offset`(在基准值上叠加，适合"整体位移/缩放"而不想算绝对坐标)。
 - **轨道在第一个关键帧之前保持基准值**：`keys[0][0]` 就是这条轨道的开始时间，晚开始的位移不会把对象提前"拽"过去。
-- 时长/帧率上限：`duration` ≤600s；导出时单次最长 60s、最多 900 帧。
+- 时长/帧率上限：`duration` ≤600s；导出时单次最长 600s、最多 14400 帧。
 
 **交换两根柱子（排序动画的核心动作，推荐 offset）**
 
@@ -251,7 +252,7 @@ triggers:
 
 **氛围对象**
 
-- `particles`：`count`(≤20000) `seed` `spread`(分布半径) `size` `drift` `twinkle`(0–1) `color` `opacity`；位置与粒径由 `(seed, t)` 推导。
+- `particles`：`count`(≤200000) `seed` `spread`(分布半径) `size` `drift` `twinkle`(0–1) `color` `opacity`；位置与粒径由 `(seed, t)` 推导。
 - `beam`：体积光束，光源在原点沿 **-Y** 射出（用 `rotation` 调方向）；`length` `width` `angle`(锥角) `color` `opacity`。
 
 **多镜头** `shots[]` + 字幕 `subtitles[]`
@@ -268,7 +269,7 @@ triggers:
 - `shots[i].transition` 描述**镜头 i 与下一镜头之间**的转场（`cut | fade | dissolve`），最后一个镜头的转场被忽略；全 `cut` 时走 concat 硬切。
 - 镜头时间在场景时间轴上顺延；每个镜头可用 `camera` 覆盖相机与运镜（运镜自动限定在本镜头时间窗内）。
 - `render_3d_animation` 逐镜头出帧 → xfade 转场 → 烧录字幕，并始终产出 `subtitles.srt` 旁挂文件（ffmpeg 缺 libass 时不烧录，返回值会说明）。
-- 上限：最多 24 个镜头、单镜头 ≤120s、总时长 ≤60s。
+- 上限：最多 24 个镜头、单镜头 ≤120s、总时长 ≤600s。
 
 **画面质检闭环**：`render_3d_keyframes path=… count=4` 抽关键帧（有 `shots` 时每个镜头取中点并套用镜头相机）→ 对返回的每张 PNG 调用 `view_image` 逐张检查主体是否在画面内、曝光与构图是否达标 → 不达标改场景后重抽。
 
@@ -297,17 +298,48 @@ Blender 负责复杂几何/UV/烘焙并导出 `.glb`；需要程序化表面、�
 ```
 
 - `material.shader` 与 PBR 字段互斥：存在 `shader` 时忽略 `color/metalness/roughness/...`；`side/transparent/wireframe/opacity` 仍可写在外层 material。
-- 源码二选一：`vertex`/`fragment` 是相对场景文件的 `.glsl` 路径（推荐，可 diff、可复用）；`vertexSource`/`fragmentSource` 可内联（≤64KB）。
+- 源码二选一：`vertex`/`fragment` 是相对场景文件的 `.glsl` 路径（推荐，可 diff、可复用）；`vertexSource`/`fragmentSource` 可内联（≤256KB）。
 - **GLSL 约定（ES 1.00 风格，three 自动转 WebGL2）**：不要写 `#version`；顶点写 `gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);`；片元写 `gl_FragColor = vec4(...)`；阶段间用 `varying`；不要重复声明 three 已提供的 `position/normal/uv`、`modelMatrix/modelViewMatrix/projectionMatrix/viewMatrix/normalMatrix/cameraPosition`。
-- **内置 uniform（不用在 uniforms 里传）**：`uTime`(float，场景时间轴秒，确定性)、`uResolution`(vec2，像素尺寸)、`uAspect`(float)。声明 `uOpacity` 时会跟随 material/轨道透明度。
+- **内置 uniform（不用在 uniforms 里传）**：`uTime`(float，场景时间轴秒，确定性)、`uResolution`(vec2，像素尺寸)、`uAspect`(float)、`uEnvMap`(sampler2D，当前 HDR/程序化 IBL 的等距柱状环境贴图，真实反射关键)、`uEnvIntensity`(float)、`uSunDirection`(vec3)、`uSunColor`(vec3)、`uFogColor`(vec3)、`uFogDensity`(float)。声明 `uOpacity` 时会跟随 material/轨道透明度。
 - **自定义 uniform**：GLSL 里 `uniform <type> <name>;`，JSON 给默认值，按声明类型转换：
   - `float/int/bool` ← 数值/布尔；`vec2/3/4` ← 数值数组，`vec3/vec4` 也接受颜色字符串（sRGB→线性）；`mat3/mat4` ← 9/16 数值；`uniform float uArr[4]` ← 长度 4 数组。
   - `sampler2D` ← 相对场景文件的贴图路径（如 `../textures/noise.png`）或 `data:` URL；默认 sRGB，数据贴图写 `{ "type": "sampler2D", "value": "../textures/n.png", "colorSpace": "linear" }`。
   - 也可显式写类型 `{ "type": "float", "value": 1 }`；与声明不一致会被检查拦截。
 - 材质选项：`blending: normal|additive|subtractive|multiply`、`depthWrite`、`depthTest`、`transparent`、`wireframe`、`opacity`；`side` 写在外层 material。
-- 片元末尾保留 `#include <tonemapping_fragment>` 与 `#include <colorspace_fragment>`（在 `gl_FragColor = ...` 之后），才会与场景 ACES/sRGB 输出一致，否则颜色偏暗。
+- 片元末尾保留 `#include <tonemapping_fragment>` 与 `#include <colorspace_fragment>`（在 `gl_FragColor = ...` 之后），才会与场景配置的色调映射（`aces`/`agx` 等）与 sRGB 输出一致，否则颜色偏暗。
 - 动画：只用 `uTime` 即可随时间轴逐帧确定性求值（场景需要 `animation.duration` 才能导出动画）；也可用轨道驱动 `uColor`/`uEmissive`/`uOpacity`/`uEmissiveIntensity`（需在 shader 同名声明的 uniform）。
-- 限制：单 shader ≤64KB、单材质 uniform ≤64 项、采样器仅 `sampler2D`；不支持 `#version`/`out vec4`/几何或计算着色器；自定义**后期**仍用 `render.post` 预设，不支持自定义 post pass。
+- 限制：单 shader ≤256KB、单材质 uniform ≤256 项、采样器仅 `sampler2D`；不支持 `#version`/`out vec4`/几何或计算着色器。自定义**后期**已支持 `render.post.passes`（见 3.6）。
+
+### 3.6 照片级写实渲染（真实世界还原）
+
+scene3d 具备完整 PBR 实时渲染管线，**不要预设“这条管线做不到照片级”**；写实上限主要取决于几何精度、真实贴图/HDRI 与迭代闭环。按以下配方组合：
+
+1. **真实几何与尺度**（1 单位 = 1 米）
+   - 建筑/地形/复杂资产优先用真实坐标与轮廓生成 `.glb`（外部脚本或 Blender），或直接用 `mesh`（`vertices`/`indices`/`uvs`/`colors`）与 `instances`（`geometry`+`positions` 可一次画数万栋楼/树）。
+   - 每栋建筑需要真实退台/扭转/幕墙厚度/屋顶设备；不要用随机方块代替地标。城市密集区用 `instances` 或合并 GLB，**不要**逐对象写数千个 JSON 对象。
+   - 用 `camera.fov` 35–50（航拍可 30–40）接近电影镜头，避免过广角畸变。
+2. **物理材质与照片贴图**
+   - 金属 `metalness 0.85–1` + `roughness 0.08–0.3` + `envMapIntensity ≥ 1`；玻璃 `transmission 0.7–0.95` + `ior 1.5` + `thickness` + 低粗糙度；车漆/抛光铝加 `clearcoat`；混凝土/石材 `metalness 0` + `roughness 0.6–0.9`；织物加 `sheen`。
+   - 幕墙/地面/屋顶使用照片或程序生成的 albedo + `normalMap` + `roughnessMap` + `metalnessMap` + `aoMap`（必要时 `bumpMap`/`emissiveMap`）；用 `mapRepeat`/`mapOffset`/`mapRotation` 把 1 tile 对齐真实楼层/开间尺度；贴图路径写相对场景文件。
+   - 大面积玻璃幕墙用标准/物理材质可直接吃 IBL 反射；若写自定义 GLSL，用 `uEnvMap` 做真实环境反射：
+     ```glsl
+     uniform sampler2D uEnvMap; uniform float uEnvIntensity;
+     vec2 equirectUv(vec3 d) { return vec2(atan(d.z, d.x) / 6.2831853 + 0.5, asin(clamp(d.y, -1.0, 1.0)) / 3.1415926 + 0.5); }
+     vec3 env = texture2D(uEnvMap, equirectUv(reflect(-V, N))).rgb * uEnvIntensity;
+     ```
+3. **真实光照与环境**
+   - 有实拍 HDRI 时首选 `"environment": "hdr"` + `"hdr": { "src": "../textures/xxx.hdr", "intensity": 1, "background": true }`（支持 `.hdr/.exr`，文件放 `.3d/textures/` 并登记）；没有 HDR 文件时可用 `"environment": "sky"`（必须同时配 `render.sky`，运行时把物理天空实时烘成 IBL，PBR 金属/玻璃/水面能反射真实天空），或用程序化 IBL `city|day|dawn|golden|night|overcast`。注意 `environment:"sky"` 下 `uEnvMap` 等距柱状贴图为空，自定义 GLSL 需要环境采样时改用 `hdr`/预设或直接解析天空模型。
+   - 天空：`render.sky`（物理大气散射，`sunPosition` 控制太阳方位/高度）+ `render.clouds`（体积云 `coverage/density/scale/speed/color/shadowColor/sunColor`）可与 HDRI 背景叠加；`environmentBackground` 可直接把 IBL 当背景。
+   - 灯光：一盏 `directional` 太阳/主光（`castShadow: true`，`shadowMapSize` 2048/4096，`shadowNormalBias: 0.02`）+ `hemisphere` 天空/地面补光 + 少量暖/冷 `point/spot` 轮廓光；`render.shadows: true`，`render.shadowType: "pcfsoft"`。`render.toneMapping` 写实优先 `aces`（高对比电影感）或 `agx`（更柔和高光）。
+4. **反射、GI 与大气**
+   - 江面/湖面/积水用 `water` 对象（真实平面镜像反射：`reflection` 0.75–0.95、`waveScale` 0.01–0.3、`distortion` 0.02–0.05、`glint` 1–3），不要用纯色 plane 假水。`water` 始终水平朝上，不要为它写 `rotation: [-90,0,0]`（写了也会被忽略），需要朝向时用 `rotation[1]`（偏航）。
+   - `render.post` 开启 `ao`（GTAO 接触阴影：城市半径按场景尺度设 1–50m，`samples 8–16`）、`ssr`（湿润地面/玻璃屏幕空间反射，`resolutionScale 0.5` 兼顾速度）、`bloom`（阈值 0.8–0.95 轻微辉光；运行时在色调映射后的显示空间执行，HDR/物理天空不会整片泛白）、`dof`（景深）、`vignette/grain/colorGrade/aa`。后期链顺序：Render/SSR → GTAO → DOF → 线性自定义 pass → OutputPass → Bloom → 调色 → 显示空间自定义 pass → AA。
+   - `render.fog` 用真实大气色（指数雾 `density` 或 `near/far`）；体积光/镜头光晕/自定义调色用 `render.post.passes`：
+     - 每个 pass：`{ name?, fragment?: "../shaders/x.frag.glsl", fragmentSource?, uniforms?, linear?, enabled? }`；内置 `tDiffuse`（上一阶段结果）、`uTime`、`uResolution`、`uAspect`；`linear: true` 在色调映射前执行，默认在显示空间执行；片元写 `gl_FragColor`，无需声明 `main` 之外的组合逻辑。
+     - 神光/丁达尔光可在显示空间 pass 中按太阳投影位置做径向亮部采样；镜头畸变/色散/暗角/颗粒/风格化 LUT 同理。
+5. **闭环校验（必须做）**
+   - 用 `check_3d_asset` 确认 errors=0；用 `render_3d_preview`/`render_3d_keyframes` 抽时间点画面 + `view_image` 目视对照参考照片；按区域统计颜色/亮度（可写脚本从渲染帧取天空/江面/幕墙中位色）迭代 uniform/灯光/曝光。
+   - 真实感是“几何轮廓 + 材质贴图 + 光照阴影 + 反射大气 + 镜头后期”共同结果；发现问题先定位是哪一层（参考 `coverage`、`shaderErrors`、`stats`），不要用“换渲染栈”代替调优。若确需离线路径追踪（Cycles），可把 `.3d` 场景/GLB 作为几何与相机输入；实时出口仍用 scene3d 保证确定性与 10× 导出速度。
 
 ## 4. 工具调用顺序
 
@@ -364,8 +396,8 @@ Blender 负责复杂几何/UV/烘焙并导出 `.glb`；需要程序化表面、�
 
 ## 5. 视觉质量标准
 
-1. 主体占比（coverage）目标 5%–60%；居中、不贴边、不被裁切。
-2. 主色 ≤3；金属/镜面材质必须有环境光（默认 `environment: "studio"`，设 `none` 会发黑）。
+1. 主体占比（coverage）目标 5%–60%；居中、不贴边、不被裁切。航拍/实景可放宽到全画面但有明确主体。
+2. 数据可视化/UI 类主色 ≤3；写实场景按真实材质设色（可多材质、多贴图），金属/镜面/玻璃必须有 IBL/环境光（`hdr` 或 `city|day|dawn|golden|night|overcast`，`environment: "none"` 会发黑）。
 3. 深色背景配亮色主体，对比度 ≥4.5:1；纯黑背景加网格或轻微渐变。
 4. 相机用 3/4 视角（如 `[3, 2, 5]` 看向 `[0, 0.8, 0]`），不要正对/俯视导致形体难辨。
 5. 地台用 `render.grid: true`；**不要放 14×14 的大平面当地面**——自动取景会按最大包围盒缩放，主体被压成一小块。
@@ -380,17 +412,19 @@ Blender 负责复杂几何/UV/烘焙并导出 `.glb`；需要程序化表面、�
 5. 动画节奏：单步 0.3–0.8s，整体 4–15s；`loop: true` 便于循环展示。
 6. 每加一条轨道就问自己"观众能看出状态变了吗"：颜色/位置/文字至少有一个在变。
 
-## 6. 性能预算（Web）
+## 6. 性能预算（Web / 导出）
 
-| 指标 | 建议上限 |
+以下为**建议预算，不是工具硬上限**（场景对象上限已提高到 4000、灯 64、粒子 20 万、单场景 JSON 2MB、Shader 256KB、实例 5 万、原始网格 20 万顶点；动画单次导出上限 600s/14400 帧）。高写实场景可按需超出，但应配 LOD/合并/实例化保持流畅：
+
+| 指标 | 建议预算 |
 | --- | --- |
-| 三角面 | 首屏 ≤10 万，移动端 ≤5 万 |
-| draw call | ≤100 |
-| 贴图 | ≤2048×2048，2 的幂，PNG/JPG/WebP |
-| 灯光 | 实时阴影主光 1 盏，其余不投影 |
-| 文件 | 单个 `.glb` ≤20MB；整包首屏 ≤5MB |
+| 三角面 | 交互首屏 ≤30 万；离线导出可到百万级（用 GLB/instances 合并 draw call） |
+| draw call | ≤300（同材质/同几何用 `instances` 或合并 GLB） |
+| 贴图 | PBR 贴图 ≤2048，HDRI 可到 4K/8K，2 的幂，PNG/JPG/WebP/HDR/EXR |
+| 灯光 | 实时阴影主光 1–2 盏，其余不投影；64 盏以内 |
+| 文件 | 单个 `.glb` 可到 50MB+；离线导出优先用 WebCodecs `frames:false` 快速通道 |
 
-超预算时：减面、合并网格、烘焙贴图、LOD；不要靠"加分段"提升圆滑度。
+超预算时：减面、合并网格、烘焙贴图、LOD、用 `instances`；不要靠"加分段"提升圆滑度。无头渲染默认走 GPU 硬件加速（双显卡优先独显）；4K 视频导出用 `frames:false, apng:false`。
 
 ## 7. Blender → GLB 导出清单
 
@@ -404,16 +438,17 @@ Blender 负责复杂几何/UV/烘焙并导出 `.glb`；需要程序化表面、�
 
 ## 8. 色彩与渲染
 
-1. Three.js 端按 sRGB 输出 + ACES Filmic 色调映射；不要在 JSON 里"手调"颜色补偿。
-2. 金属度 0.8+ 时粗糙度给 0.1–0.3，否则像塑料；非金属 `metalness: 0`。
-3. 自发光用于屏幕/灯带，`emissiveIntensity` 1–3，不要整块模型发光。
-4. 半透明物体排序易穿帮：能用不透明就别用 `transparent`。
+1. Three.js 端按 sRGB 输出，色调映射可配 `render.toneMapping`（默认 `aces`，写实可用 `agx`/`reinhard`）；高亮/天空/幕墙颜色应做“渲染帧 → 参考照片”闭环校验，而不是只把色值写进 uniform。
+2. 金属度 0.8+ 时粗糙度给 0.1–0.3，且 `envMapIntensity ≥ 1` 配 IBL，否则像塑料/发黑；非金属 `metalness: 0`。
+3. 自发光用于屏幕/灯带/夜间亮窗，`emissiveIntensity` 1–3（夜景可更高并配 bloom），不要整块模型发光。
+4. 半透明玻璃优先 `MeshPhysicalMaterial.transmission`（`ior/roughness/thickness`），少用 `transparent` 排序；大面积水面用 `water` 对象而不是透明平面。
+5. 相机建议 `fov 35–50`；航拍/建筑避免广角畸变；`hdr/exr` 环境贴图要登记 manifest 并注意授权。
 
 ## 9. 迭代与交付
 
 1. 每轮只改一个维度（相机 / 光 / 材质 / 布局），改完立即重渲染对比。
 2. 覆盖率骤降/画面全黑 → 先查：模型引用是否缺失、相机是否在物体内部、灯光是否全黑、材质 `color` 是否为 `#000`。
-3. 交付时给出：场景文件路径、预览图路径、模型来源与许可、三角面/尺寸数据；使用 GLSL 时补充 `.3d/shaders/<slug>.vert.glsl` / `.frag.glsl` 与 uniform 说明。
+3. 交付时给出：场景文件路径、预览图路径、模型/HDRI/贴图来源与许可、三角面/尺寸数据；使用 GLSL 时补充 `.3d/shaders/<slug>.vert.glsl` / `.frag.glsl` 与 uniform 说明。高写实场景说明参考图、口径与仍存差距（不要虚报相似度，也不要在工具能力内轻言不可达）。
 4. 清理：删除 `.3d/.temp/` 中间稿；`renders/` 只保留最终版；`list_3d_assets` 不应有 `missing`。
 5. 需要网页直接嵌入时，产物是 `.glb` + 场景 JSON；Three.js 侧只负责加载与交互，不再"用代码复原"材质。
 6. 交互动画交付：`.3d/renders/<slug>/animation.apng`（浏览器直接播放、可循环）+ PNG 序列；有声交付用同目录 `animation.mp4`/`animation.webm`（含 AAC/Opus 音轨），并可单独给 `animation.wav`。
@@ -426,7 +461,11 @@ Blender 负责复杂几何/UV/烘焙并导出 `.glb`；需要程序化表面、�
 | --- | --- | --- |
 | rotation 写弧度（`1.57`） | 转 1.57° 而不是 90° | 写 `90`（角度制） |
 | 放大平面当地面 | 自动取景把主体缩成点 | 用 `render.grid` |
-| `environment: "none"` + 金属材质 | 全黑 | 保持 `studio` |
+| `environment: "none"` + 金属/玻璃材质 | 全黑/塑料感 | 用 `hdr` 或 `city|day|dawn|golden|night|overcast` + `envMapIntensity` |
+| 纯色 plane 冒充江面/湖面 | 塑料假水、无倒影 | 用 `water` 对象（镜像反射+波浪+菲涅尔+日辉） |
+| 每栋楼一个 JSON 对象 | 场景巨大、draw call 爆炸 | 合并 `.glb` 或用 `instances`（数万实例） |
+| 自定义 shader 手画天空反射 | 反射随镜头不真实 | 用内置 `uEnvMap/uEnvIntensity` 采样真实 IBL 反射 |
+| 城市/航拍场景不开 GTAO/SSR/阴影 | 无接触阴影、无反射，画面扁平 | `render.shadows: true` + `post.ao` + `post.ssr` + `water` |
 | 引用 `models/x.glb`（相对工作区） | 找不到文件 | 相对场景文件：`../models/x.glb` |
 | 中文 slug | 回退成 `asset-1a2b3c` | name 用英文/pinyin |
 | 导出开 Draco | 预览报解码器缺失 | 关闭压缩扩展 |
@@ -461,7 +500,7 @@ Blender 负责复杂几何/UV/烘焙并导出 `.glb`；需要程序化表面、�
 `check_3d_asset` 不渲染，纯静态检查，秒级返回：
 
 - **scene3d**：规范字段、引用存在性/越界、贴图头信息、零灯光、相机重合/在物体内部、模型三角面与尺寸、总三角面预算、audio 音效名/范围/tone 必填项/cue 上限/超时长告警。
-- **GLSL 着色器**（独立 `.glsl` 文件与 scene3d `material.shader`）：`#version` 禁止、入口/输出缺失（`GLSL_MAIN_MISSING` / `GLSL_VERTEX_POSITION_MISSING` / `GLSL_FRAGMENT_OUTPUT_MISSING`）、括号不闭合、内置变量重复声明、fragment 中 attribute/out、varying 跨阶段缺失或类型不一致、uniform 声明与默认值类型不匹配、未知 uniform 告警、sampler2D 未配贴图告警、着色器/贴图文件缺失、超过 64KB。
+- **GLSL 着色器**（独立 `.glsl` 文件与 scene3d `material.shader`）：`#version` 禁止、入口/输出缺失（`GLSL_MAIN_MISSING` / `GLSL_VERTEX_POSITION_MISSING` / `GLSL_FRAGMENT_OUTPUT_MISSING`）、括号不闭合、内置变量重复声明、fragment 中 attribute/out、varying 跨阶段缺失或类型不一致、uniform 声明与默认值类型不匹配、未知 uniform 告警、sampler2D 未配贴图告警、着色器/贴图文件缺失、超过 256KB。
 - **scene3d 文字可见性（按 960×540 投影采样整条时间轴）**：`SCENE3D_TEXT_OVERLAP`（文字屏幕重叠）、`SCENE3D_TEXT_OCCLUDED`（前景几何遮挡告警）、`SCENE3D_TEXT_OVERLAPS_GEOMETRY`（文字压在球体/柱体等实体几何上，ERROR 拦截）、`SCENE3D_TEXT_OFFSCREEN`（出屏）、`SCENE3D_TEXT_CANVAS_CLAMP`（超 2048 裁字）、`SCENE3D_TEXT_TOO_SMALL`（投影过小告警）；支持 `scale`/`rotation`/`opacity` 轨道。
 - **glTF / GLB**：容器长度/chunk 对齐、buffer 声明与实际、bufferView/accessor 越界、索引越界与退化三角形、POSITION min/max 与实际顶点一致、法线单位化、节点环与多父节点、材质/纹理/采样器引用、动画关键帧数量与时间递增、蒙皮 IBM 数量、压缩扩展告警。
 - **OBJ**：面索引越界/0 索引、NaN 顶点、重复索引退化面、法线单位化、`mtllib` 存在性。

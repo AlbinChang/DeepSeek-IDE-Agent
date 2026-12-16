@@ -41,10 +41,12 @@ export interface GlslAnalysis {
         usesResolution: boolean;
     };
 }
-export const GLSL_MAX_BYTES = 64 * 1024;
+export const GLSL_MAX_BYTES = 256 * 1024;
 /** 运行时自动维护的 uniform（作者声明后即可直接使用，不需要在 material.shader.uniforms 传值） */
 export const GLSL_MANAGED_UNIFORMS: Readonly<Record<string, string>> = Object.freeze({ uTime: 'float',
-    uResolution: 'vec2', uAspect: 'float', });
+    uResolution: 'vec2', uAspect: 'float', uEnvMap: 'sampler2D', uEnvIntensity: 'float',
+    uSunDirection: 'vec3', uSunColor: 'vec3', uFogColor: 'vec3', uFogDensity: 'float', });
+const POST_MANAGED_UNIFORMS = new Set(['tDiffuse', 'uTime', 'uResolution', 'uAspect']);
 /** three.ShaderMaterial 自动注入的 uniform；用户 shader 不能再声明同名 uniform */
 export const GLSL_THREE_BUILTIN_UNIFORMS = new Set([
     'modelMatrix', 'modelViewMatrix', 'projectionMatrix', 'viewMatrix', 'normalMatrix',
@@ -413,6 +415,21 @@ export function collectSceneShaderTargets(spec: Record<string, any>): SceneShade
 }
 function looksLikeColor(value: string): boolean { return COLOR_PATTERN.test(value.trim());
 }
+function collectUniformRefs(uniforms: unknown, refs: Set<string>): void {
+    if (!uniforms || typeof uniforms !== 'object' || Array.isArray(uniforms))
+        return;
+    for (const raw of Object.values(uniforms as Record<string, unknown>)) { const descriptor = unwrapGlslUniformValue(raw);
+        if (typeof descriptor.value !== 'string')
+            continue;
+        const value = descriptor.value.trim();
+        if (!value)
+            continue;
+        if (descriptor.type === 'sampler2D' || /^(?:\.|\/|[a-zA-Z]:[\\/])/.test(value)
+            || (!value.startsWith('#') && !looksLikeColor(value) && /[\\/]|\.\w{2,6}$/.test(value))) {
+            refs.add(value);
+        }
+    }
+}
 /** 收集 scene3d 场景内自定义 shader 引用的资源（顶点/片元文件与贴图 uniform） */
 export function collectSceneShaderRefs(spec: Record<string, any>): string[] { const refs = new Set<string>();
     for (const target of collectSceneShaderTargets(spec)) { const shader = target.shader;
@@ -420,20 +437,14 @@ export function collectSceneShaderRefs(spec: Record<string, any>): string[] { co
             refs.add(shader.vertex.trim());
         if (typeof shader.fragment === 'string' && shader.fragment.trim())
             refs.add(shader.fragment.trim());
-        const uniforms = shader.uniforms;
-        if (uniforms && typeof uniforms === 'object' && !Array.isArray(uniforms)) {
-            for (const raw of Object.values(uniforms as Record<string, unknown>)) {
-                const descriptor = unwrapGlslUniformValue(raw);
-                if (typeof descriptor.value !== 'string')
-                    continue;
-                const value = descriptor.value.trim();
-                if (!value)
-                    continue;
-                if (descriptor.type === 'sampler2D' || /^(?:\.|\/|[a-zA-Z]:[\\/])/.test(value) || (!value.startsWith('#') && !looksLikeColor(value) && /[\\/]|\.\w{2,6}$/.test(value))) {
-                    refs.add(value);
-                }
-            }
-        }
+        collectUniformRefs(shader.uniforms, refs);
+    }
+    const passes = Array.isArray(spec?.render?.post?.passes) ? spec.render.post.passes : [];
+    for (const pass of passes) { if (!pass || typeof pass !== 'object')
+            continue;
+        if (typeof pass.fragment === 'string' && pass.fragment.trim())
+            refs.add(pass.fragment.trim());
+        collectUniformRefs(pass.uniforms, refs);
     }
     return Array.from(refs);
 }
@@ -445,7 +456,10 @@ export async function checkScene3dShaders(workspaceRoot: string, sceneRelPath: s
     const issues: SceneShaderIssue[] = [];
     const stats = { shaders: 0, uniforms: 0, samplers: 0, varyings: 0 };
     const targets = collectSceneShaderTargets(spec);
-    if (targets.length === 0)
+    const postPasses = Array.isArray(spec?.render?.post?.passes)
+        ? spec.render.post.passes.filter((pass: unknown) => pass && typeof pass === 'object' && !Array.isArray(pass))
+        : [];
+    if (targets.length === 0 && postPasses.length === 0)
         return { issues, stats };
     const scenePath = String(sceneRelPath || '').replace(/\\/g, '/');
     const baseDir = path.posix.dirname(scenePath);
@@ -564,6 +578,75 @@ export async function checkScene3dShaders(workspaceRoot: string, sceneRelPath: s
                     location: `${location}.uniforms.${declaration.name}`,
                     message: `sampler2D uniform "${declaration.name}" 未配置贴图，采样结果会为空/黑`,
                     fix: `在 material.shader.uniforms 中提供 "${declaration.name}": "../textures/xxx.png"`,
+                });
+            }
+        }
+    }
+    for (let index = 0; index < postPasses.length; index += 1) { const pass = postPasses[index];
+        stats.shaders += 1;
+        const location = `render.post.passes[${index}]`;
+        const inline = typeof pass.fragmentSource === 'string' ? pass.fragmentSource : null;
+        let source: string | null = inline;
+        let sourceLocation = `${location}.fragmentSource`;
+        if (source === null && typeof pass.fragment === 'string' && pass.fragment.trim()) {
+            source = await readShaderFile(pass.fragment, `${location}.fragment`);
+            sourceLocation = `${location}.fragment`;
+        }
+        if (source === null)
+            continue;
+        const analysis = analyzeGlsl(source, 'fragment');
+        for (const issue of [...analysis.errors, ...analysis.warnings]) { issues.push({ severity: issue.severity,
+                code: issue.code, location: sourceLocation,
+                message: `${issue.line ? `第 ${issue.line} 行：` : ''}${issue.message}`, fix: issue.fix, });
+        }
+        const mergedUniforms = new Map<string, GlslDeclaration>();
+        for (const declaration of analysis.stats.uniforms) { if (!mergedUniforms.has(declaration.name))
+                mergedUniforms.set(declaration.name, declaration);
+        }
+        stats.uniforms += mergedUniforms.size;
+        const uniformsRaw = pass.uniforms && typeof pass.uniforms === 'object' && !Array.isArray(pass.uniforms)
+            ? pass.uniforms as Record<string, unknown>
+            : {};
+        for (const [name, raw] of Object.entries(uniformsRaw)) { const descriptor = unwrapGlslUniformValue(raw);
+            const uniformLocation = `${location}.uniforms.${name}`;
+            if (POST_MANAGED_UNIFORMS.has(name)) { issues.push({ severity: 'warning',
+                    code: 'SCENE3D_SHADER_BUILTIN_UNIFORM', location: uniformLocation,
+                    message: `${name} 由后期运行时自动提供，配置值会被忽略`,
+                });
+                continue;
+            }
+            const declared = mergedUniforms.get(name);
+            if (!declared) { issues.push({ severity: 'warning', code: 'SCENE3D_SHADER_UNIFORM_UNKNOWN',
+                    location: uniformLocation, message: `后期着色器未声明 uniform "${name}"，该配置会被忽略`,
+                    fix: `在 GLSL 中声明 uniform <type> ${name};，或删除该键`,
+                });
+                continue;
+            }
+            if (descriptor.type && descriptor.type !== declared.type) { issues.push({ severity: 'error',
+                    code: 'SCENE3D_SHADER_UNIFORM_TYPE', location: uniformLocation,
+                    message: `uniform "${name}" 声明为 ${declared.type}，但配置指定 type=${descriptor.type}`,
+                    fix: `去掉 type 或改为 ${declared.type}`,
+                });
+                continue;
+            }
+            const error = validateGlslUniformValue(declared.type, descriptor.value, declared.arrayLength);
+            if (error) { issues.push({ severity: 'error', code: 'SCENE3D_SHADER_UNIFORM_TYPE',
+                    location: uniformLocation,
+                    message: `uniform "${name}"（${declared.type}）默认值不合法：${error}`,
+                    fix: `按 ${declared.type} 类型提供默认值`,
+                });
+            }
+            if (declared.type === 'sampler2D')
+                stats.samplers += 1;
+        }
+        for (const declaration of mergedUniforms.values()) { if (POST_MANAGED_UNIFORMS.has(declaration.name))
+                continue;
+            if (declaration.type === 'sampler2D' && !Object.prototype.hasOwnProperty.call(uniformsRaw, declaration.name)) {
+                stats.samplers += 1;
+                issues.push({ severity: 'warning', code: 'SCENE3D_SHADER_SAMPLER_UNSET',
+                    location: `${location}.uniforms.${declaration.name}`,
+                    message: `sampler2D uniform "${declaration.name}" 未配置贴图，采样结果会为空/黑`,
+                    fix: `在 render.post.passes[${index}].uniforms 中提供 "${declaration.name}": "../textures/xxx.png"`,
                 });
             }
         }

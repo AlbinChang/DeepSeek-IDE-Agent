@@ -10,19 +10,20 @@ export const SCENE3D_SCHEMA = 'scene3d/v1';
 import { normalizeShots, normalizeSubtitles, totalShotDuration } from './cinematics.js';
 import { analyzeScene3dPalette } from './paletteCheck.js';
 import { analyzeGlsl, checkGlslPair, collectSceneShaderRefs, collectSceneShaderTargets, glslStageFromPath, GLSL_MAX_BYTES, isGlslPath, unwrapGlslUniformValue, validateGlslUniformValue, } from './glsl.js';
-export const SCENE3D_MAX_OBJECTS = 400;
-export const SCENE3D_MAX_LIGHTS = 16;
-export const SCENE3D_MAX_DEPTH = 8;
-export const SCENE3D_MAX_SPEC_BYTES = 256 * 1024;
+export const SCENE3D_MAX_OBJECTS = 4000;
+export const SCENE3D_MAX_LIGHTS = 64;
+export const SCENE3D_MAX_DEPTH = 32;
+export const SCENE3D_MAX_SPEC_BYTES = 2 * 1024 * 1024;
 export const SCENE3D_MAX_BARS = 256;
 export const SCENE3D_MAX_GRAPH_NODES = 128;
-export const SCENE3D_MAX_TRACKS = 512;
+export const SCENE3D_MAX_TRACKS = 4096;
 export const SCENE3D_MAX_DURATION = 600;
 export const SCENE3D_OBJECT_TYPES = ['box', 'sphere', 'cylinder', 'cone', 'torus', 'torusKnot',
-    'plane', 'ring', 'capsule', 'text', 'line', 'bars', 'graph', 'model', 'group', 'particles', 'beam',] as const;
-export const SCENE3D_MAX_PARTICLES = 20000;
+    'plane', 'ring', 'capsule', 'text', 'line', 'bars', 'graph', 'model', 'group', 'particles', 'beam',
+    'water', 'instances', 'mesh',] as const;
+export const SCENE3D_MAX_PARTICLES = 200000;
 export const SCENE3D_LIGHT_TYPES = ['ambient', 'directional', 'point', 'spot', 'hemisphere'] as const;
-export const SCENE3D_ENVIRONMENTS = ['studio', 'none', 'hdr', 'city', 'day', 'dawn', 'golden', 'night', 'overcast'] as const;
+export const SCENE3D_ENVIRONMENTS = ['studio', 'none', 'hdr', 'sky', 'city', 'day', 'dawn', 'golden', 'night', 'overcast'] as const;
 export const SCENE3D_TONE_MAPPINGS = ['aces', 'agx', 'reinhard', 'cineon', 'linear', 'none'] as const;
 export const SCENE3D_SHADOW_TYPES = ['basic', 'pcf', 'pcfsoft', 'vsm'] as const;
 /** 时间轴可动画的属性；`position.x` 这类分量写法由 parseTrackProperty 解析 */
@@ -63,18 +64,26 @@ const OBJECT_KEYS = new Set([
     'tubularSegments', 'thetaSegments', 'capSegments', 'openEnded', 'src', 'children', 'animate',
     'text', 'align', 'background', 'billboard', 'padding', 'points', 'closed',
     'values', 'barWidth', 'gap', 'maxHeight', 'axis', 'highlight', 'highlightColor', 'labels',
-    'labelSize', 'labelColor', 'nodes', 'edges', 'edgeColor', 'edgeWidth', 'nodeColor', ]);
+    'labelSize', 'labelColor', 'nodes', 'edges', 'edgeColor', 'edgeWidth', 'nodeColor',
+    'water', 'geometry', 'positions', 'rotations', 'scales', 'vertices', 'indices', 'normals', 'uvs', 'colors', ]);
 const MATERIAL_KEYS = new Set(['color', 'metalness', 'roughness', 'emissive', 'emissiveIntensity', 'opacity',
     'transparent', 'wireframe', 'flatShading', 'side', 'map', 'shader',
     'normalMap', 'roughnessMap', 'metalnessMap', 'aoMap', 'emissiveMap', 'alphaMap', 'bumpMap', 'bumpScale',
     'mapRepeat', 'mapOffset', 'mapRotation', 'textureAnisotropy', 'normalScale', 'aoMapIntensity', 'envMapIntensity',
-    'clearcoat', 'clearcoatRoughness', 'transmission', 'thickness', 'ior', 'specularIntensity',
-    'iridescence', 'iridescenceIOR', 'sheen', 'sheenRoughness', 'sheenColor', 'attenuationColor', 'attenuationDistance',]);
-const MATERIAL_TEXTURE_KEYS = ['map', 'normalMap', 'roughnessMap', 'metalnessMap', 'aoMap', 'emissiveMap', 'alphaMap', 'bumpMap'] as const;
+    'clearcoat', 'clearcoatRoughness', 'clearcoatNormalMap', 'clearcoatNormalScale', 'transmission', 'transmissionMap',
+    'thickness', 'thicknessMap', 'ior', 'specularIntensity', 'specularColor', 'anisotropy', 'anisotropyRotation',
+    'dispersion', 'iridescence', 'iridescenceIOR', 'iridescenceThicknessRange', 'sheen', 'sheenRoughness',
+    'sheenColor', 'attenuationColor', 'attenuationDistance', 'vertexColors', ]);
+const MATERIAL_TEXTURE_KEYS = ['map', 'normalMap', 'roughnessMap', 'metalnessMap', 'aoMap', 'emissiveMap', 'alphaMap',
+    'bumpMap', 'clearcoatNormalMap', 'transmissionMap', 'thicknessMap',] as const;
+const SCENE3D_MAX_INSTANCES = 50000;
+const SCENE3D_MAX_MESH_VERTICES = 200000;
+const SCENE3D_MAX_POST_PASSES = 16;
+const SCENE3D_MAX_POST_UNIFORMS = 64;
 const SHADER_KEYS = new Set(['vertex', 'fragment', 'vertexSource', 'fragmentSource', 'uniforms',
     'blending', 'depthWrite', 'depthTest', 'transparent', 'wireframe', 'opacity',]);
 const SHADER_BLENDING = ['normal', 'additive', 'subtractive', 'multiply'] as const;
-const SCENE3D_MAX_SHADER_UNIFORMS = 64;
+const SCENE3D_MAX_SHADER_UNIFORMS = 256;
 /** text 允许直接写 color/opacity（标签自身的文字颜色与透明度），其它类型必须走 material */
 const TEXT_OBJECT_KEYS = new Set(['color', 'opacity']);
 /** particles / beam 允许直接写的字段：颜色与透明度不走 material */
@@ -195,6 +204,15 @@ export function estimateObjectTriangles(object: Record<string, any>): number {
             .reduce((sum: number, child: any) => sum + (isRecord(child) ? estimateObjectTriangles(child) : 0), 0);
         case 'particles': return 0; // 点精灵不计入三角面预算，由 count 上限约束
         case 'beam': return 12;
+        case 'water': return 2;
+        case 'mesh': { const indices = Array.isArray(object.indices) ? object.indices.length : 0;
+            const vertices = Array.isArray(object.vertices) ? object.vertices.length / 3 : 0;
+            return Math.max(0, Math.floor((indices > 0 ? indices : vertices) / 3));
+        }
+        case 'instances': { const count = Array.isArray(object.positions) ? object.positions.length : 0;
+            const base = { ...object, type: object.geometry ?? 'box' };
+            return count * estimateObjectTriangles(base);
+        }
         default: return 0;
     }
 }
@@ -364,17 +382,31 @@ function validateMaterial(errors: Scene3dIssue[], warnings: Scene3dIssue[], path
     checkNumber(errors, `${path}.bumpScale`, material.bumpScale, { min: 0, max: 10, optional: true });
     checkNumber(errors, `${path}.clearcoat`, material.clearcoat, { min: 0, max: 1, optional: true });
     checkNumber(errors, `${path}.clearcoatRoughness`, material.clearcoatRoughness, { min: 0, max: 1, optional: true });
+    checkNumber(errors, `${path}.clearcoatNormalScale`, material.clearcoatNormalScale, { min: 0, max: 10, optional: true });
     checkNumber(errors, `${path}.transmission`, material.transmission, { min: 0, max: 1, optional: true });
     checkNumber(errors, `${path}.thickness`, material.thickness, { min: 0, max: 1000, optional: true });
     checkNumber(errors, `${path}.ior`, material.ior, { min: 1, max: 2.5, optional: true });
     checkNumber(errors, `${path}.specularIntensity`, material.specularIntensity, { min: 0, max: 2, optional: true });
+    checkColor(errors, `${path}.specularColor`, material.specularColor);
+    checkNumber(errors, `${path}.anisotropy`, material.anisotropy, { min: 0, max: 1, optional: true });
+    checkNumber(errors, `${path}.anisotropyRotation`, material.anisotropyRotation, { min: -720, max: 720, optional: true });
+    checkNumber(errors, `${path}.dispersion`, material.dispersion, { min: 0, max: 10, optional: true });
     checkNumber(errors, `${path}.iridescence`, material.iridescence, { min: 0, max: 1, optional: true });
     checkNumber(errors, `${path}.iridescenceIOR`, material.iridescenceIOR, { min: 1, max: 2.5, optional: true });
+    if (material.iridescenceThicknessRange !== undefined) {
+        if (!Array.isArray(material.iridescenceThicknessRange) || material.iridescenceThicknessRange.length !== 2
+            || !material.iridescenceThicknessRange.every((value: unknown) => isFiniteNumber(value)
+                && value >= 0 && value <= 10000)) {
+            pushIssue(errors, 'error', `${path}.iridescenceThicknessRange`, '应为 [min, max] 两元数组，范围 0-10000');
+        }
+    }
     checkNumber(errors, `${path}.sheen`, material.sheen, { min: 0, max: 1, optional: true });
     checkNumber(errors, `${path}.sheenRoughness`, material.sheenRoughness, { min: 0, max: 1, optional: true });
     checkNumber(errors, `${path}.attenuationDistance`, material.attenuationDistance, { min: 0, max: 1e6, optional: true });
     checkColor(errors, `${path}.sheenColor`, material.sheenColor);
     checkColor(errors, `${path}.attenuationColor`, material.attenuationColor);
+    if (material.vertexColors !== undefined && typeof material.vertexColors !== 'boolean')
+        pushIssue(errors, 'error', `${path}.vertexColors`, '应为布尔值');
     if (material.shader !== undefined)
         validateShaderConfig(errors, warnings, `${path}.shader`, material.shader);
 }
@@ -585,6 +617,12 @@ function validateObject(errors: Scene3dIssue[], warnings: Scene3dIssue[], path: 
         validateParticlesObject(errors, path, object);
     if (type === 'beam')
         validateBeamObject(errors, path, object);
+    if (type === 'water')
+        validateWaterObject(errors, warnings, path, object);
+    if (type === 'instances')
+        validateInstancesObject(errors, path, object);
+    if (type === 'mesh')
+        validateMeshObject(errors, path, object);
     if (type === 'line')
         validateLineObject(errors, path, object);
     if (type === 'bars')
@@ -628,6 +666,99 @@ function validateBeamObject(errors: Scene3dIssue[], path: string, object: Record
     if (object.opacity !== undefined)
         checkNumber(errors, `${path}.opacity`, object.opacity, { min: 0, max: 1, optional: true });
 }
+const WATER_KEYS = new Set(['deepColor', 'shallowColor', 'reflection', 'waveScale', 'waveHeight', 'waveSpeed',
+    'distortion', 'glint', 'glintColor', 'opacity', 'fresnelPower', 'reflectionResolution', 'roughness',]);
+function validateWaterObject(errors: Scene3dIssue[], warnings: Scene3dIssue[], path: string, object: Record<string, any>) {
+    if (object.water === undefined)
+        return;
+    const waterPath = `${path}.water`;
+    if (!isRecord(object.water)) { pushIssue(errors, 'error', waterPath, '应为对象');
+        return;
+    }
+    for (const key of Object.keys(object.water)) { if (!WATER_KEYS.has(key))
+            pushIssue(warnings, 'warning', `${waterPath}.${key}`, '未知水面字段（渲染时会被忽略）');
+    }
+    checkColor(errors, `${waterPath}.deepColor`, object.water.deepColor);
+    checkColor(errors, `${waterPath}.shallowColor`, object.water.shallowColor);
+    checkColor(errors, `${waterPath}.glintColor`, object.water.glintColor);
+    checkNumber(errors, `${waterPath}.reflection`, object.water.reflection, { min: 0, max: 1, optional: true });
+    checkNumber(errors, `${waterPath}.waveScale`, object.water.waveScale, { min: 0.0001, max: 10, optional: true });
+    checkNumber(errors, `${waterPath}.waveHeight`, object.water.waveHeight, { min: 0, max: 1, optional: true });
+    checkNumber(errors, `${waterPath}.waveSpeed`, object.water.waveSpeed, { min: -10, max: 10, optional: true });
+    checkNumber(errors, `${waterPath}.distortion`, object.water.distortion, { min: 0, max: 0.5, optional: true });
+    checkNumber(errors, `${waterPath}.glint`, object.water.glint, { min: 0, max: 20, optional: true });
+    checkNumber(errors, `${waterPath}.opacity`, object.water.opacity, { min: 0, max: 1, optional: true });
+    checkNumber(errors, `${waterPath}.fresnelPower`, object.water.fresnelPower, { min: 1, max: 12, optional: true });
+    checkNumber(errors, `${waterPath}.reflectionResolution`, object.water.reflectionResolution, { min: 0.1, max: 1, optional: true });
+    checkNumber(errors, `${waterPath}.roughness`, object.water.roughness, { min: 0, max: 1, optional: true });
+}
+function validateInstancesObject(errors: Scene3dIssue[], path: string, object: Record<string, any>) {
+    if (object.geometry !== undefined && !['box', 'sphere', 'cylinder', 'cone', 'capsule', 'plane', 'ring', 'torus'].includes(String(object.geometry))) {
+        pushIssue(errors, 'error', `${path}.geometry`, '应为 box | sphere | cylinder | cone | capsule | plane | ring | torus');
+    }
+    if (!Array.isArray(object.positions) || object.positions.length === 0) {
+        pushIssue(errors, 'error', `${path}.positions`, 'instances 需要非空 positions 数组', '如 "positions": [[0,0,0],[2,0,0]]');
+        return;
+    }
+    if (object.positions.length > SCENE3D_MAX_INSTANCES)
+        pushIssue(errors, 'error', `${path}.positions`, `实例数不能超过 ${SCENE3D_MAX_INSTANCES}`);
+    object.positions.slice(0, SCENE3D_MAX_INSTANCES).forEach((position: unknown, index: number) => checkVec3(errors, `${path}.positions[${index}]`, position));
+    for (const field of ['rotations', 'scales'] as const) { const list = object[field];
+        if (list === undefined)
+            continue;
+        if (!Array.isArray(list)) {
+            pushIssue(errors, 'error', `${path}.${field}`, '应为数组');
+            continue;
+        }
+        if (list.length !== object.positions.length) {
+            pushIssue(errors, 'error', `${path}.${field}`, `长度 ${list.length} 与 positions(${object.positions.length}) 不一致`);
+        }
+        if (field === 'rotations') {
+            list.slice(0, SCENE3D_MAX_INSTANCES).forEach((rotation: unknown, index: number) => checkVec3(errors, `${path}.rotations[${index}]`, rotation, 36000));
+        } else {
+            list.slice(0, SCENE3D_MAX_INSTANCES).forEach((scale: unknown, index: number) => { if (isFiniteNumber(scale)) { if (scale <= 0)
+                        pushIssue(errors, 'error', `${path}.scales[${index}]`, '缩放必须大于 0');
+                } else if (isVec3(scale)) { if (scale.some((value) => value <= 0))
+                        pushIssue(errors, 'error', `${path}.scales[${index}]`, '缩放分量必须大于 0');
+                } else { pushIssue(errors, 'error', `${path}.scales[${index}]`, '应为数值或 [x, y, z] 三元数组');
+                }
+            });
+        }
+    }
+}
+function validateMeshObject(errors: Scene3dIssue[], path: string, object: Record<string, any>) {
+    const vertices = object.vertices;
+    if (!Array.isArray(vertices) || vertices.length === 0) {
+        pushIssue(errors, 'error', `${path}.vertices`, 'mesh 需要展平顶点数组（3 的倍数）');
+        return;
+    }
+    if (vertices.length % 3 !== 0)
+        pushIssue(errors, 'error', `${path}.vertices`, '顶点数组长度必须是 3 的倍数');
+    const vertexCount = Math.floor(vertices.length / 3);
+    if (vertexCount > SCENE3D_MAX_MESH_VERTICES)
+        pushIssue(errors, 'error', `${path}.vertices`, `顶点数不能超过 ${SCENE3D_MAX_MESH_VERTICES}`);
+    if (!vertices.every(isFiniteNumber))
+        pushIssue(errors, 'error', `${path}.vertices`, '顶点坐标必须全部是有限数值');
+    if (object.indices !== undefined) {
+        if (!Array.isArray(object.indices) || object.indices.length % 3 !== 0) {
+            pushIssue(errors, 'error', `${path}.indices`, '索引数组长度必须是 3 的倍数');
+        } else { if (!object.indices.every((value: unknown) => typeof value === 'number' && Number.isInteger(value) && value >= 0 && value < vertexCount))
+                pushIssue(errors, 'error', `${path}.indices`, `索引必须是 0-${Math.max(0, vertexCount - 1)} 的整数`);
+        }
+    }
+    if (object.normals !== undefined) { if (!Array.isArray(object.normals) || object.normals.length !== vertices.length || !object.normals.every(isFiniteNumber))
+            pushIssue(errors, 'error', `${path}.normals`, '法线数组长度应与 vertices 一致且均为有限数值');
+    }
+    if (object.uvs !== undefined) { if (!Array.isArray(object.uvs) || object.uvs.length !== vertexCount * 2 || !object.uvs.every(isFiniteNumber))
+            pushIssue(errors, 'error', `${path}.uvs`, 'UV 数组长度应为 vertexCount × 2');
+    }
+    if (object.colors !== undefined) { if (!Array.isArray(object.colors)
+            || (object.colors.length !== vertexCount * 3 && object.colors.length !== vertexCount * 4)
+            || !object.colors.every(isFiniteNumber)) {
+            pushIssue(errors, 'error', `${path}.colors`, '颜色数组长度应为 vertexCount × 3 或 × 4');
+        }
+    }
+}
 function validateCameraMotion(errors: Scene3dIssue[], path: string, motion: unknown) { if (!isRecord(motion)) {
         pushIssue(errors, 'error', path, '应为对象', '如 { "type": "orbit", "angle": 90 }');
         return;
@@ -655,7 +786,7 @@ function validateRenderPost(errors: Scene3dIssue[], warnings: Scene3dIssue[], pa
     if (!isRecord(post)) { pushIssue(errors, 'error', path, '应为对象');
         return;
     }
-    const known = new Set(['bloom', 'dof', 'vignette', 'grain', 'colorGrade', 'aa']);
+    const known = new Set(['bloom', 'dof', 'vignette', 'grain', 'colorGrade', 'aa', 'ao', 'ssr', 'passes']);
     for (const key of Object.keys(post)) { if (!known.has(key))
             pushIssue(warnings, 'warning', `${path}.${key}`, '未知后期项（渲染时会被忽略）');
     }
@@ -694,6 +825,62 @@ function validateRenderPost(errors: Scene3dIssue[], warnings: Scene3dIssue[], pa
                 checkVec3(errors, `${path}.colorGrade.lift`, post.colorGrade.lift);
             if (post.colorGrade.gain !== undefined)
                 checkVec3(errors, `${path}.colorGrade.gain`, post.colorGrade.gain);
+        }
+    }
+    if (post.ao !== undefined) { if (!isRecord(post.ao)) {
+            pushIssue(errors, 'error', `${path}.ao`, '应为对象');
+        } else {
+            checkNumber(errors, `${path}.ao.intensity`, post.ao.intensity, { min: 0, max: 2, optional: true });
+            checkNumber(errors, `${path}.ao.radius`, post.ao.radius, { min: 0.001, max: 1e5, optional: true });
+            checkNumber(errors, `${path}.ao.distanceExponent`, post.ao.distanceExponent, { min: 0.1, max: 10, optional: true });
+            checkNumber(errors, `${path}.ao.thickness`, post.ao.thickness, { min: 0.001, max: 1e5, optional: true });
+            checkNumber(errors, `${path}.ao.scale`, post.ao.scale, { min: 0, max: 10, optional: true });
+            checkNumber(errors, `${path}.ao.samples`, post.ao.samples, { min: 4, max: 64, integer: true, optional: true });
+            if (post.ao.screenSpaceRadius !== undefined && typeof post.ao.screenSpaceRadius !== 'boolean')
+                pushIssue(errors, 'error', `${path}.ao.screenSpaceRadius`, '应为布尔值');
+        }
+    }
+    if (post.ssr !== undefined) { if (!isRecord(post.ssr)) {
+            pushIssue(errors, 'error', `${path}.ssr`, '应为对象');
+        } else {
+            checkNumber(errors, `${path}.ssr.intensity`, post.ssr.intensity, { min: 0, max: 1, optional: true });
+            checkNumber(errors, `${path}.ssr.maxDistance`, post.ssr.maxDistance, { min: 1, max: 1e6, optional: true });
+            checkNumber(errors, `${path}.ssr.thickness`, post.ssr.thickness, { min: 0.001, max: 1000, optional: true });
+            checkNumber(errors, `${path}.ssr.resolutionScale`, post.ssr.resolutionScale, { min: 0.1, max: 1, optional: true });
+            if (post.ssr.blur !== undefined && typeof post.ssr.blur !== 'boolean')
+                pushIssue(errors, 'error', `${path}.ssr.blur`, '应为布尔值');
+            if (post.ssr.bouncing !== undefined && typeof post.ssr.bouncing !== 'boolean')
+                pushIssue(errors, 'error', `${path}.ssr.bouncing`, '应为布尔值');
+        }
+    }
+    if (post.passes !== undefined) {
+        if (!Array.isArray(post.passes)) {
+            pushIssue(errors, 'error', `${path}.passes`, '应为数组');
+        } else { if (post.passes.length > SCENE3D_MAX_POST_PASSES)
+                pushIssue(errors, 'error', `${path}.passes`, `最多 ${SCENE3D_MAX_POST_PASSES} 个自定义后期 pass`);
+            post.passes.slice(0, SCENE3D_MAX_POST_PASSES).forEach((pass: unknown, index: number) => { const passPath = `${path}.passes[${index}]`;
+                if (!isRecord(pass)) { pushIssue(errors, 'error', passPath, '应为对象');
+                    return;
+                }
+                const hasFile = typeof pass.fragment === 'string' && pass.fragment.trim().length > 0;
+                const hasInline = typeof pass.fragmentSource === 'string' && pass.fragmentSource.trim().length > 0;
+                if (!hasFile && !hasInline)
+                    pushIssue(errors, 'error', passPath, '需要 fragment（.glsl 文件）或 fragmentSource（内联片元源码）');
+                for (const key of Object.keys(pass)) { if (!['name', 'fragment', 'fragmentSource', 'uniforms', 'linear', 'enabled'].includes(key))
+                        pushIssue(warnings, 'warning', `${passPath}.${key}`, '未知自定义 pass 字段（渲染时会被忽略）');
+                }
+                if (pass.fragment !== undefined && !hasFile)
+                    pushIssue(errors, 'error', `${passPath}.fragment`, '应为非空 .glsl 路径');
+                if (pass.enabled !== undefined && typeof pass.enabled !== 'boolean')
+                    pushIssue(errors, 'error', `${passPath}.enabled`, '应为布尔值');
+                if (pass.linear !== undefined && typeof pass.linear !== 'boolean')
+                    pushIssue(errors, 'error', `${passPath}.linear`, '应为布尔值');
+                if (pass.uniforms !== undefined) { if (!isRecord(pass.uniforms)) {
+                        pushIssue(errors, 'error', `${passPath}.uniforms`, 'uniforms 应为对象'); } else if (Object.keys(pass.uniforms).length > SCENE3D_MAX_POST_UNIFORMS) {
+                        pushIssue(errors, 'error', `${passPath}.uniforms`, `uniform 数量不能超过 ${SCENE3D_MAX_POST_UNIFORMS}`);
+                    }
+                }
+            });
         }
     }
 }
@@ -743,6 +930,21 @@ function validateRenderSky(errors: Scene3dIssue[], path: string, sky: unknown) {
         checkNumber(errors, `${path}.mieCoefficient`, sky.mieCoefficient, { min: 0, max: 0.1, optional: true });
     if (sky.mieDirectionalG !== undefined)
         checkNumber(errors, `${path}.mieDirectionalG`, sky.mieDirectionalG, { min: 0, max: 1, optional: true });
+}
+function validateRenderClouds(errors: Scene3dIssue[], path: string, clouds: unknown) { if (clouds === undefined)
+        return;
+    if (!isRecord(clouds)) { pushIssue(errors, 'error', path, '应为对象');
+        return;
+    }
+    checkNumber(errors, `${path}.coverage`, clouds.coverage, { min: 0, max: 1, optional: true });
+    checkNumber(errors, `${path}.density`, clouds.density, { min: 0.1, max: 5, optional: true });
+    checkNumber(errors, `${path}.scale`, clouds.scale, { min: 0.05, max: 20, optional: true });
+    checkNumber(errors, `${path}.speed`, clouds.speed, { min: -5, max: 5, optional: true });
+    checkNumber(errors, `${path}.opacity`, clouds.opacity, { min: 0, max: 1, optional: true });
+    checkNumber(errors, `${path}.horizonFade`, clouds.horizonFade, { min: 0.001, max: 1, optional: true });
+    checkColor(errors, `${path}.color`, clouds.color);
+    checkColor(errors, `${path}.shadowColor`, clouds.shadowColor);
+    checkColor(errors, `${path}.sunColor`, clouds.sunColor);
 }
 function validateLight(errors: Scene3dIssue[], warnings: Scene3dIssue[], path: string, light: unknown) {
     if (!isRecord(light)) { pushIssue(errors, 'error', path, '应为对象');
@@ -1165,7 +1367,7 @@ function jsonStringByteLength(value: string): number {
 }
 /**
  * 等价于 JSON.parse(JSON.stringify(value)) 的深拷贝，同时精确累计序列化后的 UTF-8 字节数。
- * 比 JSON 往返快约 2 倍，也省掉为 256KB 上限再跑一遍 JSON.stringify。
+ * 比 JSON 往返快约 2 倍，也省掉为 JSON 体积上限再跑一遍 JSON.stringify。
  */
 function cloneJsonValue(value: any, counter: { bytes: number;
 }): any { if (value === null) { counter.bytes += 4;
@@ -1294,9 +1496,13 @@ export function validateScene3dSpec(input: unknown, options: { clone?: boolean;
             validateRenderFog(errors, 'render.fog', spec.render.fog);
             validateRenderHdr(errors, 'render.hdr', spec.render.hdr);
             validateRenderSky(errors, 'render.sky', spec.render.sky);
+            validateRenderClouds(errors, 'render.clouds', spec.render.clouds);
             if (spec.render.environment === 'hdr'
                 && !(isRecord(spec.render.hdr) && typeof spec.render.hdr.src === 'string' && spec.render.hdr.src.trim())) {
                 pushIssue(errors, 'error', 'render.hdr.src', 'environment="hdr" 需要 render.hdr.src 指向 .hdr / .exr 文件');
+            }
+            if (spec.render.environment === 'sky' && !isRecord(spec.render.sky)) {
+                pushIssue(errors, 'error', 'render.sky', 'environment="sky" 需要 render.sky 配置物理天空，并据此生成 IBL 环境反射');
             }
         }
     }

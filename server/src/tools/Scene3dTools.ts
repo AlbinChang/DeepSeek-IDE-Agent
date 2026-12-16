@@ -8,7 +8,7 @@ import { promises as fs } from 'node:fs';
 import { execFile, spawn } from 'node:child_process';
 import * as path from 'node:path';
 import { PathUtils } from '@/utils/PathUtils.js';
-import { collectScene3dRefs, formatScene3dIssues, validateScene3dSpec, type Scene3dValidation, } from '@/scene3d/spec.js';
+import { collectScene3dRefs, formatScene3dIssues, SCENE3D_MAX_DURATION, validateScene3dSpec, type Scene3dValidation, } from '@/scene3d/spec.js';
 import { detectScene3dFormat, formatBytes, formatScene3dAssetInfo, inspectScene3dAsset, type Scene3dAssetInfo, } from '@/scene3d/assetInspector.js';
 import { SCENE3D_MODELS_DIR, SCENE3D_RENDERS_DIR, SCENE3D_SCENES_DIR, SCENE3D_SHADERS_DIR, SCENE3D_TEXTURES_DIR, assetIdFromPath, classifyScene3dKind, ensureScene3dScaffold, formatScene3dManifestEntry, hashBuffer, hashFile, isInsideScene3dDir, isScene3dTempPath, isNonAsciiName, listScene3dAssets, normalizeAssetPath, toAssetSlug, upsertScene3dAsset, upsertScene3dAssets, type Scene3dAssetKind, } from '@/scene3d/manifest.js';
 import { renderScene3dAnimation, renderScene3dPreview, renderScene3dVideo, type Scene3dAnimationRenderResult, type Scene3dRenderResult } from '@/scene3d/previewRenderer.js';
@@ -18,7 +18,7 @@ import { buildConcatFilter, buildShotSegments, buildSrt, buildXfadePlan, normali
 import { checkScene3dContent, checkScene3dDirectory, checkScene3dFile, formatScene3dCheckBatch, formatScene3dCheckReport, } from '@/scene3d/assetChecker.js';
 import { analyzeGlsl, checkGlslPair, checkScene3dShaders, formatGlslIssues, formatSceneShaderIssues, GLSL_MANAGED_UNIFORMS, glslStageFromPath, isGlslPath, unwrapGlslUniformValue, validateGlslUniformValue, type GlslAnalysis, type GlslDeclaration, type GlslIssue, type GlslStage, } from '@/scene3d/glsl.js';
 const MODEL_EXTENSIONS = new Set(['.glb', '.gltf', '.obj', '.stl']);
-const TEXTURE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.ktx2']);
+const TEXTURE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.ktx2', '.hdr', '.exr']);
 /** APNG 每个文件最多保留的帧数：超出按步长抽帧，避免图片体积失控 */
 const MAX_APNG_FRAMES = 120;
 function hasScene3dMotion(objects: unknown): boolean { const walk = (list: any[]): boolean => list.some((object) => {
@@ -1015,7 +1015,7 @@ export class Scene3dTools {
                         ? 'texture'
                         : classifyScene3dKind(sourcePath);
         if (!MODEL_EXTENSIONS.has(extension) && !TEXTURE_EXTENSIONS.has(extension) && !isSceneSpec && !isShader) {
-            throw new Error(`不支持的资产扩展名：${extension}（模型 glb/gltf/obj/stl，贴图 png/jpg/webp，场景 .scene3d.json，着色器 .glsl）`);
+            throw new Error(`不支持的资产扩展名：${extension}（模型 glb/gltf/obj/stl，贴图 png/jpg/webp/ktx2/hdr/exr，场景 .scene3d.json，着色器 .glsl）`);
         }
         const requestedName = String(params?.name ?? '').trim() || path.posix.basename(sourcePath, isSceneSpec ? '.scene3d.json' : extension);
         const slug = toAssetSlug(requestedName, kind);
@@ -1161,8 +1161,8 @@ export class Scene3dTools {
         const shots: Scene3dShot[] = normalized.shots;
         const subtitles: Scene3dSubtitle[] = normalizedSubtitles.subtitles;
         const total = totalShotDuration(shots);
-        if (total > 60)
-            throw new Error(`多镜头总时长 ${total}s 超过 60s 上限`);
+        if (total > SCENE3D_MAX_DURATION)
+            throw new Error(`多镜头总时长 ${total}s 超过 ${SCENE3D_MAX_DURATION}s 上限`);
         const baseDir = path.posix.dirname(normalizeAssetPath(relPath));
         const slug = assetIdFromPath(relPath) || 'animation';
         const outputDir = normalizeAssetPath(String(params?.output ?? `${SCENE3D_RENDERS_DIR}/${slug}`).replace(/\/+$/, ''));
@@ -1321,14 +1321,14 @@ export class Scene3dTools {
                 parameters: { type: 'object', properties: {
                         name: { type: 'string', description: '场景名，生成 kebab 文件名与资产 id；建议英文/pinyin' }, spec: {
                             type: 'object',
-                            description: 'scene3d/v1 规范：{ schema, background?, camera?, render?, lights?, objects:[...], animation?, audio? }。objects 至少 1 个，type ∈ box|sphere|cylinder|cone|torus|torusKnot|plane|ring|capsule|text|line|bars|graph|model|group。rotation 用角度制。算法可视化用 bars(values)/graph(nodes,edges)/text 减少对象数量；animation={duration,fps,loop,tracks:[{target,property,keys,ease}]} 或对象级 animate={spin,bob,pulse}；audio={auto,master,bed,cues:[{at,sound,gain,pan,pitch}]}，sound ∈ click|tick|pop|beep|boop|whoosh|swoosh|chime|success|error|impact|riser|tone。material.shader={vertex,fragment,uniforms,blending,depthWrite,depthTest} 使用 GLSL 着色器（vertex/fragment 为相对场景文件的 .glsl 路径，或 vertexSource/fragmentSource 内联源码；内置 uniform：uTime/uResolution/uAspect）。',
+                            description: 'scene3d/v1 规范：{ schema, background?, camera?, render?, lights?, objects:[...], animation?, audio? }。objects 至少 1 个，type ∈ box|sphere|cylinder|cone|torus|torusKnot|plane|ring|capsule|text|line|bars|graph|model|group|particles|beam|water|instances|mesh。rotation 用角度制。真实感能力：render 支持 environment(studio|hdr|sky|city|day|dawn|golden|night|overcast；sky 需同时配 render.sky 以实时烘焙天空 IBL)、environmentIntensity/environmentBackground、toneMapping(aces|agx…)、sky 物理天空、clouds 体积云层、shadows/shadowType；post 支持 bloom(OutputPass 后显示空间，避免 HDR 泛白)/dof/colorGrade/ao(GTAO)/ssr/passes(自定义 GLSL 全屏后期，linear 可选)。water 对象=平面镜像反射水面；instances=同几何海量实例(positions/rotations/scales)；mesh=原始三角网格(vertices/indices/normals/uvs/colors)。材质支持多通道 PBR 贴图(normalMap/roughnessMap/metalnessMap/aoMap/emissiveMap/alphaMap/bumpMap/clearcoatNormalMap/transmissionMap/thicknessMap)、UV 变换(mapRepeat/mapOffset/mapRotation)、物理材质(clearcoat/transmission/thickness/ior/specularIntensity/iridescence/sheen/anisotropy/dispersion/attenuation*)。material.shader={vertex,fragment,uniforms,blending,depthWrite,depthTest} 使用 GLSL 着色器（vertex/fragment 相对路径或内联源码；内置 uniform：uTime/uResolution/uAspect/uEnvMap/uEnvIntensity/uSunDirection/uSunColor/uFogColor/uFogDensity）。算法可视化用 bars/graph/text 减少对象数量；animation={duration,fps,loop,tracks} 或 animate={spin,bob,pulse}；audio={auto,master,bed,cues}。',
                         }, description: { type: 'string', description: '一句话描述，写入 manifest' },
                         tags: { type: 'array', items: { type: 'string' }, description: '检索标签，最多 10 个' },
                         render: { type: 'boolean', description: '是否立即渲染预览，默认 true；批量创建时可设 false' },
                         width: { type: 'number', description: '预览宽度，默认 1280' },
                         height: { type: 'number', description: '预览高度，默认 720' }, }, required: ['name', 'spec'], }, }, {
                 name: 'create_3d_shader',
-                description: '创建/覆盖 .3d/shaders/<slug>.vert.glsl 与 .frag.glsl（GLSL 自定义着色器），写前做静态分析（入口/输出/varying 一致性/uniform 类型/禁止 #version），写入后登记 manifest 并返回可直接放进 objects[].material 的引用片段。运行时用 three ShaderMaterial 渲染：顶点写 gl_Position，片元写 gl_FragColor；内置 uniform：uTime(float, 场景时间轴秒)、uResolution(vec2)、uAspect(float)；常用 three 内置：position/normal/uv、modelMatrix/modelViewMatrix/projectionMatrix/cameraPosition。uniform 值按声明类型转换：float/int/bool/vec2-4/mat2-4/sampler2D（贴图路径相对场景文件）。复杂 3D 资产可由 Blender 建模导出 .glb，再用 GLSL 做运行时着色。',
+                description: '创建/覆盖 .3d/shaders/<slug>.vert.glsl 与 .frag.glsl（GLSL 自定义着色器），写前做静态分析（入口/输出/varying 一致性/uniform 类型/禁止 #version），写入后登记 manifest 并返回可直接放进 objects[].material 的引用片段。运行时用 three ShaderMaterial 渲染：顶点写 gl_Position，片元写 gl_FragColor；内置 uniform：uTime(float，场景时间轴秒)、uResolution(vec2)、uAspect(float)、uEnvMap(sampler2D，等距柱状环境贴图，用于真实反射)、uEnvIntensity(float)、uSunDirection(vec3)、uSunColor(vec3)、uFogColor(vec3)、uFogDensity(float)；常用 three 内置：position/normal/uv、modelMatrix/modelViewMatrix/projectionMatrix/cameraPosition。uniform 值按声明类型转换：float/int/bool/vec2-4/mat2-4/sampler2D（贴图路径相对场景文件）。复杂 3D 资产可用 Blender/脚本导出 .glb，也可用 scene3d 的 mesh/instances 原语直接生成几何。',
                 parameters: { type: 'object', properties: {
                         name: { type: 'string', description: '着色器名，生成 kebab 文件名 <slug>.vert.glsl / <slug>.frag.glsl；建议英文/pinyin' },
                         vertexSource: { type: 'string', description: '顶点着色器 GLSL 源码（与 vertex 二选一）' },
@@ -1356,7 +1356,7 @@ export class Scene3dTools {
                         height: { type: 'number', description: '高度，默认 540，范围 64-4096' },
                         fps: { type: 'number', description: '帧率，默认取场景 animation.fps（30），上限 60' },
                         from: { type: 'number', description: '起始秒，默认 0' },
-                        to: { type: 'number', description: '结束秒，默认 animation.duration（最长 60s）' },
+                        to: { type: 'number', description: '结束秒，默认 animation.duration（最长 600s）' },
                         frames: { type: 'boolean', description: '是否导出 PNG 序列，默认 true。仅需 MP4 时设 false 启用 WebCodecs 快速视频通道（跳过 PNG 落盘，4K 动画约 10 倍提速）' },
                         apng: { type: 'boolean', description: '是否封装 APNG，默认 true（零依赖，可无限循环播放；APNG 不带音轨）。纯视频导出请设 false' },
                         video: { type: 'boolean', description: '是否生成 MP4/WebM，默认 true；frames=false 时优先 WebCodecs H.264 快速通道，需要本机 ffmpeg 做无损封装与混音' },

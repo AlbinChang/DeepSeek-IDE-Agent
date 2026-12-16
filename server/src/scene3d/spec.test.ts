@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { collectScene3dRefs, formatScene3dIssues, SCENE3D_MAX_SPEC_BYTES, SCENE3D_SCHEMA, validateScene3dSpec, } from './spec.js';
+import { collectScene3dRefs, formatScene3dIssues, SCENE3D_MAX_OBJECTS, SCENE3D_MAX_SPEC_BYTES, SCENE3D_SCHEMA, validateScene3dSpec, } from './spec.js';
 const minimalSpec = () => ({ objects: [
         { type: 'box', size: [1, 1, 1], position: [0, 0.5, 0], material: { color: '#4f9cff', metalness: 0.2 } }, ], });
 describe('scene3d 规范校验', () => { it('最小场景通过校验并补齐 schema', () => { const result = validateScene3dSpec(minimalSpec());
@@ -38,7 +38,7 @@ describe('scene3d 规范校验', () => { it('最小场景通过校验并补齐 s
                 { type: 'group', children: [{ type: 'plane', material: { map: '../textures/floor.png' } }], },], });
         expect(refs).toEqual(['../models/robot.glb', '../textures/floor.png']);
     });
-    it('拒绝超出对象上限的场景', () => { const objects = Array.from({ length: 401 }, () => ({ type: 'box' }));
+    it('拒绝超出对象上限的场景', () => { const objects = Array.from({ length: SCENE3D_MAX_OBJECTS + 1 }, () => ({ type: 'box' }));
         const result = validateScene3dSpec({ objects });
         expect(result.ok).toBe(false);
         expect(result.errors.some((issue) => issue.path === 'objects')).toBe(true);
@@ -243,7 +243,7 @@ describe('scene3d 科幻增强校验（后期/雾/HDRI/运镜/粒子/光束/镜�
         result.spec!.objects[0].position[0] = 99;
         expect(input.objects[0].position[0]).toBe(0);
     });
-    it('序列化字节数精确计入转义/Unicode/emoji，并保持 256KB 边界语义', () => { const special = '中文"\\\n\u0001😀';
+    it('序列化字节数精确计入转义/Unicode/emoji，并保持 JSON 体积边界语义', () => { const special = '中文"\\\n\u0001😀';
         const makeSpec = (description: string) => ({ schema: SCENE3D_SCHEMA, description,
             objects: [{ type: 'box' as const }], });
         const base = makeSpec(special);
@@ -382,6 +382,59 @@ void main() { vec4 col = vec4(vUv, 1.0); }
         for (const field of ['render.environment', 'render.toneMapping', 'render.shadowType', 'render.environmentIntensity',
             'render.sky.sunPosition', 'render.sky.turbidity', 'render.sky.rayleigh', 'render.sky.mieCoefficient',
             'render.sky.mieDirectionalG', 'lights[0].type', 'lights[0].decay', 'lights[0].shadowMapSize', 'lights[1].skyColor'])
+            expect(paths).toContain(field);
+    });
+    it('environment="sky" 由物理天空生成 IBL，缺少 render.sky 时报错', () => {
+        const ok = validateScene3dSpec({ render: { environment: 'sky', sky: { sunPosition: [0.4, 0.3, 0.6] } },
+            objects: [{ type: 'box' }] });
+        expect(ok.ok).toBe(true);
+        expect(ok.errors).toHaveLength(0);
+        const bad = validateScene3dSpec({ render: { environment: 'sky' }, objects: [{ type: 'box' }] });
+        expect(bad.ok).toBe(false);
+        expect(bad.errors.map((issue) => issue.path)).toContain('render.sky');
+    });
+    it('接受真实感水面、实例化、原始网格、体积云与高级后期链', () => { const result = validateScene3dSpec({
+            render: { environment: 'city', clouds: { coverage: 0.6, density: 1.2, scale: 1.1, speed: 0.02, color: '#ffffff',
+                    shadowColor: '#8899aa', sunColor: '#ffddaa', opacity: 0.85, horizonFade: 0.1 },
+                post: { ao: { intensity: 0.8, radius: 2, distanceExponent: 1.2, thickness: 1, scale: 1, samples: 16, screenSpaceRadius: false },
+                    ssr: { intensity: 0.5, maxDistance: 200, thickness: 0.2, blur: true, resolutionScale: 0.5, bouncing: false },
+                    passes: [{ name: 'grade', fragment: '../shaders/post.frag.glsl', uniforms: { uStrength: 0.4 }, linear: false },
+                        { fragmentSource: 'uniform sampler2D tDiffuse; varying vec2 vUv; void main(){ gl_FragColor = texture2D(tDiffuse, vUv); }', linear: true }], }, },
+            objects: [
+                { type: 'water', name: 'river', width: 200, height: 100, water: { deepColor: '#082238', shallowColor: '#1a4a5c',
+                        reflection: 0.9, waveScale: 0.08, waveHeight: 0.06, waveSpeed: 0.5, distortion: 0.03, glint: 1,
+                        glintColor: '#ffd8a8', opacity: 0.98, fresnelPower: 5, reflectionResolution: 0.5, roughness: 0.2, }, },
+                { type: 'instances', name: 'trees', geometry: 'cylinder', radius: 0.2, height: 3, positions: [[1, 0, 2], [3, 0, 4]],
+                    rotations: [[0, 30, 0], [0, 60, 0]], scales: [1, [1.2, 1.5, 1.2]], material: { color: '#668855', roughness: 0.8 }, },
+                { type: 'mesh', name: 'custom', vertices: [-1, 0, 0, 1, 0, 0, 0, 2, 0], indices: [0, 1, 2],
+                    normals: [0, 0, 1, 0, 0, 1, 0, 0, 1], uvs: [0, 0, 1, 0, 0.5, 1], colors: [1, 0, 0, 0, 1, 0, 0, 0, 1],
+                    material: { roughness: 0.4 }, }, ], });
+        expect(result.ok).toBe(true);
+        expect(result.errors).toHaveLength(0);
+        expect(result.warnings.some((issue) => issue.path.startsWith('objects') || issue.path.startsWith('render.post'))).toBe(false);
+        expect(result.estimatedTriangles).toBeGreaterThanOrEqual(2 + 2 * 12 + 1);
+        const refs = collectScene3dRefs(result.spec!);
+        expect(refs).toContain('../shaders/post.frag.glsl');
+    });
+    it('拒绝非法水面/实例/原始网格参数与后期配置', () => { const result = validateScene3dSpec({
+            render: { clouds: { coverage: 2, density: 0.01, scale: 100, speed: 20, opacity: -1, horizonFade: 0, color: 'bad color!' },
+                post: { ao: { intensity: 9, radius: 0, samples: 3 }, ssr: { intensity: 2, resolutionScale: 5 },
+                    passes: [{}, { fragmentSource: 'void main(){}', linear: 'yes', uniforms: 'nope' }], }, },
+            objects: [
+                { type: 'water', water: { reflection: 2, waveScale: 0, waveSpeed: 99, distortion: 2, opacity: 2,
+                    fresnelPower: 0, reflectionResolution: 2 } },
+                { type: 'instances', positions: [[0, 0, 0]], rotations: [[0, 0, 0], [0, 0, 0]], scales: [0] },
+                { type: 'mesh', vertices: [0, 0, 0, 1, 1], indices: [0, 1, 5], normals: [0, 0], uvs: [0], colors: [1] }, ], });
+        expect(result.ok).toBe(false);
+        const paths = result.errors.map((issue) => issue.path);
+        for (const field of ['render.clouds.coverage', 'render.clouds.density', 'render.clouds.scale', 'render.clouds.speed',
+            'render.clouds.opacity', 'render.clouds.horizonFade', 'render.clouds.color', 'render.post.ao.intensity',
+            'render.post.ao.radius', 'render.post.ao.samples', 'render.post.ssr.intensity', 'render.post.ssr.resolutionScale',
+            'render.post.passes[0]', 'render.post.passes[1].linear', 'render.post.passes[1].uniforms',
+            'objects[0].water.reflection', 'objects[0].water.waveScale', 'objects[0].water.waveSpeed',
+            'objects[0].water.distortion', 'objects[0].water.opacity', 'objects[0].water.fresnelPower',
+            'objects[0].water.reflectionResolution', 'objects[1].rotations', 'objects[1].scales[0]',
+            'objects[2].vertices', 'objects[2].indices', 'objects[2].normals', 'objects[2].uvs', 'objects[2].colors'])
             expect(paths).toContain(field);
     });
 });

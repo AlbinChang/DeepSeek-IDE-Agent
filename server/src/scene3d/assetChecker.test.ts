@@ -94,6 +94,39 @@ describe('3D 资产编译检查', () => { let workspaceRoot = '';
         expect(codes(report)).toContain('SCENE3D_LIGHTS_ZERO');
         expect(codes(report)).toContain('SCENE3D_CAMERA_INSIDE');
     });
+    it('天空穹顶包裹相机不触发 SCENE3D_CAMERA_INSIDE 误报', async () => {
+        await writeFile(path.join(workspaceRoot, '.3d', 'scenes', 'sky-camera.scene3d.json'), JSON.stringify({
+            schema: 'scene3d/v1', camera: { position: [0, 40, 80], target: [0, 0, 0] },
+            lights: [{ type: 'ambient', intensity: 1 }],
+            objects: [{ type: 'sphere', name: 'sky', radius: 5000 }, { type: 'box', size: [10, 20, 10] }], }));
+        const report = await checkScene3dFile(workspaceRoot, '.3d/scenes/sky-camera.scene3d.json');
+        expect(codes(report)).not.toContain('SCENE3D_CAMERA_INSIDE');
+    });
+    it('HDR/EXR 环境贴图头解析与场景引用检查', async () => {
+        const hdrHeader = Buffer.from('#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 512 +X 1024\n', 'latin1');
+        expect(readImageHeader(hdrHeader)).toMatchObject({ format: 'hdr', width: 1024, height: 512 });
+        const parts: Buffer[] = [Buffer.alloc(8)];
+        parts[0].writeUInt32LE(20000630, 0);
+        parts[0].writeUInt32LE(2, 4);
+        const attr = (name: string, type: string, value: Buffer) => Buffer.concat([
+            Buffer.from(name, 'latin1'), Buffer.from([0]), Buffer.from(type, 'latin1'), Buffer.from([0]),
+            (() => { const size = Buffer.alloc(4); size.writeInt32LE(value.length, 0); return size; })(), value, ]);
+        const box = Buffer.alloc(16);
+        box.writeInt32LE(0, 0); box.writeInt32LE(0, 4); box.writeInt32LE(2047, 8); box.writeInt32LE(1023, 12);
+        parts.push(attr('dataWindow', 'box2i', box), Buffer.from([0]));
+        const exrHeader = Buffer.concat(parts);
+        expect(readImageHeader(exrHeader)).toMatchObject({ format: 'exr', width: 2048, height: 1024 });
+        await mkdir(path.join(workspaceRoot, '.3d', 'textures'), { recursive: true });
+        await writeFile(path.join(workspaceRoot, '.3d', 'textures', 'env.hdr'), hdrHeader);
+        await writeFile(path.join(workspaceRoot, '.3d', 'scenes', 'hdr-scene.scene3d.json'), JSON.stringify({
+            schema: 'scene3d/v1', lights: [{ type: 'ambient', intensity: 1 }],
+            render: { environment: 'hdr', hdr: { src: '../textures/env.hdr', intensity: 1.2 } },
+            objects: [{ type: 'box', size: [1, 1, 1], material: { metalness: 1, roughness: 0.1 } }], }));
+        const report = await checkScene3dFile(workspaceRoot, '.3d/scenes/hdr-scene.scene3d.json');
+        expect(report.errorCount).toBe(0);
+        expect(codes(report)).not.toContain('SCENE3D_REF_TYPE');
+        expect(codes(report)).not.toContain('TEXTURE_FORMAT_UNKNOWN');
+    });
     it('动画时间轴：空动画告警，超帧预算告警，正常动画通过', async () => {
         await writeFile(path.join(workspaceRoot, '.3d', 'scenes', 'anim-empty.scene3d.json'), JSON.stringify({
             schema: 'scene3d/v1', lights: [{ type: 'ambient', intensity: 1 }],
@@ -102,7 +135,7 @@ describe('3D 资产编译检查', () => { let workspaceRoot = '';
         expect(codes(empty)).toContain('SCENE3D_ANIMATION_EMPTY');
         await writeFile(path.join(workspaceRoot, '.3d', 'scenes', 'anim-heavy.scene3d.json'), JSON.stringify({
             schema: 'scene3d/v1', lights: [{ type: 'ambient', intensity: 1 }],
-            objects: [{ type: 'bars', name: 'arr', values: [1, 2, 3] }], animation: { duration: 40, fps: 60,
+            objects: [{ type: 'bars', name: 'arr', values: [1, 2, 3] }], animation: { duration: 300, fps: 60,
                 tracks: [{ target: 'arr[0]', property: 'position.x', keys: [[0, 0], [1, 2]] }], }, }));
         const heavy = await checkScene3dFile(workspaceRoot, '.3d/scenes/anim-heavy.scene3d.json');
         expect(codes(heavy)).toContain('SCENE3D_ANIMATION_BUDGET');
