@@ -1234,12 +1234,12 @@ function validateAudio(errors: Scene3dIssue[], warnings: Scene3dIssue[], audio: 
     if (audio.bed !== undefined && audio.bed !== null) { if (typeof audio.bed === 'string') {
             if ((SCENE3D_AUDIO_BEDS as readonly string[]).includes(audio.bed)) { bed = audio.bed;
             } else {
-                pushIssue(errors, 'error', 'audio.bed', `应为 ${SCENE3D_AUDIO_BEDS.join(' | ')}`, '可写 "bed": "hum" 或 { "sound": "hum", "gain": 0.05 }');
+                pushIssue(errors, 'error', 'audio.bed', `应为 ${SCENE3D_AUDIO_BEDS.join(' | ')}`, '可写 "bed": "music" 或 { "sound": "music", "gain": 0.06 }');
             }
         } else if (isRecord(audio.bed)) { const sound = audio.bed.sound;
             if (sound !== undefined && !(SCENE3D_AUDIO_BEDS as readonly string[]).includes(String(sound))) {
                 pushIssue(errors, 'error', 'audio.bed.sound', `应为 ${SCENE3D_AUDIO_BEDS.join(' | ')}`);
-            } else { bed = String(sound ?? 'hum');
+            } else { bed = String(sound ?? 'music');
             }
             checkNumber(errors, 'audio.bed.gain', audio.bed.gain, { min: 0, max: 1, optional: true });
         } else { pushIssue(errors, 'error', 'audio.bed', '应为字符串或对象');
@@ -1307,7 +1307,7 @@ function validateAudio(errors: Scene3dIssue[], warnings: Scene3dIssue[], audio: 
         });
     }
     if (cueCount === 0 && audio.auto !== true && audio.enabled !== false && !bed) {
-        pushIssue(warnings, 'warning', 'audio.cues', '没有 cue 且未开启 auto：导出音轨是静音', '加 cues，或设 "auto": true 按时间轴自动生成');
+        pushIssue(warnings, 'warning', 'audio.cues', '没有 cue、没有 bed 且未开启 auto：导出音轨是静音', '加 cues / "bed": "music"，或设 "auto": true 按时间轴自动生成音效');
     }
     return { cues: cueCount, auto: audio.auto === true, bed };
 }

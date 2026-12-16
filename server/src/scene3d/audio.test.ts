@@ -6,6 +6,27 @@ function channelPeak(wav: Buffer, channel: 0 | 1): number { let peak = 0;
     }
     return peak;
 }
+function channelSamples(wav: Buffer, channel: 0 | 1): Float64Array { const frames = (wav.length - 44) / 4;
+    const samples = new Float64Array(frames);
+    for (let index = 0; index < frames; index += 1)
+        samples[index] = wav.readInt16LE(44 + index * 4 + channel * 2) / 32767;
+    return samples;
+}
+/** 单频能量（加汉宁窗），用于验证配乐确实按和弦进行切换 */
+function toneEnergy(samples: Float64Array, sampleRate: number, fromSec: number, toSec: number, frequency: number): number {
+    const start = Math.max(0, Math.floor(fromSec * sampleRate));
+    const end = Math.min(samples.length, Math.floor(toSec * sampleRate));
+    let real = 0;
+    let imaginary = 0;
+    for (let index = start; index < end; index += 1) { const progress = (index - start) / Math.max(1, end - start - 1);
+        const window = 0.5 - 0.5 * Math.cos(2 * Math.PI * progress);
+        const value = samples[index] * window;
+        const angle = (2 * Math.PI * frequency * index) / sampleRate;
+        real += value * Math.cos(angle);
+        imaginary -= value * Math.sin(angle);
+    }
+    return real * real + imaginary * imaginary;
+}
 function readWavHeader(wav: Buffer) { return { riff: wav.toString('ascii', 0, 4), wave: wav.toString('ascii', 8, 12),
         format: wav.readUInt16LE(20), channels: wav.readUInt16LE(22), sampleRate: wav.readUInt32LE(24),
         byteRate: wav.readUInt32LE(28), blockAlign: wav.readUInt16LE(32), bits: wav.readUInt16LE(34),
@@ -72,6 +93,68 @@ describe('scene3d 音效合成', () => { it('WAV 头与 16-bit 交错采样正�
         expect(result.stats.silence).toBe(false);
         expect(result.stats.cues).toBe(0);
         expect(channelPeak(result.wav, 0)).toBeGreaterThan(0.001);
+    });
+    it('默认 bed 使用 music：立体声、无削波，并按和弦进行换根音', () => {
+        const implicit = renderScene3dAudio({ audio: { bed: {} }, duration: 1.5 });
+        const explicit = renderScene3dAudio({ audio: { bed: 'music' }, duration: 1.5 });
+        expect(implicit.wav.equals(explicit.wav)).toBe(true);
+        const rendered = renderScene3dAudio({ audio: { bed: { sound: 'music', gain: 1 } }, duration: 8 });
+        expect(rendered.stats.silence).toBe(false);
+        expect(rendered.stats.clipped).toBe(0);
+        expect(rendered.stats.peak).toBeLessThan(0.95);
+        expect(rendered.stats.rms).toBeGreaterThan(0.05);
+        const left = channelSamples(rendered.wav, 0);
+        const right = channelSamples(rendered.wav, 1);
+        let midEnergy = 0;
+        let sideEnergy = 0;
+        for (let index = 0; index < left.length; index += 1) { const mid = (left[index] + right[index]) / 2;
+            const side = (left[index] - right[index]) / 2;
+            midEnergy += mid * mid;
+            sideEnergy += side * side;
+        }
+        // 旧版是左右完全相同、三正弦 A 大三和弦长音（side=0、无和声进行）
+        expect(Math.sqrt(sideEnergy / Math.max(midEnergy, 1e-9))).toBeGreaterThan(0.08);
+        const d2 = 73.42; // D2：第 1 个和弦 Dmaj9 的根音
+        const b2 = 123.47; // B2：第 2 个和弦 Bm7 的根音
+        const firstChord = [0.2, 3.5] as const;
+        const secondChord = [4.8, 7.6] as const;
+        const firstD = toneEnergy(left, 44100, firstChord[0], firstChord[1], d2);
+        const firstB = toneEnergy(left, 44100, firstChord[0], firstChord[1], b2);
+        const secondD = toneEnergy(left, 44100, secondChord[0], secondChord[1], d2);
+        const secondB = toneEnergy(left, 44100, secondChord[0], secondChord[1], b2);
+        expect(firstD).toBeGreaterThan(firstB * 20);
+        expect(secondB).toBeGreaterThan(secondD * 20);
+    });
+    it('bed: pad 为无钟琴的纯和弦铺底，立体声且不削波', () => {
+        const result = renderScene3dAudio({ audio: { bed: { sound: 'pad', gain: 1 } }, duration: 2 });
+        expect(result.stats.silence).toBe(false);
+        expect(result.stats.clipped).toBe(0);
+        expect(result.stats.peak).toBeLessThan(0.95);
+        const left = channelSamples(result.wav, 0);
+        const right = channelSamples(result.wav, 1);
+        let difference = 0;
+        for (let index = 0; index < left.length; index += 1)
+            difference += Math.abs(left[index] - right[index]);
+        expect(difference).toBeGreaterThan(0);
+    });
+    it('bed 按场景绝对时间切片：offset 不同不会重播同一段开场', () => {
+        const first = renderScene3dAudio({ audio: { bed: 'music' }, duration: 2, offset: 0 });
+        const later = renderScene3dAudio({ audio: { bed: 'music' }, duration: 2, offset: 8 });
+        expect(first.stats.silence).toBe(false);
+        expect(later.stats.silence).toBe(false);
+        expect(first.wav.equals(later.wav)).toBe(false);
+    });
+    it('noise 与 hum 均为立体声环境音，默认音量不削波', () => {
+        for (const sound of ['noise', 'hum'] as const) { const result = renderScene3dAudio({ audio: { bed: { sound, gain: 0.2 } }, duration: 1 });
+            expect(result.stats.silence).toBe(false);
+            expect(result.stats.clipped).toBe(0);
+            const left = channelSamples(result.wav, 0);
+            const right = channelSamples(result.wav, 1);
+            let difference = 0;
+            for (let index = 0; index < left.length; index += 1)
+                difference += Math.abs(left[index] - right[index]);
+            expect(difference).toBeGreaterThan(0);
+        }
     });
     it('削波时告警，normalize 后峰值受控', () => {
         const cues = Array.from({ length: 8 }, () => ({ at: 0.1, sound: 'impact', gain: 2 }));

@@ -183,7 +183,7 @@ triggers:
 "audio": {
   "master": 0.8,
   "auto": false,
-  "bed": { "sound": "hum", "gain": 0.05 },
+  "bed": { "sound": "music", "gain": 0.06 },
   "cues": [
     { "at": 0.4, "sound": "pop", "gain": 0.8, "pan": -0.3 },
     { "at": 1.2, "sound": "whoosh", "gain": 0.6, "duration": 0.6 },
@@ -203,13 +203,13 @@ triggers:
 | `error` | 下行两音 | 失败、非法输入 |
 | `impact` | 低频重击 | 强调、碰撞 |
 | `riser` | 渐强上扬 | 开场、揭晓前 |
-| `bed: hum/pad/noise` | 持续底噪/和弦/环境声 | 压住空场，`gain ≤ 0.08` |
+| `bed: music/pad/hum/noise` | `music`=氛围配乐（默认，和声进行+低音+钟琴+立体声空间）；`pad`=纯和弦铺底；`hum`/`noise`=环境底噪 | 做背景音乐优先 `music`（旁白下可用 `pad`），`gain 0.06–0.12`；不要用 `hum` 当配乐 |
 
 - cue 字段：`at`（场景时间轴绝对秒，必填）`sound`（必填）`gain`(0–2) `pan`(-1…1) `pitch`(0.1–8) `duration`(0.01–10，覆盖预设时长)。
 - 自定义音色：`{ "at": 1, "sound": "tone", "wave": "saw", "freq": 220, "toFreq": 880, "duration": 0.4, "noise": 0.1, "filter": { "type": "lowpass", "freq": 1200, "toFreq": 400 } }`。
-- `auto: true`（cues 为空时生效）：文字轨 `tick`、颜色/自发光 `pop`、透明度 `tick`、位移/旋转/缩放落点 `whoosh`；最多 64 个、最小间隔 80ms。
+- `auto: true`（cues 为空时生效）：按时间轴推导**音效提示**（文字轨 `tick`、颜色/自发光 `pop`、透明度 `tick`、位移/旋转/缩放落点 `whoosh`；最多 64 个、最小间隔 80ms），不是背景音乐；要配乐同时写 `"bed": "music"`。`bed` 按场景绝对时间连续推进，`render_3d_audio` 分段 `from/to` 不会重播开场。
 - `master` 总音量、`sampleRate` 默认 44100、`normalize` 峰值归一到 -1dBFS。
-- **节奏原则**：一步一声，不要每个关键帧都响；同屏同时发声 ≤2 个；背景 `bed` 只在需要压空场时加；整段峰值控制在 -6…-1dBFS（工具返回 `peak/rms/clip`，`clip>0` 必须调低）。
+- **节奏原则**：一步一声，不要每个关键帧都响；同屏同时发声 ≤2 个；需要背景音乐写 `"bed": "music"`，旁白为主时用 `"bed": "pad"` 并压低 `gain`；整段峰值控制在 -6…-1dBFS（工具返回 `peak/rms/clip`，`clip>0` 必须调低）。
 - APNG 不带音轨；要有声交付就用 MP4/WebM。`render_3d_audio` 可单独出 WAV/MP3 先试听。
 
 ### 3.4 镜头语言、后期与多镜头（科幻/大片向）
@@ -357,7 +357,7 @@ scene3d 具备完整 PBR 实时渲染管线，**不要预设“这条管线做�
 2. `create_3d_scene` 先写**静态基线 + 少量关键帧**，看 `coverage` 和构图
 3. `render_3d_preview path=… time=0` / `time=<中间时刻>`：分别定格首帧和中段，确认两帧画面确实不同（动画生效）
 4. 逐步补 `tracks`：状态切换用 `ease:"step"`，位移用 `inOut`；步骤文案走 `text` 轨道的字符串关键帧
-5. 配 `audio`：关键的步骤切换/交换/完成各放一个 cue（`tick`/`pop`/`whoosh`/`success`），时间点与关键帧对齐；需要省事就写 `"audio": { "auto": true }` 让工具按时间轴推导
+5. 配 `audio`：关键的步骤切换/交换/完成各放一个 cue（`tick`/`pop`/`whoosh`/`success`），时间点与关键帧对齐；要背景音乐加 `"bed": "music"`（旁白下用 `"bed": "pad"`）；需要省事就写 `"audio": { "auto": true }` 推导音效提示（不是音乐）
 6. `render_3d_audio path=…`：先单独出 WAV 检查 `cues / peak / rms / clip`（不渲染画面，秒级）；`clip>0` 调低 `gain/master`
 7. `render_3d_animation path=… width=960 height=540`：导出 PNG 序列 + APNG + 带音轨的 MP4/WebM（返回 `audio:` 行与 `含音轨`）。**只要 MP4 时**传 `frames:false, apng:false` 走 WebCodecs 快速视频通道（浏览器内 H.264 分段并行编码 + ffmpeg 无损封装，跳过 PNG 落盘；4K 长片约 10 倍提速，返回 `WebCodecs H.264` / `encoders=` / `encode=…ms`）
 8. 读返回的 `coverage min/mean/max`：`max < 0.5%` 说明整段都空；`min` 突然变 0 说明中途主体跑出视野
@@ -482,7 +482,7 @@ scene3d 具备完整 PBR 实时渲染管线，**不要预设“这条管线做�
 | cue 时间超过 `animation.duration` | 导出时听不到 | `at ≤ duration`；`check_3d_asset` 会告警 |
 | 每个关键帧都放音效 | 嘈杂、盖过讲解 | 一步一声；同屏同时 ≤2 个；位移只给落点 |
 | 期望 APNG 有声音 | APNG 容器不支持音轨 | 用 MP4/WebM，或单独交付 WAV |
-| `bed` 音量过大 | 整段底噪 | `bed.gain ≤ 0.08` |
+| `bed` 音量过大/像底噪 | 整段发闷或嗡嗡声 | 用 `"bed": "music"`（默认）或 `"pad"` 而不是 `"hum"`；`bed.gain` 控制在 0.06–0.12 |
 | 镜头转场写在下一镜头上 | 转场不生效 | `shots[i].transition` 描述镜头 i 与**下一镜头**之间的转场 |
 | 配了 `render.post` 却看不到辉光 | 主体亮度低于阈值 | 自发光 `emissiveIntensity` 1–3，或调低 `bloom.threshold` |
 | HDRI 路径写成工作区相对 | 加载失败 | 相对场景文件：`../textures/studio.hdr` |

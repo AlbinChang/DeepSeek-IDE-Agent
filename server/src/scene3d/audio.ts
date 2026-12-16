@@ -16,7 +16,7 @@ export const SCENE3D_AUDIO_WAVES = ['sine', 'square', 'triangle', 'saw'] as cons
 export const SCENE3D_AUDIO_FILTERS = ['lowpass', 'highpass', 'bandpass'] as const;
 export const SCENE3D_AUDIO_SOUNDS = ['click', 'tick', 'pop', 'beep', 'boop', 'whoosh', 'swoosh',
     'chime', 'success', 'error', 'impact', 'riser', 'tone',] as const;
-export const SCENE3D_AUDIO_BEDS = ['hum', 'pad', 'noise'] as const;
+export const SCENE3D_AUDIO_BEDS = ['music', 'pad', 'hum', 'noise'] as const;
 export const SCENE3D_MAX_AUDIO_CUES = 256;
 export const SCENE3D_DEFAULT_SAMPLE_RATE = 44100;
 /** 自动配乐最多生成多少个 cue，避免长动画被提示音淹没 */
@@ -59,6 +59,7 @@ export interface Scene3dAudioCue {
     filter?: Scene3dAudioFilterSpec;
 }
 export interface Scene3dAudioBedSpec {
+    /** 默认 music（氛围配乐）；pad=纯和弦铺底；hum=低频嗡鸣；noise=立体声环境噪声 */
     sound?: Scene3dAudioBedSound;
     /** 背景音量，默认 0.06（0–1） */
     gain?: number;
@@ -291,27 +292,238 @@ function renderVoice(left: Float32Array, right: Float32Array, sampleRate: number
         right[sample] += sampleValue * gainRight;
     }
 }
-function renderBed(left: Float32Array, right: Float32Array, sampleRate: number, sound: Scene3dAudioBedSound, gain: number, seed: number): void {
-    const frames = left.length;
-    if (frames === 0)
+const WAVETABLE_SIZE = 2048;
+function createWavetable(partials: readonly number[]): Float32Array { const table = new Float32Array(WAVETABLE_SIZE);
+    let peak = 0;
+    for (let index = 0; index < WAVETABLE_SIZE; index += 1) { const x = (index / WAVETABLE_SIZE) * Math.PI * 2;
+        let value = 0;
+        for (let harmonic = 0; harmonic < partials.length; harmonic += 1)
+            value += partials[harmonic] * Math.sin(x * (harmonic + 1));
+        table[index] = value;
+        peak = Math.max(peak, Math.abs(value));
+    }
+    if (peak > 0) { for (let index = 0; index < WAVETABLE_SIZE; index += 1)
+            table[index] /= peak;
+    }
+    return table;
+}
+const SINE_WAVETABLE = createWavetable([1]);
+const PAD_WAVETABLE = createWavetable([1, 0.34, 0.15, 0.07, 0.035, 0.018]);
+const BASS_WAVETABLE = createWavetable([1, 0.24, 0.06]);
+function wavetableSample(table: Float32Array, phase: number): number { const wrapped = phase - Math.floor(phase);
+    const position = wrapped * WAVETABLE_SIZE;
+    const index = position | 0;
+    const next = (index + 1) & (WAVETABLE_SIZE - 1);
+    const fraction = position - index;
+    return table[index] + (table[next] - table[index]) * fraction;
+}
+function midiToFrequency(note: number): number { return 440 * Math.pow(2, (note - 69) / 12);
+}
+function panGains(pan: number): [number, number] { const angle = ((clamp(pan, -1, 1) + 1) * Math.PI) / 4;
+    return [Math.cos(angle), Math.sin(angle)];
+}
+function attackReleaseEnvelope(local: number, duration: number, attack: number, release: number): number {
+    if (local <= 0 || local >= duration)
+        return 0;
+    let value = 1;
+    if (attack > 0 && local < attack) { const x = local / attack;
+        value *= 0.5 - 0.5 * Math.cos(Math.PI * x);
+    }
+    const tail = duration - local;
+    if (release > 0 && tail < release) { const x = tail / release;
+        value *= 0.5 - 0.5 * Math.cos(Math.PI * x);
+    }
+    return value;
+}
+interface SustainedNote { midi: number;
+    start: number;
+    duration: number;
+    attack: number;
+    release: number;
+    amplitude: number;
+    pan: number;
+    detune?: number[];
+    table: Float32Array;
+    seed: number;
+}
+function addSustainedNote(left: Float32Array, right: Float32Array, sampleRate: number, offset: number, note: SustainedNote): void {
+    const startSample = Math.max(0, Math.ceil((note.start - offset) * sampleRate));
+    const endSample = Math.min(left.length, Math.ceil((note.start + note.duration - offset) * sampleRate));
+    if (endSample <= startSample)
         return;
-    const random = mulberry32(seed);
-    let brown = 0;
-    for (let sample = 0; sample < frames; sample += 1) { const t = sample / sampleRate;
-        let value: number;
-        if (sound === 'pad') { const tremolo = 0.82 + 0.18 * Math.sin(2 * Math.PI * 0.21 * t);
-            value = (Math.sin(2 * Math.PI * 220 * t)
-                + 0.8 * Math.sin(2 * Math.PI * 277.18 * t + 0.6)
-                + 0.7 * Math.sin(2 * Math.PI * 329.63 * t + 1.2)) * 0.22 * tremolo;
-        } else if (sound === 'noise') { brown = brown * 0.985 + (random() * 2 - 1) * 0.15;
-            value = brown * 0.5;
-        } else { const lfo = 0.85 + 0.15 * Math.sin(2 * Math.PI * 0.17 * t);
-            value = (Math.sin(2 * Math.PI * 55 * t)
-                + 0.35 * Math.sin(2 * Math.PI * 110 * t)
-                + 0.12 * Math.sin(2 * Math.PI * 165 * t)) * 0.24 * lfo;
+    const frequency = midiToFrequency(note.midi);
+    const detune = note.detune && note.detune.length > 0 ? note.detune : [0];
+    const increments = detune.map((ratio) => frequency * (1 + ratio) / sampleRate);
+    const phases = detune.map((_, index) => (((note.seed * 0.61803398875 + index * 0.37) % 1) + 1) % 1);
+    const localStart = offset + startSample / sampleRate - note.start;
+    for (let index = 0; index < phases.length; index += 1)
+        phases[index] = ((phases[index] + increments[index] * localStart) % 1 + 1) % 1;
+    const single = detune.length === 1;
+    const gains = detune.map((_, index) => panGains(clamp(note.pan + (single ? 0 : index === 0 ? 0.18 : -0.18), -1, 1)));
+    const frames = endSample - startSample;
+    for (let frame = 0; frame < frames; frame += 1) { const local = localStart + frame / sampleRate;
+        const envelope = attackReleaseEnvelope(local, note.duration, note.attack, note.release) * note.amplitude;
+        if (envelope <= 0)
+            continue;
+        let sumLeft = 0;
+        let sumRight = 0;
+        for (let oscillator = 0; oscillator < phases.length; oscillator += 1) { const value = wavetableSample(note.table, phases[oscillator]);
+            phases[oscillator] += increments[oscillator];
+            if (phases[oscillator] >= 1)
+                phases[oscillator] -= Math.floor(phases[oscillator]);
+            sumLeft += value * gains[oscillator][0];
+            sumRight += value * gains[oscillator][1];
         }
-        left[sample] += value * gain;
-        right[sample] += value * gain;
+        left[startSample + frame] += sumLeft * envelope;
+        right[startSample + frame] += sumRight * envelope;
+    }
+}
+function addBellNote(left: Float32Array, right: Float32Array, sampleRate: number, offset: number, midi: number, start: number, amplitude: number, pan: number, seed: number): void {
+    const duration = 2.8;
+    const startSample = Math.max(0, Math.ceil((start - offset) * sampleRate));
+    const endSample = Math.min(left.length, Math.ceil((start + duration - offset) * sampleRate));
+    if (endSample <= startSample)
+        return;
+    const frequency = midiToFrequency(midi);
+    const partials = [{ ratio: 1, amp: 1, decay: 0.9 }, { ratio: 2.004, amp: 0.3, decay: 0.42 },
+        { ratio: 3.008, amp: 0.11, decay: 0.24 }];
+    const localStart = offset + startSample / sampleRate - start;
+    const phases = partials.map((_, index) => ((seed * 0.137 + index * 0.29) % 1 + 1) % 1);
+    const increments = partials.map((partial) => frequency * partial.ratio / sampleRate);
+    const decays = partials.map((partial) => Math.exp(-1 / (partial.decay * sampleRate)));
+    const levels = partials.map((partial) => partial.amp * Math.exp(-localStart / partial.decay));
+    for (let index = 0; index < phases.length; index += 1)
+        phases[index] = ((phases[index] + increments[index] * localStart) % 1 + 1) % 1;
+    const [gainLeft, gainRight] = panGains(pan);
+    const frames = endSample - startSample;
+    for (let frame = 0; frame < frames; frame += 1) { const local = localStart + frame / sampleRate;
+        let value = 0;
+        for (let partial = 0; partial < partials.length; partial += 1) { value += wavetableSample(SINE_WAVETABLE, phases[partial]) * levels[partial];
+            phases[partial] += increments[partial];
+            if (phases[partial] >= 1)
+                phases[partial] -= Math.floor(phases[partial]);
+            levels[partial] *= decays[partial];
+        }
+        const attack = local < 0.01 ? 0.5 - 0.5 * Math.cos(Math.PI * clamp(local / 0.01, 0, 1)) : 1;
+        const tail = duration - local;
+        const release = tail < 0.35 ? 0.5 - 0.5 * Math.cos(Math.PI * clamp(tail / 0.35, 0, 1)) : 1;
+        const sample = value * amplitude * attack * release;
+        left[startSample + frame] += sample * gainLeft;
+        right[startSample + frame] += sample * gainRight;
+    }
+}
+/** 音乐床：D 大调氛围和声进行（Dmaj9–Bm7–Gmaj7–A7sus4–F#m7–Bm7–Em7–Aadd9），4 s 一和弦，支持任意时间窗口连续切片 */
+const MUSIC_BAR_SECONDS = 4;
+interface MusicChord { bass: number;
+    notes: number[];
+}
+const MUSIC_PROGRESSION: MusicChord[] = [
+    { bass: 38, notes: [50, 57, 61, 64, 66] },
+    { bass: 47, notes: [54, 57, 62, 66] },
+    { bass: 43, notes: [50, 55, 59, 62, 66] },
+    { bass: 45, notes: [52, 57, 62, 67] },
+    { bass: 42, notes: [49, 54, 57, 61, 64] },
+    { bass: 47, notes: [54, 57, 62, 66] },
+    { bass: 40, notes: [47, 52, 55, 59, 62] },
+    { bass: 45, notes: [52, 57, 61, 64, 71] },
+];
+const BELL_PATTERNS: number[][] = [
+    [0.55, 2.35], [0.4, 1.9, 3.0], [0.7, 2.5], [0.5, 2.05],
+    [0.6, 2.4], [0.35, 1.85], [0.75, 2.6], [0.45, 2.0, 3.05],
+];
+const PAD_PANS = [-0.58, 0.46, -0.32, 0.58, 0.12];
+function addAmbientAir(left: Float32Array, right: Float32Array, sampleRate: number, offset: number, amplitude: number, seed: number): void {
+    const randomLeft = mulberry32(seed ^ 0x51ed270b);
+    const randomRight = mulberry32(seed ^ 0x9e3779b9);
+    const alpha = 1 - Math.exp(-2 * Math.PI * 850 / sampleRate);
+    let lowLeft = 0;
+    let lowRight = 0;
+    for (let frame = 0; frame < left.length; frame += 1) { const t = offset + frame / sampleRate;
+        lowLeft += alpha * ((randomLeft() * 2 - 1) - lowLeft);
+        lowRight += alpha * ((randomRight() * 2 - 1) - lowRight);
+        const motion = 0.7 + 0.3 * Math.sin(2 * Math.PI * 0.07 * t + 1.3);
+        left[frame] += lowLeft * amplitude * motion;
+        right[frame] += lowRight * amplitude * motion;
+    }
+}
+/** 轻量反馈延迟混响：给干声补空间与宽度，不额外分配整段缓冲 */
+function addStereoEcho(left: Float32Array, right: Float32Array, sampleRate: number, wet: number, feedback: number): void {
+    const delayLeft = new Float32Array(Math.max(1, Math.round(0.137 * sampleRate)));
+    const delayRight = new Float32Array(Math.max(1, Math.round(0.211 * sampleRate)));
+    const damp = 1 - Math.exp(-2 * Math.PI * 2600 / sampleRate);
+    let writeLeft = 0;
+    let writeRight = 0;
+    let filteredLeft = 0;
+    let filteredRight = 0;
+    for (let frame = 0; frame < left.length; frame += 1) { const dryLeft = left[frame];
+        const dryRight = right[frame];
+        const echoLeft = delayLeft[writeLeft];
+        const echoRight = delayRight[writeRight];
+        const crossLeft = echoRight * 0.6 + echoLeft * 0.4;
+        const crossRight = echoLeft * 0.6 + echoRight * 0.4;
+        left[frame] = dryLeft + crossLeft * wet;
+        right[frame] = dryRight + crossRight * wet;
+        filteredLeft += damp * (crossLeft - filteredLeft);
+        filteredRight += damp * (crossRight - filteredRight);
+        delayLeft[writeLeft] = dryLeft + filteredRight * feedback;
+        delayRight[writeRight] = dryRight + filteredLeft * feedback;
+        writeLeft = (writeLeft + 1) % delayLeft.length;
+        writeRight = (writeRight + 1) % delayRight.length;
+    }
+}
+function renderMusicBed(left: Float32Array, right: Float32Array, sampleRate: number, style: 'music' | 'pad', gain: number, offset: number): void {
+    const windowEnd = offset + left.length / sampleRate;
+    const firstChord = Math.max(0, Math.floor((offset - 2.5) / MUSIC_BAR_SECONDS));
+    const lastChord = Math.floor((windowEnd + 0.01) / MUSIC_BAR_SECONDS) + 1;
+    const chordCount = MUSIC_PROGRESSION.length;
+    for (let chordIndex = firstChord; chordIndex <= lastChord; chordIndex += 1) { const chord = MUSIC_PROGRESSION[((chordIndex % chordCount) + chordCount) % chordCount];
+        const start = chordIndex * MUSIC_BAR_SECONDS;
+        chord.notes.forEach((midi, noteIndex) => { addSustainedNote(left, right, sampleRate, offset, { midi, start,
+                duration: MUSIC_BAR_SECONDS + 1.7, attack: 1.1, release: 1.7, amplitude: 0.105 * gain,
+                pan: PAD_PANS[(noteIndex + chordIndex) % PAD_PANS.length], detune: [-0.0026, 0.003], table: PAD_WAVETABLE,
+                seed: chordIndex * 31 + noteIndex * 7 + 1, }); });
+        addSustainedNote(left, right, sampleRate, offset, { midi: chord.bass, start, duration: MUSIC_BAR_SECONDS + 0.9,
+            attack: 0.35, release: 0.9, amplitude: 0.2 * gain, pan: 0, table: BASS_WAVETABLE,
+            seed: chordIndex * 17 + 5, });
+        if (style === 'music') { const pattern = BELL_PATTERNS[((chordIndex % BELL_PATTERNS.length) + BELL_PATTERNS.length) % BELL_PATTERNS.length];
+            const bellNotes = chord.notes.slice(-3).map((note) => note + 12);
+            pattern.forEach((delay, step) => { const midi = bellNotes[((chordIndex + step * 2) % bellNotes.length + bellNotes.length) % bellNotes.length];
+                addBellNote(left, right, sampleRate, offset, midi, start + delay, (step === 0 ? 0.125 : 0.095) * gain,
+                    step % 2 === 0 ? -0.32 : 0.34, chordIndex * 131 + step * 19 + 3);
+            });
+        }
+    }
+    addAmbientAir(left, right, sampleRate, offset, 0.02 * gain, 0x51ed270b);
+    addStereoEcho(left, right, sampleRate, style === 'music' ? 0.24 : 0.2, 0.46);
+}
+function renderBed(left: Float32Array, right: Float32Array, sampleRate: number, sound: Scene3dAudioBedSound, gain: number, seed: number, offset: number): void {
+    const frames = left.length;
+    if (frames === 0 || gain <= 0)
+        return;
+    if (sound === 'music' || sound === 'pad') { renderMusicBed(left, right, sampleRate, sound, gain, offset);
+        return;
+    }
+    if (sound === 'noise') { const randomLeft = mulberry32(seed);
+        const randomRight = mulberry32(seed ^ 0x85ebca6b);
+        let brownLeft = 0;
+        let brownRight = 0;
+        for (let frame = 0; frame < frames; frame += 1) { const t = offset + frame / sampleRate;
+            const motion = 0.74 + 0.26 * Math.sin(2 * Math.PI * 0.06 * t + 0.4);
+            brownLeft = brownLeft * 0.985 + (randomLeft() * 2 - 1) * 0.15;
+            brownRight = brownRight * 0.985 + (randomRight() * 2 - 1) * 0.15;
+            left[frame] += brownLeft * 0.34 * motion * gain;
+            right[frame] += brownRight * 0.34 * motion * gain;
+        }
+        return;
+    }
+    for (let frame = 0; frame < frames; frame += 1) { const t = offset + frame / sampleRate;
+        const lfo = 0.86 + 0.14 * Math.sin(2 * Math.PI * 0.13 * t);
+        const leftValue = Math.sin(2 * Math.PI * 55 * t) + 0.28 * Math.sin(2 * Math.PI * 110 * t + 0.3)
+            + 0.08 * Math.sin(2 * Math.PI * 165 * t);
+        const rightValue = Math.sin(2 * Math.PI * 55.12 * t + 0.5) + 0.28 * Math.sin(2 * Math.PI * 110.16 * t + 0.9)
+            + 0.08 * Math.sin(2 * Math.PI * 165.1 * t);
+        left[frame] += leftValue * 0.22 * lfo * gain;
+        right[frame] += rightValue * 0.22 * lfo * gain;
     }
 }
 /**
@@ -416,7 +628,7 @@ function resolveBed(audio: Scene3dAudioSpec | null): { sound: Scene3dAudioBedSou
     }
     if (typeof raw !== 'object')
         return null;
-    const sound = String(raw.sound ?? 'hum');
+    const sound = String(raw.sound ?? 'music');
     if (!(SCENE3D_AUDIO_BEDS as readonly string[]).includes(sound))
         return null;
     return { sound: sound as Scene3dAudioBedSound, gain: clamp(finiteOr(raw.gain, 0.06), 0, 1) };
@@ -481,7 +693,7 @@ export function renderScene3dAudio(options: Scene3dAudioRenderOptions): Scene3dA
     }
     const bed = resolveBed(audio);
     if (bed)
-        renderBed(left, right, sampleRate, bed.sound, bed.gain * master, 0x51ed270b);
+        renderBed(left, right, sampleRate, bed.sound, bed.gain * master, 0x51ed270b, offset);
     // 整段 8ms 淡入淡出：裁切窗口边缘或长尾音被截断时不爆音
     const fadeFrames = Math.min(Math.round(0.008 * sampleRate), Math.floor(frames / 2));
     for (let index = 0; index < fadeFrames; index += 1) { const factor = index / fadeFrames;

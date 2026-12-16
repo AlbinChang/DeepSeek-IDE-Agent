@@ -351,7 +351,7 @@ async function prepareAnimationAudio(workspaceRoot: string, outputDir: string, s
         if (!hasExplicitCues && !hasBed && derivedCues === 0) {
             if (params?.audio === true) { audioWarnings.push('场景没有 audio 配置，时间轴也没有可推导的事件：音轨会是静音；请显式写 audio.cues');
             } else if (trackCount > 0 && autoAllowed) {
-                audioWarnings.push('场景未配置 audio：视频无音轨。加 audio.cues 或 "audio": { "auto": true } 可生成音效');
+                audioWarnings.push('场景未配置 audio：视频无音轨。加 audio.cues、或 "audio": { "bed": "music" } 生成配乐，或 "audio": { "auto": true } 生成音效提示');
             }
         } else { const rendered = renderScene3dAudio({ audio: audioSpec, spec, duration: Math.max(0.05, to - from),
                 offset: from,
@@ -906,7 +906,7 @@ export class Scene3dTools {
             : null;
         const auto = params?.auto === true;
         if (!audioSpec && !auto) {
-            throw new Error('场景没有 audio 配置：加 audio.cues（如 { "at": 1.2, "sound": "pop" }），或传 auto=true 按时间轴自动生成');
+            throw new Error('场景没有 audio 配置：加 audio.cues（如 { "at": 1.2, "sound": "pop" }）或 "bed": "music"，或传 auto=true 按时间轴自动生成音效');
         }
         if (audioSpec?.enabled === false) { throw new Error('audio.enabled=false：先把 enabled 改为 true 或删掉该字段');
         }
@@ -963,7 +963,7 @@ export class Scene3dTools {
             `[3d] audio ${outputPath} (${formatBytes(finalBytes)})`,
             formatScene3dAudioStats(rendered.stats),
             cuePreview ? `cues: ${cuePreview}${previewCues.length > 6 ? ' …' : ''}` : '',
-            audioSpec?.bed ? `bed: ${typeof audioSpec.bed === 'string' ? audioSpec.bed : audioSpec.bed.sound ?? 'hum'}` : '',
+            audioSpec?.bed ? `bed: ${typeof audioSpec.bed === 'string' ? audioSpec.bed : audioSpec.bed.sound ?? 'music'}` : '',
         ].filter(Boolean);
         for (const warning of warnings.slice(0, 4))
             lines.push(`⚠ ${warning}`);
@@ -1321,7 +1321,7 @@ export class Scene3dTools {
                 parameters: { type: 'object', properties: {
                         name: { type: 'string', description: '场景名，生成 kebab 文件名与资产 id；建议英文/pinyin' }, spec: {
                             type: 'object',
-                            description: 'scene3d/v1 规范：{ schema, background?, camera?, render?, lights?, objects:[...], animation?, audio? }。objects 至少 1 个，type ∈ box|sphere|cylinder|cone|torus|torusKnot|plane|ring|capsule|text|line|bars|graph|model|group|particles|beam|water|instances|mesh。rotation 用角度制。真实感能力：render 支持 environment(studio|hdr|sky|city|day|dawn|golden|night|overcast；sky 需同时配 render.sky 以实时烘焙天空 IBL)、environmentIntensity/environmentBackground、toneMapping(aces|agx…)、sky 物理天空、clouds 体积云层、shadows/shadowType；post 支持 bloom(OutputPass 后显示空间，避免 HDR 泛白)/dof/colorGrade/ao(GTAO)/ssr/passes(自定义 GLSL 全屏后期，linear 可选)。water 对象=平面镜像反射水面；instances=同几何海量实例(positions/rotations/scales)；mesh=原始三角网格(vertices/indices/normals/uvs/colors)。材质支持多通道 PBR 贴图(normalMap/roughnessMap/metalnessMap/aoMap/emissiveMap/alphaMap/bumpMap/clearcoatNormalMap/transmissionMap/thicknessMap)、UV 变换(mapRepeat/mapOffset/mapRotation)、物理材质(clearcoat/transmission/thickness/ior/specularIntensity/iridescence/sheen/anisotropy/dispersion/attenuation*)。material.shader={vertex,fragment,uniforms,blending,depthWrite,depthTest} 使用 GLSL 着色器（vertex/fragment 相对路径或内联源码；内置 uniform：uTime/uResolution/uAspect/uEnvMap/uEnvIntensity/uSunDirection/uSunColor/uFogColor/uFogDensity）。算法可视化用 bars/graph/text 减少对象数量；animation={duration,fps,loop,tracks} 或 animate={spin,bob,pulse}；audio={auto,master,bed,cues}。',
+                            description: 'scene3d/v1 规范：{ schema, background?, camera?, render?, lights?, objects:[...], animation?, audio? }。objects 至少 1 个，type ∈ box|sphere|cylinder|cone|torus|torusKnot|plane|ring|capsule|text|line|bars|graph|model|group|particles|beam|water|instances|mesh。rotation 用角度制。真实感能力：render 支持 environment(studio|hdr|sky|city|day|dawn|golden|night|overcast；sky 需同时配 render.sky 以实时烘焙天空 IBL)、environmentIntensity/environmentBackground、toneMapping(aces|agx…)、sky 物理天空、clouds 体积云层、shadows/shadowType；post 支持 bloom(OutputPass 后显示空间，避免 HDR 泛白)/dof/colorGrade/ao(GTAO)/ssr/passes(自定义 GLSL 全屏后期，linear 可选)。water 对象=平面镜像反射水面；instances=同几何海量实例(positions/rotations/scales)；mesh=原始三角网格(vertices/indices/normals/uvs/colors)。材质支持多通道 PBR 贴图(normalMap/roughnessMap/metalnessMap/aoMap/emissiveMap/alphaMap/bumpMap/clearcoatNormalMap/transmissionMap/thicknessMap)、UV 变换(mapRepeat/mapOffset/mapRotation)、物理材质(clearcoat/transmission/thickness/ior/specularIntensity/iridescence/sheen/anisotropy/dispersion/attenuation*)。material.shader={vertex,fragment,uniforms,blending,depthWrite,depthTest} 使用 GLSL 着色器（vertex/fragment 相对路径或内联源码；内置 uniform：uTime/uResolution/uAspect/uEnvMap/uEnvIntensity/uSunDirection/uSunColor/uFogColor/uFogDensity）。算法可视化用 bars/graph/text 减少对象数量；animation={duration,fps,loop,tracks} 或 animate={spin,bob,pulse}；audio={auto,master,bed(music|pad|hum|noise),cues}，背景音乐写 bed:"music"（默认，氛围和声进行+立体声空间），auto 只推导音效提示。',
                         }, description: { type: 'string', description: '一句话描述，写入 manifest' },
                         tags: { type: 'array', items: { type: 'string' }, description: '检索标签，最多 10 个' },
                         render: { type: 'boolean', description: '是否立即渲染预览，默认 true；批量创建时可设 false' },
@@ -1349,7 +1349,7 @@ export class Scene3dTools {
                         background: { type: 'string', description: '覆盖背景色，如 #0b0d12' },
                         time: { type: 'number', description: '定格时间点（秒），用于检查动画某一帧；默认 0' }, }, required: ['path'], }, }, {
                 name: 'render_3d_animation',
-                description: '把场景的动画导出为动画。纯视频（frames=false, apng=false）走 WebCodecs 快速通道：浏览器内 H.264 分段并行编码，ffmpeg 只做无损封装与音轨混流，4K 可提速约 10 倍且不落 PNG。默认路径导出逐帧 PNG（确定性，每帧由 setTime 计算）+ APNG（零依赖、浏览器可直接播放），装了 ffmpeg 还会合成带音轨的 MP4/WebM。场景含 shots[] 时走多镜头：按镜头分段出帧、xfade 转场、烧录 subtitles[] 字幕（另存 subtitles.srt）。音轨来自 scene.audio（显式 cues/bed），缺省时按时间轴自动推导；MP4 混 AAC、WebM 混 Opus，同时保留 animation.wav。返回帧数、覆盖率区间、音轨峰值/RMS 与体积。',
+                description: '把场景的动画导出为动画。纯视频（frames=false, apng=false）走 WebCodecs 快速通道：浏览器内 H.264 分段并行编码，ffmpeg 只做无损封装与音轨混流，4K 可提速约 10 倍且不落 PNG。默认路径导出逐帧 PNG（确定性，每帧由 setTime 计算）+ APNG（零依赖、浏览器可直接播放），装了 ffmpeg 还会合成带音轨的 MP4/WebM。场景含 shots[] 时走多镜头：按镜头分段出帧、xfade 转场、烧录 subtitles[] 字幕（另存 subtitles.srt）。音轨来自 scene.audio（显式 cues + bed 配乐，bed 支持 music|pad|hum|noise，默认 music），缺省时按时间轴自动推导音效提示（需要配乐请显式加 "bed": "music"）；MP4 混 AAC、WebM 混 Opus，同时保留 animation.wav。返回帧数、覆盖率区间、音轨峰值/RMS 与体积。',
                 parameters: { type: 'object', properties: {
                         path: { type: 'string', description: '工作区相对路径（.scene3d.json，需含 animation 或对象 animate 预设）' },
                         width: { type: 'number', description: '宽度，默认 960，范围 64-4096' },
@@ -1375,7 +1375,7 @@ export class Scene3dTools {
                         height: { type: 'number', description: '高度，默认 360，范围 64-4096' },
                         output: { type: 'string', description: '输出目录，默认 .3d/renders/<slug>/keyframes/' }, },
                     required: ['path'], }, }, { name: 'render_3d_audio',
-                description: '把场景 audio 配置（cue 音效 + bed 背景音）单独渲染成音轨：默认 WAV（纯 TS 合成、零依赖、可复现），format=mp3 用本机 ffmpeg 转码。返回时长、cue 数、峰值/RMS 与削波数，用于先试听、配字幕或与外录画面合成；APNG 不能带音轨。',
+                description: '把场景 audio 配置（cue 音效 + bed 背景配乐/环境音，bed 支持 music|pad|hum|noise，默认 music 为程序化和声进行的立体声氛围配乐）单独渲染成音轨：默认 WAV（纯 TS 合成、零依赖、可复现），format=mp3 用本机 ffmpeg 转码。返回时长、cue 数、峰值/RMS 与削波数，用于先试听、配字幕或与外录画面合成；APNG 不能带音轨。',
                 parameters: { type: 'object', properties: {
                         path: { type: 'string', description: '工作区相对路径（.scene3d.json）' },
                         output: { type: 'string', description: '输出路径，默认 .3d/renders/<slug>/audio.wav' },

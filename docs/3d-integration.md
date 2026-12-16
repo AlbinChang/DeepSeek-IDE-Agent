@@ -16,7 +16,7 @@
 | 资产导入 | `.glb/.gltf/.obj/.stl`、程序化 `.glb`/`mesh`/`instances`、PNG/JPG/WebP/KTX2/HDR/EXR 贴图、`.hdr/.exr` 环境、三角面/包围盒/动画统计与归档 | Draco/Meshopt/BasisU 解码 |
 | 预览 | IDE 内可交互 3D 视口（含时间轴播放/拖动）+ Playwright 无头 PNG（GPU 硬件加速，双显卡优先独显） | 实时协作、AR/VR |
 | 导出 | PNG 单帧、逐帧 PNG 序列、APNG、MP4/WebM（WebCodecs H.264 10× 快速通道/ffmpeg，含 AAC/Opus 音轨）、WAV/MP3 音轨、多镜头 shots 与字幕火烧录 | 多机位实时切换导播 |
-| 音效 | 声明式 `audio`：12 种预设音效 + 自定义 `tone`、背景 bed、按时间轴自动配乐、确定性 WAV 合成、MP4/WebM 混流 | 采样器/音色库、语音合成、音乐生成 |
+| 音效 | 声明式 `audio`：12 种预设音效 + 自定义 `tone`、程序化氛围配乐/铺底/环境 bed、按时间轴自动推导音效（`auto`）、确定性 WAV 合成、MP4/WebM 混流 | 外部采样器/音色库、语音合成、商业音乐生成 |
 | 资产治理 | `.3d/` 目录约定、`manifest.json`、哈希去重、缺失检测 | 资产版本控制系统（依赖 Git） |
 | AI 自检 | 三角面、draw call、包围盒、像素覆盖率、平均亮度、动画覆盖率区间 | 语义理解画面内容（需多模态模型） |
 
@@ -139,7 +139,7 @@
 "audio": {
   "master": 0.8,
   "sampleRate": 44100,
-  "bed": { "sound": "hum", "gain": 0.05 },
+  "bed": { "sound": "music", "gain": 0.06 },
   "cues": [
     { "at": 0.4, "sound": "pop", "gain": 0.8, "pan": -0.3 },
     { "at": 1.2, "sound": "whoosh", "gain": 0.6, "duration": 0.6 },
@@ -152,8 +152,8 @@
 
 - 预设音效：`click`（点击）`tick`（刻度/文字切换）`pop`（气泡/颜色变化）`beep` `boop` `whoosh`（扫过/位移）`swoosh` `chime`（提示铃）`success`（上行三音）`error`（下行两音）`impact`（重击）`riser`（渐强）；`tone` 为自定义音色。
 - cue 字段：`at`（必填）`sound`（必填）`gain`（0–2）`pan`（-1…1）`pitch`（0.1–8）`duration`（0.01–10）；`tone` 额外支持 `wave`（sine/square/triangle/saw）`freq` `toFreq` `attack` `decay` `release` `noise` `filter{type,freq,toFreq,q}`。
-- `bed`：`hum`（低频嗡鸣）`pad`（和弦铺底）`noise`（环境噪声），或 `{ "sound": "...", "gain": 0.05 }`，用于压住空场。
-- `auto: true`：cues 为空时按时间轴推导——文字轨 `tick`、颜色/自发光 `pop`、透明度 `tick`、位移/旋转/缩放落点 `whoosh`，最多 64 个、最小间隔 80ms。
+- `bed`：`music`（默认，D 大调氛围配乐：和声进行 + 立体声铺底 + 低音 + 钟琴动机 + 延迟空间）、`pad`（纯和弦铺底，适合旁白下垫乐）、`hum`（低频嗡鸣）、`noise`（立体声环境噪声）；也可写 `{ "sound": "music", "gain": 0.06 }`。`bed` 按场景绝对时间推进，分段导出 `from/to` 不会每次重播开场。
+- `auto: true`：cues 为空时按时间轴推导音效提示——文字轨 `tick`、颜色/自发光 `pop`、透明度 `tick`、位移/旋转/缩放落点 `whoosh`，最多 64 个、最小间隔 80ms；它是音效节拍，不是背景音乐，需要配乐请加 `"bed": "music"`。
 - `master` 总音量、`sampleRate` 采样率（8000–96000，默认 44100）、`normalize` 峰值归一化到 -1dBFS。
 - 上限：单场景 ≤256 个 cue；音轨长度与导出片段一致（单次 ≤600s）。
 - **确定性**：噪声用固定种子 PRNG，同一配置两次导出字节一致；WAV 为 16-bit PCM 立体声。
@@ -349,7 +349,7 @@ pnpm --filter deepseek-ide-agent-server exec vitest run src/scene3d/previewRende
 - 数据基元：`bars` ≤256 根、`graph` ≤128 节点、`line` ≤512 点；文字标签 >64 个告警（每个一张 canvas 贴图）；`particles` ≤200000。
 - 动画：`duration` ≤600s；导出单次 ≤600s、≤14400 帧；APNG 每个文件最多 120 帧（超出按步长抽帧，节奏不变，体积可控）。长片/4K 优先 `frames:false, apng:false` WebCodecs 快速通道。
 - 音效：单场景 ≤256 个 cue；`sampleRate` 8000–96000（默认 44100）；音轨长度与导出片段一致（≤600s）；WAV 约 176KB/秒（44.1kHz 立体声 16-bit），MP4/WebM 混流后由 AAC/Opus 压缩。自动配乐最多 64 个 cue、最小间隔 80ms。
-- 背景 bed 会持续占满整段，长视频建议 `gain ≤ 0.08`，否则压缩后仍有明显底噪。
+- 背景 bed 会持续占满整段：`music`/`pad` 为有调性配乐，长视频可保持默认 `gain 0.06` 或按旁白电平升到 `0.08–0.12`；`hum`/`noise` 仅作环境底噪，不建议当配乐并建议 `gain ≤ 0.05`。
 - 模型导入建议：单文件 ≤20MB、三角面 ≤30 万（超出告警）；Web 首屏预算 10 万三角面。
 - GLB 容器解析只读 JSON chunk，不加载 BIN；大文件仍会整体读入内存（≤50MB 由 IPC/工具侧约束）。
 - 无头渲染串行执行；GPU 可用时启用完整 Chromium 硬件加速（实测 RTX 3080 Laptop 下 4K WebGL 渲染约 1.4–3.9ms/帧），无 GPU 回退 SwiftShader。
