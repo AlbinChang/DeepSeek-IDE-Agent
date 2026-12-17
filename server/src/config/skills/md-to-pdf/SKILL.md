@@ -1,6 +1,6 @@
 ---
 name: md-to-pdf
-description: Markdown 转 PDF 的唯一推荐方案（md-to-pdf）与防乱码检查。涉及导出 PDF 时使用。
+description: Markdown 转 PDF（md-to-pdf）与防乱码检查。
 triggers:
   - pdf
   - md-to-pdf

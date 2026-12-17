@@ -74,6 +74,7 @@ describe.runIf(RUN)('DesktopMcpAdapter 全栈集成（真实 worker + 真实 CLI
         expect(text).toMatch(/1\.\d+\.\d+/);
     }, 30000);
     it('系统提示词片段包含关键约束', () => { const prompt = adapter.buildSystemPrompt(USER, WSROOT, SCOPE);
+        expect(prompt.length).toBeLessThanOrEqual(1200);
         expect(prompt).toContain('desktop__');
         expect(prompt).toMatch(/无障碍树|accessibility/i);
         expect(prompt).toMatch(/无需截图|不移动物理鼠标|STALE_REF/i);

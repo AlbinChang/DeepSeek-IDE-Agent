@@ -120,6 +120,10 @@ describe('DefaultWorkflowStepExecutor', () => { let root: string;
             expect(capablePrompt).toContain('依据不足时直接说明未知/待确认');
         }
         expect(mainPrompt).toContain('空 TODO 仅表示没有追踪项，不代表用户目标已完成');
+        // 提示词精简 20% 回归守卫（2026-12 基线：main 12492→9510，evaluator 10706→8165，workflow-step 1199→956）
+        expect(mainPrompt.length).toBeLessThanOrEqual(9900);
+        expect(evaluatorPrompt.length).toBeLessThanOrEqual(8500);
+        expect(workflowPrompt.length).toBeLessThanOrEqual(990);
     });
     it('applies request gating and usage accounting to agent and evaluator calls', async () => {
         const agentService = AgentService.getInstance();

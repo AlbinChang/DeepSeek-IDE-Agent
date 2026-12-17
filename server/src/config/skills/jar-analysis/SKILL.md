@@ -1,6 +1,6 @@
 ---
 name: jar-analysis
-description: JAR/WAR/AAR/CLASS 二进制归档的解包与内部逻辑分析。涉及 jar 包、反编译、看 class 时使用。
+description: JAR/WAR/AAR/CLASS 解包、反编译与内部逻辑分析。
 triggers:
   - jar
   - war

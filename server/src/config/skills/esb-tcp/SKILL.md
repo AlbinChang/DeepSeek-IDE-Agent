@@ -1,6 +1,6 @@
 ---
 name: esb-tcp
-description: 企业内网 TCP（ESB/前置/主机交易）接口测试规范；涉及 tcp 报文、组包解包、msglength/strhead/ishead、短连接/长连接、批量回归、esb_tcp_* 工具时使用。
+description: 企业内网 TCP（ESB）接口测试规范：组包解包、连接模式、批量回归、esb_tcp_* 工具。
 triggers:
   - tcp
   - esb

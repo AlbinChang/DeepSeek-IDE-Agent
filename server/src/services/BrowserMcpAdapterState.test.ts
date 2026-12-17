@@ -750,6 +750,8 @@ describe('Playwright 企业场景提示词（第 45 轮）', () => { let adapter
     });
     it('指引覆盖截图看图闭环、原生对话框与页面弹层的区分、跨 frame 抽取、分页采集', async () => { await adapter.connect(USER, workspaceRoot, scope());
         const prompt = adapter.buildSystemPrompt(USER, workspaceRoot, scope());
+        // 提示词压缩回归守卫：详细实测口径保留，但总长度需明显低于压缩前的 1.4 万字符
+        expect(prompt.length).toBeLessThanOrEqual(10000);
         // 截图落盘 + view_image 看图闭环（图片不随工具返回）
         expect(prompt).toContain('只落盘、不回传图片内容');
         expect(prompt).toContain('view_image');

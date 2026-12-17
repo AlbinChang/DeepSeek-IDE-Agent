@@ -1,6 +1,6 @@
 ---
 name: 3d-asset
-description: 3D 场景、算法可视化动画与资产全流程：scene3d 场景 JSON、bars/graph/text 数据基元、keyframe 时间轴、相机运镜与后期处理（辉光/景深/调色/颗粒/雾/HDRI/程序化 IBL/物理天空/粒子/光束）、写实 PBR 多通道贴图与物理材质（清漆/玻璃/织物）、多镜头 shots 与字幕、音效 cue 与音频导出（WAV/MP3，MP4/WebM 带 AAC/Opus 音轨）、GLSL 自定义着色器材质（material.shader / create_3d_shader，uTime/uResolution，云/水/能量/全息/卡通等运行时着色）、glb/gltf 模型、Three.js 预览与无头渲染、PNG/APNG/WebCodecs 快速视频导出、关键帧质检、.3d 资产治理、Blender 导出规范。
+description: 3D 场景、动画与资产全流程：scene3d JSON、时间轴/运镜、材质与 GLSL、音效、预览与渲染导出。
 triggers:
   - 3d
   - three.js

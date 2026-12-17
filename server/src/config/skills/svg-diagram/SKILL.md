@@ -1,6 +1,6 @@
 ---
 name: svg-diagram
-description: SVG 精准绘图与图表/图标选型规范。涉及 SVG、架构图、流程图、时序图、数据可视化时使用。
+description: SVG 精准绘图、图表/图标选型与校验。
 triggers:
   - svg
   - diagram

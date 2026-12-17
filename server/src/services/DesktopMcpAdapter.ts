@@ -524,20 +524,17 @@ export class DesktopMcpAdapter {
                 `❌ agent-desktop MCP 未连接 — ${state.lastError || '未知错误'}`,
                 '桌面自动化工具当前不可用，请检查 agent-desktop 服务状态（`agent-desktop status`）。',].join('\n');
         }
-        const lines: string[] = ['### 桌面自动化 (AGENT-DESKTOP, 无需截图)',
-            `✅ 已连接，${state.tools.length} 个工具可用。工具名统一前缀 \`desktop__\`；参数与用途见函数工具定义。基于操作系统无障碍树（Windows UI Automation），无需截图或像素匹配即可操作真实桌面应用。`,
-            '', '**核心循环**（observe → act → verify）：',
-            '1. `desktop__desktop_snapshot` 用 `--app <应用名> -i` 获取可交互元素快照，每个元素带 `ref`（形如 `@s8f3k2p9:e8`）。',
-            '2. `desktop__desktop_click` / `desktop__desktop_type` / `desktop__desktop_set_value` 等作用于 ref。',
-            '3. 再次 `desktop__desktop_snapshot` 重新观察，确认操作结果。', '', '**关键规则**：',
-            '- ref 属于其快照：UI 变化后旧 ref 返回 `STALE_REF`，必须重新快照取新 ref。裸 `@e8`（无快照前缀）会被拒绝。',
-            '- 操作默认无头：通过无障碍 API 执行，不移动物理鼠标、不抢键盘焦点；确需物理输入时才用 `--headed`（DESKTOP_MCP_HEADED=true）。',
-            '- 失败重试仅当 `error.disposition.retry` 为 `safe`。',
-            '- 用 `desktop__desktop_list_apps` / `desktop__desktop_list_windows` 发现可操作的窗口；`desktop__desktop_launch` 启动应用。',
-            '- 多窗口同名时若返回 `AMBIGUOUS_TARGET`，先用 `desktop__desktop_list_windows` 获取 window id，再用带 `--window-id`/对应参数的调用消歧；操作后重新快照确认落在正确窗口。',
-            '- 何时从浏览器切到桌面：文件选择器、HTTP Basic 认证、证书/打印/另存为等 Chromium 原生 UI 可能需要桌面工具；JS alert/confirm/prompt 仍优先用 Playwright 的 `browser_handle_dialog`，不要盲试桌面快照。',
-            '- Playwright 点击触发系统文件选择器时，不要继续重复点击浏览器元素；先确认对话框已出现，再用桌面快照定位并填写路径。', '',
-            '**⚠️ 高影响操作**：桌面自动化直接驱动真实应用，涉及删除/发送/提交等不可逆动作前必须先取得用户明确确认。快照、剪贴板、截图可能含私密内容，禁止写入公共日志或上传。',];
+        const lines: string[] = ['### 桌面自动化 (AGENT-DESKTOP)',
+            `✅ 已连接，${state.tools.length} 个工具可用，统一前缀 \`desktop__\`；参数见工具定义。基于 Windows UI Automation 无障碍树，无需截图。`,
+            '', '**循环**（observe → act → verify）：',
+            '- `desktop__desktop_snapshot`（`--app <应用名> -i`）取元素快照，ref 形如 `@s8f3k2p9:e8`；用 `desktop_click`/`desktop_type`/`desktop_set_value` 操作；完成后重新 snapshot 验证。',
+            '', '**规则**：',
+            '- ref 绑定快照：UI 变化返回 `STALE_REF`，须重新快照；裸 `@e8` 会被拒绝。',
+            '- 默认无头（不抢焦点）；需物理输入才用 `--headed`（DESKTOP_MCP_HEADED=true）。',
+            '- 仅 `error.disposition.retry` 为 `safe` 时重试。',
+            '- 用 `desktop_list_apps`/`desktop_list_windows` 发现窗口，`desktop_launch` 启动应用；同名窗口 `AMBIGUOUS_TARGET` 时用 window id 消歧并复验。',
+            '- 文件选择器、HTTP Basic 认证、证书/打印/另存为等 Chromium 原生 UI 才切桌面；JS alert/confirm/prompt 仍用 `browser_handle_dialog`。Playwright 触发系统文件选择器时勿重复点击，先桌面快照填路径。',
+            '', '**⚠️ 高影响操作**：删除/发送/提交等不可逆动作前必须取得用户明确确认；快照/剪贴板/截图可能含隐私，禁写公共日志或上传。',];
         return lines.join('\n');
     }
     /** 获取 agent-desktop 工具摘要列表 */

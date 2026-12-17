@@ -1,6 +1,6 @@
 ---
 name: office-docs
-description: Word/Excel/PowerPoint（docx/xlsx/pptx）的读写、批量编辑、模板填充与交付校验规范，基于 officecli 内核。
+description: Word/Excel/PowerPoint（docx/xlsx/pptx）读写、批量编辑、模板与校验规范。
 triggers:
   - pptx
   - docx

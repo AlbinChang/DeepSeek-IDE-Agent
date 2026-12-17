@@ -1,6 +1,6 @@
 ---
 name: web-research
-description: 联网检索、资料调研、网页采集与仓库克隆规范。涉及联网搜索、抓网页、下载文章、克隆仓库时使用。
+description: 联网检索、网页采集、资料调研与仓库克隆规范。
 triggers:
   - 联网
   - 搜索

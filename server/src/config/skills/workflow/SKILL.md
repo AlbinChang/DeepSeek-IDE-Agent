@@ -1,6 +1,6 @@
 ---
 name: workflow
-description: 声明式 .workflow YAML 的 DSL/schema 速查与 validate/run/resume 工具用法；编写、修改、校验、运行、审批恢复工作流时先读本规范。
+description: 声明式 .workflow YAML 的 DSL/schema 与 validate/run/resume 工具用法。
 triggers:
   - 工作流
   - workflow

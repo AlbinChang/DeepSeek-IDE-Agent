@@ -38,8 +38,11 @@ describe('system prompt assembly contracts', () => {
         // 细则已下沉到 skills/office-docs 与动态 office 提示块，常驻只留禁令与入口。
         // 2026-12 新增 esb_tcp_contract（154 字符）：TCP 组包/用例/历史细则下沉到 skills/esb-tcp，
         // 常驻只留「只经 esb_tcp_* + dryRun 预检 + 短连接默认 + 错误码定位」。
-        expect(guidelineChars).toBeLessThanOrEqual(2800);
-        expect(tipChars).toBeLessThanOrEqual(800);
+        // 2026-12 新增 document_governance_contract：Workflow 细则继续下沉到 workflow 技能，
+        // 常驻只留「>100K 原地重写 + 删旧留新 + 禁止无限追加」。
+        // 2026-12 提示词精简 20%：guidelines 2800→2240，tips 800→640；新增规则优先下沉技能，保持预算只降不升。
+        expect(guidelineChars).toBeLessThanOrEqual(2240);
+        expect(tipChars).toBeLessThanOrEqual(640);
     });
     it('keeps numeric tool requirements consistent with each agent capability', async () => {
         const main = await readJson('config/main-agent.json');
@@ -85,8 +88,9 @@ describe('system prompt assembly contracts', () => {
             .reduce<number>((total, value) => total + textLength(value), 0);
         const tipChars = (evaluator.important_tips as string[])
             .reduce((total, text) => total + text.length, 0);
-        expect(guidelineChars).toBeLessThanOrEqual(1500);
-        expect(tipChars).toBeLessThanOrEqual(900);
+        // 提示词精简 20%：guidelines 1500→1200，tips 900→640（当前均留有余量）。
+        expect(guidelineChars).toBeLessThanOrEqual(1200);
+        expect(tipChars).toBeLessThanOrEqual(640);
     });
     it('routes professional guidance to the matching builtin skill', async () => {
         const ppt = await readSource('config/skills/ppt-design/SKILL.md');
@@ -146,6 +150,23 @@ describe('system prompt assembly contracts', () => {
         const tips = config.important_tips as string[];
         expect(tips.some((tip) => tip.includes('jar-analysis'))).toBe(true);
         expect(tips.some((tip) => tip.includes('read_file 直接读取'))).toBe(true);
+    });
+    it('governs documents over 100K in main, evaluator and doc-writing prompts', async () => {
+        const main = await readJson('config/main-agent.json');
+        const governance = main.operation_guidelines.document_governance_contract;
+        expect(governance).toContain('100K');
+        expect(governance).toContain('原地压缩重写');
+        expect(governance).toContain('禁止用 insert_in_file 无限追加');
+        expect(governance).toContain('删除过期历史');
+        expect(governance).toContain('保留最新结论');
+        const evaluator = await readJson('config/evaluator-agent.json');
+        const tips = evaluator.important_tips as string[];
+        expect(tips.some((tip) => tip.includes('文档治理') && tip.includes('100K') && tip.includes('P1'))).toBe(true);
+        const docWriting = await readSource('config/skills/doc-writing/SKILL.md');
+        expect(docWriting).toContain('## 7. 超大文档治理（>100K）');
+        expect(docWriting).toContain('删旧留新');
+        expect(docWriting).toContain('禁止用 `insert_in_file` 持续追加');
+        expect(docWriting).toContain('目标 <50K');
     });
     it('registers a concise read_skill tool for on-demand retrieval', async () => {
         const source = await readSource('services/AgentService.ts');

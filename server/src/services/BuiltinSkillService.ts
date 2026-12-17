@@ -107,7 +107,7 @@ export async function buildBuiltinSkillIndex(): Promise<string> {
     const skills = await BuiltinSkillService.getInstance().listSkills();
     if (skills.length === 0)
         return '';
-    return ['### 内置专项技能索引 (BUILT-IN SKILLS — 按需加载)', '命中场景时必须先 `read_skill("<name>")` 载入完整规范再执行，禁止凭经验即兴发挥；未命中不要加载。',
+    return ['### 内置技能索引', '命中场景先 `read_skill("<name>")` 载入规范；未命中不加载。',
         ...skills.map((skill) => `- **${skill.name}**: ${skill.description}`),
     ].join('\n');
 }

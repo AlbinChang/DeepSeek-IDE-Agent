@@ -1,6 +1,6 @@
 ---
 name: pg-query
-description: PostgreSQL 只读查询、批量流式 CSV 导出与会话管理规范；涉及 PostgreSQL、pg_* 工具、数据库表结构探查、只读 SQL 查询或连接配置时使用。
+description: PostgreSQL 只读查询、流式 CSV 导出与会话管理；涉及 pg_* 工具或 SQL 查询时使用。
 triggers:
   - postgres
   - postgresql

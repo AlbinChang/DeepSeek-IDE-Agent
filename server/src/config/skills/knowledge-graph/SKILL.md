@@ -1,6 +1,6 @@
 ---
 name: knowledge-graph
-description: DuckDB 知识图谱建模、写入、遍历与百万级分析规范；涉及实体关系、图谱、路径、社区发现、PageRank 或 kg_* 工具时使用。
+description: DuckDB 知识图谱建模、写入、遍历与百万级分析；涉及 kg_* 工具时使用。
 triggers:
   - 知识图谱
   - 图谱

@@ -1,6 +1,6 @@
 ---
 name: likec4-architecture
-description: 用 LikeC4（C4 模型）画企业级架构图：从自然语言/架构材料生成模型、按企业规范校验修复、导出 SVG/PNG，并可固化成可复用 workflow。
+description: 用 LikeC4（C4 模型）生成、校验并导出企业架构图，可固化为 workflow。
 triggers:
   - likec4
   - c4模型

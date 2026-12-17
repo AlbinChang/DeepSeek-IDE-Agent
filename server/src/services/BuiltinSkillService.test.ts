@@ -19,8 +19,8 @@ describe('BuiltinSkillService', () => { it('loads every packaged skill with usab
         expect(index).toContain('read_skill');
         for (const name of EXPECTED_SKILLS) { expect(index).toContain(name);
         }
-        // 索引必须保持轻量：完整规范只在命中场景通过 read_skill 拉取
-        expect(index.length).toBeLessThan(2000);
+        // 索引必须保持轻量：完整规范只在命中场景通过 read_skill 拉取；描述压缩后进一步收紧上限
+        expect(index.length).toBeLessThan(1200);
     });
     it('matches only the skills that the instruction actually needs', async () => {
         BuiltinSkillService.getInstance().clearCache();

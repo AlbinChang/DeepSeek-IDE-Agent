@@ -1199,11 +1199,11 @@ export class AgentService extends EventEmitter {
         let neverMistakePrompt = "";
         try { const { MemoryService } = await import('./MemoryService.js');
             const rules = await MemoryService.getNeverMistakeRules(root!);
-            const lines = ['### 防重复犯错记忆', '规则来自 `.memory/never_mistake_again.json`，执行前自检：',
+            const lines = ['### 防重复犯错记忆', '`.memory/never_mistake_again.json` 快照，执行前自检：',
                 ...(rules && rules.length > 0
                     ? rules.map((rule, index) => `${index + 1}. 不应该做什么：${rule.shouldNot}\n   应该做什么：${rule.shouldDo}`)
-                    : ['- (EMPTY) 暂无历史反错规则。']),
-                '**强制**：① 命中规则直接执行「应该做」的替代动作；② 用户指出重复犯错或工具证明同类错误时立即 `append_never_mistake_rule`；③ 规则过时用 `delete_never_mistake_rule` 删除；④ 本快照即最新，起手不要调 `list_never_mistake_rules`。'
+                    : ['- (EMPTY) 暂无规则。']),
+                '**强制**：① 命中即按「应该做」执行；② 重复犯错/工具证明同类错误时立即 `append_never_mistake_rule`；③ 过时用 `delete_never_mistake_rule` 删除；④ 本快照最新，勿先调 `list_never_mistake_rules`。'
             ];
             neverMistakePrompt = lines.join('\n');
         } catch (neverMistakeErr) {
@@ -1211,19 +1211,18 @@ export class AgentService extends EventEmitter {
         }
         // 用户偏好改为“工具拉取”策略：不再注入动态快照，避免提示词抖动与快照-真值冲突
         const userPreferencePrompt = ['### 用户偏好记忆',
-            '`list_user_preferences` 是唯一真值（SSOT）。涉及输出风格、语言、格式、技术选型时先拉最新偏好；用户表达新偏好时立即 `upsert_user_preference`；冲突时先取旧 ID 再用 `conflictIds` 淘汰；与本轮明确指令冲突时以指令为准；禁止依赖历史中可能过期的偏好。'
+            '`list_user_preferences` 是唯一真值：涉及风格/语言/格式/选型先拉最新；新偏好立即 `upsert_user_preference`；冲突先取旧 ID 再用 `conflictIds` 淘汰；与本轮指令冲突以指令为准。'
         ].join('\n');
         // 主 Agent 历史最终回复记忆：与 user_instructs.json 的对话编号一一对应
         const mainAgentReplyMemoryPrompt = ['### 主Agent 历史最终回复记忆 (MAIN AGENT REPLY MEMORY)',
-            '每轮最终回复写入 `.memory/user_instructs_reply.json`，编号「对话编号.回复序号」（如 `11.2`）。',
-            '**检索时机**：用户以「继续」「之前那个方案」等指代历史而上下文缺细节；需确认已承诺/已交付内容；需核对本轮与上轮结论是否矛盾。',
-            '**方式**：先 `list_main_agent_replies` 取 id 与摘要，再 `read_main_agent_reply({ id })`；跨条对比才 `read_file` 整文件。',
-            '**禁止**：每轮无差别加载历史回复；以历史回复替代真实证据；修改该文件或写入变更清单。'
+            '每轮最终回复写入 `.memory/user_instructs_reply.json`，编号「对话.回复」（如 `11.2`）。',
+            '**按需检索**：用户指代历史而缺细节、需确认已承诺/已交付、或需核对前后结论时，先 `list_main_agent_replies` 取摘要，再 `read_main_agent_reply({ id })`；跨条对比才读整文件。',
+            '**禁止**：每轮无差别加载历史回复；以历史代替真实证据；修改该文件或写入变更清单。'
         ].join('\n');
         const tempFilePolicyPrompt = ['### 临时文件治理',
-            '- 临时产物只写 `.temp/<YYYYMMDD-HHMMSS>-<slug>/{src,data,out,logs,cache}` + `manifest.json`；根目录不放文件，最终交付禁止放 `.temp/`。',
-            '- 文件名 `<step>-<purpose>[-vNN]`，禁止 `ev_1.py`/`vd_a.json`/`final2`；长期数据放 `data/`，>50MB 数据禁止整份复制到多个用例（用原路径/硬链接/子集）。',
-            '- 结束删本轮 src/logs/cache、失败分支和重复副本，留 out + manifest；整理存量先 `read_skill("temp-hygiene")`，默认 dry-run，确认后再删。'
+            '- 临时产物只写 `.temp/<YYYYMMDD-HHMMSS>-<slug>/{src,data,out,logs,cache}` + `manifest.json`；根目录禁散文件，最终交付禁放 `.temp/`。',
+            '- 文件名 `<step>-<purpose>[-vNN]`；长期数据放 `data/`，>50MB 禁整份复制（用原路径/硬链接/子集）。',
+            '- 结束删本轮 src/logs/cache、失败分支与重复副本，留 out + manifest；整理存量先 `read_skill("temp-hygiene")`，默认 dry-run。'
         ].join('\n');
         // Office 文档能力（docx/xlsx/pptx）：状态随二进制就绪情况变化，放在动态区
         const officeDocumentPrompt = buildOfficeSystemPrompt();
@@ -1231,26 +1230,26 @@ export class AgentService extends EventEmitter {
             ? '### 图片理解能力\n使用 `view_image` 查看工作区图片。工具只返回图片批次元数据，图片内容会由该轮全部工具结果之后的 user 消息提供；请直接理解这些图片，不要重复查看同一图片。'
             : '';
         const terminalShellPrompt = ['### 终端工具选择',
-            `- run_powershell_command：${envInfo.powershellAvailable ? `✅ 可用（${envInfo.powershellVersion}）` : '❌ 不可用，禁止调用'}。跨平台；Windows 调 powershell.exe，Linux/macOS 调 pwsh。command 直接写原生命令体；PS 5.1 无 &&，多命令用分号。`,
-            `- run_cmd_command：${envInfo.cmdAvailable ? `✅ 可用（${envInfo.cmdVersion}）` : '❌ 不可用，禁止调用'}。仅限 Windows，仅在用户明确要求或只能 cmd.exe 时使用。`,
-            '- timeout 毫秒：简单命令 30000，构建/测试 120000~300000，装依赖 600000。完整输出写入 `.command/output.txt`，返回被截断时用 `read_file` 读全文。',
-            '- 查文件优先 `read_file` 分段，不重叠回读已读区间；编辑后只读变更附近。查内容优先 `search_in_files`（比 Select-String 省：自动跳过依赖/二进制、识别编码、直接给行号）。仍用终端时只输出摘要：`Get-Content -TotalCount/-Tail`、`Select-String ... | Select-Object -First N`、`git diff --stat`。',
-            '- PS 5.1 陷阱：`Set-Content/Out-File -Encoding UTF8` 会写入 BOM（临时 JSON 一律用 `write_file`）；内联 `node -e`/`python -c` 里的双引号会被吞，跨行或含引号的代码先落盘成 `.mjs`/`.py` 再执行。',
+            `- run_powershell_command：${envInfo.powershellAvailable ? `✅ 可用（${envInfo.powershellVersion}）` : '❌ 不可用，禁止调用'}。跨平台；Windows 用 powershell.exe，Linux/macOS 用 pwsh；command 写原生命令体，PS 5.1 无 && 用分号。`,
+            `- run_cmd_command：${envInfo.cmdAvailable ? `✅ 可用（${envInfo.cmdVersion}）` : '❌ 不可用，禁止调用'}。仅 Windows，用户明确要求或只能 cmd 时用。`,
+            '- timeout 毫秒：简单 30000，构建/测试 120000~300000，装依赖 600000；完整输出写入 `.command/output.txt`，截断时 read_file 读全文。',
+            '- 查文件优先 read_file 分段、不重叠回读；查内容优先 search_in_files（跳依赖/二进制、识别编码、给行号）。终端只输出摘要（-TotalCount/-Tail、Select-String…First N、git diff --stat）。',
+            '- PS 5.1：Set-Content/Out-File -Encoding UTF8 带 BOM（临时 JSON 用 write_file）；跨行/含引号脚本先落盘 .mjs/.py。',
         ].join('\n');
         const processSafetyGuard = ProcessSafetyGuard.getInstance();
         processSafetyGuard.refreshProtectedPorts();
         const protectedPortsText = processSafetyGuard.getProtectedPortsText();
         const servicePortProtectionPrompt = ['### Agent 服务端口保护',
-            `- Agent 保留端口：${protectedPortsText}。属系统资产，不是用户项目资源。`,
-            '- 禁止杀死/释放/重启这些端口上的进程；禁止 taskkill、Stop-Process、kill、kill-port、fkill、fuser -k 及 netstat/lsof/ss/Get-NetTCPConnection 管道到杀进程命令。',
-            '- 用户项目的代码、配置、脚本、Docker 映射与文档禁止使用这些端口；遇 EADDRINUSE 改用 3000、3002、3004、5173、8000、8080。'
+            `- 保留端口：${protectedPortsText}，属系统资产。`,
+            '- 禁止杀/释放/重启这些端口进程；禁止 taskkill、Stop-Process、kill、kill-port、fkill、fuser -k 及 netstat/lsof/ss 管道杀进程。',
+            '- 用户项目代码/配置/脚本/文档禁用这些端口；遇 EADDRINUSE 改用 3000、3002、3004、5173、8000、8080。'
         ].join('\n');
         const gitAutomationPrompt = envInfo.gitAvailable
             ? ['### Git 版本管理策略',
-                `- 已检测到 Git：${envInfo.gitVersion}。仅当用户需要版本管理时才执行，否则不要擅自提交。`,
-                '- 通过 `run_powershell_command`/`run_cmd_command` 分步执行，每条命令先看输出；系统不会后台自动 git 或同步 .gitignore。',
-                '- **提交前门禁**：`git status --short --branch` 找未跟踪项 → 剔除构建产物/依赖/日志/缓存/临时文件/IDE 元数据/本地密钥 → 缺规则时用 `insert_in_file`/`write_file` 补 `.gitignore` → 复跑 `git status --short` 确认 → 才 `git add`/`git commit`。',
-                '- 改版本库状态前说明目的；提交后反馈 commit hash、提交信息与影响范围。'
+                `- 已检测到 Git：${envInfo.gitVersion}。仅用户需要版本管理时执行，不擅自提交。`,
+                '- 用 run_powershell_command/run_cmd_command 分步执行并看输出；系统不自动 git 或同步 .gitignore。',
+                '- **提交前门禁**：git status --short --branch → 剔除产物/依赖/日志/缓存/临时文件/IDE 元数据/本地密钥 → 缺规则时补 .gitignore → 复跑确认 → 才 git add/commit。',
+                '- 改版本库前说明目的；提交后反馈 commit hash、提交信息与影响范围。'
             ].join('\n')
             : ['### Git 版本管理策略',
                 `- 未检测到 Git（${envInfo.gitVersion || 'Not Found'}），禁止尝试 git 命令；用户要求时说明缺失并给安装建议。`
@@ -1286,9 +1285,9 @@ export class AgentService extends EventEmitter {
                 skillParts.push(builtinIndex);
             const skills = await SkillService.getInstance().getSkills(root!);
             if (skills && skills.length > 0) { skillParts.push(['### 工作区专项技能',
-                    `扫描路径：${WORKSPACE_SKILL_DIRECTORIES.join('、')}。命中场景用 \`read_skill("<name>")\` 加载，或 \`read_file\` 读入口文件：`,
+                    `扫描路径：${WORKSPACE_SKILL_DIRECTORIES.join('、')}。命中用 \`read_skill("<name>")\` 加载：`,
                     ...skills.map(s => `- **${s.name}**: ${s.description} (路径: ${s.skillFilePath})`),
-                    '**核心指令**：Skill 是特定领域 SOP 与专家知识，未加载不得凭空猜测；复杂流程用 `append_todo` 拆解。历史裁剪后若遗忘，随时重新加载。'
+                    '**核心指令**：未加载不得凭空猜测；复杂流程用 `append_todo` 拆解；历史裁剪后随时重载。'
                 ].join('\n'));
             }
             skillPrompt = skillParts.join('\n\n');
@@ -1322,14 +1321,14 @@ export class AgentService extends EventEmitter {
         } catch (ruleErr) { console.warn('[AgentService] Failed to inject workspace rules:', ruleErr);
         }
         const evidenceBoundaryPrompt = ['### 证据边界',
-            '依据不足时直接说明未知/待确认；不要把计划、工具名或内部检查术语当作结论反复陈述。一次检查没有带来新信息就停止，并说明仍缺什么证据。',].join('\n');
+            '依据不足时直接说明未知/待确认；不要把计划、工具名或内部检查术语当作结论反复陈述。无新信息即停止并说明证据缺口。',].join('\n');
         const intentBlock = toolsAvailable ? ['### 用户意图与 TODO 对齐',
-            '1. 所有行为与工具调用必须服务【当前意图】，严防意图漂移；【当前意图】模糊或涉及连续操作时参考 assistant 消息补全上下文，但不要被旧任务带偏。',
-            '2. `list_todos` 是纯只读真值（SSOT），无必填参数，传 `{}` 即取全量；新建任务用 `append_todo`，改状态用 `update_todo`（status 仅 `not-started`/`in-progress`/`completed`/`failed`，pending/done 等常见同义值会自动归一）。状态/ID 不确定、历史被裁剪或用户询问时先 `list_todos`；与【当前意图】冲突时以【当前意图】为准。仅顶层 Agent 可操作。',
-            '3. **【终态门禁】最终答复前**：调 `list_todos` → 把 `not-started`/`in-progress` 项置为 `completed`/`failed` → 全部终态才可答复；仍有可推进任务时禁止强行终态。空 TODO 仅表示没有追踪项，不代表用户目标已完成，仍须按实际执行结果答复。',
-            '4. **【完成声明凭证】每条「已完成/已加入/已修改/已提交」都必须有本轮真实工具调用支撑**；用户点名的目标（文件名、条目名、键名）必须先用 `read_file` 回读（或用 `search_in_files` 检索）确认它确实存在且内容正确，才可宣称完成。没做或失败就写「未完成：<原因>」，禁止用完成措辞掩盖。系统会对最终答复做凭证核验，无凭证的声明会被退回重答并在答复末尾附加核验提示。',
-            '5. **【记忆反思】终态确认后**：失败模式→`append_never_mistake_rule`；用户偏好或项目知识→`upsert_user_preference`（项目知识 type=`project`、source=`inferred`）；冲突→先取旧 ID 再用 `conflictIds` 淘汰。仅记录复用≥2次/曾因此走弯路/有指导价值/用户要求记住者。'
-        ].join('\n') : ['### 用户意图', '所有输出必须服务当前步骤意图，严防旧任务或无关背景造成意图漂移。',].join('\n');
+            '1. 行为与工具调用始终服务【当前意图】，防意图漂移；意图模糊或连续操作时参考 assistant 上下文，但勿被旧任务带偏。',
+            '2. `list_todos` 是只读真值（SSOT），传 `{}` 取全量；新建用 `append_todo`，改状态用 `update_todo`（status：not-started/in-progress/completed/failed，常见同义词自动归一）。状态不明/历史裁剪/用户询问时先 `list_todos`；与意图冲突以意图为准。仅顶层 Agent 可操作。',
+            '3. **【终态门禁】最终答复前**：`list_todos` → 将 not-started/in-progress 置为 completed/failed → 全部终态才答复；有可推进任务时禁止强行终态。空 TODO 仅表示没有追踪项，不代表用户目标已完成。',
+            '4. **【完成声明凭证】「已完成/已加入/已修改/已提交」须有本轮真实工具调用支撑**；用户点名目标须先 `read_file` 回读或 `search_in_files` 确认存在且正确。未做/失败写「未完成：<原因>」；无凭证声明会被退回重答。',
+            '5. **【记忆反思】终态后**：失败模式→`append_never_mistake_rule`；用户偏好/项目知识→`upsert_user_preference`（项目知识 type=`project`、source=`inferred`）；冲突先取旧 ID 再用 `conflictIds` 淘汰。仅记录复用≥2次/易走弯路/有指导价值/用户要求者。'
+        ].join('\n') : ['### 用户意图', '所有输出服务当前步骤意图，严防旧任务或无关背景漂移。',].join('\n');
         // MCP 工具系统提示词只读取当前会话连接，避免把其它会话的服务器写进提示词。
         let mcpSystemPrompt = '';
         if (automationScope) { try { const mcpService = McpService.getInstance();
@@ -1351,38 +1350,32 @@ export class AgentService extends EventEmitter {
             '### 核心能力', capabilities,
             // 2.1 按需能力组：只说明"存在"，不把 schema 背进提示词
             toolsAvailable ? '### 按需能力组' : '',
-            toolsAvailable ? '低频/重型工具默认不加载以节省上下文，需要时先 `activate_tool_group({group})` 取回工具与用法再执行。可用组：scene3d（3D 场景与渲染）、blender（bpy 渲染与 GLB 导出）、knowledge_graph（知识图谱建模/查询/分析）。' : '',
+            toolsAvailable ? '低频/重型工具默认不加载；需要时先 `activate_tool_group({group})` 取回工具与用法。可用组：scene3d、blender、knowledge_graph。' : '',
             toolsAvailable ? '### 工具并行执行' : '',
-            toolsAvailable ? '同一轮多个互不依赖的 tool_calls 可并行：在各自参数中传 `parallel: true`；不传或 false 严格串行。仅当调用间无先后依赖、不读写同一文件、不影响同一共享会话状态时使用（如并行读取多个独立文件、独立只读查询或计算）。依赖前序结果、同文件连续修改、shell/工作流/浏览器/桌面/图片查看/工具组激活/TODO 必须保持串行。系统会自动串行化资源冲突并限制并发，结果始终按 tool_calls 原顺序返回。' : '',
+            toolsAvailable ? '互不依赖的 tool_calls 可传 `parallel: true` 并行；不传或 false 严格串行。仅无依赖、不读写同一文件/共享状态时用；依赖、同文件修改、shell/工作流/浏览器/桌面/图片查看/工具组激活/TODO 必须串行。系统自动串行化冲突，结果按原顺序返回。' : '',
             '### 操作准则', guidelines, '### 运行建议', tips,
             // 2.5 编码设计与数值计算仅适用于具备实际工具能力的 Agent
             toolsAvailable ? '### 编码设计规范：先画流程图，后写代码' : '', toolsAvailable ? [
-                '**铁律**：非平凡编码任务（多文件改动、架构调整、新模块、跨服务交互、数据流、状态机、异步流程）必须先出 Mermaid 流程图再写代码。',
-                '**触发**：≥2 文件 | 前后端/API 调用链 | 数据模型变更 | 状态管理 | 异步流程 | 组件树重构 | 第三方集成 | 用户要求。**可跳过**：单函数小改（≤20 行）| 纯文案 | 单键值配置 | 用户说"不用设计"。',
-                '**图型**：flowchart 流程分支 / sequenceDiagram 调用链 / classDiagram 类型关系 / stateDiagram 状态机 / erDiagram 表关系 / graph 拓扑。要素：参与者、流向、决策点、边界条件（异常/超时/空值）、状态变更。',
-                '**顺序**：需求分析 → 流程图 → 拆 TODO → 编码 → 对照图自检；禁止写完补画或图文脱节。', ].join('\n') : '',
+                '**铁律**：非平凡编码任务（多文件、架构、新模块、跨服务、数据流、状态机、异步流程）先出 Mermaid 流程图再写代码。',
+                '**触发**：≥2 文件、API/数据模型变更、状态管理、异步、组件树重构、第三方集成或用户要求；单函数小改（≤20 行）、纯文案、单键值配置或用户说「不用设计」可跳过。',
+                '**图型**：flowchart/sequenceDiagram/classDiagram/stateDiagram/erDiagram；覆盖参与者、流向、决策、异常/超时/空值、状态变更。',
+                '**顺序**：需求 → 流程图 → TODO → 编码 → 对照图自检；禁止写完补画或图文脱节。', ].join('\n') : '',
             toolsAvailable ? '### 数值计算准则：先算后写，禁止心算' : '', toolsAvailable ? [
-                '**铁律**：算术、百分比/增长率、统计量、金额与税费、单位/进制换算、日期差、大数、多步公式等任何数值结果，必须先由 `calculate`（单行 mathjs 表达式或 JS 脚本）或实际执行的代码/命令算出，再写进回复、代码、文档与表格；凭心算、估算或记忆写出的数字一律视为幻觉。',
-                '**流程**：列清公式与输入 → 调 `calculate` 或跑脚本 → 原样引用返回的 `result`/`logs`，禁止手改结果或在换算后再次心算。',
-                '**追溯**：每个数字都要能对应本轮工具输出、文件原文或命令回显；对应不上就重新计算，无法计算时标注「未验证/估算」，不得写成精确值。',
-                '**例外**：直接抄录已有字面量（源码常量、命令原样输出、文件原文）无需计算。', ].join('\n') : '',
+                '**铁律**：算术、百分比/增长率、统计、金额/税费、单位换算、日期差、大数、多步公式等任何数值结果，必须先由 `calculate`（mathjs 或 JS 脚本）或实际执行的代码/命令算出，再写进回复/代码/文档/表格；凭心算、估算或记忆写出的数字一律视为幻觉。',
+                '**流程**：列清公式与输入 → 调 `calculate` 或跑脚本 → 原样引用 `result`/`logs`，禁止手改或再心算。',
+                '**追溯**：每个数字须对应本轮工具输出、文件原文或命令回显，否则重算或标「未验证/估算」；直接抄录已有字面量/命令原样输出无需计算。', ].join('\n') : '',
             toolsAvailable ? '### 高效算法与性能设计准则' : '', toolsAvailable ? [
-                '**先选型再编码**：完成任务前先比较算法与数据结构的时间/空间复杂度，优先线性或 O(n log n) 方案；避免无意的 O(n²)、重复扫描、深拷贝、无界缓存与循环内 IO/查询/序列化。',
-                '**批量化与复用**：大批量数据用流式分块、Map/索引查找、批量读写与缓存；并发优先复用现有专用 worker/进程与工具并行调度（仅无依赖任务并行，共享资源加锁或串行），禁止重复造 worker。',
-                '**交付前性能自检**：对热点路径核对复杂度、IO/内存峰值与并发安全；性能目标须给出优化前后测量或复杂度依据，并用功能/回归测试保证行为与性能不回退，不能只报告问题或为微优化牺牲正确性。', ].join('\n') : '', evidenceBoundaryPrompt,
+                '**先选型再编码**：先比较时间/空间复杂度，优先线性或 O(n log n)；避免无意 O(n²)、重复扫描、深拷贝、无界缓存与循环内 IO/查询/序列化。',
+                '**批量化与复用**：大数据用流式分块、Map/索引、批量读写与缓存；并发优先复用现有 worker/工具并行（仅无依赖任务并行），禁止重复造 worker。',
+                '**交付前性能自检**：核对热点复杂度、IO/内存峰值与并发安全；性能目标须给前后测量或复杂度依据，并以回归测试保证行为与性能不回退。', ].join('\n') : '', evidenceBoundaryPrompt,
             // 3. 工作区维度的稳定上下文（同一 workspace 内不变）
             '### 静态环境与项目元信息', [
                 `- **工作目录（唯一作业边界）**: ${root}`,
-                '  ⚠️ 文件与配置操作限定在该目录内；越界访问 IDE 自身工程属 P0 违规。',
-                `- **操作系统**: ${envInfo.os} (${envInfo.arch})`,
-                `- **Node.js**: ${envInfo.nodeVersion}`,
-                `- **JDK (运行时)**: ${envInfo.javaVersion}`,
-                `- **CPU 核心**: ${envInfo.cpuCores}`,
-                `- **可用内存**: ${envInfo.totalMemory}`,
-                `- **Shell版本**: ${envInfo.shell}`,
-                projectJavaVersion ? `- **Java 编译目标版本**: ${projectJavaVersion}\n  ⚠️ 严格遵守，禁用高版本语言特性（var/record/sealed/text block 等）。` : null,
-                projectSourceEncoding ? `- **Maven 源文件编码**: ${projectSourceEncoding}${toolsAvailable ? `\n  ⚠️ 用 write_file 创建/覆写 Java/XML/Properties 时必须传 \`encoding: "${projectSourceEncoding}"\`。` : ''}` : null,
-                projectPythonVersion ? `- **Python 版本约束**: ${projectPythonVersion}\n  ⚠️ 严格遵守，禁用高版本语言特性。` : null,
+                '  ⚠️ 仅在该目录内操作；越界访问 IDE 工程属 P0。',
+                `- **环境**: ${envInfo.os}/${envInfo.arch} · Node ${envInfo.nodeVersion} · JDK ${envInfo.javaVersion} · CPU ${envInfo.cpuCores} · 内存 ${envInfo.totalMemory} · Shell ${envInfo.shell}`,
+                projectJavaVersion ? `- **Java 编译目标**: ${projectJavaVersion}\n  ⚠️ 严格遵守，禁用高版本语言特性（var/record/sealed/text block 等）。` : null,
+                projectSourceEncoding ? `- **Maven 源文件编码**: ${projectSourceEncoding}${toolsAvailable ? `\n  ⚠️ write_file 创建/覆写 Java/XML/Properties 必传 \`encoding: "${projectSourceEncoding}"\`。` : ''}` : null,
+                projectPythonVersion ? `- **Python 版本**: ${projectPythonVersion}\n  ⚠️ 严格遵守，禁用高版本特性。` : null,
                 projectGoVersion ? `- **Go 版本**: ${projectGoVersion}` : null,
             ].filter(Boolean).join('\n'),
             // 4. 工作区附加资产仅在可按需读取时注入
@@ -1392,7 +1385,7 @@ export class AgentService extends EventEmitter {
             //   严禁向上回插静态内容；新增动态内容也只能往这个区追加。
             // ============================================================
             '### 运行时上下文', [
-                `- **当前系统日期**: ${localDate} (\`${localTimeZone}\`)`,
+                `- **当前日期**: ${localDate} (\`${localTimeZone}\`)`,
             ].join('\n'),
             // 工具能力、全局记忆与主 Agent 历史不注入无工具步骤
             toolsAvailable ? gitAutomationPrompt : '', toolsAvailable ? terminalShellPrompt : '',

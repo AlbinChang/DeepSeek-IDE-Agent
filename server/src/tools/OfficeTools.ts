@@ -223,15 +223,14 @@ export function buildOfficeSystemPrompt(): string { if (!config.officeCli.enable
     const sourceLabel: Record<string, string> = { env: '环境变量', packaged: '随包内置', cache: '本地缓存', 'npm-global': 'npm 全局',
         path: 'PATH', };
     const state = status.available
-        ? `✅ 就绪（v${status.version}，来源 ${sourceLabel[status.source || ''] || status.source}）`
-        : `⚙️ 未就绪：首次调用 office_* 自动下载约 33MB（镜像 d.officecli.ai → ghproxy → npm ${config.officeCli.npmRegistry}）；离线部署请内置二进制或用 OFFICECLI_PATH 指定`;
-    return ['### Office 文档（docx / xlsx / pptx）',
-        '- 工具：`office_read`（结构/正文/查询/问题）、`office_edit`（create + 原子 batch + 模板 merge）、`office_render`（screenshot/html/svg/pdf）、`office_validate`（交付门禁）、`office_help`（属性名与内置技能）。',
-        '- **铁律**：Office 文件只用 office_* 工具；禁止 `read_file` 读、`write_file` 改，禁止 zip 解压改 XML（会破坏包结构与关系）。',
-        '- 路径：pptx `/slide[1]/shape[2]`、docx `/body/p[1]`（1 基）；xlsx 用 A1 引用 `/Sheet1/A1`。',
-        '- 流程：`office_read` 定位 → `office_edit` 一次 batch 改完（失败自动回滚）→ `office_validate` 零 error → 需要时 `office_render` 出图/HTML 复核。',
-        '- 属性名/枚举拿不准先 `office_help`；要排版范式先 `office_help(skill:"pptx"|"word"|"excel")`；完整 SOP 见 `read_skill("office-docs")`。',
-        `- 运行状态：${state}`,
+        ? `✅ 就绪（v${status.version}，${sourceLabel[status.source || ''] || status.source}）`
+        : `⚙️ 未就绪：首次调用自动下载约 33MB（d.officecli.ai → ghproxy → npm）；离线请内置二进制或设 OFFICECLI_PATH`;
+    return ['### Office 文档（docx/xlsx/pptx）',
+        '- 只用 office_*：`office_read`/`office_edit`/`office_render`/`office_validate`/`office_help`。',
+        '- **铁律**：禁止 `read_file` 读、`write_file` 改或解压改 XML。',
+        '- 路径：pptx `/slide[1]/shape[2]`、docx `/body/p[1]`、xlsx `/Sheet1/A1`。',
+        '- 流程：read 定位 → edit 一次 batch（失败回滚）→ validate 零 error → 需要时 render；属性不确定先 office_help，SOP 见 `read_skill("office-docs")`。',
+        `- 状态：${state}`,
     ].join('\n');
 }
 export class OfficeTools {

@@ -1,6 +1,6 @@
 ---
 name: ppt-design
-description: HTML+SVG 网页幻灯片的规划、绘制、逐页检查与修复规范；交付 .pptx 文件请改用 office-docs（office_* 工具）。
+description: HTML+SVG 网页幻灯片规划、绘制与逐页检查；交付 .pptx 请用 office-docs。
 triggers:
   - ppt
   - slides
