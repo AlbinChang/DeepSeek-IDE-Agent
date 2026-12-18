@@ -32,6 +32,19 @@ class FakeUtilityProcess extends EventEmitter {
 function operation(content: string) { return { type: 'analyze' as const, path: 'a', original: '', modified: content }; }
 describe('GitDiffWorkerClient', () => {
     afterEach(() => { forkMock.mockReset(); FakeUtilityProcess.noResponse = false; });
+    it('warms the worker ahead of the first diff request without sending work', async () => {
+        let child: FakeUtilityProcess | undefined;
+        forkMock.mockImplementation(() => child = new FakeUtilityProcess());
+        const { GitDiffWorkerClient } = await import('../../../electron/src/main/git/GitDiffWorkerClient.js');
+        const client = new GitDiffWorkerClient({ entry: 'worker.cjs', fork: forkFactory });
+        await client.warmup();
+        expect(forkMock).toHaveBeenCalledOnce();
+        expect(child?.requests).toHaveLength(0);
+        const result = await client.request('D:/warm', operation('warm'));
+        expect(result).toMatchObject({ workspaceRoot: 'D:/warm' });
+        expect(forkMock).toHaveBeenCalledOnce();
+        await client.shutdown();
+    });
     it('sends concurrent workspace requests and correlates out-of-order results', async () => {
         let child: FakeUtilityProcess | undefined;
         forkMock.mockImplementation(() => child = new FakeUtilityProcess());

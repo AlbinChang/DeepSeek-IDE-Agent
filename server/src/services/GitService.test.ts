@@ -318,4 +318,88 @@ describe('GitService real repositories', () => {
         await expect((GitService as any).rawBuffer(root, ['show', 'HEAD:large.txt'], true)).rejects.toMatchObject({
             code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER', });
     });
+    it('loads a diff without recomputing repository status when revision is omitted', async () => {
+        const root = await makeRepo();
+        await write(root, 'a.txt', 'one\n');
+        await commitAll(root, 'chore: base');
+        await write(root, 'a.txt', 'two\n');
+        const status = vi.spyOn(GitService as any, 'status');
+        const diff = await GitService.getDiff({ root, path: 'a.txt', scope: 'worktree' });
+        expect(status).not.toHaveBeenCalled();
+        expect(diff.modified.content).toBe('two\n');
+        expect(diff.revision).toMatch(/^[a-f0-9]{64}$/);
+        const echoed = await GitService.getDiff({ root, path: 'a.txt', scope: 'worktree', revision: 'rev-explicit' });
+        expect(echoed.revision).toBe('rev-explicit');
+    });
+    it('caches diff loads by file/index stat and invalidates on content, index and HEAD changes', async () => {
+        const root = await makeRepo();
+        await write(root, 'a.txt', 'one\n');
+        await commitAll(root, 'chore: base');
+        await write(root, 'a.txt', 'two\n');
+        const loadDiff = vi.spyOn(GitService as any, 'loadDiff');
+        const first = await GitService.getDiff({ root, path: 'a.txt', scope: 'worktree', revision: 'r1' });
+        const cached = await GitService.getDiff({ root, path: 'a.txt', scope: 'worktree', revision: 'r2' });
+        expect(loadDiff).toHaveBeenCalledTimes(1);
+        expect(first.modified.content).toBe('two\n');
+        expect(cached).toMatchObject({ revision: 'r2', modified: { content: 'two\n' } });
+        await write(root, 'a.txt', 'six\n');
+        const changed = await GitService.getDiff({ root, path: 'a.txt', scope: 'worktree', revision: 'r3' });
+        expect(loadDiff).toHaveBeenCalledTimes(2);
+        expect(changed.modified.content).toBe('six\n');
+        await git(root, 'add', '--', 'a.txt');
+        await GitService.getDiff({ root, path: 'a.txt', scope: 'staged', revision: 'r4' });
+        await GitService.getDiff({ root, path: 'a.txt', scope: 'staged', revision: 'r5' });
+        expect(loadDiff).toHaveBeenCalledTimes(3);
+        await git(root, 'commit', '-m', 'chore: commit');
+        await GitService.getDiff({ root, path: 'a.txt', scope: 'staged', revision: 'r6' });
+        expect(loadDiff).toHaveBeenCalledTimes(4);
+    });
+    it('coalesces concurrent identical diff loads and caches immutable commit diffs', async () => {
+        const root = await makeRepo();
+        await write(root, 'a.txt', 'one\n');
+        const commit = await commitAll(root, 'chore: base');
+        await write(root, 'a.txt', 'two\n');
+        const loadDiff = vi.spyOn(GitService as any, 'loadDiff');
+        const [left, right] = await Promise.all([
+            GitService.getDiff({ root, path: 'a.txt', scope: 'worktree', revision: 'r1' }),
+            GitService.getDiff({ root, path: 'a.txt', scope: 'worktree', revision: 'r1' }), ]);
+        expect(loadDiff).toHaveBeenCalledTimes(1);
+        expect(left.modified.content).toBe('two\n');
+        expect(right.modified.content).toBe('two\n');
+        await GitService.getDiff({ root, path: 'a.txt', scope: 'commit', commitHash: commit, revision: 'c1' });
+        await write(root, 'a.txt', 'three\n');
+        await GitService.getDiff({ root, path: 'a.txt', scope: 'commit', commitHash: commit, revision: 'c2' });
+        expect(loadDiff).toHaveBeenCalledTimes(2);
+    });
+    it('lists branches with one for-each-ref call and resolves packed/detached HEAD without rev-parse', async () => {
+        const root = await makeRepo();
+        await write(root, 'a.txt', 'a\n');
+        await commitAll(root, 'chore: base');
+        await git(root, 'branch', 'feature');
+        await git(root, 'pack-refs', '--all', '--prune');
+        const expectedHead = (await git(root, 'rev-parse', 'HEAD')).trim();
+        const status = await GitService.getStatus(root);
+        expect(status.headHash).toBe(expectedHead);
+        const raw = vi.spyOn(GitService as any, 'raw');
+        const branches = await GitService.getBranches(root);
+        expect(branches).toEqual([{ name: 'feature', current: false, ahead: 0, behind: 0 },
+            { name: 'main', current: true, ahead: 0, behind: 0 }]);
+        expect(raw).toHaveBeenCalledTimes(1);
+        expect(raw.mock.calls[0][1]).toEqual(['for-each-ref',
+            '--format=%(HEAD)%00%(refname:short)%00%(upstream:short)%00%(upstream:track)', 'refs/heads']);
+        await git(root, 'checkout', '--detach', '-q');
+        const detached = await GitService.getStatus(root);
+        expect(detached.headHash).toBe((await git(root, 'rev-parse', 'HEAD')).trim());
+    });
+    it('bounds worktree patch reads for very large modified files', async () => {
+        const root = await makeRepo();
+        await write(root, 'big.txt', 'a\n'.repeat(1000));
+        await commitAll(root, 'chore: big');
+        await write(root, 'big.txt', 'b\n'.repeat(200000));
+        const diff = await GitService.getDiff({ root, path: 'big.txt', scope: 'worktree' });
+        expect(diff.modified.truncated).toBe(true);
+        expect(Buffer.byteLength(diff.modified.content)).toBe(256 * 1024);
+        expect(Buffer.byteLength(diff.patch || '', 'utf8')).toBeLessThanOrEqual(256 * 1024);
+        expect(diff.patch || '').toContain('@@');
+    });
 });

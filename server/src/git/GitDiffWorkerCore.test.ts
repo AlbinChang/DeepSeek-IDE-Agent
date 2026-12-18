@@ -89,6 +89,30 @@ describe('GitDiffWorkerCore line diff and mutations', () => {
         expect(performance.now() - started).toBeLessThan(2000);
         expect(analysis.hunks).toHaveLength(1);
     });
+    it('keeps per-edit hunk granularity for scattered edits in a large file with Myers diff', () => {
+        const lines = Array.from({ length: 3000 }, (_, index) => `line-${index}`);
+        const edited = [...lines];
+        const targets = Array.from({ length: 12 }, (_, offset) => 100 + offset * 220);
+        for (const target of targets) edited[target] = `changed-${target}`;
+        const started = performance.now();
+        const analysis = analyzeGitDiff({ path: 'big', original: lines.join('\n'), modified: edited.join('\n') });
+        expect(performance.now() - started).toBeLessThan(1000);
+        expect(analysis.hunks).toHaveLength(12);
+        expect(analysis).toMatchObject({ additions: 12, deletions: 12 });
+        expect(analysis.hunks[0]).toMatchObject({ originalStart: 101, modifiedStart: 101,
+            originalLines: ['line-100'], modifiedLines: ['changed-100'], });
+        expect(analysis.hunks[11]).toMatchObject({ originalStart: targets[11] + 1,
+            originalLines: [`line-${targets[11]}`], modifiedLines: [`changed-${targets[11]}`], });
+    });
+    it('degrades dense rewrites without an N*M or O(ND) blowup', () => {
+        const original = Array.from({ length: 6000 }, (_, index) => `a-${index}`).join('\n');
+        const modified = Array.from({ length: 6000 }, (_, index) => `b-${index * 7}`).join('\n');
+        const started = performance.now();
+        const analysis = analyzeGitDiff({ path: 'dense', original, modified });
+        expect(performance.now() - started).toBeLessThan(1000);
+        expect(analysis.hunks.length).toBeGreaterThan(0);
+        expect(analysis).toMatchObject({ additions: 6000, deletions: 6000 });
+    });
 });
 describe('GitDiffWorkerCore load', () => {
     it('loads a real temporary repository and keeps workspace inputs separate', async () => {

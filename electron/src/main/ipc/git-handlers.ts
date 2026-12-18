@@ -21,6 +21,8 @@ async function getCommitMessageService(): Promise<any> {
 async function getGitDiffWorker() { const module = await import('../git/git-diff-runtime.js');
     return module.getGitDiffWorkerClient();
 }
+function prewarmGitDiffWorker(): void { void getGitDiffWorker().then((worker: any) => typeof worker?.warmup === 'function' ? worker.warmup() : undefined).catch(() => undefined);
+}
 function success(data: unknown) { return { success: true, data };
 }
 function failure(error: any) { return { success: false, error: error?.message || String(error),
@@ -29,13 +31,17 @@ function failure(error: any) { return { success: false, error: error?.message ||
 export function registerGitIpc(ipcMain: IpcMain) { ipcMain.handle('git:status', async (_event, params: { root?: string;
         summaryOnly?: boolean;
     } = {}) => { try {
-            return success(await (await getGitService()).getStatus(resolveRepoPath(params?.root), params?.summaryOnly ? { summaryOnly: true } : undefined));
+            const snapshot = await (await getGitService()).getStatus(resolveRepoPath(params?.root), params?.summaryOnly ? { summaryOnly: true } : undefined);
+            prewarmGitDiffWorker();
+            return success(snapshot);
         } catch (error) { return failure(error);
         }
     });
     ipcMain.handle('git:statusPage', async (_event, params: Omit<GitStatusPageParams, 'root'> & { root?: string;
-    }) => { try { return success(await (await getGitService()).getStatusPage({ ...params,
-                root: resolveRepoPath(params?.root), }));
+    }) => { try { const page = await (await getGitService()).getStatusPage({ ...params,
+                root: resolveRepoPath(params?.root), });
+            prewarmGitDiffWorker();
+            return success(page);
         } catch (error) { return failure(error);
         }
     });

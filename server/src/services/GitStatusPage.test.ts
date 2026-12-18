@@ -84,6 +84,25 @@ describe('GitService.getStatusPage real repositories', () => {
         await expect(GitService.stage({ root, paths: ['b.txt'], expectedRevision: currentFull.snapshot.revision }))
             .rejects.toMatchObject({ code: 'STALE_REVISION' });
     });
+    it('detects tracked and staged content changes that keep the status structure identical', async () => {
+        const root = await makeRepo();
+        await write(root, 'a.txt', 'base\n');
+        await git(root, 'add', '--', 'a.txt');
+        await git(root, 'commit', '-m', 'chore: base');
+        await write(root, 'a.txt', 'first\n');
+        const worktreeBefore = await GitService.getStatusPage({ root });
+        await write(root, 'a.txt', 'other\n');
+        const worktreeAfter = await GitService.getStatusPage({ root });
+        expect(worktreeAfter.snapshot.structureRevision).toBe(worktreeBefore.snapshot.structureRevision);
+        expect(worktreeAfter.snapshot.revision).not.toBe(worktreeBefore.snapshot.revision);
+        await git(root, 'add', '--', 'a.txt');
+        const stagedBefore = await GitService.getStatusPage({ root });
+        await write(root, 'a.txt', 'third\n');
+        await git(root, 'add', '--', 'a.txt');
+        const stagedAfter = await GitService.getStatusPage({ root });
+        expect(stagedAfter.snapshot.structureRevision).toBe(stagedBefore.snapshot.structureRevision);
+        expect(stagedAfter.snapshot.revision).not.toBe(stagedBefore.snapshot.revision);
+    });
     it('passes page metadata through legacy status and limits post-write snapshots to 200 changes', async () => {
         const root = await makeRepo();
         for (let index = 0; index < 201; index++)
@@ -189,5 +208,45 @@ describe('streaming status protocol', () => {
             spawnGit: fakeSpawn(args => args.includes('status')
                 ? { stdout: '', stderr: noisy, code: 128 }
                 : { stdout: '' }), })).rejects.toThrow('[stderr truncated to 64 KiB]');
+    });
+    it('builds full revisions from compact staged raw state and worktree fingerprints without binary patches', async () => {
+        const statusOutput = ['## main\0', 'MM tracked.txt\0', ' M modified.txt\0', ' D deleted.txt\0',
+            'R  renamed.txt\0old-name.txt\0', '?? untracked.txt\0'].join('');
+        const commands: string[][] = [];
+        const seenPaths: string[][] = [];
+        const spawnSpy: GitSpawn = ((_command: string, args: readonly string[]) => { const commandArgs = [...args];
+            commands.push(commandArgs);
+            const stdout = commandArgs.includes('status') ? Readable.from([statusOutput]) : Readable.from(['raw-index-state']);
+            const child = Object.assign(new EventEmitter(), { stdout, stderr: Readable.from(['']), });
+            setImmediate(() => child.emit('close', 0));
+            return child;
+        }) as unknown as GitSpawn;
+        const result = await streamGitStatusPage({ repoRoot: '/synthetic', headHash: 'a'.repeat(40), operation: 'none',
+            spawnGit: spawnSpy,
+            fingerprintWorktree: async (_root, paths) => { seenPaths.push([...paths]);
+                return paths.map(filePath => `token:${filePath}`);
+            },
+            reloadContext: async () => ({ headHash: 'a'.repeat(40), operation: 'none' as const }), });
+        expect(commands.some(args => args.includes('--binary'))).toBe(false);
+        expect(commands.some(args => args.includes('diff') && args.includes('--cached') && args.includes('--raw'))).toBe(true);
+        expect(commands.filter(args => args.includes('status'))).toHaveLength(2);
+        expect(seenPaths).toEqual([['tracked.txt', 'modified.txt', 'untracked.txt']]);
+        expect(result.snapshot.changes.find(change => change.path === 'renamed.txt')?.oldPath).toBe('old-name.txt');
+        expect(result.snapshot.revision).toMatch(/^[a-f0-9]{64}$/);
+        const changedFingerprint = await streamGitStatusPage({ repoRoot: '/synthetic', headHash: 'a'.repeat(40), operation: 'none',
+            spawnGit: spawnSpy, fingerprintWorktree: async (_root, paths) => paths.map(filePath => `other:${filePath}`),
+            reloadContext: async () => ({ headHash: 'a'.repeat(40), operation: 'none' as const }), });
+        expect(changedFingerprint.snapshot.revision).not.toBe(result.snapshot.revision);
+    });
+    it('does not compute worktree fingerprints for summaryOnly reads', async () => {
+        const seen: string[][] = [];
+        const result = await streamGitStatusPage({ repoRoot: '/synthetic', headHash: null, operation: 'none', summaryOnly: true,
+            spawnGit: fakeSpawn(args => ({ stdout: args.includes('status') ? '## main\0 M a.txt\0?? b.txt\0' : '' })),
+            fingerprintWorktree: async (_root, paths) => { seen.push([...paths]);
+                return paths.map(() => 'h');
+            }, });
+        expect(seen).toEqual([]);
+        expect(result.snapshot.revision).toBe('');
+        expect(result.page.totalChanges).toBe(2);
     });
 });

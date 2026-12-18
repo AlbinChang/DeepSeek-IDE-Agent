@@ -270,12 +270,17 @@ export const SourceControl: React.FC = () => {
 
   useEffect(() => {
     let debounceTimer: number | null = null;
+    let maxWaitTimer: number | null = null;
+    const flushSilentRefresh = () => {
+      if (debounceTimer !== null) { window.clearTimeout(debounceTimer); debounceTimer = null; }
+      if (maxWaitTimer !== null) { window.clearTimeout(maxWaitTimer); maxWaitTimer = null; }
+      void repository.refresh(true);
+    };
     const scheduleSilentRefresh = () => {
-      if (debounceTimer !== null) return;
-      debounceTimer = window.setTimeout(() => {
-        debounceTimer = null;
-        void repository.refresh(true);
-      }, 300);
+      // Collapse bursts of file events into one trailing refresh, capped at 1s.
+      if (maxWaitTimer === null) maxWaitTimer = window.setTimeout(flushSilentRefresh, 1000);
+      if (debounceTimer !== null) window.clearTimeout(debounceTimer);
+      debounceTimer = window.setTimeout(flushSilentRefresh, 250);
     };
     const onFsChange = (event: Event) => {
       const type = (event as CustomEvent<{ type?: string }>).detail?.type;
@@ -286,6 +291,7 @@ export const SourceControl: React.FC = () => {
     window.addEventListener('ui:file-tree:refresh', onRefresh);
     return () => {
       if (debounceTimer !== null) window.clearTimeout(debounceTimer);
+      if (maxWaitTimer !== null) window.clearTimeout(maxWaitTimer);
       window.removeEventListener(GATEWAY_EVENT, onFsChange);
       window.removeEventListener('ui:file-tree:refresh', onRefresh);
     };

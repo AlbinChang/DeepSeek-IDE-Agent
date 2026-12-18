@@ -29,6 +29,11 @@ export class GitDiffWorkerClient {
     private readonly pending = new Map<string, PendingRequest>();
     private readonly outputTail: string[] = [];
     constructor(private readonly options: GitDiffWorkerClientOptions) { }
+    /** Starts the utility process ahead of the first diff click; failures surface on the real request. */
+    async warmup(): Promise<void> { if (this.shuttingDown)
+            return;
+        await this.ensureWorker();
+    }
     request(workspaceRoot: string, operation: GitDiffWorkerOperation, sessionId?: string): Promise<GitDiffWorkerResult> {
         if (this.shuttingDown)
             return Promise.reject(new Error('Git diff worker is shutting down'));

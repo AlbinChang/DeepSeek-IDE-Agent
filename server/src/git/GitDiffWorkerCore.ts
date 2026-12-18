@@ -6,7 +6,9 @@ export class GitDiffStaleError extends Error {
 }
 function splitLines(content: string): string[] { return content.split(/\r\n|\n|\r/); }
 function hunkId(filePath: string, index: number): string { return `${filePath}:hunk:${index}`; }
-function parseConflicts(content: string): GitDiffConflict[] { const lines = splitLines(content);
+function parseConflicts(content: string): GitDiffConflict[] { if (!content.includes('<<<<<<<'))
+        return [];
+    const lines = splitLines(content);
     const conflicts: GitDiffConflict[] = [];
     let start = -1;
     let separator = -1;
@@ -35,7 +37,123 @@ function makeHunk(filePath: string, index: number, originalStart: number, origin
         header: header || `@@ -${originalStart},${originalLines.length} +${modifiedStart},${modifiedLines.length} @@`,
     };
 }
-/** Small middle regions use LCS; large regions degrade to one exact replacement, never an N*M matrix. */
+const MYERS_MAX_EDITS = 1024;
+type LineEdit = 'equal' | 'delete' | 'insert';
+/** Cheap frequency lower bound: if even unordered matches require more edits, Myers cannot succeed. */
+function exceedsEditBudget(a: string[], b: string[], budget: number): boolean {
+    const counts = new Map<string, number>();
+    for (const line of a)
+        counts.set(line, (counts.get(line) || 0) + 1);
+    let matched = 0;
+    for (const line of b) { const remaining = counts.get(line);
+        if (remaining && remaining > 0) { counts.set(line, remaining - 1);
+            matched++;
+        }
+    }
+    return (a.length - matched) + (b.length - matched) > budget;
+}
+/** Myers O(ND) edit script; returns undefined once the edit distance exceeds maxEdits. */
+function myersEditScript(a: string[], b: string[], maxEdits: number): LineEdit[] | undefined {
+    const n = a.length;
+    const m = b.length;
+    const max = Math.min(n + m, maxEdits);
+    const offset = max;
+    const frontier = new Int32Array(2 * max + 1);
+    const trace: Int32Array[] = [];
+    let finalD = -1;
+    for (let d = 0; d <= max; d++) {
+        trace.push(frontier.slice());
+        for (let k = -d; k <= d; k += 2) {
+            const index = offset + k;
+            let x: number;
+            if (k === -d || (k !== d && frontier[index - 1] < frontier[index + 1]))
+                x = frontier[index + 1];
+            else
+                x = frontier[index - 1] + 1;
+            let y = x - k;
+            while (x < n && y < m && a[x] === b[y]) { x++;
+                y++;
+            }
+            frontier[index] = x;
+            if (x >= n && y >= m) { finalD = d;
+                break;
+            }
+        }
+        if (finalD >= 0)
+            break;
+    }
+    if (finalD < 0)
+        return undefined;
+    const ops: LineEdit[] = [];
+    let x = n;
+    let y = m;
+    for (let d = finalD; d > 0; d--) {
+        const previous = trace[d];
+        const k = x - y;
+        const previousK = k === -d || (k !== d && previous[offset + k - 1] < previous[offset + k + 1]) ? k + 1 : k - 1;
+        const previousX = previous[offset + previousK];
+        const previousY = previousX - previousK;
+        while (x > previousX && y > previousY) { ops.push('equal');
+            x--;
+            y--;
+        }
+        if (x === previousX) { ops.push('insert');
+            y--;
+        } else { ops.push('delete');
+            x--;
+        }
+    }
+    while (x > 0 && y > 0) { ops.push('equal');
+        x--;
+        y--;
+    }
+    ops.reverse();
+    return ops;
+}
+function hunksFromEditScript(filePath: string, prefix: number, middleA: string[], middleB: string[], ops: readonly LineEdit[]): GitDiffHunk[] {
+    const hunks: GitDiffHunk[] = [];
+    let oldLine = prefix + 1;
+    let newLine = prefix + 1;
+    let ai = 0;
+    let bi = 0;
+    let open = false;
+    let oldStart = 0;
+    let newStart = 0;
+    let oldLines: string[] = [];
+    let newLines: string[] = [];
+    const flush = () => { if (!open)
+            return;
+        hunks.push(makeHunk(filePath, hunks.length, oldStart, oldLines, newStart, newLines));
+        oldLines = [];
+        newLines = [];
+        open = false;
+    };
+    for (const op of ops) {
+        if (op === 'equal') { flush();
+            ai++;
+            bi++;
+            oldLine++;
+            newLine++;
+            continue;
+        }
+        if (!open) { open = true;
+            oldStart = oldLine;
+            newStart = newLine;
+        }
+        if (op === 'delete') { oldLines.push(middleA[ai++]);
+            oldLine++;
+        } else { newLines.push(middleB[bi++]);
+            newLine++;
+        }
+    }
+    flush();
+    return hunks;
+}
+/**
+ * Myers O(ND) handles the usual scattered edits without an N*M matrix and keeps
+ * every unchanged line as a hunk boundary. Above the edit cap it falls back to
+ * the bounded LCS matrix, and dense regions degrade to one exact replacement.
+ */
 function diffWithoutPatch(filePath: string, original: string, modified: string): GitDiffHunk[] {
     const a = splitLines(original);
     const b = splitLines(modified);
@@ -49,6 +167,12 @@ function diffWithoutPatch(filePath: string, original: string, modified: string):
     const middleB = b.slice(prefix, b.length - suffix);
     if (!middleA.length && !middleB.length)
         return [];
+    if (!middleA.length || !middleB.length)
+        return [makeHunk(filePath, 0, prefix + 1, middleA, prefix + 1, middleB)];
+    if (!exceedsEditBudget(middleA, middleB, MYERS_MAX_EDITS)) { const script = myersEditScript(middleA, middleB, MYERS_MAX_EDITS);
+        if (script)
+            return hunksFromEditScript(filePath, prefix, middleA, middleB, script);
+    }
     const cells = (middleA.length + 1) * (middleB.length + 1);
     if (cells > 4000000)
         return [makeHunk(filePath, 0, prefix + 1, middleA, prefix + 1, middleB)];
@@ -133,21 +257,23 @@ function parsePatch(patch: string, fallbackPath: string): GitDiffFileReview[] { 
                 file.path = cleanPatchPath(line.slice(4).split('\t')[0]);
             continue;
         }
-        const match = line.match(/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/);
-        if (match) { const oldRaw = Number(match[1]), oldCount = match[2] === undefined ? 1 : Number(match[2]);
-            const newRaw = Number(match[3]), newCount = match[4] === undefined ? 1 : Number(match[4]);
-            oldCursor = oldCount ? oldRaw : oldRaw + 1;
-            newCursor = newCount ? newRaw : newRaw + 1;
-            hunk = { id: hunkId(file.path, file.hunks.length), filePath: file.path,
-                originalStart: oldCursor, originalEnd: oldCount ? oldRaw + oldCount - 1 : oldRaw,
-                modifiedStart: newCursor, modifiedEnd: newCount ? newRaw + newCount - 1 : newRaw,
-                originalLines: [], modifiedLines: [], header: line };
-            file.hunks.push(hunk);
-            continue;
-        }
-        // Combined diff markers (diff --cc) are retained as patch text but not treated as normal +/- lines.
-        if (line.startsWith('@@@')) { finishHunk();
-            continue;
+        if (line.charCodeAt(0) === 64) {
+            const match = line.match(/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/);
+            if (match) { const oldRaw = Number(match[1]), oldCount = match[2] === undefined ? 1 : Number(match[2]);
+                const newRaw = Number(match[3]), newCount = match[4] === undefined ? 1 : Number(match[4]);
+                oldCursor = oldCount ? oldRaw : oldRaw + 1;
+                newCursor = newCount ? newRaw : newRaw + 1;
+                hunk = { id: hunkId(file.path, file.hunks.length), filePath: file.path,
+                    originalStart: oldCursor, originalEnd: oldCount ? oldRaw + oldCount - 1 : oldRaw,
+                    modifiedStart: newCursor, modifiedEnd: newCount ? newRaw + newCount - 1 : newRaw,
+                    originalLines: [], modifiedLines: [], header: line };
+                file.hunks.push(hunk);
+                continue;
+            }
+            // Combined diff markers (diff --cc) are retained as patch text but not treated as normal +/- lines.
+            if (line.startsWith('@@@')) { finishHunk();
+                continue;
+            }
         }
         if (!hunk || line.startsWith('\\ No newline'))
             continue;

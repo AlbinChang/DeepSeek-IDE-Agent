@@ -1,5 +1,5 @@
 import { execFile, spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -8,6 +8,8 @@ import type { GitBackup, GitBranch, GitDiffResult, GitDiffScope, GitOperation, G
 import { PathUtils } from '@/utils/PathUtils.js';
 import { indexGitChangesByPath } from '@/services/GitStatusMetadata.js';
 import { streamGitStatusPage } from '@/services/GitStatusPage.js';
+import { GitWorktreeFingerprint } from '@/services/GitWorktreeFingerprint.js';
+import { readGitDirHead } from '@/services/GitHeadReader.js';
 const execFileAsync = promisify(execFile);
 const MAX_DIFF_BYTES = 256 * 1024;
 export interface GitCommitRecord {
@@ -66,6 +68,15 @@ function isBinary(...buffers: Buffer[]): boolean { return buffers.some(buffer =>
 export class GitService {
     private static writeQueues = new Map<string, Promise<void>>();
     private static statusInFlight = new Map<string, Promise<GitStatusPageSnapshot>>();
+    private static contextCache = new Map<string, Promise<RepoContext>>();
+    private static worktreeFingerprints = new Map<string, GitWorktreeFingerprint>();
+    private static diffCache = new Map<string, { token: string;
+        result: GitDiffResult;
+        derivedRevision: string;
+    }>();
+    private static diffInFlight = new Map<string, Promise<{ result: GitDiffResult;
+        derivedRevision: string;
+    }>>();
     private git: SimpleGit;
     private workspaceRoot: string;
     constructor(workspaceRoot: string) { if (!workspaceRoot)
@@ -94,25 +105,43 @@ export class GitService {
             throw error;
         }
     }
-    private static rawBufferBounded(root: string, args: string[], maxBytes: number): Promise<Buffer> {
+    /** Stops git as soon as maxBytes+1 bytes arrive; the extra byte carries the truncation flag. */
+    private static rawBufferBounded(root: string, args: string[], maxBytes: number, allowFailure = false): Promise<Buffer> {
         return new Promise<Buffer>((resolve, reject) => { const child = spawn('git', ['-C', root, ...args], {
-                stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, });
+                stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' }, });
             const stdout: Buffer[] = [];
             const stderr: Buffer[] = [];
             let retainedBytes = 0;
             let stderrBytes = 0;
-            child.stdout.on('data', (chunk: Buffer) => { if (retainedBytes <= maxBytes) {
-                    const retained = chunk.subarray(0, maxBytes + 1 - retainedBytes);
+            let stoppedEarly = false;
+            let settled = false;
+            child.stdout.on('data', (chunk: Buffer) => { if (stoppedEarly)
+                    return;
+                const remaining = maxBytes + 1 - retainedBytes;
+                if (remaining > 0) { const retained = chunk.subarray(0, remaining);
                     stdout.push(retained);
                     retainedBytes += retained.length;
+                }
+                if (retainedBytes > maxBytes) { stoppedEarly = true;
+                    try { child.kill(); } catch { /* already closed */ }
                 }
             });
             child.stderr.on('data', (chunk: Buffer) => { stderrBytes += chunk.length;
                 if (stderrBytes <= 64 * 1024)
                     stderr.push(chunk);
             });
-            child.on('error', reject);
-            child.on('close', code => { if (code === 0) { resolve(Buffer.concat(stdout));
+            child.on('error', error => { if (settled)
+                    return;
+                settled = true;
+                reject(error);
+            });
+            child.on('close', (code: number | null) => { if (settled)
+                    return;
+                settled = true;
+                if (code === 0 || stoppedEarly) { resolve(Buffer.concat(stdout));
+                    return;
+                }
+                if (allowFailure) { resolve(Buffer.alloc(0));
                     return;
                 }
                 const detail = Buffer.concat(stderr).toString('utf8').trim();
@@ -124,13 +153,27 @@ export class GitService {
             });
         });
     }
-    private static async context(root: string): Promise<RepoContext> { if (!root)
-            throw gitError('Repository root is required', 'INVALID_REPOSITORY');
-        const output = await this.raw(root, ['rev-parse', '--show-toplevel', '--absolute-git-dir']);
-        const lines = output.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
-        if (lines.length < 2 || !lines[0] || !lines[1]) { throw gitError('Not a Git repository', 'INVALID_REPOSITORY');
-        }
-        return { repoRoot: lines[0], gitDir: lines[1] };
+    private static context(root: string): Promise<RepoContext> { if (!root)
+            return Promise.reject(gitError('Repository root is required', 'INVALID_REPOSITORY'));
+        const key = this.repositoryKey(root);
+        const cached = this.contextCache.get(key);
+        if (cached)
+            return cached;
+        const pending = (async () => { const output = await this.raw(root, ['rev-parse', '--show-toplevel', '--absolute-git-dir']);
+            const lines = output.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+            if (lines.length < 2 || !lines[0] || !lines[1])
+                throw gitError('Not a Git repository', 'INVALID_REPOSITORY');
+            return { repoRoot: lines[0], gitDir: lines[1] };
+        })();
+        this.contextCache.set(key, pending);
+        pending.then(() => { if (this.contextCache.size > 64) { const oldest = this.contextCache.keys().next().value;
+                if (oldest !== undefined && oldest !== key)
+                    this.contextCache.delete(oldest);
+            }
+        }, () => { if (this.contextCache.get(key) === pending)
+                this.contextCache.delete(key);
+        });
+        return pending;
     }
     private static repositoryKey(root: string): string {
         const resolved = path.resolve(root).replace(/^([a-zA-Z]):/, (_match, drive: string) => `${drive.toUpperCase()}:`);
@@ -165,6 +208,18 @@ export class GitService {
             return 'cherry-pick';
         return 'none';
     }
+    /**
+     * Reads HEAD without spawning git for the common loose/packed ref layout.
+     * Anything unusual (reftable, symref chains, unreadable files) falls back
+     * to `git rev-parse` so the result stays identical to Git's own answer.
+     */
+    private static async readHeadHash(context: RepoContext): Promise<string | null> {
+        const result = await readGitDirHead(context.gitDir);
+        return result.resolved ? result.hash : await this.revParseHead(context.repoRoot);
+    }
+    private static async revParseHead(repoRoot: string): Promise<string | null> { const raw = await this.raw(repoRoot, ['rev-parse', '--verify', 'HEAD'], true);
+        return raw.trim() || null;
+    }
     private static legacySnapshot(result: GitStatusPageResult): GitStatusPageSnapshot {
         const { repoRoot, branch, headHash, revision, changes, ahead, behind, operation, structureRevision, totalChanges, hasMore, groupCounts, } = result.snapshot;
         return { repoRoot, branch, headHash, revision, changes, ahead, behind, operation,
@@ -172,21 +227,34 @@ export class GitService {
     }
     private static async readStatusContext(context: RepoContext): Promise<{ headHash: string | null;
         operation: GitOperation;
-    }> { const [headHashRaw, operation] = await Promise.all([
-            this.raw(context.repoRoot, ['rev-parse', '--verify', 'HEAD'], true), this.getOperation(context.gitDir), ]);
-        return { headHash: headHashRaw.trim() || null, operation };
+    }> { const [headHash, operation] = await Promise.all([this.readHeadHash(context), this.getOperation(context.gitDir)]);
+        return { headHash, operation };
+    }
+    private static fingerprintWorktree(repoRoot: string, paths: readonly string[]): Promise<readonly string[]> {
+        const key = this.repositoryKey(repoRoot);
+        let provider = this.worktreeFingerprints.get(key);
+        if (provider) { this.worktreeFingerprints.delete(key);
+            this.worktreeFingerprints.set(key, provider);
+        } else { provider = new GitWorktreeFingerprint(repoRoot);
+            if (this.worktreeFingerprints.size >= 8) { const oldest = this.worktreeFingerprints.keys().next().value;
+                if (oldest !== undefined)
+                    this.worktreeFingerprints.delete(oldest);
+            }
+            this.worktreeFingerprints.set(key, provider);
+        }
+        return provider.fingerprint(paths);
     }
     private static async status(context: RepoContext, materializeAll = true): Promise<GitStatusPageSnapshot> {
         const initial = await this.readStatusContext(context);
         const result = await streamGitStatusPage({ repoRoot: context.repoRoot, ...initial, materializeAll,
+            fingerprintWorktree: (repoRoot, paths) => this.fingerprintWorktree(repoRoot, paths),
             reloadContext: () => this.readStatusContext(context), });
         return this.legacySnapshot(result);
     }
     private static async statusSummary(context: RepoContext): Promise<GitStatusPageSnapshot> {
-        const [headHashRaw, operation] = await Promise.all([
-            this.raw(context.repoRoot, ['rev-parse', '--verify', 'HEAD'], true), this.getOperation(context.gitDir), ]);
-        const result = await streamGitStatusPage({ repoRoot: context.repoRoot, headHash: headHashRaw.trim() || null,
-            operation, summaryOnly: true, materializeAll: true, });
+        const initial = await this.readStatusContext(context);
+        const result = await streamGitStatusPage({ repoRoot: context.repoRoot, ...initial,
+            summaryOnly: true, materializeAll: true, });
         return this.legacySnapshot(result);
     }
     static async getStatusPage(params: GitStatusPageParams): Promise<GitStatusPageResult> {
@@ -194,6 +262,7 @@ export class GitService {
         const initial = await this.readStatusContext(context);
         return streamGitStatusPage({ repoRoot: context.repoRoot, ...initial, offset: params.offset, limit: params.limit,
             summaryOnly: params.summaryOnly,
+            fingerprintWorktree: (repoRoot, paths) => this.fingerprintWorktree(repoRoot, paths),
             reloadContext: params.summaryOnly ? undefined : () => this.readStatusContext(context), });
     }
     static async getStatus(root: string, options?: { summaryOnly?: boolean;
@@ -258,13 +327,14 @@ export class GitService {
         else if (scope === 'conflict')
             args = ['diff', '--no-color', '--cc', '--', filePath]; else
             return '';
-        let result = await this.raw(root, args, scope === 'staged' || scope === 'commit');
-        if (scope === 'staged' && !result)
-            result = await this.raw(root, ['diff', '--cached', '--no-color', '--', filePath], true);
-        if (scope === 'commit' && !result) {
-            result = await this.raw(root, ['show', '--no-color', '--format=', '--patch', commitHash!, '--', filePath], true);
+        const allowFailure = scope === 'staged' || scope === 'commit';
+        let output = await this.rawBufferBounded(root, args, MAX_DIFF_BYTES, allowFailure);
+        if (scope === 'staged' && output.length === 0)
+            output = await this.rawBufferBounded(root, ['diff', '--cached', '--no-color', '--', filePath], MAX_DIFF_BYTES, true);
+        if (scope === 'commit' && output.length === 0) {
+            output = await this.rawBufferBounded(root, ['show', '--no-color', '--format=', '--patch', commitHash!, '--', filePath], MAX_DIFF_BYTES, true);
         }
-        return bufferSide(Buffer.from(result, 'utf8')).content;
+        return bufferSide(output).content;
     }
     static async getStagedPatch(params: { root: string;
         paths: string[];
@@ -283,6 +353,82 @@ export class GitService {
         }
         return { patch: output.subarray(0, maxBytes).toString('utf8'), truncated: output.length > maxBytes, };
     }
+    private static async fileStatToken(targetPath: string): Promise<string> { try {
+            const stat = await fs.lstat(targetPath, { bigint: true });
+            return `${stat.mode}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}:${stat.ino}`;
+        } catch (error: any) { if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR')
+                return 'missing';
+            throw error;
+        }
+    }
+    private static derivedDiffRevision(result: GitDiffResult): string { return createHash('sha256').update(JSON.stringify({
+            version: 1, scope: result.scope, path: result.path, oldPath: result.oldPath || '', binary: result.binary,
+            original: result.original, modified: result.modified, patch: result.patch || '', })).digest('hex');
+    }
+    private static async loadDiff(context: RepoContext, params: { path?: string;
+        scope: GitDiffScope;
+        commitHash?: string;
+    }, filePath: string, wholeCommit: boolean): Promise<GitDiffResult> {
+        let original: Buffer = Buffer.alloc(0);
+        let modified: Buffer = Buffer.alloc(0);
+        let oldPath: string | undefined;
+        let patchText = '';
+        if (params.scope === 'worktree') {
+            const [originalBuffer, modifiedBuffer, patch] = await Promise.all([
+                this.object(context.repoRoot, `:${filePath}`), this.readDisk(context.repoRoot, filePath),
+                this.patch(context.repoRoot, 'worktree', filePath, undefined, undefined), ]);
+            original = originalBuffer;
+            modified = modifiedBuffer;
+            patchText = patch;
+        } else if (params.scope === 'staged') {
+            const [originalBuffer, modifiedBuffer, patch] = await Promise.all([
+                this.object(context.repoRoot, `HEAD:${filePath}`), this.object(context.repoRoot, `:${filePath}`),
+                this.patch(context.repoRoot, 'staged', filePath, undefined, undefined), ]);
+            original = originalBuffer;
+            modified = modifiedBuffer;
+            patchText = patch;
+        } else if (params.scope === 'untracked') { modified = await this.readDisk(context.repoRoot, filePath);
+        } else if (params.scope === 'conflict') {
+            const [originalBuffer, modifiedBuffer, patch] = await Promise.all([
+                this.object(context.repoRoot, `:2:${filePath}`), this.readDisk(context.repoRoot, filePath),
+                this.patch(context.repoRoot, 'conflict', filePath, undefined, undefined), ]);
+            original = originalBuffer;
+            modified = modifiedBuffer;
+            patchText = patch;
+        } else if (params.scope === 'commit') {
+            if (wholeCommit) { const output = await this.rawBufferBounded(context.repoRoot, [
+                    'show', '--no-color', '--format=', '--patch', params.commitHash!], MAX_DIFF_BYTES);
+                return { scope: 'commit', path: '整个提交', original: { content: '', truncated: false },
+                    modified: { content: '', truncated: false }, binary: false, revision: '',
+                    patch: bufferSide(output).content, };
+            }
+            const [nameStatus, originalBuffer, modifiedBuffer, initialPatch] = await Promise.all([
+                this.raw(context.repoRoot, ['diff-tree', '--root', '--no-commit-id', '--name-status', '-r', '-M', '-z',
+                    params.commitHash!, '--', filePath, ], true),
+                this.object(context.repoRoot, `${params.commitHash}^:${filePath}`),
+                this.object(context.repoRoot, `${params.commitHash}:${filePath}`),
+                this.patch(context.repoRoot, 'commit', filePath, undefined, params.commitHash), ]);
+            const fields = nameStatus.split('\0').filter(Boolean);
+            const rename = fields.findIndex(field => /^R\d+$/.test(field));
+            if (rename >= 0 && fields[rename + 2] === filePath && fields[rename + 1] !== filePath) {
+                oldPath = fields[rename + 1];
+                original = await this.object(context.repoRoot, `${params.commitHash}^:${oldPath}`);
+                modified = modifiedBuffer;
+                patchText = await this.patch(context.repoRoot, 'commit', filePath, oldPath, params.commitHash);
+            } else {
+                original = originalBuffer;
+                modified = modifiedBuffer;
+                patchText = initialPatch;
+            }
+        } else {
+            throw gitError(`Unsupported diff scope: ${String(params.scope)}`, 'INVALID_DIFF_SCOPE');
+        }
+        const binary = isBinary(original, modified);
+        return { scope: params.scope, path: filePath, ...(oldPath ? { oldPath } : {}),
+            original: binary ? { content: '', truncated: original.length > 0 } : bufferSide(original),
+            modified: binary ? { content: '', truncated: modified.length > 0 } : bufferSide(modified), binary, revision: '',
+            ...(patchText ? { patch: patchText } : {}) };
+    }
     static async getDiff(params: { root: string;
         path?: string;
         scope: GitDiffScope;
@@ -291,48 +437,54 @@ export class GitService {
     }): Promise<GitDiffResult> { const context = await this.context(params.root);
         const wholeCommit = params.scope === 'commit' && !params.path;
         const filePath = wholeCommit ? '' : normalizeRepoPath(params.path || '');
-        const revision = params.revision ?? (await this.status(context)).revision;
-        let original: Buffer = Buffer.alloc(0);
-        let modified: Buffer = Buffer.alloc(0);
-        let oldPath: string | undefined;
-        if (params.scope === 'worktree') {
-            original = await this.object(context.repoRoot, `:${filePath}`);
-            modified = await this.readDisk(context.repoRoot, filePath);
-        } else if (params.scope === 'staged') {
-            original = await this.object(context.repoRoot, `HEAD:${filePath}`);
-            modified = await this.object(context.repoRoot, `:${filePath}`);
-        } else if (params.scope === 'untracked') { modified = await this.readDisk(context.repoRoot, filePath);
-        } else if (params.scope === 'conflict') {
-            original = await this.object(context.repoRoot, `:2:${filePath}`);
-            modified = await this.readDisk(context.repoRoot, filePath);
-        } else if (params.scope === 'commit') {
-            if (!params.commitHash || !/^[0-9a-fA-F]{4,64}$/.test(params.commitHash)) {
-                throw gitError('A valid commit hash is required', 'INVALID_COMMIT');
-            }
-            if (wholeCommit) { const patch = await this.raw(context.repoRoot, [
-                    'show', '--no-color', '--format=', '--patch', params.commitHash, ]);
-                return { scope: 'commit', path: '整个提交', original: { content: '', truncated: false },
-                    modified: { content: '', truncated: false }, binary: false, revision,
-                    patch: bufferSide(Buffer.from(patch, 'utf8')).content, };
-            }
-            const nameStatus = await this.raw(context.repoRoot, [
-                'diff-tree', '--root', '--no-commit-id', '--name-status', '-r', '-M', '-z', params.commitHash, '--', filePath,
-            ], true);
-            const fields = nameStatus.split('\0').filter(Boolean);
-            const rename = fields.findIndex(field => /^R\d+$/.test(field));
-            if (rename >= 0 && fields[rename + 2] === filePath)
-                oldPath = fields[rename + 1];
-            original = await this.object(context.repoRoot, `${params.commitHash}^:${oldPath || filePath}`);
-            modified = await this.object(context.repoRoot, `${params.commitHash}:${filePath}`);
-        } else {
+        if (params.scope === 'commit' && (!params.commitHash || !/^[0-9a-fA-F]{4,64}$/.test(params.commitHash))) {
+            throw gitError('A valid commit hash is required', 'INVALID_COMMIT');
+        }
+        if (!['worktree', 'staged', 'untracked', 'conflict', 'commit'].includes(params.scope)) {
             throw gitError(`Unsupported diff scope: ${String(params.scope)}`, 'INVALID_DIFF_SCOPE');
         }
-        const binary = isBinary(original, modified);
-        const patch = await this.patch(context.repoRoot, params.scope, filePath, oldPath, params.commitHash);
-        return { scope: params.scope, path: filePath, ...(oldPath ? { oldPath } : {}),
-            original: binary ? { content: '', truncated: original.length > 0 } : bufferSide(original),
-            modified: binary ? { content: '', truncated: modified.length > 0 } : bufferSide(modified), binary, revision,
-            ...(patch ? { patch } : {}), };
+        const cacheKey = `${this.repositoryKey(context.repoRoot)}\0${params.scope}\0${filePath}\0${params.commitHash || ''}${wholeCommit ? '\0whole' : ''}`;
+        let token = '';
+        if (params.scope === 'worktree' || params.scope === 'conflict') {
+            const [fileToken, indexToken] = await Promise.all([
+                this.fileStatToken(path.join(context.repoRoot, ...filePath.split('/'))),
+                this.fileStatToken(path.join(context.gitDir, 'index')), ]);
+            token = `${fileToken}|${indexToken}`;
+        } else if (params.scope === 'staged') {
+            const [headHash, indexToken] = await Promise.all([
+                this.readHeadHash(context), this.fileStatToken(path.join(context.gitDir, 'index')), ]);
+            token = `${headHash || 'unborn'}|${indexToken}`;
+        } else if (params.scope === 'untracked') {
+            token = await this.fileStatToken(path.join(context.repoRoot, ...filePath.split('/')));
+        }
+        const finalize = (entry: { result: GitDiffResult;
+            derivedRevision: string;
+        }): GitDiffResult => ({ ...entry.result, original: { ...entry.result.original },
+            modified: { ...entry.result.modified }, revision: params.revision ?? entry.derivedRevision, });
+        const cached = this.diffCache.get(cacheKey);
+        if (cached && cached.token === token) { this.diffCache.delete(cacheKey);
+            this.diffCache.set(cacheKey, cached);
+            return finalize(cached);
+        }
+        const inFlightKey = `${cacheKey}\0${token}`;
+        const inFlight = this.diffInFlight.get(inFlightKey);
+        if (inFlight)
+            return finalize(await inFlight);
+        const pending = (async () => { const result = await this.loadDiff(context, params, filePath, wholeCommit);
+            const derivedRevision = this.derivedDiffRevision(result);
+            const entry = { token, result, derivedRevision };
+            if (this.diffCache.size >= 24) { const oldest = this.diffCache.keys().next().value;
+                if (oldest !== undefined)
+                    this.diffCache.delete(oldest);
+            }
+            this.diffCache.set(cacheKey, entry);
+            return entry;
+        })();
+        this.diffInFlight.set(inFlightKey, pending);
+        try { return finalize(await pending);
+        } finally { if (this.diffInFlight.get(inFlightKey) === pending)
+                this.diffInFlight.delete(inFlightKey);
+        }
     }
     static async stage(params: { root: string;
         paths: string[];
@@ -410,11 +562,10 @@ export class GitService {
         });
     }
     static async getBranches(root: string): Promise<GitBranch[]> { const context = await this.context(root);
-        const current = (await this.raw(context.repoRoot, ['branch', '--show-current'], true)).trim();
         const raw = await this.raw(context.repoRoot, ['for-each-ref',
-            '--format=%(refname:short)%00%(upstream:short)%00%(upstream:track)', 'refs/heads',]);
-        return raw.split('\n').filter(Boolean).map(line => { const [name, upstream, track] = line.split('\0');
-            return { name, current: name === current, ...(upstream ? { upstream } : {}),
+            '--format=%(HEAD)%00%(refname:short)%00%(upstream:short)%00%(upstream:track)', 'refs/heads',]);
+        return raw.split('\n').filter(Boolean).map(line => { const [head, name, upstream, track] = line.split('\0');
+            return { name, current: head === '*', ...(upstream ? { upstream } : {}),
                 ahead: Number(track?.match(/ahead (\d+)/)?.[1] || 0),
                 behind: Number(track?.match(/behind (\d+)/)?.[1] || 0), };
         });

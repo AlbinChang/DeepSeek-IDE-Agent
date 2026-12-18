@@ -385,6 +385,28 @@ describe('SourceControl', () => {
     expect(mocks.gitStatusPage).toHaveBeenCalledWith({ root: '/repo', offset: 0, limit: 200, summaryOnly: false });
   });
 
+  it('文件事件突发只触发一次尾随静默刷新', async () => {
+    vi.useFakeTimers();
+    try {
+      render(<SourceControl />);
+      await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+      const before = mocks.gitStatus.mock.calls.length;
+      act(() => {
+        window.dispatchEvent(new CustomEvent('ui:gateway:message', { detail: { type: 'fs:changed' } }));
+        vi.advanceTimersByTime(100);
+        window.dispatchEvent(new CustomEvent('ui:gateway:message', { detail: { type: 'fs:changed' } }));
+        vi.advanceTimersByTime(100);
+        window.dispatchEvent(new CustomEvent('ui:gateway:message', { detail: { type: 'fs:change' } }));
+        vi.advanceTimersByTime(100);
+      });
+      expect(mocks.gitStatus).toHaveBeenCalledTimes(before);
+      await act(async () => { vi.advanceTimersByTime(250); await Promise.resolve(); });
+      expect(mocks.gitStatus).toHaveBeenCalledTimes(before + 1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('强 revision 为空时禁用所有变更写操作', async () => {
     mocks.gitStatus.mockResolvedValue(snapshot({ revision: '' }));
     render(<SourceControl />);

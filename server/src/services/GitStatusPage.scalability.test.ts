@@ -47,7 +47,9 @@ describe('Git status streaming scalability', () => {
         let statusScans = 0;
         const statusScanDurationsMs: number[] = [];
         try { const result = await streamGitStatusPage({ repoRoot: '/synthetic', headHash: 'a'.repeat(40),
-                operation: 'none', offset: TOTAL - 64, limit: 64, spawnGit: syntheticSpawn(() => { statusScans++;
+                operation: 'none', offset: TOTAL - 64, limit: 64,
+                fingerprintWorktree: async (_root, paths) => paths.map(() => 'h'),
+                spawnGit: syntheticSpawn(() => { statusScans++;
                     const scanStarted = performance.now();
                     const stream = new SyntheticStatusStream();
                     stream.once('end', () => statusScanDurationsMs.push(performance.now() - scanStarted));
