@@ -2,13 +2,14 @@
 export const BLENDER_PROTOCOL_VERSION = 1;
 /** 单条 NDJSON 消息的字节上限；超过即整行丢弃，避免半行无限增长撑爆内存。 */
 export const BLENDER_MAX_MESSAGE_BYTES = 4 * 1024 * 1024;
-export const BLENDER_OPERATIONS = ['ping', 'info', 'run_python', 'render', 'export_glb', 'shutdown'] as const;
+export const BLENDER_OPERATIONS = ['ping', 'info', 'run_python', 'render', 'render_animation', 'export_glb',
+    'import_asset', 'shutdown',] as const;
 export type BlenderOperation = (typeof BLENDER_OPERATIONS)[number];
 /** 需要真正转发给 bpy 进程的操作。 */
-export type BlenderPythonOperation = 'info' | 'run_python' | 'render' | 'export_glb';
+export type BlenderPythonOperation = 'info' | 'run_python' | 'render' | 'render_animation' | 'export_glb' | 'import_asset';
 /** 各操作的默认超时（毫秒）。worker 与工具层共用同一份，避免两端口径不一致。 */
 export const BLENDER_DEFAULT_TIMEOUT_MS: Readonly<Record<BlenderPythonOperation, number>> = Object.freeze({ info: 60000,
-    run_python: 120000, render: 600000, export_glb: 180000, });
+    run_python: 120000, render: 600000, render_animation: 1800000, export_glb: 180000, import_asset: 120000, });
 export const BLENDER_MAX_TIMEOUT_MS = 1800000;
 export interface BlenderRequest {
     id: number;
@@ -79,7 +80,8 @@ export class BlenderToolError extends Error {
     }
 }
 export function isBlenderPythonOperation(op: unknown): op is BlenderPythonOperation {
-    return op === 'info' || op === 'run_python' || op === 'render' || op === 'export_glb';
+    return op === 'info' || op === 'run_python' || op === 'render' || op === 'render_animation'
+        || op === 'export_glb' || op === 'import_asset';
 }
 export function isBlenderClientMessage(value: unknown): value is BlenderClientMessage {
     if (!value || typeof value !== 'object')
@@ -216,7 +218,28 @@ export interface BlenderCameraSpec {
     target?: number[];
     lens?: number;
 }
-export interface BlenderRenderRequest {
+/** 照片级渲染常用质量参数；render / render_animation 共用。 */
+export interface BlenderRenderQualityOptions {
+    /** Cycles 降噪（优先 OIDN）；默认 true，低采样也能得到干净画面。 */
+    denoise?: boolean;
+    /** Cycles 自适应采样；默认 true。 */
+    adaptive?: boolean;
+    /** 自适应采样阈值（噪声阈值），默认 0.01。 */
+    adaptiveThreshold?: number;
+    /** 运动模糊（动画写实关键项），默认 render=false / render_animation=true。 */
+    motionBlur?: boolean;
+    /** 快门开合时间（0..2），默认 0.5。 */
+    motionBlurShutter?: number;
+    /** 曝光（EV），省略时沿用场景设置。 */
+    exposure?: number;
+    /** 视图变换，如 AgX / Filmic / Standard / Khronos PBR Neutral；省略时沿用场景。 */
+    viewTransform?: string;
+    /** 外观，如 "AgX - Medium High Contrast"；省略时沿用场景。 */
+    look?: string;
+    /** 持久缓存（跨帧复用几何/BVH），动画渲染默认 true。 */
+    persistentData?: boolean;
+}
+export interface BlenderRenderRequest extends BlenderRenderQualityOptions {
     /** 相对受限工作目录或绝对路径；必须落在工作目录内。 */
     outputPath: string;
     width?: number;
@@ -228,6 +251,8 @@ export interface BlenderRenderRequest {
     filmTransparent?: boolean;
     /** 默认 CYCLES（CPU）。EEVEE 需要无头 GPU，未必可用。 */
     engine?: 'CYCLES' | 'EEVEE';
+    /** 渲染指定动画帧；省略时使用场景当前帧。 */
+    frame?: number;
 }
 export interface BlenderRenderResult {
     outputPath: string;
@@ -240,11 +265,88 @@ export interface BlenderRenderResult {
     device: string;
     durationMs: number;
     objects: number;
+    frame: number;
+    denoised: boolean;
+    adaptive: boolean;
+    motionBlur: boolean;
+    viewTransform: string;
+    look: string;
+    exposure: number;
+}
+export interface BlenderRenderAnimationRequest extends BlenderRenderQualityOptions {
+    /** 输出目录（相对工作区或工作区内绝对路径）；帧文件写入 outputDir/frame-XXXX.png。 */
+    outputDir: string;
+    width?: number;
+    height?: number;
+    samples?: number;
+    /** 起始帧；省略时用场景 frame_start。 */
+    frameStart?: number;
+    /** 结束帧（含）；省略时用场景 frame_end。 */
+    frameEnd?: number;
+    /** 抽帧步长，默认 1。 */
+    frameStep?: number;
+    /** 帧率（1..120），省略时用场景 fps。 */
+    fps?: number;
+    engine?: 'CYCLES' | 'EEVEE';
+    filmTransparent?: boolean;
+    camera?: BlenderCameraSpec;
+    /** 省略时渲染进程内已构建的场景。 */
+    scene?: BlenderSceneSpec;
+}
+export interface BlenderRenderAnimationResult {
+    outputDir: string;
+    /** 帧文件名模式，如 frame-0001.png / frame-%04d.png */
+    framePattern: string;
+    frameStart: number;
+    frameEnd: number;
+    frameStep: number;
+    fps: number;
+    /** 实际渲染的帧数（已按 frameStep 抽样）。 */
+    frames: number;
+    width: number;
+    height: number;
+    samples: number;
+    engine: string;
+    device: string;
+    denoise: boolean;
+    adaptive: boolean;
+    motionBlur: boolean;
+    /** 时间轴覆盖的时长（秒）= (frameEnd - frameStart + 1) / fps */
+    durationSec: number;
+    durationMs: number;
+    avgFrameMs: number;
+    totalBytes: number;
+    /** 相对工作区的首/末帧路径。 */
+    firstFrame: string;
+    lastFrame: string;
+    /** 首尾抽样帧路径（最多 6 个），避免长序列回包过大。 */
+    frameFiles: string[];
+    objects: number;
+    viewTransform: string;
+    look: string;
+    exposure: number;
 }
 export interface BlenderExportGlbRequest {
     outputPath: string;
     selectedOnly?: boolean;
     applyModifiers?: boolean;
+    /** 导出动画（骨骼/形态键/对象动画），默认 true。 */
+    animations?: boolean;
+    /** 导出蒙皮/骨骼绑定，默认 true。 */
+    skins?: boolean;
+    /** 导出形态键（人脸/表情 blend shapes），默认 true。 */
+    morph?: boolean;
+    cameras?: boolean;
+    lights?: boolean;
+    /** +Y Up（glTF 标准），默认 true。 */
+    yup?: boolean;
+    /** 仅导出场景帧范围，默认 false。 */
+    frameRange?: boolean;
+    frameStart?: number;
+    frameEnd?: number;
+    frameStep?: number;
+    /** 强制逐帧采样动画（兼容骨骼/约束驱动），默认 false。 */
+    forceSampling?: boolean;
 }
 export interface BlenderExportGlbResult {
     outputPath: string;
@@ -256,5 +358,35 @@ export interface BlenderExportGlbResult {
     bbox: { min: number[];
         max: number[];
     };
+    durationMs: number;
+    animations?: number;
+    skins?: number;
+    morphTargets?: boolean;
+}
+export type BlenderImportFormat = 'gltf' | 'fbx' | 'obj' | 'stl' | 'usd';
+export interface BlenderImportAssetRequest {
+    /** 工作区内资产路径（绝对路径由 Node 解析后传入，Python 侧仍校验边界）。 */
+    path: string;
+    format: BlenderImportFormat;
+    name?: string;
+    location?: number[];
+    rotation?: number[];
+    scale?: number[];
+}
+export interface BlenderImportAssetResult {
+    path: string;
+    format: BlenderImportFormat;
+    objects: number;
+    objectNames: string[];
+    meshes: number;
+    armatures: number;
+    actions: string[];
+    triangles: number;
+    hasSkin: boolean;
+    hasMorph: boolean;
+    bbox: { min: number[];
+        max: number[];
+    };
+    root?: string;
     durationMs: number;
 }

@@ -74,6 +74,33 @@ describe('WorkflowTools', () => { let root: string;
         await expect(tool('run_workflow').execute({ name: 'demo' }, context(root)))
             .rejects.toThrow('WORKFLOW_QUEUE_FULL');
     });
+    it('forwards abortSignal and rejects a waiting run when it aborts', async () => {
+        const controller = new AbortController();
+        let capturedSignal: AbortSignal | undefined;
+        (engine.startRun as any).mockImplementationOnce((_request: any, options?: { signal?: AbortSignal }) => {
+            capturedSignal = options?.signal;
+            return new Promise((_resolve, reject) => {
+                options?.signal?.addEventListener('abort', () => {
+                    void engine.cancelRun({ userId: 'user-1', root, sessionId: undefined, runId: 'wf-run-1' });
+                    const error = new Error('aborted');
+                    error.name = 'AbortError';
+                    reject(error);
+                }, { once: true });
+            });
+        });
+        const pending = tool('run_workflow').execute({ name: 'demo', wait: true }, { ...context(root), abortSignal: controller.signal });
+        await vi.waitFor(() => expect(capturedSignal).toBe(controller.signal));
+        controller.abort();
+        await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+        expect(engine.cancelRun).toHaveBeenCalledWith({ userId: 'user-1', root, sessionId: undefined, runId: 'wf-run-1' });
+    });
+    it('does not start a workflow when the tool signal is already aborted', async () => {
+        const controller = new AbortController();
+        controller.abort();
+        await expect(tool('run_workflow').execute({ name: 'demo', wait: true }, { ...context(root), abortSignal: controller.signal }))
+            .rejects.toMatchObject({ name: 'AbortError' });
+        expect(engine.startRun).not.toHaveBeenCalled();
+    });
     it('compiles workflows with semantic diagnostics and strict mode', async () => {
         await writeFile(path.join(root, '.workflow', 'broken.workflow.yaml'), `document:
   dsl: 1.0.0

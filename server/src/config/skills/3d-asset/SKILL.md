@@ -1,6 +1,6 @@
 ---
 name: 3d-asset
-description: 3D 场景、动画与资产全流程：scene3d JSON、时间轴/运镜、材质与 GLSL、音效、预览与渲染导出。
+description: 3D 场景、动画与资产全流程：scene3d JSON、时间轴/运镜、材质与 GLSL、音效、Blender/Cycles 真人动画与导出。
 triggers:
   - 3d
   - three.js
@@ -39,6 +39,12 @@ triggers:
   - sfx
   - webm
   - 视频导出
+  - 真人动画
+  - 人物动画
+  - 角色动画
+  - 超写实
+  - 写实人像
+  - 骨骼动画
 ---
 
 # 3D 场景与资产规范
@@ -51,7 +57,8 @@ triggers:
 | **算法/数据结构可视化动画**（排序、图遍历、树、DP 表） | `bars`/`graph`/`text` 基元 + `animation` 时间轴 + `audio` 音效 + `render_3d_animation` | 数据驱动、帧可复现、一次导出带音轨的 MP4/WebM |
 | **镜头感动画**（科幻/大片：辉光、运镜、多镜头、字幕） | `render.post` + `camera.motion` + `shots[]` + `subtitles[]` + `render_3d_keyframes` 质检 | 声明式镜头语言，确定性逐帧，ffmpeg 转场与字幕 |
 | **高写实/实景还原 3D 动画**（城市、建筑、产品、自然景观，目标照片级） | 真实坐标/比例几何（`.glb` 或 `mesh`/`instances`）+ PBR 物理材质与照片贴图 + HDRI/程序化 IBL + 阴影/GTAO/SSR + `render.sky`/`render.clouds` + `water` 真实水面反射 + `post.passes` 镜头后期 | scene3d 支持 GPU 硬件加速的 PBR 渲染管线，可组合真实 HDRI、多通道贴图、物理材质、屏幕空间 GI 与自定义 GLSL 后期；90% 相似度取决于素材精度与闭环校验，不要预设不可达 |
-| 需要真实建模、雕刻、绑定、动画、物理仿真、影视级离线渲染 | Blender 等 DCC 产出 `.glb` → `.3d/models/`（当前机器未必安装 Blender，可直接用场景原语/脚本生成 `.glb` 或 `mesh`） | 重型资产生产可外置；scene3d 负责实时 PBR 渲染与动画编排 |
+| **超写实真人/角色动画**（人物表演、骨骼/表情动画、写实皮肤/眼睛/头发、影视感渲染） | Blender 工具组：`import_blender_asset` 导入扫描/绑定资产（或程序化人体占位）→ `run_blender_python` 调材质/骨骼/动作/灯光/相机 → `render_blender_scene` 抽帧质检 → `render_blender_animation` 出 PNG 序列 + MP4/WebM → `export_blender_glb` 导出带蒙皮/形态键/动画的 GLB | Cycles CPU 路径追踪 + PBR/SSS/粒子头发 + 真实灯光；超写实上限取决于扫描模型与贴图精度（见 3.7） |
+| 需要真实建模、雕刻、绑定、动画、物理仿真、影视级离线渲染 | Blender 工具组（`run_blender_python` / `render_blender_scene` / `render_blender_animation` / `export_blender_glb`）；外部 DCC 产出 `.glb` → `.3d/models/` | 内置 bpy 5.2 常驻进程可脚本建模、绑定、渲染与导出，无需另装 Blender 桌面端；scene3d 负责实时 PBR 预览与编排 |
 | **复杂资产 + 运行时特效着色**（能量护盾、扫描线、全息、水面、云、溶解、卡通描边） | `.glb`/`mesh`/`instances` + `create_3d_shader` 写 GLSL `material.shader`（或直接使用内置 `water`/`clouds`/PBR） | 几何可由外部或 `mesh` 生成，着色可走 PBR 或 GLSL，编排归 scene3d |
 | 扁平图表、流程图、图标 | SVG（`read_skill("svg-diagram")`） | 2D 需求不要上 3D |
 | 只差一张静态主图 | `render_3d_preview` 出 PNG | 不必引入完整 3D 前端 |
@@ -341,6 +348,402 @@ scene3d 具备完整 PBR 实时渲染管线，**不要预设“这条管线做�
    - 用 `check_3d_asset` 确认 errors=0；用 `render_3d_preview`/`render_3d_keyframes` 抽时间点画面 + `view_image` 目视对照参考照片；按区域统计颜色/亮度（可写脚本从渲染帧取天空/江面/幕墙中位色）迭代 uniform/灯光/曝光。
    - 真实感是“几何轮廓 + 材质贴图 + 光照阴影 + 反射大气 + 镜头后期”共同结果；发现问题先定位是哪一层（参考 `coverage`、`shaderErrors`、`stats`），不要用“换渲染栈”代替调优。若确需离线路径追踪（Cycles），可把 `.3d` 场景/GLB 作为几何与相机输入；实时出口仍用 scene3d 保证确定性与 10× 导出速度。
 
+### 3.7 超写实真人动画（Blender/Cycles）
+
+> 工具组：先 `activate_tool_group({ group: "blender" })`。工具：`get_blender_info` / `run_blender_python` / `render_blender_scene` / `render_blender_animation` / `import_blender_asset` / `export_blender_glb`。
+
+**先判断资产来源（决定写实上限）**
+
+1. **工作区已有真人扫描/绑定角色**（`.glb/.gltf/.fbx/.obj/.stl/.usd`，带 albedo/normal/roughness 贴图、骨骼与形态键）：首选路线，`import_blender_asset` 导入 → 调整 PBR 材质与灯光 → 动画 → 渲染/导出；这是达到“超写实”的正路。
+2. **没有真人资产**：用下方程序化模板搭建可动画的写实人台（SSS 皮肤、眼睛、粒子头发、织物、17 骨骼、Smile 形态键、Idle_Wave 动作、四点柔光与景深相机），用于走通管线、定镜头与灯光。**不要把程序化占位人体宣称为超写实成片**；应说明与实拍/扫描资产的差距，并建议接入扫描角色或照片贴图。若用户要求成片级真人，先查找工作区可用角色资产，再在模板上替换几何与材质。
+
+**写实配方（look-dev）**
+
+- **皮肤**：`Principled BSDF`：`Base Color` 用真实 albedo（sRGB），`Subsurface Weight 0.45–0.8`、`Subsurface Radius [1.0, 0.32, 0.18]`、`Subsurface Scale 0.008–0.015`、`Roughness 0.35–0.5`（配粗糙度贴图）、`Coat Weight 0.08–0.15`、`Coat Roughness 0.2`；Noise/Voronoi → Bump（Strength 0.08–0.15、Distance 0.001–0.002）做毛孔，避免塑料脸。
+- **眼睛**：巩膜（微 SSS + Coat 0.5）、虹膜（Coat 1.0、Roughness 0.1）与瞳孔分层，嵌在面部轮廓内并留出柔光箱 catchlight。
+- **头发/眉毛/睫毛**：粒子毛发（`type='HAIR'`、`child_type='INTERPOLATED'`、root/tip 收细、深色材质或 Principled Hair BSDF）或曲线发丝；预览 `parent ≤ 400 / children ≤ 2`，成品再提高，避免 CPU 被毛发拖慢。
+- **衣物**：非金属 `Roughness 0.75–0.85`、`Sheen Weight 0.35–0.7` + 织物 bump；皮鞋/腰带 `Coat 0.3–0.5`。
+- **灯光**：影棚四点柔光（暖主光 45° 侧前、冷补光、轮廓光、顶部发丝光），面积光指向人物；2–3m 距离从 30–200W 起步（不要动辄 500W 导致过曝）。背景用暗灰无缝墙/弧幕，世界光只做极弱环境填充。
+- **相机**：人像 50–85mm、f/2.0–f/2.8 浅景深，`dof.focus_object` 对焦眼睛/面部 Empty；全身约距 3.5–4.5m，半身 1.5–2.2m。
+- **动画**：骨骼命名可读（`hips/spine/chest/neck/head/upper_arm.R/forearm.R/...`），关键帧首尾同姿可循环；呼吸/重心/头转/手臂/表情幅度小而连续；开启运动模糊 `motionBlur: true`（快门 0.5）。
+- **成像**：Cycles CPU + `AgX`（look 可用 `AgX - Medium High Contrast`）+ OIDN 降噪 + 自适应采样（阈值 0.01）；预览 `samples 8–32`，成品 `64–256`。
+
+**工具链（真人动画）**
+
+1. `get_blender_info`（默认静态）→ 需要实测时传 `runtime: true` 确认 bpy 5.2.2 / Cycles / glTF 可用。
+2. 有资产：`import_blender_asset path=.3d/models/human.glb location=[0,0,0]`，检查返回 `meshes/armatures/actions/triangles/hasSkin/hasMorph`；无资产：`run_blender_python` 执行下方模板或自行搭建。
+3. `run_blender_python` 调材质/骨骼/动作/灯光/相机/帧范围（场景状态跨调用保留；摘要赋给 `result`）。
+4. 抽帧质检：`render_blender_scene output=.3d/renders/human/f026.png frame=26 width=512 height=768 samples=16`（可覆盖 `denoise/adaptive/motionBlur/exposure/viewTransform/look`；返回 `frame/denoised/adaptive/motionBlur/viewTransform/exposure/durationMs`）。首/中/尾帧各出一张，用 `view_image` 检查构图、曝光、眼睛、穿模、头发与背景。
+5. 出动画：`render_blender_animation outputDir=.3d/renders/human-anim frameStart=1 frameEnd=48 fps=24 width=1080 height=1350 samples=64 denoise=true adaptive=true motionBlur=true videoFormat="mp4"`。返回 `frames/framePattern/durationSec/avgFrameMs/firstFrame/lastFrame/videoPath/warnings`；缺 ffmpeg 时保留 PNG 并给 warning。
+6. 导出 Web 预览/交付：`export_blender_glb output=.3d/models/human.glb animations=true skins=true morph=true yup=true frameRange=true frameStart=1 frameEnd=48 forceSampling=true`；检查返回 `animations/skins/morphTargets`，再 `inspect_3d_asset` / `check_3d_asset`（也可放进 scene3d 场景用 `render_3d_preview` 验证 Web 端加载）。
+7. 交付说明：时长/帧率/帧数、分辨率、samples、平均每帧耗时、`viewTransform/look`、程序化占位还是真实扫描资产、GLB 动画/蒙皮/形态键数量，以及 PNG 序列/MP4/WebM 路径。
+
+**性能预算（Cycles CPU）**
+
+| 阶段 | 建议设置 | 预期 |
+| --- | --- | --- |
+| 构图/灯光迭代 | `width=384–512`、`samples=8–16`、`denoise=true`、`adaptive=true`、`motionBlur=false` | 单帧数秒级（模板 384×576/8spp 约 5s） |
+| 抽帧质检 | 目标分辨率 1/2、`samples=16–32`、`frame` 取首/中/尾 | 每帧 5–20s |
+| 最终动画 | `samples=64–256`、`denoise=true`、`adaptive=true`、`motionBlur=true`、`persistentData=true`（默认） | 1080p 约 10–60s/帧（视资产/毛发/SSS）；先 `frameStep` 抽帧预览再全量 |
+| 长序列 | 单次 ≤14400 帧且 ≤30 分钟超时；按镜头/区间分段调用 | 降低超时与内存风险 |
+
+- 生产环境无 GPU：`engine=cycles` 恒走 CPU，不要尝试 GPU/WebGPU 路径。毛发、SSS、透明玻璃与高分辨率最贵；先降分辨率/采样/毛发数量定位瓶颈。
+- `persistentData` 默认开启（跨帧复用几何/BVH），`render_blender_animation` 返回的 `avgFrameMs` 可用于监控；`fps/frameStep` 决定时长，`frameStep>1` 时视频按等效帧率封装。
+- 每次只调一个维度（灯光能量 / 曝光 / viewTransform / look），用 `render_blender_scene` 返回的 `durationMs/width/height` 与 `view_image` 闭环，不要凭猜反复全量出片。
+
+**程序化人台模板（可直接 `run_blender_python` 执行）**
+
+脚本只搭建场景（不直接渲染），用于无资产时打通管线并做灯光/镜头/动画基线；下面是经过自动化端到端测试的真实可执行版本。**要真实照片级人脸/皮肤，请用 `import_blender_asset` 导入扫描/绑定真人资产，并复用这里的材质、灯光与渲染参数。**
+
+<!-- human-recipe:start -->
+```python
+import bpy, bmesh, math
+from mathutils import Vector
+
+for obj in list(bpy.data.objects):
+    bpy.data.objects.remove(obj, do_unlink=True)
+bpy.data.orphans_purge(do_local_ids=True, do_linked_ids=True, do_recursive=True)
+scene = bpy.context.scene
+scene.render.fps = 24
+scene.frame_start = 1
+scene.frame_end = 48
+scene.render.engine = 'CYCLES'
+scene.cycles.device = 'CPU'
+scene.cycles.use_denoising = True
+scene.cycles.denoiser = 'OPENIMAGEDENOISE'
+scene.render.use_motion_blur = True
+scene.render.motion_blur_shutter = 0.5
+scene.render.use_persistent_data = True
+scene.view_settings.view_transform = 'AgX'
+scene.view_settings.look = 'AgX - Medium High Contrast'
+scene.view_settings.exposure = 0.0
+
+def make_mat(name, color, rough=0.5, metallic=0.0, sss=0.0, sss_radius=(1.0, 0.35, 0.2), sss_scale=0.01, coat=0.0, sheen=0.0, bump=0.0, bump_scale=160.0):
+    mat = bpy.data.materials.new(name)
+    if getattr(mat, 'node_tree', None) is None:
+        mat.use_nodes = True
+    nt = mat.node_tree
+    bsdf = nt.nodes.get('Principled BSDF')
+    inputs = bsdf.inputs
+    inputs['Base Color'].default_value = (color[0], color[1], color[2], 1.0)
+    inputs['Roughness'].default_value = rough
+    inputs['Metallic'].default_value = metallic
+    for key, val in (('Subsurface Weight', sss), ('Subsurface Scale', sss_scale), ('Coat Weight', coat), ('Sheen Weight', sheen)):
+        if key in inputs:
+            inputs[key].default_value = val
+    if 'Subsurface Radius' in inputs:
+        inputs['Subsurface Radius'].default_value = sss_radius
+    if bump > 0:
+        noise = nt.nodes.new('ShaderNodeTexNoise')
+        noise.inputs['Scale'].default_value = bump_scale
+        noise.inputs['Detail'].default_value = 5.0
+        noise.inputs['Roughness'].default_value = 0.6
+        bump_node = nt.nodes.new('ShaderNodeBump')
+        bump_node.inputs['Strength'].default_value = min(0.5, bump)
+        bump_node.inputs['Distance'].default_value = 0.0015
+        nt.links.new(noise.outputs['Fac'], bump_node.inputs['Height'])
+        nt.links.new(bump_node.outputs['Normal'], inputs['Normal'])
+    return mat
+
+skin = make_mat('Skin_PBR_SSS', (0.52, 0.30, 0.20), rough=0.42, sss=0.65, sss_radius=(1.0, 0.32, 0.18), sss_scale=0.012, coat=0.12, bump=0.12, bump_scale=240.0)
+lips = make_mat('Lips', (0.42, 0.12, 0.11), rough=0.28, sss=0.45, sss_scale=0.008, coat=0.25)
+sclera = make_mat('Eye_Sclera', (0.82, 0.80, 0.77), rough=0.10, sss=0.25, sss_scale=0.004, coat=0.5)
+iris = make_mat('Eye_Iris', (0.12, 0.08, 0.04), rough=0.12, coat=1.0)
+pupil = make_mat('Eye_Pupil', (0.005, 0.005, 0.005), rough=0.05, coat=1.0)
+brow = make_mat('Brow', (0.035, 0.025, 0.018), rough=0.45)
+cloth = make_mat('Cloth_Wool', (0.035, 0.045, 0.065), rough=0.78, sheen=0.65, bump=0.18, bump_scale=420.0)
+pants = make_mat('Cloth_Twill', (0.025, 0.03, 0.042), rough=0.82, sheen=0.35, bump=0.12, bump_scale=360.0)
+shoes = make_mat('Leather', (0.015, 0.015, 0.018), rough=0.38, coat=0.35)
+studio = make_mat('Studio_Cyclorama', (0.045, 0.05, 0.065), rough=0.72)
+
+def make_hair_mat():
+    return make_mat('Hair_Dark', (0.028, 0.018, 0.012), rough=0.32, coat=0.2, bump=0.05, bump_scale=300.0)
+hair = make_hair_mat()
+
+def link(obj, mat):
+    if mat is not None:
+        obj.data.materials.append(mat)
+    return obj
+
+def ellipsoid(name, center, scale, mat=None, segs=32, rings=20):
+    mesh = bpy.data.meshes.new(name)
+    bm = bmesh.new()
+    bmesh.ops.create_uvsphere(bm, u_segments=segs, v_segments=rings, radius=1.0)
+    c = Vector(center); s = Vector(scale)
+    for v in bm.verts:
+        v.co = Vector((v.co.x * s.x + c.x, v.co.y * s.y + c.y, v.co.z * s.z + c.z))
+    bm.to_mesh(mesh); bm.free()
+    for poly in mesh.polygons: poly.use_smooth = True
+    obj = bpy.data.objects.new(name, mesh)
+    scene.collection.objects.link(obj)
+    return link(obj, mat)
+
+def limb(name, p1, p2, r1, r2, mat=None, segs=20):
+    a = Vector(p1); b = Vector(p2); delta = b - a; length = delta.length
+    mesh = bpy.data.meshes.new(name)
+    bm = bmesh.new()
+    bmesh.ops.create_cone(bm, cap_ends=True, cap_tris=False, segments=segs, radius1=r1, radius2=r2, depth=length)
+    rot = delta.to_track_quat('Z', 'Y').to_matrix()
+    mid = (a + b) * 0.5
+    for v in bm.verts:
+        v.co = rot @ v.co + mid
+    bm.to_mesh(mesh); bm.free()
+    for poly in mesh.polygons: poly.use_smooth = True
+    obj = bpy.data.objects.new(name, mesh)
+    scene.collection.objects.link(obj)
+    return link(obj, mat)
+
+def loft(name, rings, mat=None, segs=24):
+    mesh = bpy.data.meshes.new(name)
+    verts = []; faces = []
+    for z, rx, ry in rings:
+        for i in range(segs):
+            ang = 2 * math.pi * i / segs
+            verts.append((math.cos(ang) * rx, math.sin(ang) * ry, z))
+    for r in range(len(rings) - 1):
+        for i in range(segs):
+            a = r * segs + i; b = r * segs + (i + 1) % segs
+            c = (r + 1) * segs + i; d = (r + 1) * segs + (i + 1) % segs
+            faces.append((a, b, d, c))
+    bottom_center = len(verts); verts.append((0, 0, rings[0][0]))
+    top_center = len(verts); verts.append((0, 0, rings[-1][0]))
+    top_base = (len(rings) - 1) * segs
+    for i in range(segs):
+        faces.append((bottom_center, (i + 1) % segs, i))
+        faces.append((top_center, top_base + i, top_base + (i + 1) % segs))
+    mesh.from_pydata(verts, [], faces)
+    mesh.update()
+    for poly in mesh.polygons: poly.use_smooth = True
+    obj = bpy.data.objects.new(name, mesh)
+    scene.collection.objects.link(obj)
+    return link(obj, mat)
+
+torso = loft('Shirt_Torso', [(0.98,0.155,0.105),(1.06,0.142,0.098),(1.16,0.132,0.094),(1.27,0.152,0.104),(1.36,0.182,0.114),(1.43,0.195,0.108),(1.465,0.15,0.088)], cloth)
+sub = torso.modifiers.new('Subsurf', 'SUBSURF'); sub.levels = 1; sub.render_levels = 2
+pelvis = ellipsoid('Trousers_Pelvis', (0,0.005,0.99), (0.17,0.11,0.125), pants)
+for side, x in (('L',-0.088),('R',0.088)):
+    limb('Trousers_Thigh_'+side, (x,0,0.95), (x*1.05,-0.005,0.53), 0.078,0.058, pants)
+    ellipsoid('Trousers_Knee_'+side, (x*1.05,-0.005,0.52), (0.058,0.062,0.062), pants, 24, 16)
+    limb('Trousers_Shin_'+side, (x*1.05,-0.005,0.51), (x,0.005,0.105), 0.056,0.038, pants)
+    ellipsoid('Shoe_'+side, (x,-0.045,0.048), (0.055,0.13,0.048), shoes)
+limb('Neck', (0,0.005,1.43), (0,0.0,1.59), 0.056, 0.05, skin)
+head = ellipsoid('Head', (0,0,1.685), (0.088,0.106,0.123), skin, 48, 32)
+ellipsoid('Jaw', (0,-0.018,1.62), (0.068,0.08,0.072), skin)
+ellipsoid('Cheek_L', (-0.045,-0.07,1.655), (0.035,0.032,0.038), skin)
+ellipsoid('Cheek_R', (0.045,-0.07,1.655), (0.035,0.032,0.038), skin)
+ellipsoid('Nose', (0,-0.108,1.665), (0.013,0.025,0.033), skin)
+ellipsoid('NoseTip', (0,-0.122,1.652), (0.016,0.016,0.013), skin)
+ellipsoid('Ear_L', (-0.091,0.005,1.675), (0.014,0.023,0.034), skin)
+ellipsoid('Ear_R', (0.091,0.005,1.675), (0.014,0.023,0.034), skin)
+ellipsoid('Lip_Upper', (0,-0.099,1.629), (0.026,0.013,0.007), lips)
+ellipsoid('Lip_Lower', (0,-0.098,1.616), (0.024,0.014,0.008), lips)
+ellipsoid('Eyebrow_L', (-0.036,-0.096,1.713), (0.028,0.008,0.005), brow)
+ellipsoid('Eyebrow_R', (0.036,-0.096,1.713), (0.028,0.008,0.005), brow)
+for side, x in (('L',-0.034),('R',0.034)):
+    ellipsoid('Eye_Sclera_'+side, (x,-0.096,1.686), (0.017,0.014,0.013), sclera)
+    ellipsoid('Eye_Iris_'+side, (x,-0.109,1.686), (0.0075,0.0025,0.0075), iris)
+    ellipsoid('Eye_Pupil_'+side, (x,-0.111,1.686), (0.0032,0.0012,0.0032), pupil)
+for side, s in (('L',-1),('R',1)):
+    ellipsoid('Shirt_Shoulder_'+side, (s*0.205,0.005,1.425), (0.075,0.075,0.072), cloth)
+    limb('Shirt_UpperArm_'+side, (s*0.21,0.005,1.42), (s*0.245,0.0,1.15), 0.058,0.048, cloth)
+    ellipsoid('Shirt_Elbow_'+side, (s*0.246,0.0,1.145), (0.048,0.05,0.05), cloth, 24, 16)
+    limb('Shirt_Forearm_'+side, (s*0.246,0.0,1.14), (s*0.255,-0.02,0.9), 0.046,0.038, cloth)
+    ellipsoid('Hand_'+side, (s*0.255,-0.025,0.84), (0.038,0.055,0.07), skin)
+
+# hair cap + particle hair
+def make_hair_cap():
+    mesh = bpy.data.meshes.new('Hair_Scalp')
+    center = Vector((0, 0.006, 1.7)); rx, ry, rz = 0.094, 0.112, 0.125
+    lon_count, lat_count = 32, 12
+    verts = []; faces = []
+    for j in range(lat_count + 1):
+        phi = math.radians(8 + j * (72 / lat_count))
+        for i in range(lon_count):
+            theta = 2 * math.pi * i / lon_count
+            verts.append((center.x + math.sin(phi) * math.cos(theta) * rx,
+                          center.y + math.sin(phi) * math.sin(theta) * ry,
+                          center.z + math.cos(phi) * rz))
+    for j in range(lat_count):
+        for i in range(lon_count):
+            a = j * lon_count + i; b = j * lon_count + (i + 1) % lon_count
+            c = (j + 1) * lon_count + i; d = (j + 1) * lon_count + (i + 1) % lon_count
+            cz = (verts[a][2] + verts[b][2] + verts[c][2] + verts[d][2]) / 4
+            cy = (verts[a][1] + verts[b][1] + verts[c][1] + verts[d][1]) / 4
+            if cy < -0.028 and cz < 1.752:
+                continue
+            faces.append((a, c, b)); faces.append((b, c, d))
+    mesh.from_pydata(verts, [], faces); mesh.update()
+    bm = bmesh.new(); bm.from_mesh(mesh); bmesh.ops.recalc_face_normals(bm, faces=bm.faces); bm.to_mesh(mesh); bm.free()
+    for poly in mesh.polygons: poly.use_smooth = True
+    obj = bpy.data.objects.new('Hair_Scalp', mesh); scene.collection.objects.link(obj)
+    link(obj, hair)
+    obj.data.materials.append(hair)
+    mod = obj.modifiers.new('Hair_Particles', 'PARTICLE_SYSTEM')
+    ps = mod.particle_system; settings = ps.settings
+    settings.type = 'HAIR'
+    settings.count = 250
+    settings.hair_length = 0.07
+    settings.hair_step = 3
+    settings.radius_scale = 0.0009
+    settings.root_radius = 1.0
+    settings.tip_radius = 0.05
+    settings.child_type = 'INTERPOLATED'
+    settings.child_percent = 2
+    settings.rendered_child_count = 2
+    settings.child_length = 1.0
+    settings.material = 1
+    return obj
+make_hair_cap()
+
+# armature
+arm = bpy.data.armatures.new('HumanRig')
+rig = bpy.data.objects.new('HumanRig', arm)
+scene.collection.objects.link(rig)
+bpy.context.view_layer.objects.active = rig
+bpy.ops.object.mode_set(mode='EDIT')
+def bone(name, head, tail, parent=None, connect=False):
+    b = arm.edit_bones.new(name); b.head = head; b.tail = tail
+    if parent:
+        b.parent = arm.edit_bones[parent]; b.use_connect = connect
+    return b
+bone('hips', (0,0,0.93), (0,0,1.05))
+bone('spine', (0,0,1.05), (0,0,1.25), 'hips', True)
+bone('chest', (0,0,1.25), (0,0,1.45), 'spine', True)
+bone('neck', (0,0,1.45), (0,0,1.58), 'chest', True)
+bone('head', (0,0,1.58), (0,0,1.82), 'neck', True)
+bone('upper_arm.L', (-0.205,0.005,1.42), (-0.245,0.0,1.15), 'chest')
+bone('forearm.L', (-0.245,0.0,1.15), (-0.255,-0.02,0.9), 'upper_arm.L', True)
+bone('hand.L', (-0.255,-0.02,0.9), (-0.255,-0.025,0.78), 'forearm.L', True)
+bone('upper_arm.R', (0.205,0.005,1.42), (0.245,0.0,1.15), 'chest')
+bone('forearm.R', (0.245,0.0,1.15), (0.255,-0.02,0.9), 'upper_arm.R', True)
+bone('hand.R', (0.255,-0.02,0.9), (0.255,-0.025,0.78), 'forearm.R', True)
+bone('thigh.L', (-0.088,0,0.95), (-0.092,-0.005,0.53), 'hips')
+bone('shin.L', (-0.092,-0.005,0.53), (-0.088,0.005,0.105), 'thigh.L', True)
+bone('foot.L', (-0.088,0.005,0.105), (-0.088,-0.12,0.04), 'shin.L', True)
+bone('thigh.R', (0.088,0,0.95), (0.092,-0.005,0.53), 'hips')
+bone('shin.R', (0.092,-0.005,0.53), (0.088,0.005,0.105), 'thigh.R', True)
+bone('foot.R', (0.088,0.005,0.105), (0.088,-0.12,0.04), 'shin.R', True)
+bpy.ops.object.mode_set(mode='OBJECT')
+
+# bind: rigid parts to nearest bone; torso blended
+bone_for = {
+    'Shirt_Torso': None, 'Trousers_Pelvis': 'hips', 'Neck': 'neck', 'Head': 'head', 'Jaw': 'head',
+    'Cheek_L': 'head', 'Cheek_R': 'head', 'Nose': 'head', 'NoseTip': 'head', 'Ear_L': 'head', 'Ear_R': 'head',
+    'Lip_Upper': 'head', 'Lip_Lower': 'head', 'Eyebrow_L': 'head', 'Eyebrow_R': 'head', 'Eye_Sclera_L': 'head',
+    'Eye_Sclera_R': 'head', 'Eye_Iris_L': 'head', 'Eye_Iris_R': 'head', 'Eye_Pupil_L': 'head', 'Eye_Pupil_R': 'head',
+    'Hair_Scalp': 'head',
+    'Shirt_Shoulder_L': 'chest', 'Shirt_Shoulder_R': 'chest',
+    'Shirt_UpperArm_L': 'upper_arm.L', 'Shirt_Elbow_L': 'upper_arm.L', 'Shirt_Forearm_L': 'forearm.L', 'Hand_L': 'hand.L',
+    'Shirt_UpperArm_R': 'upper_arm.R', 'Shirt_Elbow_R': 'upper_arm.R', 'Shirt_Forearm_R': 'forearm.R', 'Hand_R': 'hand.R',
+    'Trousers_Thigh_L': 'thigh.L', 'Trousers_Knee_L': 'thigh.L', 'Trousers_Shin_L': 'shin.L', 'Shoe_L': 'foot.L',
+    'Trousers_Thigh_R': 'thigh.R', 'Trousers_Knee_R': 'thigh.R', 'Trousers_Shin_R': 'shin.R', 'Shoe_R': 'foot.R',
+}
+for name, bone_name in bone_for.items():
+    obj = bpy.data.objects.get(name)
+    if not obj:
+        continue
+    if bone_name is None:
+        groups = {}
+        for gname in ('hips', 'spine', 'chest'):
+            groups[gname] = obj.vertex_groups.new(name=gname)
+        for v in obj.data.vertices:
+            z = v.co.z
+            if z <= 1.08: weights = (1.0, 0.0, 0.0)
+            elif z <= 1.24:
+                t = (z - 1.08) / 0.16; weights = (1.0 - t, t, 0.0)
+            elif z <= 1.36:
+                t = (z - 1.24) / 0.12; weights = (0.0, 1.0 - t, t)
+            else: weights = (0.0, 0.0, 1.0)
+            for gname, weight in zip(('hips', 'spine', 'chest'), weights):
+                if weight > 0:
+                    groups[gname].add([v.index], weight, 'REPLACE')
+    else:
+        vg = obj.vertex_groups.new(name=bone_name)
+        vg.add(list(range(len(obj.data.vertices))), 1.0, 'REPLACE')
+    mod = obj.modifiers.new('Armature', 'ARMATURE')
+    mod.object = rig
+    obj.parent = rig
+
+# head shape key Smile
+head.shape_key_add(name='Basis')
+smile = head.shape_key_add(name='Smile')
+for i, v in enumerate(head.data.vertices):
+    x, y, z = v.co
+    if 1.59 < z < 1.66 and y < -0.04 and abs(x) > 0.018:
+        factor = min(1.0, abs(x) / 0.07)
+        smile.data[i].co.z += 0.009 * factor
+        smile.data[i].co.y += 0.002 * factor
+
+# pose animation
+for pb in rig.pose.bones:
+    pb.rotation_mode = 'XYZ'
+rig.animation_data_create()
+action = bpy.data.actions.new('Idle_Wave')
+rig.animation_data.action = action
+def key_pose(frame, poses, smile_value=None):
+    for bname, rot in poses.items():
+        pb = rig.pose.bones[bname]
+        pb.rotation_euler = rot
+        pb.keyframe_insert('rotation_euler', frame=frame)
+    if smile_value is not None:
+        smile.value = smile_value
+        smile.keyframe_insert('value', frame=frame)
+key_pose(1, {'spine': (0,0,0), 'chest': (0,0,0), 'neck': (0,0,0), 'head': (0,0,0), 'upper_arm.R': (0,0,0), 'forearm.R': (0,0,0), 'upper_arm.L': (0,0,0)}, 0.0)
+key_pose(14, {'spine': (0.01,0,0.02), 'chest': (0.025,0,-0.02), 'neck': (0,0,0.05), 'head': (0,0,0.10), 'upper_arm.R': (0,0,-0.55), 'forearm.R': (0,0,-0.55), 'upper_arm.L': (0,0,0.03)}, 0.55)
+key_pose(26, {'spine': (0.0,0,0.0), 'chest': (0.0,0,-0.03), 'neck': (0,0,0.08), 'head': (0,0,0.16), 'upper_arm.R': (0,0,-0.9), 'forearm.R': (0,0,-0.75), 'upper_arm.L': (0,0,0.03)}, 1.0)
+key_pose(38, {'spine': (0.01,0,0.02), 'chest': (0.02,0,-0.015), 'neck': (0,0,0.04), 'head': (0,0,0.06), 'upper_arm.R': (0,0,-0.45), 'forearm.R': (0,0,-0.45), 'upper_arm.L': (0,0,0.02)}, 0.4)
+key_pose(48, {'spine': (0,0,0), 'chest': (0,0,0), 'neck': (0,0,0), 'head': (0,0,0), 'upper_arm.R': (0,0,0), 'forearm.R': (0,0,0), 'upper_arm.L': (0,0,0)}, 0.0)
+
+# studio backdrop
+ellipsoid('Backdrop_Floor', (0,0,-0.04), (6,6,0.04), studio, 48, 8)
+wall = ellipsoid('Backdrop_Wall', (0,2.2,2.2), (4,0.08,2.2), studio, 32, 20)
+# world
+world = scene.world or bpy.data.worlds.new('World')
+scene.world = world
+if getattr(world, 'node_tree', None) is None:
+    world.use_nodes = True
+bg = world.node_tree.nodes.get('Background')
+if bg:
+    bg.inputs[0].default_value = (0.012, 0.014, 0.02, 1.0)
+    bg.inputs[1].default_value = 1.0
+
+def add_area(name, loc, target, energy, size, color):
+    data = bpy.data.lights.new(name, 'AREA')
+    data.energy = energy; data.shape = 'RECTANGLE'; data.size = size; data.size_y = size * 0.7
+    data.color = color
+    obj = bpy.data.objects.new(name, data); scene.collection.objects.link(obj)
+    obj.location = loc
+    obj.rotation_euler = (Vector(target) - Vector(loc)).to_track_quat('-Z', 'Y').to_euler()
+    return obj
+add_area('Key_Softbox', (-1.6, -2.4, 2.3), (0, 0, 1.55), 180, 1.3, (1.0, 0.91, 0.83))
+add_area('Fill_Softbox', (1.8, -2.0, 1.55), (0, 0, 1.45), 55, 2.0, (0.80, 0.89, 1.0))
+add_area('Rim_Strip', (0.9, 1.7, 2.25), (0, 0, 1.6), 190, 0.85, (0.9, 0.95, 1.0))
+add_area('Hair_Top', (0, 0.2, 2.9), (0, 0, 1.7), 35, 1.0, (1.0, 0.96, 0.9))
+
+# camera + focus
+cam_data = bpy.data.cameras.new('PortraitCamera')
+cam = bpy.data.objects.new('PortraitCamera', cam_data); scene.collection.objects.link(cam)
+cam.location = (0.72, -4.1, 1.56); scene.camera = cam
+cam.rotation_euler = (Vector((0, 0, 1.28)) - cam.location).to_track_quat('-Z', 'Y').to_euler()
+cam_data.lens = 55; cam_data.sensor_width = 36; cam_data.dof.use_dof = True; cam_data.dof.aperture_fstop = 2.2
+focus = bpy.data.objects.new('Focus_Eyes', None); scene.collection.objects.link(focus); focus.location = (0, -0.08, 1.68)
+cam_data.dof.focus_object = focus
+
+scene.render.resolution_x = 512; scene.render.resolution_y = 768; scene.render.resolution_percentage = 100
+scene.render.image_settings.file_format = 'PNG'
+result = {'objects': len(bpy.data.objects), 'bones': len(rig.pose.bones), 'action': action.name,
+          'skin': skin.name, 'rigged': bool(head.parent == rig), 'has_smile': bool(head.data.shape_keys is not None)}
+```
+<!-- human-recipe:end -->
+
+**验收与排错**
+
+- 两帧必须不同：抽 `frame=1` 与 `frame=26`，或对比动画 PNG；相同说明关键帧/绑定未生效（检查 `rig.animation_data.action`、骨架修改器、形态键 action）。
+- 人物太小/偏出画面：检查相机 `lens`、位置、`focus_object` 与人物 bbox；全身约 55mm/4.1m，半身约 85mm/1.6–2m。
+- 画面全黑/皮肤发灰：检查蒙皮权重、灯方向/面积光能量、`viewTransform`、世界背景；金属/玻璃必须有环境或面积光反射。
+- 导出 GLB 丢动画/蒙皮/表情：确认 `animations/skins/morph=true`、`frameRange` 与 `frameStart/frameEnd` 覆盖动作范围、`forceSampling=true` 兼容约束/驱动器；检查返回 `animations/skins/morphTargets`。
+- 渲染超时：降分辨率/samples、关 motionBlur、减毛发或缩小帧区间分段渲染；`render_blender_animation` 默认超时 30 分钟。
+
 ## 4. 工具调用顺序
 
 **从零做场景**
@@ -380,6 +783,14 @@ scene3d 具备完整 PBR 实时渲染管线，**不要预设“这条管线做�
 4. `register_3d_asset`：复制进 `.3d/models/` 并登记（同名不同内容自动 `-v02`）
 5. `render_3d_preview` 单独出图检查，再 `create_3d_scene` 放进场景
 6. 需要运行时特效着色时：`create_3d_shader` 写 GLSL → 在场景 `material.shader` 引用（模型材质会被整体覆盖）→ `render_3d_preview` 看 `shaders=` 与 `shaderErrors`
+
+**用 Blender 做超写实真人/角色动画**
+
+1. `activate_tool_group({ group: "blender" })` → 读本节 3.7；`get_blender_info` 静态确认 bpy 可用（需实测传 `runtime: true`）。
+2. 有扫描/绑定角色：`import_blender_asset` 导入并看 `meshes/armatures/actions/hasSkin/hasMorph`；没有资产：用 3.7 程序化人台模板 `run_blender_python` 搭基线（不得把占位人体宣称为超写实成片）。
+3. `run_blender_python` 调材质（SSS 皮肤/眼睛/毛发/织物）、骨架动作、形态键、灯光与相机；`render_blender_scene frame=<首/中/尾>` 抽帧并用 `view_image` 质检，按返回 `durationMs` 与画面每次只调一个维度。
+4. `render_blender_animation` 先用 `width=384–512 / samples=8–16 / frameStep` 预览动态与节奏，再 `width=1080 height=1350 samples=64–256 denoise=true adaptive=true motionBlur=true` 出 PNG + MP4/WebM；看返回 `frames/avgFrameMs/warnings`。
+5. `export_blender_glb` 勾选 `animations/skins/morph/frameRange/forceSampling` → 检查返回 `animations/skins/morphTargets` → `inspect_3d_asset` / `check_3d_asset` 验证；需要 Web 预览时再放进 scene3d 场景 `render_3d_preview`。
 
 **GLSL 自定义着色器（云/水/全息/能量/溶解/卡通）**
 
@@ -429,12 +840,13 @@ scene3d 具备完整 PBR 实时渲染管线，**不要预设“这条管线做�
 ## 7. Blender → GLB 导出清单
 
 1. 单位：米；`Apply Transform`（Ctrl+A → All Transforms），避免缩放继承。
-2. 导出：glTF 2.0 Binary (`.glb`)，勾选 `+Y Up`（Three.js 的 Y 轴向上；漏勾会"躺平"）。
-3. 压缩：**不要**开 Draco / Meshopt / BasisU —— IDE 预览与大部分 Web 端需要额外解码器。
-4. 贴图：打包进 GLB（`Images: Automatic`），颜色贴图 sRGB，法线/粗糙度 Non-Color。
-5. 动画：命名可读（`Idle`/`Walk`），预览只自动播放第一条。
-6. 导出后必须 `inspect_3d_asset` 验证三角面、包围盒、材质、动画数量。
+2. 导出：`export_blender_glb output=.3d/models/<slug>.glb yup=true`（+Y Up，Three.js 需要；漏勾会“躺平”）。
+3. 压缩：**不要**开 Draco / Meshopt / BasisU —— IDE 预览与大部分 Web 端需要额外解码器；工具默认也不启用。
+4. 贴图：打包进 GLB（bpy 默认自动嵌入），颜色贴图 sRGB，法线/粗糙度 Non-Color；单文件建议 ≤50MB。
+5. 动画/蒙皮/表情：`animations=true skins=true morph=true` 默认开启；多人/多动作时给动作命名（`Idle`/`Walk`/`Wave`），用 `frameRange=true + frameStart/frameEnd` 裁出片段，约束/驱动器驱动时加 `forceSampling=true`。Web 预览自动播放第一条动画。
+6. 导出后必须看返回的 `animations/skins/morphTargets`，再用 `inspect_3d_asset` / `check_3d_asset` 验证三角面、包围盒、材质、蒙皮 IBM 与动画。
 7. 运行时特效（全息、扫描线、能量护盾、水面、溶解、卡通描边）不要靠烘死贴图：GLB 负责复杂几何，场景 `material.shader` 用 GLSL 负责运行时着色（见 3.5，`create_3d_shader`）。
+8. 纯 JS `export_blender_glb`（传 `scene` 图元列表）只产静态基础图元，不支持骨骼/形态键/动画；真人角色必须走 bpy 通路（不传 `scene`）。
 
 ## 8. 色彩与渲染
 
@@ -494,6 +906,14 @@ scene3d 具备完整 PBR 实时渲染管线，**不要预设“这条管线做�
 | shader 没引入 tonemapping/colorspace | 输出颜色偏暗/过饱和 | `gl_FragColor = ...` 后加 `#include <tonemapping_fragment>` 与 `#include <colorspace_fragment>` |
 | 用了 `uTime` 但场景无 `animation.duration` | 动画导出时只有静态帧 | 加 `animation: { duration, fps }`，逐帧导出按 `setTime(t)` 求值 |
 | 导出后不抽关键帧质检 | 构图/曝光问题带病交付 | `render_3d_keyframes` 后逐张 `view_image` |
+| 程序化拼的人体宣称“超写实真人” | 交付物是塑料人台，用户预期落空 | 超写实需扫描/绑定角色 + 照片贴图；无资产时明确说明占位用途与差距（3.7） |
+| 用 `render_blender_scene` 逐帧手写循环出动画 | 无进度/耗时统计、易超时、难分帧质检 | 用 `render_blender_animation`：`frameStart/frameEnd/frameStep` + 可选 MP4/WebM |
+| Cycles 未开降噪/自适应就猛加 samples | CPU 渲染极慢且噪点仍高 | 默认 `denoise=true adaptive=true`；预览 8–32、成品 64–256 samples |
+| 动画忘开运动模糊 | 人物动作僵硬、像跳帧 | `motionBlur=true`（快门 0.5）；纯抽帧质检可临时关 |
+| 面积光能量动辄 500W+ | 皮肤/背景过曝发白、头发失去层次 | 2–3m 距离从 30–200W 起调，配合 `exposure`/`viewTransform`/`look` |
+| `export_blender_glb` 后不看 `animations/skins/morphTargets` | 导出静帧/丢表情/丢蒙皮带病交付 | 检查返回值；必要时 `frameRange=true`、`forceSampling=true` 后重导 |
+| 长动画一次渲染 4K 全帧 | 超过 30 分钟超时被杀，前功尽弃 | 先 `frameStep`/半分辨率预览；成品按镜头分段调用并降低 samples/毛发 |
+| 粒子头发/SSS 参数过高 | CPU 渲染慢 10 倍以上 | 预览 `parent ≤ 400 / children ≤ 2`，成品逐步加；用 `avgFrameMs` 监控 |
 
 ## 11. 编译检查覆盖范围
 

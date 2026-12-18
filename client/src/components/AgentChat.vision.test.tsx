@@ -327,6 +327,53 @@ describe('AgentChat 视觉理解模式', () => {
         expect(screen.getByTestId('agent-chat-input')).toHaveValue('');
     });
 
+    it('h1. 暂停后清空会话给出进行中反馈，后端完成后清空 UI', async () => {
+        renderChat();
+        fireEvent.change(screen.getByTestId('agent-chat-input'), { target: { value: '长任务' } });
+        await sendCurrent();
+        await waitFor(() => expect(screen.getAllByTitle('停止生成').length).toBeGreaterThan(0));
+
+        fireEvent.click(screen.getAllByTitle('停止生成')[0]);
+        await waitFor(() => expect(screen.getByTitle('清空历史会话')).toBeInTheDocument());
+        expect((window as any).electronAPI.cancelAgentChat).toHaveBeenCalled();
+
+        let resolveClear!: (value: { success: boolean }) => void;
+        const clearPromise = new Promise<{ success: boolean }>((resolve) => { resolveClear = resolve; });
+        (window as any).electronAPI.clearSession.mockImplementationOnce(() => clearPromise);
+
+        fireEvent.click(screen.getByTitle('清空历史会话'));
+        fireEvent.click(await screen.findByRole('button', { name: '确认清空' }));
+
+        expect(await screen.findByTestId('clear-session-status')).toHaveTextContent('清空中');
+        expect(screen.getByTitle('正在清空会话')).toBeDisabled();
+
+        await act(async () => {
+            resolveClear({ success: true });
+            await Promise.resolve();
+        });
+
+        await waitFor(() => expect(screen.queryByTestId('clear-session-status')).toBeNull());
+        await waitFor(() => expect(screen.getByTestId('agent-chat-input')).toHaveValue(''));
+        expect(screen.queryByTitle('清空历史会话')).toBeNull();
+        expect(screen.getByText('会话已清空')).toBeInTheDocument();
+    });
+
+    it('h1b. 清空失败时显示错误反馈并恢复清空按钮', async () => {
+        renderChat();
+        fireEvent.change(screen.getByTestId('agent-chat-input'), { target: { value: '第一轮' } });
+        await sendCurrent();
+        await finishStream();
+        await waitFor(() => expect(screen.getByTitle('清空历史会话')).toBeInTheDocument());
+
+        (window as any).electronAPI.clearSession.mockRejectedValueOnce(new Error('后台未响应'));
+        fireEvent.click(screen.getByTitle('清空历史会话'));
+        fireEvent.click(await screen.findByRole('button', { name: '确认清空' }));
+
+        expect(await screen.findByText('清空失败：后台未响应')).toBeInTheDocument();
+        expect(screen.getByTitle('清空历史会话')).toBeEnabled();
+        expect(screen.queryByTestId('clear-session-status')).toBeNull();
+    });
+
     it('h2. 清空会话并重新挂载后，方向键上召回文本与附件，再发送仍携带 attachmentId', async () => {
         const first = renderChat();
         fireEvent.click(await screen.findByTestId('vision-toggle'));

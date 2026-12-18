@@ -115,6 +115,151 @@ describe.skipIf(!python || !built)('blenderWorker + bpy（真实冒烟）', () =
         expect(result.bytes).toBeGreaterThan(0);
         expect(existsSync(output)).toBe(true);
     }, 120000);
+    it('renders a selected animation frame with denoise / motion blur / color management', async () => {
+        await client.runPython([
+            'import bpy, mathutils',
+            'for obj in list(bpy.data.objects): bpy.data.objects.remove(obj, do_unlink=True)',
+            'bpy.ops.mesh.primitive_uv_sphere_add(radius=0.4, location=(-0.8, 0, 0))',
+            'body = bpy.context.object; body.name = "Hero"',
+            'body.keyframe_insert("location", frame=1)',
+            'body.location = (0.8, 0, 0)',
+            'body.keyframe_insert("location", frame=5)',
+            'bpy.ops.mesh.primitive_plane_add(size=6, location=(0, 0, -0.41))',
+            'bpy.ops.object.light_add(type="AREA", location=(0, -2, 2)); bpy.context.object.data.energy = 300',
+            'bpy.ops.object.camera_add(location=(0, -4, 1.2)); cam = bpy.context.object; bpy.context.scene.camera = cam',
+            'cam.rotation_euler = (mathutils.Vector((0, 0, 0)) - cam.location).to_track_quat("-Z", "Y").to_euler()',
+            'scene = bpy.context.scene; scene.frame_start = 1; scene.frame_end = 5; scene.render.fps = 24',
+            'result = "hero-animated"',
+        ].join('\n'), { timeoutMs: 60000 });
+        const output = path.join(workDir, 'renders', 'hero-f3.png');
+        const result = await client.render({ outputPath: output, width: 64, height: 64, samples: 4, frame: 3,
+            denoise: true, adaptive: true, adaptiveThreshold: 0.05, motionBlur: true, motionBlurShutter: 0.5,
+            exposure: 0.2, viewTransform: 'AgX', look: 'AgX - Medium High Contrast', persistentData: true,
+        }, { timeoutMs: 120000 });
+        expect(result).toMatchObject({ frame: 3, denoised: true, adaptive: true, motionBlur: true,
+            viewTransform: 'AgX', look: 'AgX - Medium High Contrast', width: 64, height: 64 });
+        expect(result.exposure).toBeCloseTo(0.2, 5);
+        expect(result.bytes).toBeGreaterThan(0);
+        const buffer = await fs.readFile(output);
+        expect(buffer.subarray(0, 8).equals(PNG_SIGNATURE)).toBe(true);
+        const invalid = await expectToolError(client.render({ outputPath: output, width: 16, height: 16, samples: 1,
+            viewTransform: 'Not-A-Transform', }, { timeoutMs: 30000 }), BLENDER_ERROR_CODES.invalidRequest);
+        expect(invalid.message).toContain('viewTransform');
+    }, 180000);
+    it('renders a PNG animation sequence with frameStep, motion blur and timing stats', async () => {
+        const outputDir = path.join(workDir, 'renders', 'hero-anim');
+        const result = await client.renderAnimation({ outputDir, width: 64, height: 64, samples: 2,
+            frameStart: 1, frameEnd: 5, frameStep: 2, fps: 12, denoise: true, adaptive: true, motionBlur: true,
+            persistentData: true, }, { timeoutMs: 180000 });
+        expect(result).toMatchObject({ frameStart: 1, frameEnd: 5, frameStep: 2, frames: 3, fps: 12,
+            engine: 'CYCLES', denoise: true, adaptive: true, motionBlur: true, width: 64, height: 64 });
+        expect(result.durationSec).toBeCloseTo(5 / 12, 3);
+        expect(result.avgFrameMs).toBeGreaterThan(0);
+        expect(result.framePattern).toContain('frame-');
+        expect(result.firstFrame).toBe('renders/hero-anim/frame-0001.png');
+        expect(result.lastFrame).toBe('renders/hero-anim/frame-0005.png');
+        const files = [1, 3, 5].map((frame) => path.join(outputDir, `frame-000${frame}.png`));
+        const buffers = await Promise.all(files.map((file) => fs.readFile(file)));
+        for (const buffer of buffers) {
+            expect(buffer.length).toBeGreaterThan(0);
+            expect(buffer.subarray(0, 8).equals(PNG_SIGNATURE)).toBe(true);
+        }
+        // 第 1 帧与第 5 帧角色位置不同，渲染结果必须不同（证明关键帧动画生效）。
+        expect(buffers[0].equals(buffers[2])).toBe(false);
+        await expect(fs.stat(path.join(outputDir, 'frame-0002.png'))).rejects.toThrow();
+        const invalid = await expectToolError(client.renderAnimation({ outputDir, frameStart: 5, frameEnd: 1 },
+            { timeoutMs: 30000 }), BLENDER_ERROR_CODES.invalidRequest);
+        expect(invalid.message).toContain('frameEnd');
+    }, 240000);
+    it('exports a rigged morph humanoid GLB with animations and re-imports it', async () => {
+        await client.runPython([
+            'import bpy',
+            'for obj in list(bpy.data.objects): bpy.data.objects.remove(obj, do_unlink=True)',
+            'mesh = bpy.data.meshes.new("HumanMesh")',
+            'verts = [(-0.5,-0.5,0),(0.5,-0.5,0),(0.5,0.5,0),(-0.5,0.5,0),(-0.5,-0.5,1),(0.5,-0.5,1),(0.5,0.5,1),(-0.5,0.5,1)]',
+            'faces = [(0,1,2,3),(4,7,6,5),(0,4,5,1),(1,5,6,2),(2,6,7,3),(3,7,4,0)]',
+            'mesh.from_pydata(verts, [], faces); mesh.update()',
+            'body = bpy.data.objects.new("Human", mesh); bpy.context.scene.collection.objects.link(body)',
+            'body.shape_key_add(name="Basis"); smile = body.shape_key_add(name="Smile")',
+            'for index, point in enumerate(smile.data): point.co.z += 0.2 if index >= 4 else 0.0',
+            'body.active_shape_key_index = 1; smile = body.data.shape_keys.key_blocks["Smile"]',
+            'bpy.context.view_layer.objects.active = body; bpy.context.scene.frame_set(1)',
+            'smile.value = 0.0; smile.keyframe_insert("value", frame=1)',
+            'smile.value = 1.0; smile.keyframe_insert("value", frame=8)',
+            'arm = bpy.data.armatures.new("HumanRig"); rig = bpy.data.objects.new("Rig", arm)',
+            'bpy.context.scene.collection.objects.link(rig); bpy.context.view_layer.objects.active = rig',
+            'bpy.ops.object.mode_set(mode="EDIT"); bone = arm.edit_bones.new("root"); bone.head = (0,0,0); bone.tail = (0,0,1)',
+            'bpy.ops.object.mode_set(mode="OBJECT")',
+            'body.parent = rig; mod = body.modifiers.new("Armature", "ARMATURE"); mod.object = rig',
+            'group = body.vertex_groups.new(name="root"); group.add(list(range(8)), 1.0, "REPLACE")',
+            'bpy.context.view_layer.objects.active = rig; rig.pose.bones["root"].rotation_mode = "XYZ"',
+            'rig.pose.bones["root"].rotation_euler = (0,0,0); rig.pose.bones["root"].keyframe_insert("rotation_euler", frame=1)',
+            'rig.pose.bones["root"].rotation_euler = (0.4,0,0); rig.pose.bones["root"].keyframe_insert("rotation_euler", frame=8)',
+            'scene = bpy.context.scene; scene.frame_start = 1; scene.frame_end = 8',
+            'result = "human-rigged"',
+        ].join('\n'), { timeoutMs: 60000 });
+        const exportedPath = path.join(workDir, 'exports', 'human.glb');
+        const exported = await client.exportGlb({ outputPath: exportedPath, animations: true, skins: true, morph: true,
+            frameRange: true, frameStart: 1, frameEnd: 8, forceSampling: true, }, { timeoutMs: 60000 });
+        expect(exported.animations).toBeGreaterThanOrEqual(1);
+        expect(exported.skins).toBeGreaterThanOrEqual(1);
+        expect(exported.morphTargets).toBe(true);
+        expect(exported.triangles).toBeGreaterThan(0);
+        expect(exported.bytes).toBeGreaterThan(0);
+        const header = await fs.readFile(exportedPath);
+        expect(header.subarray(0, 4).toString('ascii')).toBe('glTF');
+        await client.runPython('import bpy\nfor obj in list(bpy.data.objects): bpy.data.objects.remove(obj, do_unlink=True)\nbpy.data.orphans_purge(do_recursive=True)\nresult = len(bpy.data.objects)',
+            { timeoutMs: 30000 });
+        const imported = await client.importAsset({ path: exportedPath, format: 'gltf', name: 'Hero',
+            location: [0, 0, 1], rotation: [0, 0, 0], scale: [1.2, 1.2, 1.2], }, { timeoutMs: 60000 });
+        expect(imported).toMatchObject({ format: 'gltf', root: 'Hero', hasSkin: true, hasMorph: true });
+        expect(imported.meshes).toBeGreaterThanOrEqual(1);
+        expect(imported.armatures).toBeGreaterThanOrEqual(1);
+        expect(imported.actions.length).toBeGreaterThanOrEqual(1);
+        expect(imported.triangles).toBeGreaterThanOrEqual(12);
+        expect(imported.objects).toBeGreaterThanOrEqual(3);
+        expect(imported.bbox.max[2]).toBeGreaterThan(0.5);
+    }, 180000);
+    it('runs the documented realistic human recipe from 3d-asset skill, renders frames and exports rigged GLB', async () => {
+        const skillPath = path.join(SERVER_ROOT, 'src', 'config', 'skills', '3d-asset', 'SKILL.md');
+        const skill = await fs.readFile(skillPath, 'utf8');
+        const match = /<!-- human-recipe:start -->\s*```python\r?\n([\s\S]*?)```\s*<!-- human-recipe:end -->/.exec(skill);
+        expect(match, '3d-asset SKILL.md 缺少 human-recipe 代码块').toBeTruthy();
+        const built = await client.runPython(match![1], { timeoutMs: 120000 });
+        expect(built.returnValue).toContain("'bones': 17");
+        expect(built.returnValue).toContain("'action': 'Idle_Wave'");
+        expect(built.returnValue).toContain("'has_smile': True");
+        const frame1 = path.join(workDir, 'renders', 'human', 'f001.png');
+        const frame26 = path.join(workDir, 'renders', 'human', 'f026.png');
+        const first = await client.render({ outputPath: frame1, width: 96, height: 128, samples: 2, frame: 1,
+            denoise: true, adaptive: true, motionBlur: false, }, { timeoutMs: 120000 });
+        const middle = await client.render({ outputPath: frame26, width: 96, height: 128, samples: 2, frame: 26,
+            denoise: true, adaptive: true, motionBlur: false, }, { timeoutMs: 120000 });
+        expect(first).toMatchObject({ frame: 1, denoised: true, width: 96, height: 128 });
+        expect(middle).toMatchObject({ frame: 26, denoised: true, width: 96, height: 128 });
+        expect(first.bytes).toBeGreaterThan(1000);
+        expect(middle.bytes).toBeGreaterThan(1000);
+        const [png1, png26] = await Promise.all([fs.readFile(frame1), fs.readFile(frame26)]);
+        expect(png1.subarray(0, 8).equals(PNG_SIGNATURE)).toBe(true);
+        expect(png1.equals(png26)).toBe(false);
+        const outputDir = path.join(workDir, 'renders', 'human-anim');
+        const animation = await client.renderAnimation({ outputDir, width: 96, height: 128, samples: 2,
+            frameStart: 1, frameEnd: 13, frameStep: 12, fps: 24, denoise: true, adaptive: true, motionBlur: true,
+            persistentData: true, }, { timeoutMs: 180000 });
+        expect(animation).toMatchObject({ frames: 2, motionBlur: true, denoise: true, adaptive: true });
+        expect(animation.avgFrameMs).toBeGreaterThan(0);
+        const frameName = (frame: number) => `frame-${String(frame).padStart(4, '0')}.png`;
+        const [anim1, anim13] = await Promise.all([1, 13].map((frame) => fs.readFile(path.join(outputDir, frameName(frame)))));
+        expect(anim1.equals(anim13)).toBe(false);
+        const exportedPath = path.join(workDir, 'exports', 'human-skill.glb');
+        const exported = await client.exportGlb({ outputPath: exportedPath, animations: true, skins: true, morph: true,
+            frameRange: true, frameStart: 1, frameEnd: 48, }, { timeoutMs: 120000 });
+        expect(exported.animations).toBeGreaterThanOrEqual(1);
+        expect(exported.skins).toBeGreaterThanOrEqual(1);
+        expect(exported.morphTargets).toBe(true);
+        expect(exported.triangles).toBeGreaterThan(1000);
+        expect(exported.bytes).toBeGreaterThan(10000);
+    }, 300000);
     it('blocks network, subprocess creation and writes outside the work dir', async () => {
         const network = await expectToolError(client.runPython('import socket\nsocket.socket().connect(("127.0.0.1", 80))', { timeoutMs: 30000 }), BLENDER_ERROR_CODES.sandboxViolation);
         expect(network.message).toContain('禁止网络访问');
@@ -164,7 +309,8 @@ describe.skipIf(!python || !built)('blenderWorker + bpy（真实冒烟）', () =
         BlenderProcessClient.resetInstance();
         try { const tools = new Map(BlenderTools.getDefinitions().map((definition) => [definition.name, definition]));
             expect([...tools.keys()]).toEqual([
-                'get_blender_info', 'run_blender_python', 'render_blender_scene', 'export_blender_glb', ]);
+                'get_blender_info', 'run_blender_python', 'render_blender_scene', 'render_blender_animation',
+                'import_blender_asset', 'export_blender_glb', ]);
             const info = await tools.get('get_blender_info')!.execute({}, { workspaceRoot: workDir });
             expect(info.ok).toBe(true);
             expect(info.bpyVersion).toMatch(/^5\.2\.2/);

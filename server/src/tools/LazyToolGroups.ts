@@ -38,13 +38,16 @@ export const LAZY_TOOL_GROUPS: Record<string, LazyToolGroupMeta> = { [SCENE3D_GR
             '复杂模型由 Blender 建模导出 .glb，再用 GLSL 做运行时着色。', '', '节奏建议：先 create_3d_scene（默认渲预览）确认构图 → 再批量出帧/动画/音轨。',
             '硬约束：单段 ≤900 帧、全片 ≤60s；只有 baseColor（无 PBR 贴图）、无骨骼/蒙皮动画。',
             '渲染是 CPU 软件光栅，无全局光照；要高质量定格图可再激活 blender 组用 cycles。', ].join('\n'), }, [BLENDER_GROUP_ID]: {
-        id: BLENDER_GROUP_ID, title: 'Blender / bpy（CPU 渲染与 GLB 导出）', hints: '用户要 bpy 建模脚本、Cycles/光栅渲染、导出 GLB 时使用',
-        toolNames: ['get_blender_info', 'run_blender_python', 'render_blender_scene', 'export_blender_glb'], help: [
-            'Blender 工具已启用：get_blender_info / run_blender_python / render_blender_scene / export_blender_glb。', '',
-            '引擎选择：engine=raster（软件光栅，快、无全局光照）给预览；engine=cycles（CPU 路径追踪，720p/32spp 约 3s/帧）只做定格。',
-            '生产环境无 GPU：不要尝试 WebGPU/GPU 路径。', '',
-            '先 get_blender_info 查 bpy 是否可用（默认静态探测）。不可用时四个 bpy 工具返回 BLENDER_UNAVAILABLE；',
-            'raster 渲染与纯 JS GLB 导出（export_blender_glb 传 scene）不受影响。', '若要用 blender 渲染 scene3d 场景，两个组都要激活。',
+        id: BLENDER_GROUP_ID, title: 'Blender / bpy（CPU 渲染、动画与 GLB 导出）', hints: '用户要 bpy 建模脚本、超写实真人/角色动画、Cycles/光栅渲染、导入扫描模型或导出 GLB 时使用',
+        toolNames: ['get_blender_info', 'run_blender_python', 'render_blender_scene', 'render_blender_animation', 'import_blender_asset', 'export_blender_glb'], help: [
+            'Blender 工具已启用：get_blender_info / run_blender_python / render_blender_scene / render_blender_animation / import_blender_asset / export_blender_glb。', '',
+            '写实真人/角色动画：read_skill("3d-asset") 的「超写实真人动画」章节有完整配方（扫描资产导入、PBR 皮肤/SSS/眼睛/头发、三灯、骨骼动画、抽帧质检、成品渲染）。',
+            '高质量资产优先：import_blender_asset 导入工作区 .glb/.gltf/.fbx/.obj/.stl/.usd 扫描/绑定角色，再 run_blender_python 调骨骼、表情、灯光与镜头。',
+            '引擎选择：engine=raster（软件光栅，快、无全局光照）给预览；engine=cycles（CPU 路径追踪，默认 OIDN 降噪 + 自适应采样）做写实定格与动画。',
+            '定格探索用 render_blender_scene（可传 frame 定格任意帧），确认后 render_blender_animation 输出 PNG 序列 + MP4/WebM；低采样/半分辨率预览，samples 64~256 出成品。',
+            '导出 Web 预览/交付用 export_blender_glb：默认带 animations/skins/morph（人脸表情），+Y Up，先检查返回的 animations/skins/morphTargets。', '',
+            '先 get_blender_info 查 bpy 是否可用（默认静态探测）。不可用时 bpy 工具返回 BLENDER_UNAVAILABLE；',
+            'raster 渲染与纯 JS GLB 导出（export_blender_glb 传 scene）不受影响。', '生产环境无 GPU：不要尝试 WebGPU/GPU 路径（Cycles 走 CPU）。',
         ].join('\n'), }, [KNOWLEDGE_GRAPH_GROUP_ID]: { id: KNOWLEDGE_GRAPH_GROUP_ID,
         title: '知识图谱（DuckDB kg_*）', hints: '用户要做实体关系建模、图谱查询/遍历/最短路径、社区发现/PageRank、批量导入或本体推理时使用',
         toolNames: ['kg_admin', 'kg_query', 'kg_upsert', 'kg_delete', 'kg_traverse', 'kg_path', 'kg_analyze',

@@ -1,6 +1,6 @@
 # 3D 场景与资产集成
 
-> 状态：v1.4（2026-12，新增照片级 PBR/IBL/水面反射/体积云/GTAO/SSR/自定义后期/原始网格/实例化与 HDRI 校验）· 作用域：Electron 桌面端 + Agent 工具链
+> 状态：v1.5（2026-12，新增 Blender 动画序列渲染、真人资产导入、骨骼/形态键 GLB 导出、降噪/自适应/运动模糊/色彩管理、人台配方与性能回归）· 作用域：Electron 桌面端 + Agent 工具链
 > 代码入口：[scene-runtime.ts](../client/src/three/scene-runtime.ts) · [Scene3dTools.ts](../server/src/tools/Scene3dTools.ts) · [glsl.ts](../server/src/scene3d/glsl.ts) · [Model3DPreview.tsx](../client/src/components/Model3DPreview.tsx)
 
 ## 1. 目标与边界
@@ -286,8 +286,33 @@ APNG 不重新编码：直接把每帧 PNG 的 IDAT 搬到 fdAT，因此体积�
 
 ### 3.7 技能与提示词
 
-- `server/src/config/skills/3d-asset/SKILL.md`：路线选择、场景速查、数据基元、时间轴、音效、GLSL 自定义着色器、工具顺序、视觉质量、性能预算、Blender 导出清单、高频错误。
+- `server/src/config/skills/3d-asset/SKILL.md`：路线选择、场景速查、数据基元、时间轴、音效、GLSL 自定义着色器、Blender 真人动画（3.7，含可执行人台模板）、工具顺序、视觉质量、性能预算、Blender 导出清单、高频错误。
 - `main-agent.json`：在 `skill_usage_contract` 中补充"3D 产物只进 `.3d/`、先读 `3d-asset`"的约束（不新增常驻条目，保持提示词预算）；能力清单同步。
+
+### 3.8 Blender / bpy 离线渲染与超写实真人动画
+
+`activate_tool_group("blender")` 后可用 6 个工具（bpy 5.2.2 常驻 Python，NDJSON IPC，Cycles CPU 路径追踪，支持 glTF 导入/导出）：
+
+| 工具 | 作用 |
+| --- | --- |
+| `get_blender_info` | 默认只读 venv 元数据静态探测（毫秒级，不启动 Python）；`runtime:true` 启动 bpy 查真实能力，`probeGpu:true` 额外探测无头 GPU/EEVEE |
+| `run_blender_python` | 在沙箱受限的 bpy 进程执行 Python，场景状态跨调用保留（禁止网络/子进程/工作区外写入）；返回 stdout/stderr/returnValue/objectNames/durationMs |
+| `render_blender_scene` | 单帧 PNG；支持 `scene` 图元描述或已有 bpy 场景；`frame` 定格动画任意帧；`engine=cycles`（默认）/`raster`（Node 侧 scene3d 光栅，不启动 Python）；`denoise`（默认 true，OIDN）/`adaptive`/`adaptiveThreshold`/`motionBlur`/`motionBlurShutter`/`exposure`/`viewTransform`/`look`/`persistentData`/`filmTransparent` |
+| `render_blender_animation` | 按帧区间渲染 `frame-XXXX.png` 序列：`frameStart/frameEnd/frameStep/fps` + 质量参数；返回 `frames/framePattern/durationSec/avgFrameMs/totalBytes/首尾帧`；工具层用本机 ffmpeg concat 封装 MP4（libx264）/WebM（libvpx-vp9），缺失 ffmpeg 仅 warning 并保留 PNG；单次 ≤14400 帧、默认超时 30 分钟 |
+| `import_blender_asset` | 导入工作区内 `.glb/.gltf/.fbx/.obj/.stl/.usd`（真人扫描/绑定角色）；可按 `location/rotation/scale` 创建父级 Empty；返回 `meshes/armatures/actions/triangles/hasSkin/hasMorph/bbox` |
+| `export_blender_glb` | 导出 GLB；支持 `animations/skins/morph/cameras/lights/yup/frameRange/frameStart/frameEnd/frameStep/forceSampling`（`applyModifiers` 默认 true，bpy 5.2 下形态键仍保留）；返回动画/蒙皮/形态键统计与包围盒；传 `scene` 走纯 JS 静态图元通路（不启动 Python） |
+
+**超写实真人动画链路**：`import_blender_asset`（扫描/绑定角色）或 3.7 程序化人台模板 → `run_blender_python` 配置 PBR 皮肤（SSS/毛孔 bump）、分层眼睛、粒子头发、织物 sheen、骨架/形态键/动作、四点柔光与 55–85mm 景深相机 → `render_blender_scene frame=…` 抽帧质检 → `render_blender_animation` 出 PNG+MP4/WebM → `export_blender_glb` 导出带蒙皮/形态键/动画的 GLB → `inspect_3d_asset` / `check_3d_asset` 验证。写实上限取决于扫描资产与贴图精度；程序化模板只用于打通管线与灯光镜头基线，不应宣称为超写实成片。
+
+**本轮代码检视与优化**：
+
+- Cycles 默认启用 OIDN 降噪 + 自适应采样，动画默认运动模糊 + `persistentData`（跨帧复用 BVH），降低 CPU 渲染耗时与噪点；返回实际 `denoised/adaptive/motionBlur/viewTransform/look/exposure` 便于闭环。
+- `_clear_scene` 递归清理孤儿数据块（mesh/armature/action/image/node_group/hair…），反复构建带贴图/骨架/毛发场景不再持续涨内存；场景包围盒改用求值后网格，骨骼变形后自动取景仍准确。
+- `BlenderProcessClient` 排队阶段也响应 `AbortSignal`：立即返回 `BLENDER_CANCELLED` 并释放队列名额，不必等前一个长渲染结束；超时/取消仍终止 Python 并按需重启。
+- `glbBuilder` 对 NaN/Infinity 材质数值回退到合法值，避免 `JSON.stringify` 写出 `null` 导致 GLB 被拒收；NDJSON 4 字节 UTF-8 边界补充回归。
+- 导出 GLB 后直接读取 JSON chunk 返回 `animations/skins/morphTargets` 统计，不需要额外解包即可确认骨骼/表情动画确实写入。
+
+**已知限制**：bpy 模块无头环境只保证 Cycles CPU（本机 RTX 3080 的 OptiX kernel 在 bpy 模块下加载失败）；EEVEE 需 `probeGpu:true` 且依赖 GPU 后端；超写实人脸必须接入真实扫描/绑定资产与照片贴图。
 
 ## 4. 资产治理（.3d）
 
@@ -330,6 +355,10 @@ pnpm --filter deepseek-ide-agent-server exec vitest run src/scene3d src/tools/Sc
 # 类型检查
 pnpm --filter deepseek-ide-agent-server typecheck
 pnpm --filter client exec tsc -b
+
+# Blender / bpy（真实 bpy 端到端：渲染、动画序列、真人配方、骨骼/形态键 GLB 导出导入、性能）
+pnpm --dir electron run build:blender-worker
+pnpm --filter deepseek-ide-agent-server exec vitest run src/blender src/tools/BlenderTools.test.ts src/tools/LazyToolGroups.test.ts
 
 # 真实无头渲染（需要已构建运行时 + Chromium）
 pnpm --filter deepseek-ide-agent-electron run build:scene-runtime
@@ -398,5 +427,10 @@ pnpm --filter deepseek-ide-agent-server exec vitest run src/scene3d/previewRende
 | `server/src/scene3d/previewRenderer.ts` | Playwright 无头渲染（单帧 + 逐帧） |
 | `server/src/tools/Scene3dTools.ts` | 10 个 Agent 工具（含 `create_3d_shader`） |
 | `server/src/services/SyntaxCheckService.ts` | 写后门禁（`.scene3d.json` / `.glsl` 静态检查） |
-| `server/src/config/skills/3d-asset/SKILL.md` | 技能规范 |
+| `server/src/config/skills/3d-asset/SKILL.md` | 技能规范（含 3.7 真人动画配方与可执行人台模板） |
+| `server/src/tools/BlenderTools.ts` | 6 个 Blender Agent 工具（信息/脚本/单帧/动画/导入/导出） |
+| `server/src/blender/bpy_worker.py` | bpy 5.2 常驻 Worker：沙箱、场景构建、渲染、动画序列、GLB 导入导出、能力探测 |
+| `server/src/blender/BlenderProcessClient.ts` | Blender Worker 队列/IPC/超时/取消/空闲回收 |
+| `server/src/blender/blenderProtocol.ts` | Worker 协议、操作与请求/结果类型 |
+| `server/src/blender/blenderWorker.e2e.test.ts` | 真实 bpy 端到端测试（含 SKILL.md 人台配方执行、动画渲染、骨骼/形态键 GLB 往返） |
 | `electron/scripts/build-scene-runtime.ts` | 无头运行时构建 |

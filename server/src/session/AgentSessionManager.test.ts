@@ -33,7 +33,8 @@ class FakeHandle implements AgentWorkerHandle {
             this.emit({ type: 'event', sessionId: this.sessionId, streamId: message.params.streamId!, event: { type: 'init' } });
             if (this.owner.autoComplete)
                 queueMicrotask(() => this.complete(message.params.streamId!));
-        } else if (message.type === 'cancel') { this.complete(message.streamId, 'cancelled');
+        } else if (message.type === 'cancel') { if (!this.owner.ignoreCancel)
+                this.complete(message.streamId, 'cancelled');
         } else if (message.type === 'clear' || message.type === 'context:update') { if (message.type === 'clear')
                 this.owner.cleared.push(this.sessionId);
             queueMicrotask(() => this.emit({ type: 'response', requestId: message.requestId, success: true, result: { success: true } }));
@@ -50,6 +51,8 @@ class FakeHandle implements AgentWorkerHandle {
             queueMicrotask(() => this.emit({
                 type: 'response', requestId: message.requestId, success: false, error: 'cancelled', }));
         } else if (message.type === 'shutdown') { this.shutdownRequested = true;
+            if (this.owner.ignoreCancel)
+                return;
             const completeShutdown = () => {
                 this.emit({ type: 'response', requestId: message.requestId, success: true });
                 this.exit(0);
@@ -95,6 +98,7 @@ class FakeSpawner implements AgentWorkerSpawner {
     public readonly cancelledTools: string[] = [];
     public holdTools = false;
     public autoComplete = false;
+    public ignoreCancel = false;
     public hangInit = false;
     public shutdownDelayMs = 0;
     public nextPid = 1000;
@@ -113,13 +117,13 @@ async function waitFor(predicate: () => boolean | Promise<boolean>): Promise<voi
 let tempDir = '';
 beforeEach(async () => { tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agent-session-manager-')); });
 afterEach(async () => { await fs.rm(tempDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 }); });
-function setup(maxSessionsPerUser = 100, requestTimeoutMs = 1000, idleTimeoutMs = 0) {
+function setup(maxSessionsPerUser = 100, requestTimeoutMs = 1000, idleTimeoutMs = 0, clearForceGraceMs = 3000) {
     const events: AgentStreamEvent[] = [];
     const spawner = new FakeSpawner();
     const store = new SessionStore({ rootDir: path.join(tempDir, 'state'), maxSessionsPerUser });
     const manager = new AgentSessionManager({ store, spawner, events,
         paths: { serverRoot: tempDir, projectRoot: tempDir, configRoot: tempDir },
-        onEvent: (event) => events.push(event), requestTimeoutMs, idleTimeoutMs, } as any);
+        onEvent: (event) => events.push(event), requestTimeoutMs, idleTimeoutMs, clearForceGraceMs, } as any);
     return { manager, spawner, store, events };
 }
 describe('AgentSessionManager', () => {
@@ -483,6 +487,23 @@ describe('AgentSessionManager', () => {
             await deleting?.catch(() => undefined);
             await manager.shutdown();
         }
+    });
+    it('force-releases an unresponsive chat when clearing a session', async () => {
+        const { manager, spawner, store, events } = setup(100, 1000, 0, 30);
+        const root = path.join(tempDir, 'workspace');
+        await manager.createSession({ userId: 'u', root, sessionId: 'stuck' });
+        spawner.ignoreCancel = true;
+        const stream = manager.startChat({ sessionId: 'stuck', userId: 'u', userInstruct: 'long', traceId: 't' });
+        await waitFor(() => spawner.active.has(stream));
+        const startedAt = Date.now();
+        await manager.clearSession({ sessionId: 'stuck', userId: 'u', workspaceRoot: root });
+        expect(Date.now() - startedAt).toBeLessThan(500);
+        expect(spawner.handles[0].killed).toBe(true);
+        expect(spawner.handles[0].shutdownRequested).toBe(false);
+        expect(events.some((event) => event.streamId === stream && event.type === 'done' && event.content === 'cancelled')).toBe(true);
+        expect(await store.get('stuck')).toMatchObject({ status: 'idle' });
+        await expect(fs.access(path.join(store.getSessionDir('u', 'stuck'), 'events'))).rejects.toMatchObject({ code: 'ENOENT' });
+        await manager.shutdown();
     });
     it('converges concurrent clear/delete/eviction without resurrection or duplicate kills', async () => {
         const { manager, spawner, store } = setup(1, 1000);

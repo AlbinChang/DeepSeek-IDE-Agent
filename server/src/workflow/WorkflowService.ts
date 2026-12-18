@@ -1,7 +1,7 @@
 import { config as globalConfig } from '@/config/index.js';
 import { WorkflowRegistry, type WorkflowRegistryOptions } from '@/workflow/WorkflowRegistry.js';
 import { WorkflowTriggerManager } from '@/workflow/WorkflowTriggerManager.js';
-import { NULL_WORKFLOW_EVENT_BUS, type WorkflowDetail, type WorkflowEngine, type WorkflowEvent, type WorkflowEventBus, type WorkflowRunCancelRequest, type WorkflowRunInfo, type WorkflowRunLookup, type WorkflowRunQuery, type WorkflowRunRequest, type WorkflowRunResumeRequest, type WorkflowRunStartResult, type WorkflowRuntimeStats, type WorkflowSummary, type WorkflowValidationResult, } from '@/workflow/types.js';
+import { NULL_WORKFLOW_EVENT_BUS, type WorkflowDetail, type WorkflowEngine, type WorkflowEvent, type WorkflowEventBus, type WorkflowRunCancelRequest, type WorkflowRunInfo, type WorkflowRunLookup, type WorkflowRunOptions, type WorkflowRunQuery, type WorkflowRunRequest, type WorkflowRunResumeRequest, type WorkflowRunStartResult, type WorkflowRuntimeStats, type WorkflowSummary, type WorkflowValidationResult, } from '@/workflow/types.js';
 export const WORKFLOW_DISABLED = 'WORKFLOW_DISABLED';
 export const WORKFLOW_ENGINE_UNAVAILABLE = 'WORKFLOW_ENGINE_UNAVAILABLE';
 /**
@@ -61,14 +61,14 @@ export class WorkflowService {
     public async validate(root: string, name?: string, options: WorkflowRegistryOptions = {}): Promise<WorkflowValidationResult> {
         return new WorkflowRegistry(root, options).validate(name);
     }
-    public async run(request: WorkflowRunRequest): Promise<WorkflowRunStartResult> { if (!this.isEnabled()) {
+    public async run(request: WorkflowRunRequest, options?: WorkflowRunOptions): Promise<WorkflowRunStartResult> { if (!this.isEnabled()) {
             return { ok: false, error: WORKFLOW_DISABLED };
         }
         if (!this.engine) { return { ok: false, error: this.engineUnavailableReason
                     ? `${WORKFLOW_ENGINE_UNAVAILABLE}: ${this.engineUnavailableReason}`
                     : WORKFLOW_ENGINE_UNAVAILABLE, };
         }
-        return this.engine.startRun(request);
+        return options ? this.engine.startRun(request, options) : this.engine.startRun(request);
     }
     public async getRun(query: WorkflowRunLookup): Promise<WorkflowRunInfo | null> { if (!this.engine)
             return null;

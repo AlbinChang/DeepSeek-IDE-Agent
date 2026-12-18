@@ -1173,22 +1173,32 @@ const AgentChatInner: React.FC<AgentChatProps> = ({ sessionId, controller, onTit
     // 清空历史会话（自定义弹窗确认，替代原生 window.confirm：
     // Electron 中原生对话框关闭后会破坏窗口键盘焦点，导致输入框长时间无法聚焦）
     const [isClearConfirmOpen, setIsClearConfirmOpen] = useState(false);
+    const [isClearing, setIsClearing] = useState(false);
 
     const handleClearHistory = useCallback(() => {
+        if (isClearing)
+            return;
         setIsClearConfirmOpen(true);
-    }, []);
+    }, [isClearing]);
 
     const confirmClearHistory = useCallback(async () => {
+        if (isClearing)
+            return;
         setIsClearConfirmOpen(false);
+        setIsClearing(true);
+        setCopyFeedbackState('success', '正在清空会话…');
         // 清空会话时一并丢弃未发送的图片附件（只清当前会话的组件实例状态）。
         clearVisionAttachments();
         try {
             await clearHistory();
+            setCopyFeedbackState('success', '会话已清空');
         } catch (error) {
             setCopyFeedbackState('error', error instanceof Error ? `清空失败：${error.message}` : '清空失败，本地消息已保留');
+        } finally {
+            setIsClearing(false);
         }
         // 焦点恢复交给 useEffect 声明式处理
-    }, [clearHistory, clearVisionAttachments]);
+    }, [clearHistory, clearVisionAttachments, isClearing]);
 
     const cancelClearHistory = useCallback(() => {
         setIsClearConfirmOpen(false);
@@ -1382,16 +1392,23 @@ const AgentChatInner: React.FC<AgentChatProps> = ({ sessionId, controller, onTit
                     {messages.length > 0 && !isLoading && (
                         <button
                             onClick={handleClearHistory}
-                            title="清空历史会话"
-                            className='p-1.5 hover:bg-white/10 rounded-md transition-colors text-white/40 hover:text-red-400 group'
+                            disabled={isClearing}
+                            title={isClearing ? '正在清空会话' : '清空历史会话'}
+                            className={`p-1.5 rounded-md transition-colors group ${isClearing ? 'text-sky-300/70 cursor-wait' : 'hover:bg-white/10 text-white/40 hover:text-red-400'}`}
                         >
-                            <Trash2 className='w-3.5 h-3.5 group-hover:animate-bounce' />
+                            {isClearing
+                                ? <Loader2 className='w-3.5 h-3.5 animate-spin' />
+                                : <Trash2 className='w-3.5 h-3.5 group-hover:animate-bounce' />}
                         </button>
                     )}
                      <button onClick={() => setIsSettingsOpen(true)} className='p-1.5 hover:bg-white/10 rounded-md transition-colors text-white/40 hover:text-white'>
                         <Settings className='w-3.5 h-3.5' />
                     </button>
-                    {copyFeedback && (
+                    {isClearing ? (
+                        <span data-testid='clear-session-status' className='ml-1 text-[9px] font-black tracking-[0.08em] text-sky-300/80'>
+                            清空中…
+                        </span>
+                    ) : copyFeedback && (
                         <span className={`ml-1 text-[9px] font-black tracking-[0.08em] ${copyState === 'success' ? 'text-emerald-400/80' : 'text-red-400/80'}`}>
                             {copyFeedback}
                         </span>

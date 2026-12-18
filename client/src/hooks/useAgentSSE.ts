@@ -46,6 +46,32 @@ export interface StreamProgress {
 }
 const MAX_HISTORY_MESSAGES = 80;
 const MAX_STAGE_ITEMS = 120;
+const CLEAR_SESSION_TIMEOUT_MS = 30_000;
+const CLEAR_ATTEMPT_WAIT_MS = 5_000;
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+        let settled = false;
+        const timer = setTimeout(() => {
+            if (settled)
+                return;
+            settled = true;
+            reject(new Error(message));
+        }, timeoutMs);
+        promise.then((value) => {
+            if (settled)
+                return;
+            settled = true;
+            clearTimeout(timer);
+            resolve(value);
+        }, (error) => {
+            if (settled)
+                return;
+            settled = true;
+            clearTimeout(timer);
+            reject(error);
+        });
+    });
+}
 /**
  * 交互会话中两次流式提交的最小间隔（≈60fps）。
  *
@@ -1372,11 +1398,18 @@ export function useAgentSSE(sessionId: string, active = true, workspaceRootOverr
             persistScanTimerRef.current = null;
         }
         latestMessagesRef.current = [];
-        await attempt?.done;
+        if (attempt) {
+            try { await withTimeout(attempt.done, CLEAR_ATTEMPT_WAIT_MS, '等待当前响应中止超时');
+            } catch { // 工具不响应 abort 时不能让前端永久等待；丢弃快照，避免旧尝试回写。
+                attempt.snapshot = null;
+            }
+        }
         if (persistence)
             await persistence.idle();
         let result;
-        try { result = await electronBridge.clearSession({ userId: USER_ID, sessionId, workspaceRoot });
+        try {
+            result = await withTimeout(electronBridge.clearSession({ userId: USER_ID, sessionId, workspaceRoot }),
+                CLEAR_SESSION_TIMEOUT_MS, '清空会话超时，后台未响应，本地消息已保留，请稍后重试');
         } catch (e) { clearingRef.current = false;
             suppressPersistUntilRef.current = 0;
             throw new Error(e instanceof Error ? e.message : String(e));

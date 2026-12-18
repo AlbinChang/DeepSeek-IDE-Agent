@@ -26,6 +26,8 @@ interface ActiveStream {
     started: boolean;
     cancelled: boolean;
     terminal: boolean;
+    /** 主进程侧中止句柄：用于清空会话等场景强制释放被卡住的 chat RPC。 */
+    abort?: AbortController;
     startedAt: number;
     updatedAt?: number;
     /** 反向引用：每个文本增量都要用它写事件，避免在热路径上遍历 streams Map。 */
@@ -61,6 +63,8 @@ export interface AgentSessionManagerOptions {
     initTimeoutMs?: number;
     /** Gracefully stop an inactive worker after this delay. Set 0 to disable. */
     idleTimeoutMs?: number;
+    /** clearSession 等待前序 chat 收敛的宽限期，超时后强制中止并回收 worker。 */
+    clearForceGraceMs?: number;
 }
 export class AgentSessionManager {
     private readonly store: SessionStore;
@@ -69,6 +73,7 @@ export class AgentSessionManager {
     private readonly requestTimeoutMs: number;
     private readonly initTimeoutMs: number;
     private readonly idleTimeoutMs: number;
+    private readonly clearForceGraceMs: number;
     private onEvent: (event: AgentStreamEvent) => void;
     private readonly workers = new Map<string, WorkerRecord>();
     private readonly startingWorkers = new Map<string, Promise<WorkerRecord>>();
@@ -95,6 +100,10 @@ export class AgentSessionManager {
         this.idleTimeoutMs = Number.isFinite(configuredIdleTimeout) && configuredIdleTimeout >= 0
             ? Math.floor(configuredIdleTimeout)
             : 600000;
+        const configuredClearGrace = options.clearForceGraceMs ?? 3000;
+        this.clearForceGraceMs = Number.isFinite(configuredClearGrace) && configuredClearGrace >= 0
+            ? Math.floor(configuredClearGrace)
+            : 3000;
     }
     /** Supports IPC registration after an earlier get-only runtime access. */
     public setOnEvent(listener?: (event: AgentStreamEvent) => void): void {
@@ -242,7 +251,8 @@ export class AgentSessionManager {
             throw new Error(`streamId already active: ${streamId}`);
         const startedAt = Date.now();
         const active: ActiveStream = { sessionId: params.sessionId, traceId: params.traceId, started: false,
-            cancelled: false, terminal: false, startedAt, updatedAt: startedAt, streamId, eventSeq: 0, };
+            cancelled: false, terminal: false, abort: new AbortController(), startedAt, updatedAt: startedAt,
+            streamId, eventSeq: 0, };
         this.streams.set(streamId, active);
         void this.enqueue(params.sessionId, async () => { if (active.cancelled)
                 return;
@@ -270,7 +280,8 @@ export class AgentSessionManager {
                 if (active.cancelled)
                     return;
                 await this.request(worker, { type: 'chat', requestId: randomUUID(),
-                    params: { ...params, userId: session.userId, root: session.workspaceRoot, streamId }, });
+                    params: { ...params, userId: session.userId, root: session.workspaceRoot, streamId }, },
+                    { signal: active.abort?.signal });
                 if (!active.terminal)
                     this.emitTerminal(active, 'done');
                 await this.setIdleIfUnchanged(session.sessionId);
@@ -343,18 +354,52 @@ export class AgentSessionManager {
         for (const [streamId, active] of this.streams) { if (active.sessionId === session.sessionId)
                 this.cancel(streamId);
         }
-        await this.enqueue(session.sessionId, async () => { let worker = this.workers.get(session.sessionId);
+        let clearStarted = false;
+        let forceTimer: NodeJS.Timeout | undefined;
+        const clearOperation = this.enqueue(session.sessionId, async () => {
+            clearStarted = true;
+            if (forceTimer) { clearTimeout(forceTimer);
+                forceTimer = undefined;
+            }
+            let worker = this.workers.get(session.sessionId);
             if (worker?.stopping) { await worker.stopPromise;
                 worker = this.workers.get(session.sessionId);
             }
-            if (worker) { await this.request(worker, {
-                    type: 'clear', requestId: randomUUID(), userId: session.userId, workspaceRoot: session.workspaceRoot,
-                });
+            if (worker) { try { await this.request(worker, {
+                        type: 'clear', requestId: randomUUID(), userId: session.userId,
+                        workspaceRoot: session.workspaceRoot,
+                    });
+                } catch (error) { console.warn(`[AgentSession] Worker clear failed for ${session.sessionId}; forcing worker recycle:`, error);
+                    await this.beginStopWorker(worker, { immediate: true }).catch(() => undefined);
+                }
             }
             await this.waitForEvents(session.sessionId);
             await this.store.clearSessionData(session.sessionId);
             await this.store.update(session.sessionId, { status: 'idle' });
         });
+        // 前序 chat RPC 可能被不响应 abort 的工具卡住，导致 clear 永远排在队列后。
+        // 超过宽限期仍未开始清空时，主动中止主进程侧等待并立即回收 worker，释放会话队列。
+        if (this.clearForceGraceMs >= 0) { forceTimer = setTimeout(() => {
+                forceTimer = undefined;
+                if (clearStarted)
+                    return;
+                for (const active of this.streams.values()) { if (active.sessionId !== session.sessionId)
+                        continue;
+                    active.cancelled = true;
+                    active.abort?.abort(new Error('Agent session clear forced'));
+                }
+                const worker = this.workers.get(session.sessionId);
+                if (worker) { void this.beginStopWorker(worker, { immediate: true }).catch((error) => {
+                        console.warn(`[AgentSession] Failed to force-stop worker for ${session.sessionId}:`, error);
+                    });
+                }
+            }, this.clearForceGraceMs);
+            forceTimer.unref();
+        }
+        try { await clearOperation;
+        } finally { if (forceTimer)
+                clearTimeout(forceTimer);
+        }
     }
     public async updateContext(sessionId: string, context: Record<string, unknown>): Promise<void> {
         const session = await this.requireSession(sessionId);
@@ -520,6 +565,7 @@ export class AgentSessionManager {
             active.cancelled = true;
             if (active.worker)
                 active.worker.handle.postMessage({ type: 'cancel', streamId });
+            active.abort?.abort(new Error(`Agent session ${reason}`));
             this.emitTerminal(active, 'done', { content: reason === 'shutdown' ? 'cancelled' : reason });
             this.streams.delete(streamId);
         }
@@ -530,17 +576,25 @@ export class AgentSessionManager {
             return;
         await this.beginStopWorker(worker);
     }
-    private beginStopWorker(worker: WorkerRecord): Promise<void> { if (worker.stopPromise)
+    private beginStopWorker(worker: WorkerRecord, options: { immediate?: boolean } = {}): Promise<void> { if (worker.stopPromise)
             return worker.stopPromise;
         worker.stopping = true;
         this.clearIdleTimer(worker);
         const sessionId = worker.session.sessionId;
-        const stop = (async () => {
-            await this.request(worker, { type: 'shutdown', requestId: randomUUID() }).catch(() => undefined);
-            await worker.handle.kill();
-            if (this.workers.get(sessionId) === worker)
-                this.workers.delete(sessionId);
-        })();
+        const stop = options.immediate
+            ? (async () => {
+                try { await worker.handle.kill();
+                } catch (error) { console.warn(`[AgentSession] Failed to kill worker for ${sessionId}:`, error);
+                } finally { if (this.workers.get(sessionId) === worker)
+                        this.workers.delete(sessionId);
+                }
+            })()
+            : (async () => {
+                await this.request(worker, { type: 'shutdown', requestId: randomUUID() }).catch(() => undefined);
+                await worker.handle.kill();
+                if (this.workers.get(sessionId) === worker)
+                    this.workers.delete(sessionId);
+            })();
         worker.stopPromise = stop;
         return stop;
     }

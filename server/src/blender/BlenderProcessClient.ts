@@ -11,7 +11,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { PROJECT_ROOT } from '@/utils/PathUtils.js';
-import { BLENDER_ERROR_CODES, BLENDER_MAX_MESSAGE_BYTES, BLENDER_PROTOCOL_VERSION, BlenderToolError, isBlenderPythonOperation, isBlenderWorkerMessage, normalizeBlenderTimeout, resolveBlenderPythonReadyTimeoutMs, type BlenderExportGlbRequest, type BlenderExportGlbResult, type BlenderInfoResult, type BlenderPythonOperation, type BlenderRenderRequest, type BlenderRenderResult, type BlenderRunPythonResult, type BlenderWorkerMessage, } from './blenderProtocol.js';
+import { BLENDER_ERROR_CODES, BLENDER_MAX_MESSAGE_BYTES, BLENDER_PROTOCOL_VERSION, BlenderToolError, isBlenderPythonOperation, isBlenderWorkerMessage, normalizeBlenderTimeout, resolveBlenderPythonReadyTimeoutMs, type BlenderExportGlbRequest, type BlenderExportGlbResult, type BlenderImportAssetRequest, type BlenderImportAssetResult, type BlenderInfoResult, type BlenderPythonOperation, type BlenderRenderAnimationRequest, type BlenderRenderAnimationResult, type BlenderRenderRequest, type BlenderRenderResult, type BlenderRunPythonResult, type BlenderWorkerMessage, } from './blenderProtocol.js';
 import { NdjsonLineDecoder, encodeNdjsonLine } from './ndjson.js';
 export interface BlenderProcessClientOptions {
     entryPath?: string;
@@ -152,28 +152,55 @@ export class BlenderProcessClient {
     public render(payload: BlenderRenderRequest, options: BlenderRequestOptions = {}): Promise<BlenderRenderResult> {
         return this.request('render', payload as unknown as Record<string, unknown>, options) as Promise<BlenderRenderResult>;
     }
+    public renderAnimation(payload: BlenderRenderAnimationRequest, options: BlenderRequestOptions = {}): Promise<BlenderRenderAnimationResult> {
+        return this.request('render_animation', payload as unknown as Record<string, unknown>, options) as Promise<BlenderRenderAnimationResult>;
+    }
     public exportGlb(payload: BlenderExportGlbRequest, options: BlenderRequestOptions = {}): Promise<BlenderExportGlbResult> {
         return this.request('export_glb', payload as unknown as Record<string, unknown>, options) as Promise<BlenderExportGlbResult>;
     }
-    public async request(op: BlenderPythonOperation, payload: Record<string, unknown> = {}, options: BlenderRequestOptions = {}): Promise<unknown> {
+    public importAsset(payload: BlenderImportAssetRequest, options: BlenderRequestOptions = {}): Promise<BlenderImportAssetResult> {
+        return this.request('import_asset', payload as unknown as Record<string, unknown>, options) as Promise<BlenderImportAssetResult>;
+    }
+    public request(op: BlenderPythonOperation, payload: Record<string, unknown> = {}, options: BlenderRequestOptions = {}): Promise<unknown> {
         if (!isBlenderPythonOperation(op)) {
-            throw new BlenderToolError(BLENDER_ERROR_CODES.invalidRequest, `不支持的 Blender 操作：${String(op)}`);
+            return Promise.reject(new BlenderToolError(BLENDER_ERROR_CODES.invalidRequest, `不支持的 Blender 操作：${String(op)}`));
+        }
+        const signal = options.signal;
+        if (signal?.aborted) {
+            return Promise.reject(new BlenderToolError(BLENDER_ERROR_CODES.cancelled, 'Blender 请求已取消。'));
         }
         if (this.queuedRequests >= this.options.maxQueueSize) {
-            throw new BlenderToolError(BLENDER_ERROR_CODES.busy, 'Blender 请求队列已满，请稍后重试。');
+            return Promise.reject(new BlenderToolError(BLENDER_ERROR_CODES.busy, 'Blender 请求队列已满，请稍后重试。'));
         }
         this.queuedRequests += 1;
-        const run = this.queue.then(() => this.requestLocked(op, payload, options))
-            .finally(() => { this.queuedRequests -= 1; });
+        let released = false;
+        const release = () => { if (!released) {
+            released = true;
+            this.queuedRequests -= 1;
+        } };
+        const run = this.queue.then(() => this.requestLocked(op, payload, options)).finally(release);
         this.queue = run.catch(() => undefined);
-        return run;
+        if (!signal)
+            return run;
+        // 排队期间也响应取消：立刻回 BLENDER_CANCELLED 并释放队列名额，不等前一个长渲染结束。
+        return new Promise<unknown>((resolve, reject) => { const onAbort = () => {
+                release();
+                reject(new BlenderToolError(BLENDER_ERROR_CODES.cancelled, 'Blender 请求已取消。'));
+            };
+            signal.addEventListener('abort', onAbort, { once: true });
+            run.then((value) => { signal.removeEventListener('abort', onAbort);
+                resolve(value);
+            }, (error) => { signal.removeEventListener('abort', onAbort);
+                reject(error);
+            });
+        });
     }
     public async shutdown(): Promise<void> { await this.stop(); }
     private async requestLocked(op: BlenderPythonOperation, payload: Record<string, unknown>, options: BlenderRequestOptions): Promise<unknown> {
-        this.cancelIdleTimer();
         const signal = options.signal;
         if (signal?.aborted) { throw new BlenderToolError(BLENDER_ERROR_CODES.cancelled, 'Blender 请求已取消。');
         }
+        this.cancelIdleTimer();
         try { const python = resolveBlenderPython(this.options.pythonPath);
             if (!python) {
                 throw new BlenderToolError(BLENDER_ERROR_CODES.unavailable, '未找到 Blender 专用 Python（tools/blender-venv）。请先创建 venv 并安装 bpy==5.2.2，或设置 BLENDER_PYTHON。');

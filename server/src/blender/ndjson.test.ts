@@ -48,6 +48,12 @@ describe('NdjsonLineDecoder', () => { it('buffers half lines until the newline a
         expect(decoder.push(`${'汉'.repeat(20)}\n{"id":4}\n`)).toEqual([
             { ok: false, reason: 'oversized', raw: '' }, { ok: true, value: { id: 4 } }, ]);
     });
+    it('counts 4-byte UTF-8 characters (emoji/surrogate pairs) by bytes', () => {
+        const decoder = new NdjsonLineDecoder({ maxLineBytes: 40 });
+        // 11 个 emoji = 22 个 UTF-16 码元、44 字节，超过 40 字节上限。
+        expect(decoder.push(`${'😀'.repeat(11)}\n{"id":14}\n`)).toEqual([
+            { ok: false, reason: 'oversized', raw: '' }, { ok: true, value: { id: 14 } }, ]);
+    });
     it('flushes a trailing half line at EOF', () => { const decoder = new NdjsonLineDecoder();
         expect(decoder.push('{"id":5,"ok":true}')).toEqual([]);
         expect(decoder.flush()).toEqual([{ ok: true, value: { id: 5, ok: true } }]);

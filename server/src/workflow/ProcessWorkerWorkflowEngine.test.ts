@@ -630,6 +630,29 @@ describe('ProcessWorkerWorkflowEngine', () => { it('runs a workflow through a wo
         } finally { await engine.shutdown();
         }
     });
+    it('aborting a wait=true call cancels the active run and rejects promptly', async () => {
+        const root = await createRoot();
+        roots.push(root);
+        await writeWorkflow(root, 'abortable', 'document:\n  name: abortable\ndo:\n  - wait:\n      wait: 5s\n');
+        const spawner = new FakeSpawner();
+        spawner.defaultBehavior = (handle, message) => { handle.emit({ type: 'run.patch', runId: message.config.runId,
+                patch: { currentTask: message.steps[0]?.path }, });
+        };
+        const engine = new ProcessWorkerWorkflowEngine({ spawner, maxWorkers: 1, cancelGraceMs: 200 });
+        try { const controller = new AbortController();
+            const waiting = engine.startRun({ userId: 'u1', root, name: 'abortable', wait: true, timeoutSeconds: 60,
+                }, { signal: controller.signal });
+            const handle = await waitForHandle(spawner);
+            await waitFor(() => handle.messages.some((message) => message.type === 'run.start'));
+            const start = handle.messages.find((message) => message.type === 'run.start') as WorkflowWorkerRunStartMessage;
+            controller.abort();
+            await expect(waiting).rejects.toMatchObject({ name: 'AbortError' });
+            const final = await waitForStatus(engine, { userId: 'u1', root, runId: start.config.runId, }, 'cancelled');
+            expect(final.status).toBe('cancelled');
+            expect(handle.messages.some((message) => message.type === 'run.cancel')).toBe(true);
+        } finally { await engine.shutdown();
+        }
+    });
     it('marks a silent worker interrupted on heartbeat timeout', async () => { const root = await createRoot();
         roots.push(root);
         await writeWorkflow(root, 'silent', 'document:\n  name: silent\ndo:\n  - wait:\n      wait: 5s\n');

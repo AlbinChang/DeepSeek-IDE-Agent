@@ -10,6 +10,13 @@ export function clampTimerDelay(ms: number): number { if (!Number.isFinite(ms))
         return MAX_TIMER_DELAY_MS;
     return Math.min(MAX_TIMER_DELAY_MS, Math.max(0, Math.floor(ms)));
 }
+export function createWorkflowAbortError(message = 'Workflow aborted'): Error { const error = new Error(message);
+    error.name = 'AbortError';
+    return error;
+}
+export function throwIfWorkflowAborted(signal?: AbortSignal): void { if (signal?.aborted)
+        throw createWorkflowAbortError();
+}
 export function samePath(left: string, right: string): boolean { const a = path.resolve(left);
     const b = path.resolve(right);
     return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;

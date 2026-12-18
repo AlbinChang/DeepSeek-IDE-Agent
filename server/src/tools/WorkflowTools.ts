@@ -1,5 +1,6 @@
 import type { ToolDefinition, ToolExecutionContext } from '@/services/ToolManager.js';
 import { WorkflowService } from '@/workflow/WorkflowService.js';
+import { throwIfWorkflowAborted } from '@/workflow/engineUtils.js';
 import type { WorkflowRunRequest } from '@/workflow/types.js';
 import { toolOkFromStatus } from '@/tools/toolStatus.js';
 function resolveScope(context?: ToolExecutionContext): { userId: string;
@@ -144,7 +145,12 @@ export class WorkflowTools {
                             : undefined, concurrencyGroup: typeof params?.concurrencyGroup === 'string'
                             ? params.concurrencyGroup
                             : undefined, };
-                    const result = await service().run(request);
+                    const signal = context?.abortSignal;
+                    throwIfWorkflowAborted(signal);
+                    const result = signal
+                        ? await service().run(request, { signal })
+                        : await service().run(request);
+                    throwIfWorkflowAborted(signal);
                     if (!result.ok) { throw new Error(result.error || 'workflow run failed to start');
                     }
                     return { ...result, ...(result.run

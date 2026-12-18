@@ -1,12 +1,12 @@
 import { config as globalConfig } from '@/config/index.js';
 import { AsyncKeyedLock } from '@/workflow/AsyncKeyedLock.js';
-import { areResumeInputsCompatible, buildInitialSteps, clampTimerDelay, isReplayValuePreserved, prepareWorkflowInputs, resolveApprovalDecision, samePath, workflowDefinitionHash, } from '@/workflow/engineUtils.js';
+import { areResumeInputsCompatible, buildInitialSteps, clampTimerDelay, createWorkflowAbortError, isReplayValuePreserved, prepareWorkflowInputs, resolveApprovalDecision, samePath, throwIfWorkflowAborted, workflowDefinitionHash, } from '@/workflow/engineUtils.js';
 import { WorkflowQueueAdmission } from '@/workflow/WorkflowQueueAdmission.js';
 import { getResumeDefinitionError } from '@/workflow/WorkflowResume.js';
 import { WorkflowRegistry } from '@/workflow/WorkflowRegistry.js';
 import { WorkflowRunSession } from '@/workflow/WorkflowRunSession.js';
 import { WorkflowRunStore, sanitizeForStore } from '@/workflow/WorkflowRunStore.js';
-import { NULL_WORKFLOW_EVENT_BUS, type WorkflowDefinition, type WorkflowEngine, type WorkflowEventBus, type WorkflowRunCancelRequest, type WorkflowRunInfo, type WorkflowRunLookup, type WorkflowRunQuery, type WorkflowRunRequest, type WorkflowRunResumeRequest, type WorkflowRunStartResult, type WorkflowRuntimeStats, type WorkflowWorkerStats, } from '@/workflow/types.js';
+import { NULL_WORKFLOW_EVENT_BUS, type WorkflowDefinition, type WorkflowEngine, type WorkflowEventBus, type WorkflowRunCancelRequest, type WorkflowRunInfo, type WorkflowRunLookup, type WorkflowRunOptions, type WorkflowRunQuery, type WorkflowRunRequest, type WorkflowRunResumeRequest, type WorkflowRunStartResult, type WorkflowRuntimeStats, type WorkflowWorkerStats, } from '@/workflow/types.js';
 /** 排队中的 run；引擎实现可在派生接口上追加自有字段。 */
 export interface WorkflowQueuedRun {
     request: WorkflowRunRequest;
@@ -112,7 +112,8 @@ export abstract class AbstractWorkflowEngine<TActive extends WorkflowActiveRun> 
     // ── 公共生命周期 ──────────────────────────────────────────
     public setEventBus(bus: WorkflowEventBus): void { this.eventBus = bus || NULL_WORKFLOW_EVENT_BUS;
     }
-    public async startRun(request: WorkflowRunRequest): Promise<WorkflowRunStartResult> { if (this.closed) {
+    public async startRun(request: WorkflowRunRequest, options: WorkflowRunOptions = {}): Promise<WorkflowRunStartResult> { throwIfWorkflowAborted(options.signal);
+        if (this.closed) {
             return { ok: false, error: 'WORKFLOW_ENGINE_CLOSED' };
         }
         const releaseAdmission = this.admission.reserve();
@@ -120,7 +121,7 @@ export abstract class AbstractWorkflowEngine<TActive extends WorkflowActiveRun> 
         }
         const scopedRequest: WorkflowRunRequest = { ...request,
             sessionId: workflowSessionScope(request.userId, request.root, request.sessionId), };
-        try { return await this.startAdmittedRun(scopedRequest, releaseAdmission);
+        try { return await this.startAdmittedRun(scopedRequest, releaseAdmission, options);
         } finally { releaseAdmission();
         }
     }
@@ -236,13 +237,15 @@ export abstract class AbstractWorkflowEngine<TActive extends WorkflowActiveRun> 
             status: 'cancelled', finishedAt: Date.now(), currentTask: undefined, approval: undefined, error: reason, });
         await session.emit('run.cancelled', { reason });
     }
-    private async startAdmittedRun(request: WorkflowRunRequest, releaseAdmission: () => void): Promise<WorkflowRunStartResult> {
+    private async startAdmittedRun(request: WorkflowRunRequest, releaseAdmission: () => void, options: WorkflowRunOptions = {}): Promise<WorkflowRunStartResult> {
         await this.reconcile(request.root);
+        throwIfWorkflowAborted(options.signal);
         if (this.closed)
             return { ok: false, error: 'WORKFLOW_ENGINE_CLOSED' };
         if (this.queue.length >= this.maxQueueSize)
             return { ok: false, error: 'WORKFLOW_QUEUE_FULL' };
         const definition = await new WorkflowRegistry(request.root).loadDefinition(request.path || request.name);
+        throwIfWorkflowAborted(options.signal);
         if (!definition) {
             return { ok: false, error: `Workflow not found: ${request.path || request.name}` };
         }
@@ -268,6 +271,13 @@ export abstract class AbstractWorkflowEngine<TActive extends WorkflowActiveRun> 
                 concurrencyGroup: request.concurrencyGroup, }, createdAt: Date.now(),
             steps: buildInitialSteps(definition.steps), lastSeq: 0, };
         await store.create(snapshot);
+        if (options.signal?.aborted) {
+            snapshot.status = 'cancelled';
+            snapshot.finishedAt = Date.now();
+            snapshot.error = '等待被中止';
+            await store.save(snapshot);
+            throw createWorkflowAbortError();
+        }
         if (this.closed) { snapshot.status = 'interrupted';
             snapshot.finishedAt = Date.now();
             snapshot.error = '引擎已关闭，无法启动工作流';
@@ -294,8 +304,40 @@ export abstract class AbstractWorkflowEngine<TActive extends WorkflowActiveRun> 
         }
         await this.enqueue(item, 'run.queued', { workflow: definition.summary.name, position: this.queue.length,
             trigger: snapshot.trigger, }, releaseAdmission);
-        if (waitPromise) { const run = await waitPromise;
-            return { ok: true, runId, status: run.status, run };
+        if (waitPromise) {
+            const signal = options.signal;
+            const cancelAbortedRun = () => { void this.cancelRun({ userId: request.userId, root: request.root,
+                    sessionId: request.sessionId, runId, })
+                    .catch((error) => { console.warn('[WorkflowEngine] Failed to cancel aborted run:', error);
+                    });
+            };
+            if (signal?.aborted) { await this.cancelRun({ userId: request.userId, root: request.root,
+                    sessionId: request.sessionId, runId, }).catch((error) => { console.warn('[WorkflowEngine] Failed to cancel aborted run:', error);
+                });
+                throw createWorkflowAbortError();
+            }
+            if (!signal) { const run = await waitPromise;
+                return { ok: true, runId, status: run.status, run };
+            }
+            let cleanupAbort: (() => void) | undefined;
+            try { const run = await new Promise<WorkflowRunInfo>((resolve, reject) => {
+                    const onAbort = () => { item.waitResolver = undefined;
+                        if (item.waitTimer) { clearTimeout(item.waitTimer);
+                            item.waitTimer = undefined;
+                        }
+                        cancelAbortedRun();
+                        reject(createWorkflowAbortError('Workflow wait aborted'));
+                    };
+                    if (signal.aborted) { onAbort();
+                        return;
+                    }
+                    signal.addEventListener('abort', onAbort, { once: true });
+                    cleanupAbort = () => signal.removeEventListener('abort', onAbort);
+                    waitPromise.then(resolve, reject);
+                });
+                return { ok: true, runId, status: run.status, run };
+            } finally { cleanupAbort?.();
+            }
         }
         return { ok: true, runId, status: snapshot.status,
             position: Math.max(0, this.queue.findIndex((entry) => entry.snapshot.runId === runId)), };

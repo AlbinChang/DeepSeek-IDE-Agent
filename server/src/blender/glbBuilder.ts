@@ -222,11 +222,19 @@ export function matrixToQuaternion(m: number[]): [ number, number, number, numbe
     const s = Math.sqrt(1 + m22 - m00 - m11) * 2;
     return [(m02 + m20) / s, (m12 + m21) / s, 0.25 * s, (m10 - m01) / s];
 }
+function finiteOr(value: unknown, fallback: number): number {
+    const number = Number(value);
+    return Number.isFinite(number) ? number : fallback;
+}
+function clamp01(value: unknown, fallback = 0): number {
+    return Math.max(0, Math.min(1, finiteOr(value, fallback)));
+}
 function colorFactor(color: number[] | undefined, fallback: number[]): number[] {
     if (!Array.isArray(color) || color.length < 3)
         return fallback;
-    const clamp = (value: number) => Math.max(0, Math.min(1, Number(value)));
-    return [clamp(color[0]), clamp(color[1]), clamp(color[2]), color.length > 3 ? clamp(color[3]) : 1];
+    // JSON.stringify 会把 NaN/Infinity 变成 null，导致导入器拒收整个 GLB；逐通道回退到合法值。
+    return [clamp01(color[0], fallback[0]), clamp01(color[1], fallback[1]), clamp01(color[2], fallback[2]),
+        color.length > 3 ? clamp01(color[3], fallback[3] ?? 1) : 1,];
 }
 function align4(size: number): number { return (size + 3) & ~3;
 }
@@ -321,17 +329,18 @@ export function buildGlbFromObjects(objects: GlbObjectSpec[]): GlbBuildResult { 
         const normAccessor = pushAccessor(normView, 5126, vertexCount, 'VEC3');
         const idxAccessor = pushAccessor(idxView, 5125, indices.length, 'SCALAR');
         const baseColor = colorFactor(object.color, [0.8, 0.8, 0.8, 1]);
+        const emissionStrength = Math.max(0, Math.min(1000, finiteOr(object.emissionStrength, 1)));
         const emissive = object.emission
             ? colorFactor(object.emission, [1, 1, 1])
                 .slice(0, 3)
                 // glTF 规范要求 emissiveFactor 落在 [0,1]，乘强度后必须截断，否则导入器会整文件拒收。
-                .map((value) => Math.max(0, Math.min(1, value * Math.max(0, Math.min(1000, Number(object.emissionStrength ?? 1))))))
+                .map((value) => Math.max(0, Math.min(1, value * emissionStrength)))
             : [0, 0, 0];
         const material = {
             name: `${object.name || object.type}-mat`,
             pbrMetallicRoughness: { baseColorFactor: baseColor,
-                metallicFactor: Math.max(0, Math.min(1, Number(object.metallic ?? 0))),
-                roughnessFactor: Math.max(0, Math.min(1, Number(object.roughness ?? 0.5))), }, emissiveFactor: emissive,
+                metallicFactor: clamp01(object.metallic, 0),
+                roughnessFactor: clamp01(object.roughness, 0.5), }, emissiveFactor: emissive,
         };
         materials.push(material);
         const materialIndex = materials.length - 1;

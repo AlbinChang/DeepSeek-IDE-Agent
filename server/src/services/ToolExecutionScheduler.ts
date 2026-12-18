@@ -36,7 +36,8 @@ const FILE_PATH_TOOLS = new Set([
     'delete_path',
 ]);
 const SCENE3D_TOOL_PATTERN = /^(?:create_3d_|render_3d_|inspect_3d_|check_3d_|list_3d_|register_3d_)/;
-const BLENDER_TOOLS = new Set(['get_blender_info', 'run_blender_python', 'render_blender_scene', 'export_blender_glb']);
+const BLENDER_TOOLS = new Set(['get_blender_info', 'run_blender_python', 'import_blender_asset', 'render_blender_scene',
+    'render_blender_animation', 'export_blender_glb']);
 const WORKFLOW_TOOLS = new Set(['list_workflows', 'get_workflow', 'validate_workflow', 'get_workflow_run', 'list_workflow_runs']);
 const decoratedSchemaCache = new WeakMap<object, any>();
 export interface ExtractedToolParallelFlag {

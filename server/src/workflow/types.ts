@@ -213,6 +213,10 @@ export interface WorkflowRunRequest {
         id: string;
     };
 }
+export interface WorkflowRunOptions {
+    /** 中止 wait=true 的同步等待，同时取消对应的 workflow run。 */
+    signal?: AbortSignal;
+}
 export interface WorkflowRunStartResult {
     ok: boolean;
     runId?: string;
@@ -254,7 +258,7 @@ export interface WorkflowRunResumeRequest extends WorkflowRunCancelRequest {
  */
 export interface WorkflowEngine {
     setEventBus?(bus: WorkflowEventBus): void;
-    startRun(request: WorkflowRunRequest): Promise<WorkflowRunStartResult>;
+    startRun(request: WorkflowRunRequest, options?: WorkflowRunOptions): Promise<WorkflowRunStartResult>;
     getRun(query: WorkflowRunLookup): Promise<WorkflowRunInfo | null>;
     listRuns?(query: WorkflowRunQuery): Promise<WorkflowRunInfo[]>;
     cancelRun(request: WorkflowRunCancelRequest): Promise<boolean>;

@@ -124,6 +124,38 @@ describe('Blender 进程健壮性与性能', () => { it.skipIf(!READY)('Python �
             await removeDir(root);
         }
     }, 120000);
+    it.skipIf(!READY)('真实 bpy 动画渲染性能：多帧降噪/运动模糊/持久化渲染在预算内', async () => {
+        const workDir = await fs.mkdtemp(path.join(os.tmpdir(), 'blender-anim-perf-'));
+        const client = new BlenderProcessClient({ entryPath: workerEntry!, pythonPath: python!, workDir,
+            idleTimeoutMs: 0, readyTimeoutMs: 30000, });
+        try {
+            await client.runPython([
+                'import bpy, mathutils',
+                'for obj in list(bpy.data.objects): bpy.data.objects.remove(obj, do_unlink=True)',
+                'bpy.ops.mesh.primitive_cube_add(size=1); cube = bpy.context.object',
+                'cube.location = (-1.0, 0.0, 0.0); cube.keyframe_insert("location", frame=1)',
+                'cube.location = (1.0, 0.0, 0.0); cube.keyframe_insert("location", frame=3)',
+                'bpy.ops.object.light_add(type="SUN", location=(3, -3, 5))',
+                'bpy.ops.object.camera_add(location=(0, -6, 2)); cam = bpy.context.object; bpy.context.scene.camera = cam',
+                'cam.rotation_euler = (mathutils.Vector((0, 0, 0)) - cam.location).to_track_quat("-Z", "Y").to_euler()',
+                'scene = bpy.context.scene; scene.frame_start = 1; scene.frame_end = 3',
+                'result = "perf-scene"',
+            ].join('\n'), { timeoutMs: 60000 });
+            const started = Date.now();
+            const result = await client.renderAnimation({ outputDir: 'renders/perf-anim', width: 96, height: 96,
+                samples: 4, frameStart: 1, frameEnd: 3, frameStep: 1, fps: 24, denoise: true, adaptive: true,
+                motionBlur: true, persistentData: true, }, { timeoutMs: 120000 });
+            const elapsed = Date.now() - started;
+            // eslint-disable-next-line no-console
+            console.log(`[blender perf] animation frames=3 96x96x4 elapsed=${elapsed}ms avgFrame=${result.avgFrameMs}ms`);
+            expect(result.frames).toBe(3);
+            expect(result.totalBytes).toBeGreaterThan(0);
+            expect(result.avgFrameMs).toBeLessThan(15000);
+            expect(elapsed).toBeLessThan(45000);
+        } finally { await client.shutdown().catch(() => undefined);
+            await removeDir(workDir);
+        }
+    }, 180000);
     it.skipIf(!READY)('真实 bpy 时延：冷启动、热态、渲染与导出在宽松上限内', async () => {
         const workDir = await fs.mkdtemp(path.join(os.tmpdir(), 'blender-perf-'));
         const client = new BlenderProcessClient({ entryPath: workerEntry!, pythonPath: python!, workDir,

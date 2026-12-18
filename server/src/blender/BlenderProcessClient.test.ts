@@ -123,10 +123,32 @@ describe('BlenderProcessClient', () => {
         const rendered = await client.render({ outputPath: 'a.png' }) as unknown as { pid: number;
         };
         expect(rendered.pid).toBeGreaterThan(0);
+        const animation = await client.renderAnimation({ outputDir: 'anim' }) as unknown as { pid: number;
+        };
+        expect(animation.pid).toBeGreaterThan(0);
         const exported = await client.exportGlb({ outputPath: 'a.glb' }) as unknown as { pid: number;
         };
         expect(exported.pid).toBeGreaterThan(0);
+        const imported = await client.importAsset({ path: 'a.glb', format: 'gltf' }) as unknown as { pid: number;
+        };
+        expect(imported.pid).toBeGreaterThan(0);
     });
+    it('cancels a queued request immediately and frees its queue slot without waiting for the in-flight request', async () => {
+        const client = create({ env: { STUB_MODE: 'ok', STUB_DELAY_MS: '2000' } });
+        const first = client.request('info');
+        const controller = new AbortController();
+        const second = client.request('run_python', { code: 'second' }, { signal: controller.signal });
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        expect(client.queuedCount()).toBe(2);
+        const abortedAt = Date.now();
+        controller.abort();
+        await expectToolError(second, BLENDER_ERROR_CODES.cancelled);
+        expect(Date.now() - abortedAt).toBeLessThan(1000);
+        // 排队中的请求被取消后立刻释放名额，不必等前一个长渲染（2s）结束。
+        expect(client.queuedCount()).toBe(1);
+        await first;
+        expect(client.queuedCount()).toBe(0);
+    }, 15000);
     it('tolerates oversized, malformed and half lines from the worker', async () => {
         const client = create({ env: { STUB_MODE: 'noisy' } });
         const result = await client.request('info') as { half: boolean;

@@ -80,4 +80,16 @@ describe('glbBuilder（纯 JS glb 导出）', () => { const parseGlb = (glb: Buf
         expect(material.metallicFactor).toBe(1);
         expect(material.roughnessFactor).toBe(0);
     });
+    it('非法材质数值不产生 null/NaN（JSON.stringify 会把 NaN 变成 null 导致 GLB 被拒收）', () => {
+        const built = buildGlbFromObjects([{ type: 'cube', color: [Number.NaN, Number.POSITIVE_INFINITY, 0.5],
+            metallic: Number.NaN, roughness: Number.POSITIVE_INFINITY, emission: [1, 0, 0],
+            emissionStrength: Number.NaN, }]);
+        const parsed = parseGlb(built.glb);
+        const material = parsed.json.materials[0];
+        expect(JSON.stringify(parsed.json)).not.toContain('null');
+        expect(material.pbrMetallicRoughness.baseColorFactor).toEqual([0.8, 0.8, 0.5, 1]);
+        expect(material.pbrMetallicRoughness.metallicFactor).toBe(0);
+        expect(material.pbrMetallicRoughness.roughnessFactor).toBe(0.5);
+        expect(material.emissiveFactor).toEqual([1, 0, 0]);
+    });
 });

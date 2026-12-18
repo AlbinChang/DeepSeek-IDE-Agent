@@ -24,6 +24,7 @@ import json
 import math
 import os
 import platform
+import struct
 import sys
 import time
 import traceback
@@ -216,6 +217,16 @@ _SANDBOX = Sandbox()
 # ---------------------------------------------------------------------------
 # 参数校验
 # ---------------------------------------------------------------------------
+
+def _as_bool(value, default: bool, name: str) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    raise WorkerError(CODES['invalid'], f'{name} 必须是布尔值。')
+
 
 def _as_number(value, default: float, name: str, low: float | None = None, high: float | None = None) -> float:
     if value is None:
@@ -442,10 +453,17 @@ _LIGHT_DEFAULT_ENERGY = {'sun': 3.0, 'point': 1000.0, 'area': 300.0, 'spot': 100
 def _clear_scene() -> None:
     for obj in list(bpy.data.objects):
         bpy.data.objects.remove(obj, do_unlink=True)
-    for collection in (bpy.data.meshes, bpy.data.materials, bpy.data.lights, bpy.data.cameras):
-        for block in list(collection):
-            if block.users == 0:
-                collection.remove(block)
+    # 递归清理孤儿数据块（mesh/armature/action/image/node_group/hair 等），避免反复建场景
+    # （尤其是带贴图、粒子头发与动作的真人角色）时内存只增不减。
+    try:
+        bpy.data.orphans_purge(do_local_ids=True, do_linked_ids=True, do_recursive=True)
+    except Exception:
+        for collection in (bpy.data.meshes, bpy.data.materials, bpy.data.lights, bpy.data.cameras,
+                           bpy.data.armatures, bpy.data.actions, bpy.data.curves, bpy.data.node_groups,
+                           bpy.data.images, bpy.data.textures):
+            for block in list(collection):
+                if block.users == 0:
+                    collection.remove(block)
 
 
 def _enable_nodes(block) -> None:
@@ -561,23 +579,47 @@ def _build_scene(scene, spec: dict) -> None:
         _apply_world(scene, spec.get('world'))
 
 
-def _scene_bounds(scene):
+def _objects_bounds(objects):
     from mathutils import Vector  # type: ignore
+    try:
+        bpy.context.view_layer.update()
+    except Exception:
+        pass
+    try:
+        depsgraph = bpy.context.evaluated_depsgraph_get()
+    except Exception:
+        depsgraph = None
     mins = [float('inf')] * 3
     maxs = [float('-inf')] * 3
     found = False
-    for obj in scene.objects:
+    for obj in objects:
         if obj.type != 'MESH':
             continue
         found = True
-        for corner in obj.bound_box:
-            world = obj.matrix_world @ Vector(corner)
+        source = obj
+        if depsgraph is not None:
+            try:
+                source = obj.evaluated_get(depsgraph)
+            except Exception:
+                source = obj
+        try:
+            corners = source.bound_box
+            matrix = source.matrix_world
+        except Exception:
+            corners = obj.bound_box
+            matrix = obj.matrix_world
+        for corner in corners:
+            world = matrix @ Vector(corner)
             for axis in range(3):
                 mins[axis] = min(mins[axis], world[axis])
                 maxs[axis] = max(maxs[axis], world[axis])
     if not found:
         return [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]
     return mins, maxs
+
+
+def _scene_bounds(scene):
+    return _objects_bounds(list(scene.objects))
 
 
 def _frame_camera(scene, camera_obj) -> None:
@@ -700,6 +742,122 @@ def _read_image_size(path: str):
         return None
 
 
+def _relative_to_workdir(path: str) -> str:
+    try:
+        return os.path.relpath(path, _SANDBOX.workdir).replace(os.sep, '/')
+    except ValueError:
+        return path.replace(os.sep, '/')
+
+
+def _apply_render_settings(scene, payload: dict, width: int, height: int, samples: int,
+                           engine: str, film_transparent: bool, animation: bool):
+    """统一配置分辨率、引擎、采样/降噪、运动模糊与色彩管理，返回实际生效的设置快照。"""
+    if engine == 'CYCLES':
+        scene.render.engine = 'CYCLES'
+        scene.cycles.device = 'CPU'
+        scene.cycles.samples = samples
+        adaptive = _as_bool(payload.get('adaptive'), True, 'adaptive')
+        threshold = _as_number(payload.get('adaptiveThreshold'), 0.01, 'adaptiveThreshold', 0.0, 1.0)
+        scene.cycles.use_adaptive_sampling = adaptive
+        try:
+            scene.cycles.adaptive_threshold = threshold
+        except Exception:
+            pass
+        denoise = _as_bool(payload.get('denoise'), True, 'denoise')
+        if denoise:
+            try:
+                scene.cycles.denoiser = 'OPENIMAGEDENOISE'
+            except Exception:
+                pass
+        scene.cycles.use_denoising = denoise
+        try:
+            scene.cycles.use_animated_seed = bool(animation)
+        except Exception:
+            pass
+        engine_id = 'CYCLES'
+        device = 'CPU'
+    else:
+        engine_id = _CAPABILITIES.get('eeveeEngine')
+        if not engine_id:
+            raise WorkerError(CODES['unavailable'], '当前 bpy 不提供 EEVEE 引擎。')
+        scene.render.engine = engine_id
+        device = str(_CAPABILITIES.get('gpu', {}).get('backend') or 'UNKNOWN')
+        try:
+            scene.eevee.taa_render_samples = samples
+        except Exception:
+            pass
+        adaptive = False
+        denoise = False
+
+    motion_blur = _as_bool(payload.get('motionBlur'), bool(animation), 'motionBlur')
+    shutter = _as_number(payload.get('motionBlurShutter'), 0.5, 'motionBlurShutter', 0.0, 2.0)
+    persistent = _as_bool(payload.get('persistentData'), bool(animation), 'persistentData')
+    try:
+        scene.render.use_motion_blur = motion_blur
+        scene.render.motion_blur_shutter = shutter
+    except Exception:
+        pass
+    try:
+        scene.render.use_persistent_data = persistent
+    except Exception:
+        pass
+
+    if payload.get('viewTransform') is not None:
+        value = payload.get('viewTransform')
+        if not isinstance(value, str) or not value.strip():
+            raise WorkerError(CODES['invalid'], 'viewTransform 必须是非空字符串，如 AgX / Filmic / Standard。')
+        try:
+            scene.view_settings.view_transform = value.strip()
+        except Exception as error:
+            raise WorkerError(CODES['invalid'], f'viewTransform 无效：{value!r}（{error}）') from None
+    if payload.get('look') is not None:
+        value = payload.get('look')
+        if not isinstance(value, str) or not value.strip():
+            raise WorkerError(CODES['invalid'], 'look 必须是非空字符串，如 "AgX - Medium High Contrast"。')
+        try:
+            scene.view_settings.look = value.strip()
+        except Exception as error:
+            raise WorkerError(CODES['invalid'], f'look 无效：{value!r}（{error}）') from None
+    if payload.get('exposure') is not None:
+        scene.view_settings.exposure = _as_number(payload.get('exposure'), 0.0, 'exposure', -20.0, 20.0)
+
+    scene.render.resolution_x = width
+    scene.render.resolution_y = height
+    scene.render.resolution_percentage = 100
+    scene.render.film_transparent = film_transparent
+    scene.render.image_settings.file_format = 'PNG'
+    scene.render.image_settings.color_mode = 'RGBA' if film_transparent else 'RGB'
+
+    return {
+        'engine_id': engine_id,
+        'device': device,
+        'denoised': bool(scene.cycles.use_denoising) if engine == 'CYCLES' else False,
+        'adaptive': adaptive,
+        'motionBlur': motion_blur,
+        'persistentData': persistent,
+        'viewTransform': str(scene.view_settings.view_transform),
+        'look': str(scene.view_settings.look),
+        'exposure': float(scene.view_settings.exposure),
+    }
+
+
+def _build_scene_and_camera(payload: dict):
+    scene = bpy.context.scene
+    spec = payload.get('scene')
+    if spec is not None:
+        if not isinstance(spec, dict):
+            raise WorkerError(CODES['invalid'], 'scene 必须是对象。')
+        _build_scene(scene, spec)
+    if payload.get('frame') is not None:
+        frame = _clamp_int(payload.get('frame'), int(scene.frame_current), -100000, 100000, 'frame')
+        scene.frame_set(frame)
+    camera_spec = payload.get('camera')
+    if camera_spec is not None and not isinstance(camera_spec, dict):
+        raise WorkerError(CODES['invalid'], 'camera 必须是对象。')
+    _setup_camera(scene, camera_spec)
+    return scene
+
+
 def op_render(payload: dict) -> dict:
     output = _resolve_output(payload, 'outputPath')
     width = _clamp_int(payload.get('width'), 512, 1, 4096, 'width')
@@ -708,48 +866,17 @@ def op_render(payload: dict) -> dict:
     engine = str(payload.get('engine') or 'CYCLES').upper()
     if engine not in ('CYCLES', 'EEVEE'):
         raise WorkerError(CODES['invalid'], 'engine 只能是 CYCLES 或 EEVEE。')
+    transparent = _as_bool(payload.get('filmTransparent'), False, 'filmTransparent')
 
-    scene = bpy.context.scene
-    spec = payload.get('scene')
-    if spec is not None:
-        if not isinstance(spec, dict):
-            raise WorkerError(CODES['invalid'], 'scene 必须是对象。')
-        _build_scene(scene, spec)
-    camera_spec = payload.get('camera')
-    if camera_spec is not None and not isinstance(camera_spec, dict):
-        raise WorkerError(CODES['invalid'], 'camera 必须是对象。')
-    _setup_camera(scene, camera_spec)
-
+    scene = _build_scene_and_camera(payload)
     started = time.perf_counter()
     with _SANDBOX.context():
-        if engine == 'CYCLES':
-            scene.render.engine = 'CYCLES'
-            scene.cycles.device = 'CPU'
-            scene.cycles.samples = samples
-            scene.cycles.use_adaptive_sampling = False
-            scene.cycles.use_denoising = False
-            engine_id = 'CYCLES'
-            device = 'CPU'
-        else:
-            engine_id = _CAPABILITIES.get('eeveeEngine')
-            if not engine_id:
-                raise WorkerError(CODES['unavailable'], '当前 bpy 不提供 EEVEE 引擎。')
-            scene.render.engine = engine_id
-            device = str(_CAPABILITIES.get('gpu', {}).get('backend') or 'UNKNOWN')
-            try:
-                scene.eevee.taa_render_samples = samples
-            except Exception:
-                pass
-        transparent = bool(payload.get('filmTransparent'))
-        scene.render.resolution_x = width
-        scene.render.resolution_y = height
-        scene.render.resolution_percentage = 100
-        scene.render.film_transparent = transparent
-        scene.render.image_settings.file_format = 'PNG'
-        scene.render.image_settings.color_mode = 'RGBA' if transparent else 'RGB'
+        settings = _apply_render_settings(scene, payload, width, height, samples, engine, transparent, animation=False)
         scene.render.filepath = output
         try:
             bpy.ops.render.render(write_still=True)
+        except SandboxViolation:
+            raise
         except BaseException as error:
             raise WorkerError(
                 CODES['error'],
@@ -771,11 +898,142 @@ def op_render(payload: dict) -> dict:
         'width': actual[0] if actual else width,
         'height': actual[1] if actual else height,
         'samples': samples,
-        'engine': engine_id,
-        'device': device,
+        'engine': settings['engine_id'],
+        'device': settings['device'],
         'durationMs': duration_ms,
         'objects': len(scene.objects),
+        'frame': int(scene.frame_current),
+        'denoised': settings['denoised'],
+        'adaptive': settings['adaptive'],
+        'motionBlur': settings['motionBlur'],
+        'viewTransform': settings['viewTransform'],
+        'look': settings['look'],
+        'exposure': settings['exposure'],
     }
+
+
+def op_render_animation(payload: dict) -> dict:
+    output_dir = _resolve_output(payload, 'outputDir')
+    try:
+        os.makedirs(output_dir, exist_ok=True)
+    except OSError as error:
+        raise WorkerError(CODES['error'], f'无法创建动画输出目录：{error}') from None
+    if not os.path.isdir(output_dir):
+        raise WorkerError(CODES['invalid'], f'outputDir 必须是目录：{output_dir}')
+    width = _clamp_int(payload.get('width'), 512, 1, 4096, 'width')
+    height = _clamp_int(payload.get('height'), 512, 1, 4096, 'height')
+    samples = _clamp_int(payload.get('samples'), 32, 1, 4096, 'samples')
+    engine = str(payload.get('engine') or 'CYCLES').upper()
+    if engine not in ('CYCLES', 'EEVEE'):
+        raise WorkerError(CODES['invalid'], 'engine 只能是 CYCLES 或 EEVEE。')
+    transparent = _as_bool(payload.get('filmTransparent'), False, 'filmTransparent')
+
+    scene = _build_scene_and_camera(payload)
+    frame_start = _clamp_int(payload.get('frameStart'), int(scene.frame_start), -100000, 100000, 'frameStart')
+    frame_end = _clamp_int(payload.get('frameEnd'), int(scene.frame_end), -100000, 100000, 'frameEnd')
+    if frame_end < frame_start:
+        raise WorkerError(CODES['invalid'], f'frameEnd（{frame_end}）不能小于 frameStart（{frame_start}）。')
+    frame_step = _clamp_int(payload.get('frameStep'), 1, 1, 1000, 'frameStep')
+    frames = len(range(frame_start, frame_end + 1, frame_step))
+    if frames > 14400:
+        raise WorkerError(CODES['invalid'], f'一次最多渲染 14400 帧（当前 {frames} 帧），请分段调用。')
+    default_fps = int(round((scene.render.fps or 24) / (scene.render.fps_base or 1.0)))
+    fps = _clamp_int(payload.get('fps'), default_fps, 1, 120, 'fps')
+    scene.render.fps = fps
+    scene.render.fps_base = 1.0
+    scene.frame_start = frame_start
+    scene.frame_end = frame_end
+
+    digits = max(4, len(str(max(abs(frame_start), abs(frame_end))))) + (1 if frame_start < 0 < frame_end else 0)
+    frame_pattern = f'frame-%0{digits}d.png'
+
+    def frame_path(frame: int) -> str:
+        return os.path.join(output_dir, f'frame-{frame:0{digits}d}.png')
+
+    started = time.perf_counter()
+    total_bytes = 0
+    rendered_paths: list[str] = []
+    with _SANDBOX.context():
+        settings = _apply_render_settings(scene, payload, width, height, samples, engine, transparent, animation=True)
+        for index, frame in enumerate(range(frame_start, frame_end + 1, frame_step)):
+            target = frame_path(frame)
+            scene.frame_set(frame)
+            scene.render.filepath = target
+            try:
+                bpy.ops.render.render(write_still=True)
+            except SandboxViolation:
+                raise
+            except BaseException as error:
+                raise WorkerError(
+                    CODES['error'],
+                    f'{engine} 第 {frame} 帧渲染失败（已完成 {index}/{frames} 帧）：{type(error).__name__}: {error}',
+                    traceback.format_exc(),
+                ) from None
+            if not os.path.isfile(target):
+                raise WorkerError(CODES['error'], f'第 {frame} 帧渲染结束但未找到输出文件：{target}')
+            total_bytes += os.path.getsize(target)
+            rendered_paths.append(target)
+    duration_ms = int((time.perf_counter() - started) * 1000)
+
+    relative_paths = [_relative_to_workdir(item) for item in rendered_paths]
+    preview = relative_paths if len(relative_paths) <= 6 else relative_paths[:3] + relative_paths[-3:]
+    return {
+        'outputDir': output_dir,
+        'framePattern': frame_pattern,
+        'frameStart': frame_start,
+        'frameEnd': frame_end,
+        'frameStep': frame_step,
+        'fps': fps,
+        'frames': frames,
+        'width': width,
+        'height': height,
+        'samples': samples,
+        'engine': settings['engine_id'],
+        'device': settings['device'],
+        'denoise': bool(settings['denoised']),
+        'adaptive': settings['adaptive'],
+        'motionBlur': settings['motionBlur'],
+        'durationSec': round((frame_end - frame_start + 1) / float(fps), 4),
+        'durationMs': duration_ms,
+        'avgFrameMs': int(round(duration_ms / max(1, frames))),
+        'totalBytes': total_bytes,
+        'firstFrame': relative_paths[0],
+        'lastFrame': relative_paths[-1],
+        'frameFiles': preview,
+        'objects': len(scene.objects),
+        'viewTransform': settings['viewTransform'],
+        'look': settings['look'],
+        'exposure': settings['exposure'],
+    }
+
+
+def _read_glb_summary(path: str) -> dict:
+    summary = {'animations': 0, 'skins': 0, 'morphTargets': False}
+    try:
+        with open(path, 'rb') as handle:
+            header = handle.read(12)
+            if len(header) < 12:
+                return summary
+            magic, version, _total = struct.unpack('<4sII', header)
+            if magic != b'glTF' or version != 2:
+                return summary
+            chunk = handle.read(8)
+            if len(chunk) < 8:
+                return summary
+            chunk_len, chunk_type = struct.unpack('<I4s', chunk)
+            if chunk_type != b'JSON':
+                return summary
+            document = json.loads(handle.read(chunk_len).decode('utf-8'))
+        summary['animations'] = len(document.get('animations') or [])
+        summary['skins'] = len(document.get('skins') or [])
+        summary['morphTargets'] = any(
+            bool(primitive.get('targets'))
+            for mesh in (document.get('meshes') or [])
+            for primitive in (mesh.get('primitives') or [])
+        )
+    except Exception:
+        pass
+    return summary
 
 
 def op_export_glb(payload: dict) -> dict:
@@ -783,21 +1041,55 @@ def op_export_glb(payload: dict) -> dict:
     if not hasattr(bpy.ops.export_scene, 'gltf'):
         raise WorkerError(CODES['unavailable'], '当前 bpy 未启用 glTF 导出器（io_scene_gltf2）。')
     scene = bpy.context.scene
+    selected_only = _as_bool(payload.get('selectedOnly'), False, 'selectedOnly')
+    apply_modifiers = _as_bool(payload.get('applyModifiers'), True, 'applyModifiers')
+    animations = _as_bool(payload.get('animations'), True, 'animations')
+    skins = _as_bool(payload.get('skins'), True, 'skins')
+    morph = _as_bool(payload.get('morph'), True, 'morph')
+    cameras = _as_bool(payload.get('cameras'), False, 'cameras')
+    lights = _as_bool(payload.get('lights'), False, 'lights')
+    yup = _as_bool(payload.get('yup'), True, 'yup')
+    frame_range = _as_bool(payload.get('frameRange'), False, 'frameRange')
+    force_sampling = _as_bool(payload.get('forceSampling'), False, 'forceSampling')
+    frame_step = _clamp_int(payload.get('frameStep'), 1, 1, 1000, 'frameStep')
+    saved_range = (int(scene.frame_start), int(scene.frame_end))
+    if payload.get('frameStart') is not None or payload.get('frameEnd') is not None:
+        start = _clamp_int(payload.get('frameStart'), saved_range[0], -100000, 100000, 'frameStart')
+        end = _clamp_int(payload.get('frameEnd'), saved_range[1], -100000, 100000, 'frameEnd')
+        if end < start:
+            raise WorkerError(CODES['invalid'], f'frameEnd（{end}）不能小于 frameStart（{start}）。')
+        scene.frame_start = start
+        scene.frame_end = end
+
     started = time.perf_counter()
-    with _SANDBOX.context():
-        try:
-            bpy.ops.export_scene.gltf(
-                filepath=output,
-                export_format='GLB',
-                use_selection=bool(payload.get('selectedOnly', False)),
-                export_apply=bool(payload.get('applyModifiers', True)),
-            )
-        except BaseException as error:
-            raise WorkerError(
-                CODES['error'],
-                f'glb 导出失败：{type(error).__name__}: {error}',
-                traceback.format_exc(),
-            ) from None
+    try:
+        with _SANDBOX.context():
+            try:
+                bpy.ops.export_scene.gltf(
+                    filepath=output,
+                    export_format='GLB',
+                    use_selection=selected_only,
+                    export_apply=apply_modifiers,
+                    export_animations=animations,
+                    export_skins=skins,
+                    export_morph=morph,
+                    export_cameras=cameras,
+                    export_lights=lights,
+                    export_yup=yup,
+                    export_frame_range=frame_range,
+                    export_frame_step=frame_step,
+                    export_force_sampling=force_sampling,
+                )
+            except SandboxViolation:
+                raise
+            except BaseException as error:
+                raise WorkerError(
+                    CODES['error'],
+                    f'glb 导出失败：{type(error).__name__}: {error}',
+                    traceback.format_exc(),
+                ) from None
+    finally:
+        scene.frame_start, scene.frame_end = saved_range
     duration_ms = int((time.perf_counter() - started) * 1000)
 
     if not os.path.isfile(output):
@@ -822,6 +1114,7 @@ def op_export_glb(payload: dict) -> dict:
         finally:
             evaluated.to_mesh_clear()
     mins, maxs = _scene_bounds(scene)
+    summary = _read_glb_summary(output)
     return {
         'outputPath': output,
         'bytes': size,
@@ -830,7 +1123,145 @@ def op_export_glb(payload: dict) -> dict:
         'objects': len(scene.objects),
         'bbox': {'min': [round(value, 6) for value in mins], 'max': [round(value, 6) for value in maxs]},
         'durationMs': duration_ms,
+        'animations': summary['animations'],
+        'skins': summary['skins'],
+        'morphTargets': summary['morphTargets'],
     }
+
+
+_IMPORT_EXTENSIONS = {
+    '.glb': 'gltf', '.gltf': 'gltf', '.fbx': 'fbx', '.obj': 'obj', '.stl': 'stl',
+    '.usd': 'usd', '.usdc': 'usd', '.usda': 'usd', '.usdz': 'usd',
+}
+_IMPORT_FORMATS = ('gltf', 'fbx', 'obj', 'stl', 'usd')
+
+
+def op_import_asset(payload: dict) -> dict:
+    raw = payload.get('path')
+    if not isinstance(raw, str) or not raw.strip():
+        raise WorkerError(CODES['invalid'], 'path 必须是非空字符串。')
+    resolved = os.path.realpath(os.path.abspath(os.path.join(_SANDBOX.workdir, raw.strip())))
+    if not _SANDBOX.contains(resolved):
+        raise WorkerError(CODES['outside'], f'资产路径必须位于受限工作目录内：{resolved}')
+    if not os.path.isfile(resolved):
+        raise WorkerError(CODES['invalid'], f'资产文件不存在：{resolved}')
+    fmt = payload.get('format')
+    if fmt is None:
+        fmt = _IMPORT_EXTENSIONS.get(os.path.splitext(resolved)[1].lower())
+    fmt = str(fmt or '').lower()
+    if fmt == 'glb':
+        fmt = 'gltf'
+    if fmt not in _IMPORT_FORMATS:
+        raise WorkerError(
+            CODES['invalid'],
+            f"不支持的资产格式：{fmt or '未知'}；可用格式：{', '.join(_IMPORT_FORMATS)}（对应 .glb/.gltf/.fbx/.obj/.stl/.usd）。",
+        )
+    name = payload.get('name')
+    location = _as_vector(payload.get('location'), (0.0, 0.0, 0.0), 'location')
+    rotation = _as_vector(payload.get('rotation'), (0.0, 0.0, 0.0), 'rotation')
+    scale = _as_vector(payload.get('scale'), (1.0, 1.0, 1.0), 'scale')
+    has_transform = any(payload.get(key) is not None for key in ('location', 'rotation', 'scale'))
+    if has_transform and any(abs(value) < 1e-9 for value in scale):
+        raise WorkerError(CODES['invalid'], 'scale 分量不能为 0。')
+
+    scene = bpy.context.scene
+    before_objects = {obj.name for obj in bpy.data.objects}
+    before_actions = {action.name for action in bpy.data.actions}
+    started = time.perf_counter()
+    with _SANDBOX.context():
+        try:
+            if fmt == 'gltf':
+                if not hasattr(bpy.ops.import_scene, 'gltf'):
+                    raise WorkerError(CODES['unavailable'], '当前 bpy 未启用 glTF 导入器。')
+                bpy.ops.import_scene.gltf(filepath=resolved)
+            elif fmt == 'fbx':
+                if not hasattr(bpy.ops.import_scene, 'fbx'):
+                    raise WorkerError(CODES['unavailable'], '当前 bpy 未启用 FBX 导入器。')
+                bpy.ops.import_scene.fbx(filepath=resolved)
+            elif fmt == 'obj':
+                if hasattr(bpy.ops.wm, 'obj_import'):
+                    bpy.ops.wm.obj_import(filepath=resolved)
+                else:
+                    bpy.ops.import_scene.obj(filepath=resolved)
+            elif fmt == 'stl':
+                if hasattr(bpy.ops.wm, 'stl_import'):
+                    bpy.ops.wm.stl_import(filepath=resolved)
+                else:
+                    bpy.ops.import_scene.stl(filepath=resolved)
+            elif fmt == 'usd':
+                if not hasattr(bpy.ops.wm, 'usd_import'):
+                    raise WorkerError(CODES['unavailable'], '当前 bpy 未启用 USD 导入器。')
+                bpy.ops.wm.usd_import(filepath=resolved)
+        except (WorkerError, SandboxViolation):
+            raise
+        except BaseException as error:
+            raise WorkerError(
+                CODES['error'],
+                f'{fmt} 导入失败：{type(error).__name__}: {error}',
+                traceback.format_exc(),
+            ) from None
+
+    imported = [obj for obj in bpy.data.objects if obj.name not in before_objects]
+    if not imported:
+        raise WorkerError(CODES['error'], f'{fmt} 导入完成但没有新增对象：{_relative_to_workdir(resolved)}')
+
+    root_name = None
+    if has_transform:
+        root_name = name.strip() if isinstance(name, str) and name.strip() else 'ImportedAsset'
+        root = bpy.data.objects.new(root_name, None)
+        scene.collection.objects.link(root)
+        root.location = location
+        root.rotation_euler = rotation
+        root.scale = scale
+        imported_set = set(imported)
+        for obj in imported:
+            if obj.parent is None or obj.parent not in imported_set:
+                obj.parent = root
+        imported.append(root)
+
+    bpy.context.view_layer.update()
+    meshes = [obj for obj in imported if obj.type == 'MESH']
+    armatures = [obj for obj in imported if obj.type == 'ARMATURE']
+    triangles = 0
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    has_skin = False
+    has_morph = False
+    for obj in meshes:
+        if obj.data is not None and obj.data.shape_keys is not None:
+            has_morph = True
+        if any(modifier.type == 'ARMATURE' for modifier in obj.modifiers):
+            has_skin = True
+        if obj.data is None:
+            continue
+        evaluated = obj.evaluated_get(depsgraph)
+        mesh = evaluated.to_mesh()
+        try:
+            mesh.calc_loop_triangles()
+            triangles += len(mesh.loop_triangles)
+        finally:
+            evaluated.to_mesh_clear()
+    mins, maxs = _objects_bounds(meshes)
+    actions = [action.name for action in bpy.data.actions if action.name not in before_actions]
+    duration_ms = int((time.perf_counter() - started) * 1000)
+    if len(imported) > 0 and imported[-1].type == 'EMPTY' and root_name:
+        imported = imported[:-1]
+    result = {
+        'path': _relative_to_workdir(resolved),
+        'format': fmt,
+        'objects': len(imported),
+        'objectNames': [f'{obj.name} ({obj.type})' for obj in imported[:MAX_OBJECT_NAMES]],
+        'meshes': len(meshes),
+        'armatures': len(armatures),
+        'actions': actions[:MAX_OBJECT_NAMES],
+        'triangles': triangles,
+        'hasSkin': has_skin,
+        'hasMorph': has_morph,
+        'bbox': {'min': [round(value, 6) for value in mins], 'max': [round(value, 6) for value in maxs]},
+        'durationMs': duration_ms,
+    }
+    if root_name:
+        result['root'] = root_name
+    return result
 
 
 HANDLERS = {
@@ -838,7 +1269,9 @@ HANDLERS = {
     'info': op_info,
     'run_python': op_run_python,
     'render': op_render,
+    'render_animation': op_render_animation,
     'export_glb': op_export_glb,
+    'import_asset': op_import_asset,
 }
 
 
